@@ -29,9 +29,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/artie-labs/iceberg-go/awsconfig"
 	internalaws "github.com/artie-labs/iceberg-go/internal/awsconfig"
 	"github.com/artie-labs/iceberg-go/io"
-	"github.com/artie-labs/iceberg-go/utils"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -231,7 +231,7 @@ func resolveS3AWSConfig(ctx context.Context, props map[string]string) (*aws.Conf
 		base *aws.Config
 		err  error
 	)
-	if v := utils.GetAWSConfig(ctx); v != nil {
+	if v := awsconfig.FromContext(ctx); v != nil {
 		base = v
 	} else if base, err = ParseAWSConfig(ctx, props); err != nil {
 		return nil, err
