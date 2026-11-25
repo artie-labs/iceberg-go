@@ -19,58 +19,128 @@
 
 # Getting Started
 
-This walkthrough takes you from `go get` to a fully written-and-read Iceberg table in a few minutes, using a local SQLite-backed catalog so you do not need any external services. By the end you will have:
+Create an Iceberg table in a local SQLite catalog, append three rows with Arrow,
+and read the rows back. The program uses a fresh temporary catalog and warehouse
+on each run and removes them when it exits.
 
-- An Iceberg catalog stored in a SQLite file
-- A table with an Arrow schema
-- Data written from Apache Arrow Go and read back
-- A schema evolution committed
-- A branch created on top of the table
+## Install
 
-If you would rather see all the operations as a reference, jump straight to the [API](./api.md).
-
-## 1. Install
+This walkthrough uses Iceberg Go v0.7.0 and requires Go 1.25.9 or later.
+Create a new directory and run:
 
 ```sh
 go mod init iceberg-go-tutorial
+<<<<<<< HEAD
 go get github.com/artie-labs/iceberg-go@latest
 go get github.com/apache/arrow-go/v18@latest
 go get github.com/uptrace/bun/driver/sqliteshim@latest
 ```
 
 `iceberg-go` itself only registers the local file system. For S3, GCS, or Azure Blob you would also blank-import the matching backend package, such as `github.com/artie-labs/iceberg-go/io/gocloud/s3`. We are staying on local disk for this tutorial.
+=======
+go get github.com/apache/iceberg-go@v0.7.0 \
+  github.com/apache/arrow-go/v18@v18.8.0 \
+  github.com/uptrace/bun/driver/sqliteshim@v1.2.18
+```
 
-## 2. Open a local catalog
+## Create, write, and read a table
+>>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
 
-The SQL catalog stores its metadata in a database, and the actual data files live under a "warehouse" directory. We will use SQLite for both the catalog DB and a local folder for the warehouse.
+Save the following as `main.go`. The SQL catalog stores table registrations in
+SQLite. The Iceberg metadata and Parquet data files go in the local warehouse.
 
 ```go
 package main
 
 import (
-    "context"
-    "database/sql"
-    "log"
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
 
+<<<<<<< HEAD
     "github.com/artie-labs/iceberg-go"
     sqlcat "github.com/artie-labs/iceberg-go/catalog/sql"
     "github.com/uptrace/bun/driver/sqliteshim"
+=======
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/catalog"
+	_ "github.com/apache/iceberg-go/catalog/sql"
+	"github.com/uptrace/bun/driver/sqliteshim"
+>>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
 )
 
-func openCatalog(ctx context.Context) (*sqlcat.Catalog, error) {
-    db, err := sql.Open(sqliteshim.ShimName, "file:./tutorial-catalog.db?cache=shared")
-    if err != nil {
-        return nil, err
-    }
-    return sqlcat.NewCatalog(ctx, "default", db, sqlcat.SQLite, iceberg.Properties{
-        "warehouse":            "file:///tmp/iceberg-tutorial",
-        "init_catalog_tables":  "true",
-    })
+func run(ctx context.Context) error {
+	dir, err := os.MkdirTemp("", "iceberg-tutorial-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	cat, err := catalog.Load(ctx, "tutorial", iceberg.Properties{
+		"type":        "sql",
+		"uri":         "file:" + filepath.Join(dir, "catalog.db"),
+		"sql.driver":  sqliteshim.ShimName,
+		"sql.dialect": "sqlite",
+		"warehouse":   "file://" + filepath.Join(dir, "warehouse"),
+	})
+	if err != nil {
+		return err
+	}
+	if closer, ok := cat.(io.Closer); ok {
+		defer closer.Close()
+	}
+
+	if err := cat.CreateNamespace(ctx, catalog.ToIdentifier("taxi"), nil); err != nil {
+		return err
+	}
+	trips := catalog.ToIdentifier("taxi", "trips")
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "trip_id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+	tbl, err := cat.CreateTable(ctx, trips, schema)
+	if err != nil {
+		return err
+	}
+
+	arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "trip_id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	records := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer records.Release()
+	records.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
+	batch := records.NewRecord()
+	defer batch.Release()
+	input := array.NewTableFromRecords(arrowSchema, []arrow.Record{batch})
+	defer input.Release()
+	tbl, err = tbl.AppendTable(ctx, input, 1024, nil)
+	if err != nil {
+		return err
+	}
+
+	output, err := tbl.Scan().ToArrowTable(ctx)
+	if err != nil {
+		return err
+	}
+	defer output.Release()
+	if tbl.CurrentSnapshot() == nil || output.NumRows() != 3 {
+		return fmt.Errorf("expected a committed snapshot and 3 rows, got %d rows", output.NumRows())
+	}
+	fmt.Printf("Read %d rows from taxi.trips and verified a committed snapshot.\n", output.NumRows())
+	return nil
+}
+
+func main() {
+	if err := run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-`init_catalog_tables: "true"` lets the catalog create its bookkeeping tables (`iceberg_tables`, `iceberg_namespace_properties`) on first use. Make sure `/tmp/iceberg-tutorial` is writable.
+Run the program:
 
+<<<<<<< HEAD
 ## 3. Create a namespace and a table
 
 Iceberg organizes tables under namespaces (the analog of databases). We will create one and put a table inside it.
@@ -96,47 +166,18 @@ func createTrips(ctx context.Context, cat *sqlcat.Catalog) (*table.Table, error)
     ident := catalog.ToIdentifier("taxi", "trips")
     return cat.CreateTable(ctx, ident, schema)
 }
+=======
+```sh
+go mod tidy
+go run .
+>>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
 ```
 
-If the namespace already exists, `CreateNamespace` returns an error - the example skips error handling for brevity; production code should check for `iceberg.ErrAlreadyExists` and recover.
-
-## 4. Write some Arrow data
-
-The write path takes either a streaming [`array.RecordReader`](https://pkg.go.dev/github.com/apache/arrow-go/v18/arrow/array#RecordReader) or a fully materialized [`arrow.Table`](https://pkg.go.dev/github.com/apache/arrow-go/v18/arrow#Table). We will build a small Arrow table inline and append it.
-
-```go
-import (
-    "github.com/apache/arrow-go/v18/arrow"
-    "github.com/apache/arrow-go/v18/arrow/array"
-    "github.com/apache/arrow-go/v18/arrow/memory"
-)
-
-func writeSomeTrips(ctx context.Context, tbl *table.Table) (*table.Table, error) {
-    mem := memory.NewGoAllocator()
-
-    arrowSchema := arrow.NewSchema([]arrow.Field{
-        {Name: "trip_id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-        {Name: "fare", Type: arrow.PrimitiveTypes.Float64, Nullable: true},
-        {Name: "borough", Type: arrow.BinaryTypes.String, Nullable: true},
-    }, nil)
-
-    b := array.NewRecordBuilder(mem, arrowSchema)
-    defer b.Release()
-
-    b.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
-    b.Field(1).(*array.Float64Builder).AppendValues([]float64{12.50, 8.75, 22.10}, nil)
-    b.Field(2).(*array.StringBuilder).AppendValues([]string{"Manhattan", "Brooklyn", "Queens"}, nil)
-
-    rec := b.NewRecord()
-    defer rec.Release()
-
-    arrowTbl := array.NewTableFromRecords(arrowSchema, []arrow.Record{rec})
-    defer arrowTbl.Release()
-
-    return tbl.AppendTable(ctx, arrowTbl, 1024 /* batchSize */, nil)
-}
+```text
+Read 3 rows from taxi.trips and verified a committed snapshot.
 ```
 
+<<<<<<< HEAD
 `AppendTable` returns a refreshed `*table.Table` reflecting the new snapshot.
 
 ## 5. Read the data back
@@ -247,12 +288,21 @@ func writeOnBranch(ctx context.Context, tbl *table.Table, arrowTbl arrow.Table) 
 ```
 
 Reads can target the branch with `tbl.Scan().UseRef("experiment")`.
+=======
+The append returns a new table handle with the committed snapshot. The scan
+uses that handle to read the rows back.
+>>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
 
 ## Where to go next
 
-- [API](./api.md) - the full Go surface for catalogs, tables, scans, writes, transactions, schema and partition evolution, snapshot management, maintenance, and views.
-- [Configuration](./configuration.md) - cloud credentials, table properties, concurrency, custom catalog and IO registration.
-- [CLI](./cli.md) - inspect, expire, compact, branch, and tag from the command line.
-- [Row Filter Syntax](./row-filter-syntax.md) and [Expression DSL](./expression-dsl.md) - the predicate DSL in detail.
-
-The full Iceberg specification, terminology, and engine integration policy live with the main project at [iceberg.apache.org](https://iceberg.apache.org/).
+- [Filter and project columns](./api.md#projection-and-filters) or
+  [stream Arrow record batches](./api.md#streaming-record-batches).
+- [Evolve a schema](./api.md#schema-evolution) or
+  [work with branches and tags](./api.md#branches-and-tags).
+- [Configure another catalog](./configuration.md#catalog-options) or
+  [inspect a table from the CLI](./cli.md#inspecting-tables).
+- For an S3, GCS, or Azure warehouse, see
+  [file-system credentials](./configuration.md#file-system-credentials) for
+  backend imports and credentials.
+- See [Releases](./releases.md#using-a-release) for other library versions and
+  [API](./api.md) for examples that follow the development branch.
