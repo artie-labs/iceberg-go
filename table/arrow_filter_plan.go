@@ -29,7 +29,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
-	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/artie-labs/iceberg-go"
 	iceinternal "github.com/artie-labs/iceberg-go/internal"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
@@ -71,6 +70,7 @@ func (p *compiledFileFilterPlan) recordProcessor(ctx context.Context) recProcess
 	return filterRecords(ctx, p.recordFilter)
 }
 
+<<<<<<< HEAD
 // rowMatcher returns a function that counts the rows of a batch that match
 // the plan's record filter.
 func (p *compiledFileFilterPlan) rowMatcher(ctx context.Context) func(arrow.RecordBatch) (int64, error) {
@@ -136,6 +136,9 @@ func (p *compiledFileFilterPlan) pageRanges() func(*metadata.RowGroupMetaData, *
 }
 
 func (p *compiledFileFilterPlan) statsEvaluator() func(*metadata.RowGroupMetaData, []int) (bool, error) {
+=======
+func (p *compiledFileFilterPlan) statsEvaluator() tblutils.ParquetRowGroupStatsFn {
+>>>>>>> 4ffcc3b4 (fix(table): omit incomplete Parquet statistics (apache/iceberg-go#2597))
 	// Passing an AlwaysTrue evaluator still allocates fresh metric maps for
 	// every row group. A nil evaluator has the same keep-all semantics and lets
 	// the Parquet reader take its no-pruning path.

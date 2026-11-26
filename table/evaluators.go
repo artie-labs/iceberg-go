@@ -995,7 +995,7 @@ func newInclusiveMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpress
 
 func newParquetRowGroupStatsEvaluator(fileSchema *iceberg.Schema, expr iceberg.BooleanExpression,
 	includeEmptyFiles bool,
-) (func(*metadata.RowGroupMetaData, []int) (bool, error), error) {
+) (internal.ParquetRowGroupStatsFn, error) {
 	rewritten, err := iceberg.RewriteNotExpr(expr)
 	if err != nil {
 		return nil, err
@@ -1006,6 +1006,7 @@ func newParquetRowGroupStatsEvaluator(fileSchema *iceberg.Schema, expr iceberg.B
 
 func newParquetRowGroupStatsEvaluatorFromRewritten(
 	expr iceberg.BooleanExpression, includeEmptyFiles bool,
+<<<<<<< HEAD
 ) func(*metadata.RowGroupMetaData, []int) (bool, error) {
 	return newParquetRowGroupStatsEvaluatorWithSortedSets(expr, collectSortedInSets(expr), includeEmptyFiles)
 }
@@ -1015,6 +1016,9 @@ func newParquetRowGroupStatsEvaluatorWithSortedSets(
 	sortedInSets map[iceberg.BoundPredicate][]iceberg.Literal,
 	includeEmptyFiles bool,
 ) func(*metadata.RowGroupMetaData, []int) (bool, error) {
+=======
+) internal.ParquetRowGroupStatsFn {
+>>>>>>> 4ffcc3b4 (fix(table): omit incomplete Parquet statistics (apache/iceberg-go#2597))
 	return (&inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              expr,
@@ -1125,7 +1129,8 @@ func parquetStatsBounds(stats metadata.TypedStatistics) (lower, upper []byte) {
 	return lower, upper
 }
 
-func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, colIndices []int) (bool, error) {
+func (m *inclusiveMetricsEval) TestRowGroup(meta *metadata.FileMetaData, rowGroup int, colIndices []int) (bool, error) {
+	rgmeta := meta.RowGroup(rowGroup)
 	if !m.includeEmptyFiles && rgmeta.NumRows() == 0 {
 		return rowsCannotMatch, nil
 	}
@@ -1184,10 +1189,11 @@ func (m *metricsEvaluator) loadRowGroupStats(rgmeta *metadata.RowGroupMetaData, 
 
 		fieldID := int(stats.Descr().SchemaNode().FieldID())
 		m.valueCounts[fieldID] = colMeta.NumValues()
-		if stats.HasNullCount() {
+		hasNullCount, hasBounds := internal.ParquetColumnStatsPresence(meta, rowGroup, c)
+		if hasNullCount {
 			m.nullCounts[fieldID] = stats.NullCount()
 		}
-		if stats.HasMinMax() {
+		if hasBounds && stats.HasMinMax() {
 			if m.lowerBounds == nil {
 				// Lower and upper bounds are always allocated together.
 				m.lowerBounds = make(map[int][]byte, len(colIndices))
