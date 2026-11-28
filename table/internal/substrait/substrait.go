@@ -411,6 +411,10 @@ func (t *toSubstraitExpr) makeSetFunc(id extensions.ID, term iceberg.BoundTerm, 
 // Java's Evaluator matches NULL for notIn instead, see
 // https://github.com/apache/iceberg/issues/18701.
 func (t *toSubstraitExpr) VisitIn(term iceberg.BoundTerm, lits iceberg.Set[iceberg.Literal]) expr.Builder {
+	if _, ok := term.Type().(iceberg.BooleanType); ok {
+		return t.boolIn(term, lits)
+	}
+
 	nullIfNull := t.bldr.ScalarFunc(andID).Args(
 		t.makeRefFunc(isNullID, term).(expr.FuncArgBuilder),
 		t.bldr.Wrap(expr.NewNullLiteral(&types.BooleanType{Nullability: types.NullabilityNullable}), nil),
@@ -422,6 +426,17 @@ func (t *toSubstraitExpr) VisitIn(term iceberg.BoundTerm, lits iceberg.Set[icebe
 	)
 }
 
+// boolIn ORs an equal per value, since arrow-go's is_in reads a boolean column one byte per row instead of one bit.
+// Under three-valued logic equal(NULL, lit) is NULL and false OR NULL is NULL, matching VisitIn's null semantics.
+func (t *toSubstraitExpr) boolIn(term iceberg.BoundTerm, lits iceberg.Set[iceberg.Literal]) expr.Builder {
+	match := t.VisitFalse()
+	for _, lit := range lits.Members() {
+		match = t.VisitOr(match, t.makeLitFunc(equalID, term, lit))
+	}
+
+	return match
+}
+
 func (t *toSubstraitExpr) VisitNotIn(term iceberg.BoundTerm, lits iceberg.Set[iceberg.Literal]) expr.Builder {
 	return t.bldr.ScalarFunc(notID).Args(t.VisitIn(term, lits).(expr.FuncArgBuilder))
 }
@@ -430,14 +445,17 @@ func (t *toSubstraitExpr) makeRefFunc(id extensions.ID, term iceberg.BoundTerm) 
 	return t.bldr.ScalarFunc(id).Args(t.bldr.RootRef(t.getRef(term.Ref())))
 }
 
+// VisitIsNan guards is_nan with is_not_null: arrow-go's is_nan kernel writes no validity bitmap, so its result for a
+// NULL is whatever the null slot holds, which a Parquet read can leave as NaN. isNaN(NULL) is false.
 func (t *toSubstraitExpr) VisitIsNan(term iceberg.BoundTerm) expr.Builder {
-	return t.makeRefFunc(isNaNID, term)
+	return t.VisitAnd(t.makeRefFunc(isNotNullID, term), t.makeRefFunc(isNaNID, term))
 }
 
+// VisitNotNan is true for NULL, as notNaN is, whatever is_nan reads from the null slot (see VisitIsNan).
 func (t *toSubstraitExpr) VisitNotNan(term iceberg.BoundTerm) expr.Builder {
-	return t.bldr.ScalarFunc(notID).Args(
+	return t.VisitOr(t.makeRefFunc(isNullID, term), t.bldr.ScalarFunc(notID).Args(
 		t.makeRefFunc(isNaNID, term).(expr.FuncArgBuilder),
-	)
+	))
 }
 
 func (t *toSubstraitExpr) VisitIsNull(term iceberg.BoundTerm) expr.Builder {
