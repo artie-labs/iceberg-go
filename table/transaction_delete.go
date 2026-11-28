@@ -949,7 +949,33 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		return nil, err
 	}
 
-	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, filter, caseSensitive, concurrency, matcher)
+	// V3 tables store deletes as deletion vectors, and the spec allows at most
+	// one DV per data file. A data file being partially deleted may already
+	// carry a DV from an earlier delete; those existing positions are folded
+	// into the new DV (the incremental deletes) and the superseded DVs are
+	// removed. Without this a second delete on the same file would write a
+	// second live DV, corrupting the table (buildDVIndex rejects it).
+	// dvs is empty on v2.
+	existingDVs := make(map[string]iceberg.DataFile)
+	existingDVBitmaps := make(map[string]*dv.RoaringPositionBitmap)
+	for _, df := range files {
+		entry, ok := dvs[df.FilePath()]
+		if !ok {
+			continue
+		}
+		bitmap, err := dv.ReadDV(ctx, fs, entry.DataFile())
+		if err != nil {
+			return nil, fmt.Errorf("failed to read existing deletion vector for %s: %w", df.FilePath(), err)
+		}
+		existingDVs[df.FilePath()] = entry.DataFile()
+		existingDVBitmaps[df.FilePath()] = bitmap
+	}
+	// A file without a DV starts from the positions its v2 position deletes removed. maps.Copy overwrites,
+	// so this relies on foldPositionDeletes skipping files that already have a DV: their bitmap above is the
+	// live one, and a seed from a shared v2 delete file would bring back rows that DV deleted.
+	maps.Copy(existingDVBitmaps, folded.seeds)
+
+	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, existingDVBitmaps, filter, caseSensitive, concurrency, matcher)
 	if err != nil {
 		return nil, err
 	}
@@ -1016,32 +1042,6 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 			}
 		}
 	}
-
-	// V3 tables store deletes as deletion vectors, and the spec allows at most
-	// one DV per data file. A data file being partially deleted may already
-	// carry a DV from an earlier delete; those existing positions are folded
-	// into the new DV (the incremental deletes) and the superseded DVs are
-	// removed. Without this a second delete on the same file would write a
-	// second live DV, corrupting the table (buildDVIndex rejects it).
-	// dvs is empty on v2.
-	existingDVs := make(map[string]iceberg.DataFile)
-	existingDVBitmaps := make(map[string]*dv.RoaringPositionBitmap)
-	for _, df := range files {
-		entry, ok := dvs[df.FilePath()]
-		if !ok {
-			continue
-		}
-		bitmap, err := dv.ReadDV(ctx, fs, entry.DataFile())
-		if err != nil {
-			return nil, fmt.Errorf("failed to read existing deletion vector for %s: %w", df.FilePath(), err)
-		}
-		existingDVs[df.FilePath()] = entry.DataFile()
-		existingDVBitmaps[df.FilePath()] = bitmap
-	}
-	// A file without a DV starts from the positions its v2 position deletes removed. maps.Copy overwrites,
-	// so this relies on foldPositionDeletes skipping files that already have a DV: their bitmap above is the
-	// live one, and a seed from a shared v2 delete file would bring back rows that DV deleted.
-	maps.Copy(existingDVBitmaps, folded.seeds)
 
 	posDeleteFiles := positionDeleteRecordsToDataFiles(ctx, meta.loc, meta, partitionContextByFilePath, recordWritingArgs{
 		sc:          PositionalDeleteArrowSchema,
@@ -1165,7 +1165,7 @@ func foldPositionDeletes(ctx context.Context, fs io.IO, partial []iceberg.Manife
 	return folded, nil
 }
 
-func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs io.IO, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) (seq2 iter.Seq2[arrow.RecordBatch, error], err error) {
+func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs io.IO, files []iceberg.DataFile, existingDVBitmaps map[string]*dv.RoaringPositionBitmap, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) (seq2 iter.Seq2[arrow.RecordBatch, error], err error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -1178,28 +1178,31 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 	// Rows that existing position deletes already removed must not be deleted
 	// again, so each task carries its file's position delete files from scan
-	// planning, which matches them by sequence number, partition and path. The
-	// scan is pinned to the snapshot files came from, so a branch transaction
-	// doesn't apply main's deletes. It keeps the current schema, since the
-	// filter may use a column added after that snapshot.
-	scanOpts := []ScanOption{WithRowFilter(filter), WithCaseSensitive(caseSensitive)}
-	if snap := t.planningSnapshot(meta); snap != nil {
-		scanOpts = append(scanOpts, WithSnapshotID(snap.SnapshotID), func(scan *Scan) {
-			useSnapshotSchema := false
-			scan.useSnapshotSchema = &useSnapshotSchema
-		})
-	}
-	scan, err := t.Scan(scanOpts...)
-	if err != nil {
-		return nil, err
-	}
-	planned, err := scan.PlanFiles(ctx)
-	if err != nil {
-		return nil, err
-	}
-	existingDeletes := make(map[string][]iceberg.DataFile, len(planned))
-	for _, task := range planned {
-		existingDeletes[task.File.FilePath()] = task.DeleteFiles
+	// planning, which matches them by sequence number, partition and path.
+	// On v3 tables, existingDVBitmaps already holds every file's live DV and
+	// folded v2 position deletes, so we skip loading Parquet position deletes
+	// for files covered by a bitmap.
+	var existingDeletes map[string][]iceberg.DataFile
+	if meta.formatVersion < 3 {
+		scanOpts := []ScanOption{WithRowFilter(filter), WithCaseSensitive(caseSensitive)}
+		if snap := t.planningSnapshot(meta); snap != nil {
+			scanOpts = append(scanOpts, WithSnapshotID(snap.SnapshotID), func(scan *Scan) {
+				useSnapshotSchema := false
+				scan.useSnapshotSchema = &useSnapshotSchema
+			})
+		}
+		scan, err := t.Scan(scanOpts...)
+		if err != nil {
+			return nil, err
+		}
+		planned, err := scan.PlanFiles(ctx)
+		if err != nil {
+			return nil, err
+		}
+		existingDeletes = make(map[string][]iceberg.DataFile, len(planned))
+		for _, task := range planned {
+			existingDeletes[task.File.FilePath()] = task.DeleteFiles
+		}
 	}
 
 	tasks := make([]FileScanTask, 0, len(files))
@@ -1254,15 +1257,16 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 	}
 
 	scanner := &arrowScan{
-		metadata:        builtMeta,
-		fs:              fs,
-		scanSchema:      meta.CurrentSchema(),
-		projectedSchema: projection,
-		boundRowFilter:  boundFilter,
-		caseSensitive:   caseSensitive,
-		rowLimit:        -1, // No limit
-		concurrency:     concurrency,
-		deleteMatcher:   matcher,
+		metadata:              builtMeta,
+		fs:                    fs,
+		scanSchema:            meta.CurrentSchema(),
+		projectedSchema:       projection,
+		boundRowFilter:        boundFilter,
+		caseSensitive:         caseSensitive,
+		rowLimit:              -1, // No limit
+		concurrency:           concurrency,
+		deleteMatcher:         matcher,
+		existingDeleteBitmaps: existingDVBitmaps,
 	}
 	invariants, err := scanner.scanInvariants(builtMeta.Properties())
 	if err != nil {
