@@ -575,7 +575,8 @@ type Scan struct {
 	limit                    int64
 	selectorErr              error
 
-	includeRowLineage bool
+	includeRowLineage  bool
+	includeRowPosition bool
 
 	concurrency int
 
@@ -754,6 +755,9 @@ func (scan *Scan) Projection() (*iceberg.Schema, error) {
 
 	if scan.includeRowLineage {
 		schema = iceberg.SchemaWithRowLineage(schema)
+	}
+	if scan.includeRowPosition {
+		schema = iceberg.SchemaWithRowPosition(schema)
 	}
 
 	return schema, nil
