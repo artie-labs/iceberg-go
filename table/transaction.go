@@ -150,15 +150,15 @@ func (t *Transaction) checkActive() error {
 
 // The caller must hold t.mx.
 func (t *Transaction) checkUsable() error {
-	if t.unusable {
-		return fmt.Errorf("%w: a previous commit failed, build a new transaction",
-			ErrTransactionUnusable)
-	}
 	if t.committed {
 		return errors.New("transaction has already been committed")
 	}
 	if t.aborted {
 		return errors.New("transaction has been aborted")
+	}
+	if t.unusable {
+		return fmt.Errorf("%w: a previous commit failed, build a new transaction",
+			ErrTransactionUnusable)
 	}
 
 	return nil

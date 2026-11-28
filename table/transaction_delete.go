@@ -46,25 +46,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func (t *Transaction) ensureNameMapping() error {
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-
-	if _, exists := meta.props[DefaultNameMappingKey]; !exists {
-		nameMapping := meta.CurrentSchema().NameMapping()
-		mappingJson, err := json.Marshal(nameMapping)
-		if err != nil {
-			return err
-		}
-
-		return t.SetProperties(iceberg.Properties{DefaultNameMappingKey: string(mappingJson)})
-	}
-
-	return nil
-}
-
 func validateDeleteRowMatcherColumns(schema *iceberg.Schema, matcher *deleteRowMatcher, caseSensitive bool) error {
 	_, err := resolveDeleteRowMatcherFieldIDs(schema, matcher, caseSensitive)
 

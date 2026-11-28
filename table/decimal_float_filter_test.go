@@ -68,11 +68,17 @@ var numericFiles = [][]numericRow{
 	},
 }
 
-func numericFilterSchema() *iceberg.Schema {
+func numericFilterSchema(t *testing.T) *iceberg.Schema {
+	t.Helper()
+	decType, err := iceberg.DecimalTypeOf(7, 2)
+	require.NoError(t, err)
+	bigType, err := iceberg.DecimalTypeOf(38, 10)
+	require.NoError(t, err)
+
 	return iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 2, Name: "dec", Type: iceberg.DecimalTypeOf(7, 2), Required: false},
-		iceberg.NestedField{ID: 3, Name: "big", Type: iceberg.DecimalTypeOf(38, 10), Required: false},
+		iceberg.NestedField{ID: 2, Name: "dec", Type: decType, Required: false},
+		iceberg.NestedField{ID: 3, Name: "big", Type: bigType, Required: false},
 		iceberg.NestedField{ID: 4, Name: "f64", Type: iceberg.PrimitiveTypes.Float64, Required: false},
 		iceberg.NestedField{ID: 5, Name: "f32", Type: iceberg.PrimitiveTypes.Float32, Required: false},
 	)
@@ -82,7 +88,7 @@ func numericFilterTable(t *testing.T, mode, version string) *table.Table {
 	t.Helper()
 	location := filepath.ToSlash(t.TempDir())
 	props := iceberg.Properties{table.PropertyFormatVersion: version, table.WriteDeleteModeKey: mode}
-	meta, err := table.NewMetadata(numericFilterSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, props)
+	meta, err := table.NewMetadata(numericFilterSchema(t), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, props)
 	require.NoError(t, err)
 	metaLoc := location + "/metadata/v1.metadata.json"
 	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
@@ -298,4 +304,24 @@ func TestDeleteKeepsNaNRowsOfMatchingFile(t *testing.T) {
 			})
 		}
 	}
+}
+
+func idsMatching(t *testing.T, tbl *table.Table, filter iceberg.BooleanExpression) []int64 {
+	t.Helper()
+
+	_, itr, err := tbl.Scan(table.WithRowFilter(filter), table.WithSelectedFields("id")).ToArrowRecords(context.Background())
+	require.NoError(t, err)
+
+	var ids []int64
+	for rec, err := range itr {
+		require.NoError(t, err)
+		col := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.Int64)
+		for i := range int(rec.NumRows()) {
+			ids = append(ids, col.Value(i))
+		}
+		rec.Release()
+	}
+	slices.Sort(ids)
+
+	return ids
 }
