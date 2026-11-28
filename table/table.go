@@ -1507,6 +1507,15 @@ func WithRowLineage() ScanOption {
 	}
 }
 
+// WithRowPosition projects the _file and _pos metadata columns so callers can
+// identify each scanned row's source data file path and ordinal row position
+// in that file.
+func WithRowPosition() ScanOption {
+	return func(scan *Scan) {
+		scan.includeRowPosition = true
+	}
+}
+
 // WithArrowBatchSize caps the number of rows decoded per Arrow record
 // batch when reading data files, overriding the table's
 // read.parquet.batch-size property for this scan. Smaller batches bound
