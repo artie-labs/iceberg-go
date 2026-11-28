@@ -3003,10 +3003,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		}
 	}
 
-	if filterPlans != nil {
+	if filterPlans != nil && (readSchema == iceSchema || filterPlans.record == nil || len(filterPlans.record.extracts) == 0) {
 		filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
 	} else {
-		filterFunc, dropFile, err = as.getRecordFilter(ctx, iceSchema, rowFilter)
+		filterFunc, dropFile, err = as.getRecordFilter(ctx, readSchema, rowFilter)
 	}
 	if err != nil {
 		return err

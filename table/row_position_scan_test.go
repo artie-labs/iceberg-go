@@ -211,3 +211,57 @@ func TestScanRowPositionV2WithPosDeletesAndReadTasks(t *testing.T) {
 		4: {file: filePath, pos: 3},
 	}, got)
 }
+
+func TestNormalizedChangelogIgnoresRowPositionMetadata(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer alloc.AssertSize(t, 0)
+	ctx := compute.WithAllocator(context.Background(), alloc)
+
+	tbl := newV2RowLineageTestTable(t)
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{
+		table.WriteDeleteModeKey: table.WriteModeCopyOnWrite,
+	}))
+	tbl, err := tx.Commit(ctx)
+	require.NoError(t, err)
+
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+		`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"}]`,
+	})
+	require.NoError(t, err)
+	defer data.Release()
+
+	tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
+	require.NoError(t, err)
+	startSnap := tbl.CurrentSnapshot().SnapshotID
+
+	// CoW delete of id=2 rewrites survivors (id=1, id=3) into a new data file with different _file/_pos.
+	delTx := tbl.NewTransaction()
+	require.NoError(t, delTx.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+	tbl, err = delTx.Commit(ctx)
+	require.NoError(t, err)
+	endSnap := tbl.CurrentSnapshot().SnapshotID
+
+	changelog := tbl.NewIncrementalChangelogScan(table.WithRowPosition()).
+		FromSnapshotExclusive(startSnap).
+		ToSnapshot(endSnap)
+	_, recs, err := changelog.ToNormalizedArrowRecords(ctx, table.ChangelogNormalizationOptions{})
+	require.NoError(t, err)
+
+	var changes []string
+	for rec, err := range recs {
+		require.NoError(t, err)
+		ids := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.Int64)
+		changeTypes := rec.Column(rec.Schema().FieldIndices(table.ChangelogChangeTypeColumn)[0]).(*array.String)
+		for i := range int(rec.NumRows()) {
+			changes = append(changes, changeTypes.Value(i)+":"+ids.ValueStr(i))
+		}
+		rec.Release()
+	}
+	// Survivors rewritten to a new file must cancel out, leaving only DELETE for id=2.
+	assert.Equal(t, []string{string(table.ChangelogOpDelete) + ":2"}, changes)
+}

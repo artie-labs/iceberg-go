@@ -127,7 +127,7 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 	}
 	logicalColumns := make([]int, 0, fullProjection.NumFields())
 	for i, field := range fullProjection.Fields() {
-		if field.ID != iceberg.RowIDFieldID && field.ID != iceberg.LastUpdatedSequenceNumberFieldID {
+		if !iceberg.IsReservedFieldID(field.ID) {
 			logicalColumns = append(logicalColumns, i)
 		}
 	}
