@@ -25,9 +25,80 @@ import "math"
 // _partition, ...). Java: TypeUtil.MAX_STRUCT_FIELD_ID (Integer.MAX_VALUE - 200).
 const MaxStructFieldID = math.MaxInt32 - 200
 
-// RowPositionFieldID is the field ID for _pos, the ordinal position of a row
-// in its source data file. It is reserved as Integer.MAX_VALUE - 2.
-const RowPositionFieldID = 2147483645
+// Row position metadata column field IDs. Reserved IDs are Integer.MAX_VALUE - 1
+// and Integer.MAX_VALUE - 2 per the Iceberg spec (Metadata Columns).
+const (
+	// FilePathFieldID is the field ID for _file (required string), the path of
+	// the data file in which a row is stored. Reserved as Integer.MAX_VALUE - 1.
+	FilePathFieldID = 2147483646
+	// RowPositionFieldID is the field ID for _pos (required long), the ordinal
+	// position of a row in its source data file. Reserved as Integer.MAX_VALUE - 2.
+	RowPositionFieldID = 2147483645
+)
+
+// Row position metadata column names.
+const (
+	FilePathColumnName    = "_file"
+	RowPositionColumnName = "_pos"
+)
+
+// FilePath returns a NestedField for _file (required string).
+func FilePath() NestedField {
+	return NestedField{
+		ID:       FilePathFieldID,
+		Name:     FilePathColumnName,
+		Required: true,
+		Doc:      "Path of the file in which a row is stored",
+		Type:     StringType{},
+	}
+}
+
+// RowPosition returns a NestedField for _pos (required long).
+func RowPosition() NestedField {
+	return NestedField{
+		ID:       RowPositionFieldID,
+		Name:     RowPositionColumnName,
+		Required: true,
+		Doc:      "Ordinal position of a row in the source data file",
+		Type:     Int64Type{},
+	}
+}
+
+// SchemaWithRowPosition appends both row-position metadata columns (_file, _pos).
+func SchemaWithRowPosition(s *Schema) *Schema {
+	return SchemaWithRowPositionColumns(s, true, true)
+}
+
+// SchemaWithRowPositionColumns appends the requested row-position metadata
+// columns: _file when filePath, _pos when rowPos.
+//
+// Idempotent by reserved field ID; always clones the field slice (no aliasing).
+func SchemaWithRowPositionColumns(s *Schema, filePath, rowPos bool) *Schema {
+	if s == nil {
+		return nil
+	}
+	fields := s.Fields()
+
+	hasFile := false
+	hasPos := false
+	for _, f := range fields {
+		switch f.ID {
+		case FilePathFieldID:
+			hasFile = true
+		case RowPositionFieldID:
+			hasPos = true
+		}
+	}
+
+	if filePath && !hasFile {
+		fields = append(fields, FilePath())
+	}
+	if rowPos && !hasPos {
+		fields = append(fields, RowPosition())
+	}
+
+	return NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs, fields...)
+}
 
 // IsReservedFieldID reports whether fieldID falls in the range the spec reserves
 // for metadata columns. User schemas must not assign IDs in this range; table
