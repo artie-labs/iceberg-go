@@ -1634,6 +1634,12 @@ type arrowScan struct {
 	useLargeTypes bool
 	concurrency   int
 
+	// deleteMatcher, when set, narrows the rows a merge-on-read delete scan reports; see WithDeleteRowMatcher.
+	deleteMatcher *deleteRowMatcher
+	// existingDeleteBitmaps, when set, holds per-file already-deleted row positions (v3 DVs and legacy deletes)
+	// skipped before delete filters and deleteMatcher run.
+	existingDeleteBitmaps map[string]*dv.RoaringPositionBitmap
+
 	// arrowBatchSize, when positive, overrides the table's
 	// read.parquet.batch-size property for this scan's reads.
 	arrowBatchSize int
@@ -2609,74 +2615,17 @@ func (as *arrowScan) processRecordsWithPlans(
 	// stays enabled.
 	switch {
 	case task.Value.File.FileFormat() == iceberg.ParquetFile:
-		var tester *tblutils.ParquetRowGroupTester
-		if plans != nil && plans.pruning != nil {
-			tester = &tblutils.ParquetRowGroupTester{
-				StatsFn:         plans.pruning.statsEvaluator(),
-				StatsFieldIDs:   plans.pruning.statsFieldIDs,
-				BloomPreds:      plans.pruning.bloomPreds,
-				DictionaryPreds: plans.pruning.dictionaryPreds,
-			}
-		} else {
-			logicalSchema := as.filterSchema
-			if logicalSchema == nil {
-				logicalSchema = as.projectedSchema
-			}
-
-			hasMissingDefault, err := pruningFilterHasMissingInitialDefault(
-				pruningFilter, logicalSchema, fileSchema)
+		var pruning *compiledFileFilterPlan
+		if plans != nil {
+			pruning = plans.pruning
+		}
+		if pruning == nil {
+			pruning, err = compilePruningPlan(fileSchema, as.logicalFilterSchema(), pruningFilter, as.caseSensitive)
 			if err != nil {
 				return err
-			}
-			if hasMissingDefault {
-				// TranslateColumnNames treats fields missing from the physical file
-				// as null. That is unsafe for fields added with a non-null
-				// initial-default because Iceberg materializes the default on read.
-				// Keep the actual row filter, but conservatively skip early pruning.
-				pruningFilter = iceberg.AlwaysTrue{}
-			}
-
-			pruningFilter, err = stripExtractPredicates(pruningFilter)
-			if err != nil {
-				return err
-			}
-
-			filePruningFilter, err := iceberg.TranslateColumnNames(pruningFilter, fileSchema)
-			if err != nil {
-				return err
-			}
-
-			filePruningFilter, err = iceberg.BindExpr(fileSchema, filePruningFilter, as.caseSensitive)
-			if err != nil {
-				return err
-			}
-			statsFieldIDs, err := iceberg.ExtractFieldIDs(filePruningFilter)
-			if err != nil {
-				return err
-			}
-
-			statsFn, err := newParquetRowGroupStatsEvaluator(fileSchema, filePruningFilter, false)
-			if err != nil {
-				return err
-			}
-
-			bloomPreds, err := newBloomFilterPredicates(filePruningFilter)
-			if err != nil {
-				return err
-			}
-
-			dictionaryPreds, err := newDictionaryPredicates(filePruningFilter)
-			if err != nil {
-				return err
-			}
-
-			tester = &tblutils.ParquetRowGroupTester{
-				StatsFn:         statsFn,
-				StatsFieldIDs:   statsFieldIDs,
-				BloomPreds:      bloomPreds,
-				DictionaryPreds: dictionaryPreds,
 			}
 		}
+		tester := pruning.rowGroupTester()
 		// A complete task already reads every row group. Leave its byte range
 		// unset so malformed or legacy row-group offsets cannot change the
 		// historical full-file behavior. A zero-value task is also treated as
@@ -2749,6 +2698,15 @@ func (as *arrowScan) processRecordsWithPlans(
 	}
 
 	return err
+}
+
+// logicalFilterSchema is the schema the scan's row filter is bound to.
+func (as *arrowScan) logicalFilterSchema() *iceberg.Schema {
+	if as.filterSchema != nil {
+		return as.filterSchema
+	}
+
+	return as.projectedSchema
 }
 
 func pruningFilterHasMissingInitialDefault(
@@ -3075,6 +3033,14 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 
 		pipeline = append(pipeline, processPositionalDeletes(ctx, deletes, posSource.cursor()))
 	}
+	if as.existingDeleteBitmaps != nil {
+		if existingDV := as.existingDeleteBitmaps[task.Value.File.FilePath()]; existingDV != nil && !existingDV.IsEmpty() {
+			if len(positionalDeletes) > 0 {
+				return fmt.Errorf("cannot apply both positional delete files and deletion vector bitmap for %s", task.Value.File.FilePath())
+			}
+			pipeline = append(pipeline, filterByDeletionVector(ctx, existingDV, task.Value.File.Count(), posSource.cursor()))
+		}
+	}
 
 	filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
 	if err != nil {
@@ -3098,6 +3064,9 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	if filterFunc != nil {
 		pipeline = append(pipeline, filterFunc)
 	}
+	if as.deleteMatcher != nil {
+		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))
+	}
 	pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
@@ -3107,6 +3076,34 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, sink, filterPlans)
 
 	return err
+}
+
+// matchDeleteRows keeps the rows matcher selects. The matcher sees them in the table's schema, as tableSchema projects
+// it, not in the data file's: names, promoted types and columns the file lacks (as nulls) all follow the table.
+func matchDeleteRows(ctx context.Context, matcher *deleteRowMatcher, tableSchema, fileSchema *iceberg.Schema, useLargeTypes bool) recProcessFn {
+	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+		defer r.Release()
+
+		asTable, err := ToRequestedSchema(ctx, tableSchema, fileSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: useLargeTypes})
+		if err != nil {
+			return nil, err
+		}
+		defer asTable.Release()
+
+		mask, err := matcher.match(ctx, asTable)
+		if err != nil {
+			return nil, err
+		}
+		if mask == nil {
+			return nil, errors.New("delete row matcher returned no mask")
+		}
+		defer mask.Release()
+		if mask.Len() != int(r.NumRows()) {
+			return nil, fmt.Errorf("delete row matcher returned %d values for %d rows", mask.Len(), r.NumRows())
+		}
+
+		return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
+	}
 }
 
 func createIterator(ctx context.Context, numWorkers uint, records <-chan enumeratedRecord, deletesPerFile perFilePosDeletes, cancel context.CancelCauseFunc, rowLimit int64) iter.Seq2[arrow.RecordBatch, error] {

@@ -3620,3 +3620,80 @@ func geoBoundBytes(coords ...float64) []byte {
 
 	return buf
 }
+
+func TestParquetGetReaderReadsPageLargerThanArrowDefault(t *testing.T) {
+	// One uncompressed value bigger than arrow-go's 64 MiB page limit, so the file has a single large page.
+	big := bytes.Repeat([]byte{'x'}, 70*1024*1024)
+
+	sc := arrow.NewSchema([]arrow.Field{{Name: "payload", Type: arrow.BinaryTypes.Binary}}, nil)
+	bldr := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
+	bldr.Append(big)
+	col := bldr.NewArray()
+	defer col.Release()
+	rec := array.NewRecordBatch(sc, []arrow.Array{col}, 1)
+	defer rec.Release()
+
+	var buf bytes.Buffer
+	w, err := pqarrow.NewFileWriter(sc, &buf, parquet.NewWriterProperties(
+		parquet.WithDictionaryDefault(false),
+		parquet.WithDataPageSize(256*1024*1024),
+	), pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	require.NoError(t, w.Write(rec))
+	require.NoError(t, w.Close())
+	data := buf.Bytes()
+
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		"big.parquet", iceberg.ParquetFile, nil, nil, nil, 1, int64(len(data)))
+	require.NoError(t, err)
+
+	mockIO := &trackingFileSystem{file: &trackingOpenFile{Reader: bytes.NewReader(data)}}
+	fileSource, err := internal.GetFile(context.Background(), mockIO, builder.Build(), false)
+	require.NoError(t, err)
+	rdr, err := fileSource.GetReader(context.Background())
+	require.NoError(t, err)
+	defer rdr.Close()
+
+	records, err := rdr.GetRecords(context.Background(), nil, nil)
+	require.NoError(t, err)
+	defer records.Release()
+	require.True(t, records.Next(), "read failed: %v", records.Err())
+	assert.Len(t, records.RecordBatch().Column(0).(*array.Binary).Value(0), len(big))
+}
+
+func TestGetWritePropertiesKeepsLargeValuePagesNearPageSize(t *testing.T) {
+	// 10 KiB values: with the old 20000-row batch, the whole column chunk became one ~40 MiB page.
+	value := strings.Repeat("x", 10*1024)
+	sc := arrow.NewSchema([]arrow.Field{{Name: "payload", Type: arrow.BinaryTypes.String}}, nil)
+	bldr := array.NewStringBuilder(memory.DefaultAllocator)
+	defer bldr.Release()
+	for range 4000 {
+		bldr.Append(value)
+	}
+	col := bldr.NewArray()
+	defer col.Release()
+	rec := array.NewRecordBatch(sc, []arrow.Array{col}, int64(col.Len()))
+	defer rec.Release()
+
+	props := internal.GetFileFormat(iceberg.ParquetFile).GetWriteProperties(iceberg.Properties{
+		internal.ParquetCompressionKey: "uncompressed",
+	}).([]parquet.WriterProperty)
+	props = append(props, parquet.WithDictionaryDefault(false))
+
+	var buf bytes.Buffer
+	w, err := pqarrow.NewFileWriter(sc, &buf, parquet.NewWriterProperties(props...), pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	require.NoError(t, w.Write(rec))
+	require.NoError(t, w.Close())
+
+	rdr, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	pages, err := rdr.RowGroup(0).GetColumnPageReader(0)
+	require.NoError(t, err)
+	maxPage := 0
+	for pages.Next() {
+		maxPage = max(maxPage, len(pages.Page().Data()))
+	}
+	require.NoError(t, pages.Err())
+	assert.LessOrEqual(t, maxPage, 2*internal.ParquetPageSizeBytesDefault)
+}

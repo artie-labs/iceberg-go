@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	iofs "io/fs"
 	"log/slog"
 	"runtime"
 	"slices"
@@ -107,6 +108,10 @@ type Transaction struct {
 
 	mx        sync.Mutex
 	committed bool
+	aborted   bool
+
+	stagedMu    sync.Mutex
+	stagedFiles []string
 
 	unusable bool
 
@@ -115,14 +120,45 @@ type Transaction struct {
 	failedCommits int
 }
 
+func (t *Transaction) recordStagedFile(path string) {
+	if path == "" {
+		return
+	}
+	t.stagedMu.Lock()
+	t.stagedFiles = append(t.stagedFiles, path)
+	t.stagedMu.Unlock()
+}
+
+func (t *Transaction) recordStagedFiles(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	t.stagedMu.Lock()
+	t.stagedFiles = append(t.stagedFiles, paths...)
+	t.stagedMu.Unlock()
+}
+
+func (t *Transaction) checkActive() error {
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	return t.checkUsable()
+}
+
 // The caller must hold t.mx.
 func (t *Transaction) checkUsable() error {
+	if t.committed {
+		return errors.New("transaction has already been committed")
+	}
+	if t.aborted {
+		return errors.New("transaction has been aborted")
+	}
 	if t.unusable {
 		return fmt.Errorf("%w: a previous commit failed, build a new transaction",
 			ErrTransactionUnusable)
-	}
-	if t.committed {
-		return errors.New("transaction has already been committed")
 	}
 
 	return nil
@@ -1023,6 +1059,9 @@ func (t *Transaction) AppendTable(ctx context.Context, tbl arrow.Table, batchSiz
 }
 
 func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapshotProps iceberg.Properties) error {
+	if err := t.checkActive(); err != nil {
+		return err
+	}
 	meta, err := t.txnMeta()
 	if err != nil {
 		return err
@@ -1047,6 +1086,7 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 		if err != nil {
 			return err
 		}
+		t.recordStagedFile(df.FilePath())
 		appendFiles.appendDataFile(df)
 	}
 
@@ -2609,6 +2649,9 @@ func WithOverwriteCaseInsensitive() OverwriteOption {
 // can be overridden using the WithOverwriteConcurrency option.
 // If concurrency <= 0, defaults to runtime.GOMAXPROCS(0).
 func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, snapshotProps iceberg.Properties, opts ...OverwriteOption) error {
+	if err := t.checkActive(); err != nil {
+		return err
+	}
 	if _, err := t.txnMeta(); err != nil {
 		return err
 	}
@@ -2621,7 +2664,7 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 		apply(&overwrite)
 	}
 
-	updater, wfs, err := t.performCopyOnWriteDeletion(ctx, OpOverwrite, snapshotProps, overwrite.filter, overwrite.caseSensitive, overwrite.concurrency)
+	updater, wfs, err := t.performCopyOnWriteDeletion(ctx, OpOverwrite, snapshotProps, overwrite.filter, overwrite.caseSensitive, overwrite.concurrency, nil)
 	if err != nil {
 		return err
 	}
@@ -2645,6 +2688,7 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 		if err != nil {
 			return err
 		}
+		t.recordStagedFile(df.FilePath())
 		updater.appendDataFile(df)
 	}
 
@@ -2831,6 +2875,89 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 	t.committed = true
 
 	return t.tbl, nil
+}
+
+// CleanupStagedFiles removes data, delete, manifest, and manifest-list files written by this transaction (via Append,
+// Overwrite, Delete, WriteEqualityDeletes, and snapshot producers) when it has not been committed and did not end in
+// an uncertain commit outcome. Once Commit succeeds or fails with a non-conflict error whose catalog outcome is
+// unknown, t.committed is true and CleanupStagedFiles is a no-op so referenced files are never removed. Calling
+// CleanupStagedFiles marks the transaction aborted so it cannot be committed afterwards; if resolving FileIO or
+// removing a subset of files fails, the unremoved paths remain tracked so a retry with a fresh context can complete
+// cleanup.
+func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	t.mx.Lock()
+	if t.committed {
+		t.mx.Unlock()
+
+		return nil
+	}
+	t.aborted = true
+	t.mx.Unlock()
+
+	t.stagedMu.Lock()
+	paths := t.stagedFiles
+	t.stagedFiles = nil
+	t.stagedMu.Unlock()
+
+	if len(paths) == 0 {
+		return nil
+	}
+
+	fs, err := t.tbl.fsF(ctx)
+	if err != nil {
+		t.recordStagedFiles(paths)
+
+		return err
+	}
+	wfs, err := requireWriteFileIO(fs)
+	if err != nil {
+		t.recordStagedFiles(paths)
+
+		return err
+	}
+
+	remaining, removeErr := removeStagedPaths(ctx, wfs, paths)
+	t.recordStagedFiles(remaining)
+
+	return removeErr
+}
+
+func removeDataFiles(ctx context.Context, wfs io.WriteFileIO, files []iceberg.DataFile) ([]string, error) {
+	paths := make([]string, len(files))
+	for i, df := range files {
+		paths[i] = df.FilePath()
+	}
+
+	return removeStagedPaths(ctx, wfs, paths)
+}
+
+func removeStagedPaths(ctx context.Context, wfs io.WriteFileIO, paths []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(paths))
+	var remaining []string
+	var removeErr error
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		err := wfs.Remove(ctx, path)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, iofs.ErrNotExist) {
+			continue
+		}
+		remaining = append(remaining, path)
+		removeErr = errors.Join(removeErr, fmt.Errorf("remove staged file %s: %w", path, err))
+	}
+
+	return remaining, removeErr
 }
 
 func validateGCEnabledForSnapshotExpiration(props iceberg.Properties) error {
