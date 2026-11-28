@@ -30,11 +30,11 @@ import (
 
 // Spark can write pages larger than arrow-go's 64 MiB default, so raise the read limits.
 const (
-	ParquetMaxCompressedPageSizeBytesKey     = "read.parquet.max-compressed-page-size-bytes"
-	ParquetMaxCompressedPageSizeBytesDefault = 250 * 1024 * 1024
+	ParquetMaxCompressedPageSizeBytesKey           = "read.parquet.max-compressed-page-size-bytes"
+	ParquetMaxCompressedPageSizeBytesDefault int64 = 250 * 1024 * 1024
 
-	ParquetMaxUncompressedPageSizeBytesKey     = "read.parquet.max-uncompressed-page-size-bytes"
-	ParquetMaxUncompressedPageSizeBytesDefault = 1024 * 1024 * 1024
+	ParquetMaxUncompressedPageSizeBytesKey           = "read.parquet.max-uncompressed-page-size-bytes"
+	ParquetMaxUncompressedPageSizeBytesDefault int64 = 1024 * 1024 * 1024
 )
 
 func parquetPageLimit(props iceberg.Properties, key string, fallback int64) (int64, error) {

@@ -46,24 +46,22 @@ type numericRow struct {
 	f32 *float32
 }
 
-func p[T any](v T) *T { return &v }
-
 // numericFiles are the numeric filter table's data files, one per append, so metrics pruning sees distinct bounds.
 var numericFiles = [][]numericRow{
 	{
-		{id: 1, dec: p[int64](1050), big: p("12345678901234567890.1234567890"), f64: p(1.5), f32: p[float32](1.5)},
+		{id: 1, dec: new(int64(1050)), big: new("12345678901234567890.1234567890"), f64: new(1.5), f32: new(float32(1.5))},
 		{id: 2, dec: nil, big: nil, f64: nil, f32: nil},
-		{id: 3, dec: p[int64](-525), big: p("-1.0000000001"), f64: p(math.NaN()), f32: p(float32(math.NaN()))},
-		{id: 4, dec: p[int64](0), big: p("0"), f64: p(math.Copysign(0, -1)), f32: p(float32(math.Copysign(0, -1)))},
+		{id: 3, dec: new(int64(-525)), big: new("-1.0000000001"), f64: new(math.NaN()), f32: new(float32(math.NaN()))},
+		{id: 4, dec: new(int64(0)), big: new("0"), f64: new(math.Copysign(0, -1)), f32: new(float32(math.Copysign(0, -1)))},
 	},
 	{
-		{id: 5, dec: p[int64](99999), big: p("99999999999999999999.9999999999"), f64: p(math.Inf(1)), f32: p(float32(math.Inf(1)))},
-		{id: 6, dec: p[int64](1050), big: p("12345678901234567890.1234567890"), f64: p(math.Inf(-1)), f32: p(float32(math.Inf(-1)))},
-		{id: 7, dec: p[int64](1), big: p("0.0000000001"), f64: p(0.0), f32: p[float32](0)},
+		{id: 5, dec: new(int64(99999)), big: new("99999999999999999999.9999999999"), f64: new(math.Inf(1)), f32: new(float32(math.Inf(1)))},
+		{id: 6, dec: new(int64(1050)), big: new("12345678901234567890.1234567890"), f64: new(math.Inf(-1)), f32: new(float32(math.Inf(-1)))},
+		{id: 7, dec: new(int64(1)), big: new("0.0000000001"), f64: new(0.0), f32: new(float32(0))},
 	},
 	// A file of only NaN and NULL floats, whose bounds are absent.
 	{
-		{id: 8, dec: p[int64](200), big: p("2"), f64: p(math.NaN()), f32: p(float32(math.NaN()))},
+		{id: 8, dec: new(int64(200)), big: new("2"), f64: new(math.NaN()), f32: new(float32(math.NaN()))},
 		{id: 9, dec: nil, big: nil, f64: nil, f32: nil},
 	},
 }

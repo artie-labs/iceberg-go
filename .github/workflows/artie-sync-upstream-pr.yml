@@ -55,6 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ inputs.base_branch || 'artie/main' }}
 
       - name: Check for new upstream commits
@@ -67,6 +68,8 @@ jobs:
 
       - name: Attempt merge and open or update PR
         if: steps.check.outputs.count != '0'
+        env:
+          COMMIT_COUNT: ${{ steps.check.outputs.count }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -88,7 +91,7 @@ jobs:
           BODY_FILE=$(mktemp)
           {
             echo "## Summary"
-            echo "Sync **${{ steps.check.outputs.count }}** upstream commit(s) from \`apache/iceberg-go:main\` (up to \`${UPSTREAM_SHA}\`) into \`${BASE_BRANCH}\`."
+            echo "Sync **${COMMIT_COUNT}** upstream commit(s) from \`apache/iceberg-go:main\` (up to \`${UPSTREAM_SHA}\`) into \`${BASE_BRANCH}\`."
             echo ""
             if [ -n "${BREAKING}" ]; then
               echo "> [!WARNING]"
@@ -125,7 +128,9 @@ jobs:
           } > "${BODY_FILE}"
 
           if [ "${CONFLICT}" -eq 0 ]; then
-            git push --force-with-lease origin "${SYNC_BRANCH}"
+            AUTH_HEADER=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+              push --force-with-lease origin "${SYNC_BRANCH}"
             EXISTING=$(gh pr list --base "${BASE_BRANCH}" --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number // empty')
             if [ -n "${EXISTING}" ]; then
               gh pr edit "${EXISTING}" \
