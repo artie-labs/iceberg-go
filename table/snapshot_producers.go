@@ -953,6 +953,7 @@ func (sp *snapshotProducer) newManifestWriter(ctx context.Context, spec iceberg.
 	if err != nil {
 		return nil, "", nil, nil, errors.Join(err, out.Close(), sp.io.Remove(context.WithoutCancel(ctx), path))
 	}
+	sp.txn.recordStagedFile(path)
 
 	return wr, path, counter, out, nil
 }
@@ -1688,6 +1689,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 	if err != nil {
 		return nil, nil, err
 	}
+	sp.txn.recordStagedFile(manifestListFilePath)
 	sp.written.stage(manifestListFilePath, sp.writtenPaths(newManifests), sp.writtenPaths(addedContent))
 
 	snapshot := Snapshot{
@@ -1853,6 +1855,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 		if writeErr != nil {
 			return nil, fmt.Errorf("rebuild manifest list: write: %w", writeErr)
 		}
+		sp.txn.recordStagedFile(manifestListPath)
 
 		rebuilt := capturedSnapshot
 		rebuilt.ManifestList = manifestListPath

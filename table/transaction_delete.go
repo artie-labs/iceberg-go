@@ -20,6 +20,7 @@ package table
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -315,6 +316,9 @@ func WithDeleteCaseInsensitive() DeleteOption {
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option. Defaults to runtime.GOMAXPROCS(0).
 func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpression, snapshotProps iceberg.Properties, opts ...DeleteOption) (err error) {
+	if err := t.checkActive(); err != nil {
+		return err
+	}
 	meta, err := t.txnMeta()
 	if err != nil {
 		return err
@@ -651,6 +655,12 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		return err
 	}
 
+	wfs, err := requireWriteFileIO(fs)
+	if err != nil {
+		return err
+	}
+
+	var writtenPaths []string
 	for _, entry := range entries {
 		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
 		if err != nil {
@@ -671,11 +681,16 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		}
 		rewrittenFiles, err := t.rewriteSingleFile(ctx, args)
 		if err != nil {
-			return fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err)
+			_, removeErr := removeStagedPaths(context.WithoutCancel(ctx), wfs, writtenPaths)
+
+			return errors.Join(fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err), removeErr)
 		}
 
 		deletes.dvs.removeDataFile(updater, task.File)
 		for _, rewrittenFile := range rewrittenFiles {
+			path := rewrittenFile.FilePath()
+			writtenPaths = append(writtenPaths, path)
+			t.recordStagedFile(path)
 			updater.appendDataFile(rewrittenFile)
 		}
 	}
@@ -920,7 +935,9 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 
 	for df, err := range itr {
 		if err != nil {
-			return nil, err
+			_, removeErr := removeDataFiles(context.WithoutCancel(ctx), wfs, result)
+
+			return nil, errors.Join(err, removeErr)
 		}
 		result = append(result, df)
 	}
@@ -1052,12 +1069,18 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	})
 
 	var referenced []string
+	var writtenPaths []string
 	seen := make(map[string]struct{})
 	rewritten := make(map[string]struct{})
 	for f, err := range posDeleteFiles {
 		if err != nil {
-			return nil, err
+			_, removeErr := removeStagedPaths(context.WithoutCancel(ctx), wfs, writtenPaths)
+
+			return nil, errors.Join(err, removeErr)
 		}
+		path := f.FilePath()
+		writtenPaths = append(writtenPaths, path)
+		t.recordStagedFile(path)
 		updater.appendDeleteFile(f)
 		if ref := iceberginternal.BorrowedDataFileReferencedDataFile(f); ref != nil && *ref != "" {
 			rewritten[*ref] = struct{}{}
