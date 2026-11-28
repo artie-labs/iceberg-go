@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"maps"
 	"runtime"
 	"slices"
@@ -31,7 +32,10 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/arrow/scalar"
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/io"
@@ -42,9 +46,77 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation Operation, snapshotProps iceberg.Properties, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (*snapshotProducer, io.WriteFileIO, error) {
+func (t *Transaction) ensureNameMapping() error {
 	meta, err := t.txnMeta()
 	if err != nil {
+		return err
+	}
+
+	if _, exists := meta.props[DefaultNameMappingKey]; !exists {
+		nameMapping := meta.CurrentSchema().NameMapping()
+		mappingJson, err := json.Marshal(nameMapping)
+		if err != nil {
+			return err
+		}
+
+		return t.SetProperties(iceberg.Properties{DefaultNameMappingKey: string(mappingJson)})
+	}
+
+	return nil
+}
+
+func validateDeleteRowMatcherColumns(schema *iceberg.Schema, matcher *deleteRowMatcher, caseSensitive bool) error {
+	_, err := resolveDeleteRowMatcherFieldIDs(schema, matcher, caseSensitive)
+
+	return err
+}
+
+func resolveDeleteRowMatcherFieldIDs(schema *iceberg.Schema, matcher *deleteRowMatcher, caseSensitive bool) ([]int, error) {
+	if matcher == nil {
+		return nil, nil
+	}
+	if matcher.match == nil {
+		return nil, errors.New("delete row matcher function is required")
+	}
+	fieldIDs := make([]int, 0, len(matcher.columns))
+	for _, name := range matcher.columns {
+		field, ok := schema.FindFieldByNameCaseInsensitive(name)
+		if caseSensitive {
+			field, ok = schema.FindFieldByName(name)
+		}
+		if !ok {
+			return nil, fmt.Errorf("delete row matcher column %q is not in the table schema", name)
+		}
+		fieldIDs = append(fieldIDs, field.ID)
+	}
+
+	return fieldIDs, nil
+}
+
+// buildScanMetadata builds immutable metadata for an internal scan, populating a fallback default name mapping
+// without mutating the transaction when the table does not yet persist one.
+func buildScanMetadata(meta *MetadataBuilder) (Metadata, error) {
+	if _, exists := meta.props[DefaultNameMappingKey]; exists {
+		return meta.Build()
+	}
+	cloned := meta.clone()
+	mappingJSON, err := json.Marshal(cloned.CurrentSchema().NameMapping())
+	if err != nil {
+		return nil, err
+	}
+	if err := NewSetPropertiesUpdate(iceberg.Properties{DefaultNameMappingKey: string(mappingJSON)}).Apply(cloned); err != nil {
+		return nil, err
+	}
+
+	return cloned.Build()
+}
+
+func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation Operation, snapshotProps iceberg.Properties, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) (*snapshotProducer, io.WriteFileIO, error) {
+	meta, err := t.txnMeta()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateDeleteRowMatcherColumns(meta.CurrentSchema(), matcher, caseSensitive); err != nil {
 		return nil, nil, err
 	}
 	fs, err := t.tbl.fsF(ctx)
@@ -56,14 +128,8 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 		return nil, nil, err
 	}
 
-	if _, exists := meta.props[DefaultNameMappingKey]; !exists {
-		nameMapping := meta.CurrentSchema().NameMapping()
-		mappingJson, err := json.Marshal(nameMapping)
-		if err != nil {
-			return nil, nil, err
-		}
-		err = t.SetProperties(iceberg.Properties{DefaultNameMappingKey: string(mappingJson)})
-		if err != nil {
+	if matcher == nil {
+		if err := t.ensureNameMapping(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -73,7 +139,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	updater.setOverwriteCaseSensitive(caseSensitive)
 	updater.setManifestConcurrency(concurrency)
 
-	filesToDelete, entriesToRewrite, err := t.classifyFilesForDeletions(ctx, fs, filter, caseSensitive, concurrency, false)
+	filesToDelete, entriesToRewrite, err := t.classifyFilesForDeletions(ctx, fs, filter, caseSensitive, concurrency, matcher != nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -91,7 +157,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 		builtMeta Metadata
 	)
 	if len(entriesToRewrite) > 0 || (len(filesToDelete) > 0 && meta.formatVersion >= 3) {
-		builtMeta, err = meta.Build()
+		builtMeta, err = buildScanMetadata(meta)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to build metadata: %w", err)
 		}
@@ -105,8 +171,10 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 		deletes.dvs.removeDataFile(updater, df)
 	}
 
+	var rewrittenRemoved []iceberg.DataFile
 	if len(entriesToRewrite) > 0 {
-		if err := t.rewriteFilesWithFilter(ctx, fs, updater, builtMeta, deletes, entriesToRewrite, filter, caseSensitive, concurrency); err != nil {
+		rewrittenRemoved, err = t.rewriteFilesWithFilter(ctx, fs, updater, builtMeta, deletes, entriesToRewrite, filter, caseSensitive, concurrency, matcher)
+		if err != nil {
 			return nil, nil, err
 		}
 	}
@@ -122,9 +190,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	// apply here too. A concurrent removal of one of these files is caught
 	// earlier, by the retry rebuild's checkRemovedFiles (ErrCommitDiverged).
 	removed := slices.Clip(filesToDelete)
-	for _, entry := range entriesToRewrite {
-		removed = append(removed, entry.DataFile())
-	}
+	removed = append(removed, rewrittenRemoved...)
 	if len(removed) > 0 {
 		t.addValidator(rewriteValidator(removed))
 	}
@@ -137,6 +203,9 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 	if err != nil {
 		return nil, err
 	}
+	if err := validateDeleteRowMatcherColumns(meta.CurrentSchema(), matcher, caseSensitive); err != nil {
+		return nil, err
+	}
 	fs, err := t.tbl.fsF(ctx)
 	if err != nil {
 		return nil, err
@@ -146,14 +215,8 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		return nil, err
 	}
 
-	if _, exists := meta.props[DefaultNameMappingKey]; !exists {
-		nameMapping := meta.CurrentSchema().NameMapping()
-		mappingJson, err := json.Marshal(nameMapping)
-		if err != nil {
-			return nil, err
-		}
-		err = t.SetProperties(iceberg.Properties{DefaultNameMappingKey: string(mappingJson)})
-		if err != nil {
+	if matcher == nil {
+		if err := t.ensureNameMapping(); err != nil {
 			return nil, err
 		}
 	}
@@ -338,15 +401,12 @@ func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpressi
 	if meta.formatVersion > 1 {
 		writeDeleteMode = meta.props.Get(WriteDeleteModeKey, WriteDeleteModeDefault)
 	}
-	if deleteOp.rowMatcher != nil && writeDeleteMode != WriteModeMergeOnRead {
-		return fmt.Errorf("a delete row matcher needs %s=%s, not %q", WriteDeleteModeKey, WriteModeMergeOnRead, writeDeleteMode)
-	}
 	if deleteOp.rowMatcher != nil && filter == nil {
 		filter = iceberg.AlwaysTrue{}
 	}
 	switch writeDeleteMode {
 	case WriteModeCopyOnWrite:
-		updater, _, err = t.performCopyOnWriteDeletion(ctx, OpDelete, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency)
+		updater, _, err = t.performCopyOnWriteDeletion(ctx, OpDelete, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency, deleteOp.rowMatcher)
 		if err != nil {
 			return err
 		}
@@ -357,6 +417,17 @@ func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpressi
 		}
 	default:
 		return fmt.Errorf("unsupported write mode: '%s'", writeDeleteMode)
+	}
+
+	if deleteOp.rowMatcher != nil {
+		if !updater.hasChanges() {
+			updater.registerValidator()
+
+			return nil
+		}
+		if err := t.ensureNameMapping(); err != nil {
+			return err
+		}
 	}
 
 	updates, reqs, err := updater.commit(ctx)
@@ -635,57 +706,76 @@ func (t *Transaction) readLiveDeletionVectors(ctx context.Context, fs io.IO) (li
 // rewriteFilesWithFilter rewrites data files by preserving only rows that do NOT match the filter.
 // Rows already removed by a delete are dropped too, since those deletes stop applying once the file is replaced.
 // The filter binding and substrait conversion are computed once here and reused across every file.
-func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, updater *snapshotProducer, builtMeta Metadata, deletes planningDeletes, entries []iceberg.ManifestEntry, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) error {
+func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, updater *snapshotProducer, builtMeta Metadata, deletes planningDeletes, entries []iceberg.ManifestEntry, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) ([]iceberg.DataFile, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	complementFilter, err := isNotTrueExpr(filter)
-	if err != nil {
-		return fmt.Errorf("failed to build complement filter: %w", err)
-	}
+	var (
+		complementFilter iceberg.BooleanExpression
+		postFilter       func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
+		preserveFilter   preserveBatchFunc
+	)
+	if matcher != nil {
+		preserveFilter, err = preparePreserveBatchFilter(filter, meta.CurrentSchema(), caseSensitive, matcher)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		complementFilter, err = isNotTrueExpr(filter)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build complement filter: %w", err)
+		}
 
-	// Bind + convert the complement filter once for the whole rewrite. The
-	// per-batch filter function is reused across every record batch from
-	// every file in this rewrite — substrait conversion in particular is
-	// non-trivial so doing it inside the iterator loop wastes work.
-	postFilter, err := prepareBatchFilter(complementFilter, meta.CurrentSchema(), caseSensitive)
-	if err != nil {
-		return err
+		// Bind + convert the complement filter once for the whole rewrite. The
+		// per-batch filter function is reused across every record batch from
+		// every file in this rewrite — substrait conversion in particular is
+		// non-trivial so doing it inside the iterator loop wastes work.
+		postFilter, err = prepareBatchFilter(complementFilter, meta.CurrentSchema(), caseSensitive)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	wfs, err := requireWriteFileIO(fs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var writtenPaths []string
+	var removedFiles []iceberg.DataFile
 	for _, entry := range entries {
 		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		// Use a separate UUID for rewrite operations to avoid filename collisions with new data files
 		rewriteUUID := uuid.New()
 		args := rewriteSingleFileArgs{
-			fs:            fs,
-			builtMeta:     builtMeta,
-			task:          task,
-			filter:        complementFilter,
-			postFilter:    postFilter,
-			caseSensitive: caseSensitive,
-			commitUUID:    rewriteUUID,
-			concurrency:   concurrency,
+			fs:              fs,
+			builtMeta:       builtMeta,
+			task:            task,
+			filter:          complementFilter,
+			postFilter:      postFilter,
+			preserveFilter:  preserveFilter,
+			skipIfUnchanged: matcher != nil,
+			caseSensitive:   caseSensitive,
+			commitUUID:      rewriteUUID,
+			concurrency:     concurrency,
 		}
-		rewrittenFiles, err := t.rewriteSingleFile(ctx, args)
+		rewrittenFiles, rewrote, err := t.rewriteSingleFile(ctx, args)
 		if err != nil {
 			_, removeErr := removeStagedPaths(context.WithoutCancel(ctx), wfs, writtenPaths)
 
-			return errors.Join(fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err), removeErr)
+			return nil, errors.Join(fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err), removeErr)
+		}
+		if !rewrote {
+			continue
 		}
 
+		removedFiles = append(removedFiles, task.File)
 		deletes.dvs.removeDataFile(updater, task.File)
 		for _, rewrittenFile := range rewrittenFiles {
 			path := rewrittenFile.FilePath()
@@ -695,7 +785,7 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		}
 	}
 
-	return nil
+	return removedFiles, nil
 }
 
 // isNotTrueExpr returns an expression that holds exactly for the rows where
@@ -779,6 +869,9 @@ func (isNotTrueVisitor) VisitBound(pred iceberg.BoundPredicate) truthExprs {
 	panic(fmt.Errorf("%w: found already bound predicate: %s", iceberg.ErrInvalidArgument, pred))
 }
 
+// preserveBatchFunc keeps the rows surviving a copy-on-write delete and returns how many rows were removed from rec.
+type preserveBatchFunc func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, int64, error)
+
 // rewriteSingleFileArgs bundles the parameters for [Transaction.rewriteSingleFile]
 // — there are several same-typed fields (two filter values, plus a UUID and an
 // int) so positional ordering offers no compile-time order protection.
@@ -796,19 +889,23 @@ type rewriteSingleFileArgs struct {
 	// filter. When preserveRowLineage applies it is the only place the
 	// filter is evaluated; the scanner's row filter is bypassed so
 	// _row_id positions stay correct.
-	postFilter    func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
-	caseSensitive bool
-	commitUUID    uuid.UUID
-	concurrency   int
+	postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
+	// preserveFilter, when set (copy-on-write with a DeleteRowMatcher), replaces
+	// scan-time filtering and postFilter, keeping surviving rows and counting deletions.
+	preserveFilter  preserveBatchFunc
+	skipIfUnchanged bool
+	caseSensitive   bool
+	commitUUID      uuid.UUID
+	concurrency     int
 }
 
 // rewriteSingleFile reads a single data file, applies the filter, and writes
 // new files with filtered data. See [rewriteSingleFileArgs] for parameter
 // semantics.
-func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleFileArgs) ([]iceberg.DataFile, error) {
+func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleFileArgs) ([]iceberg.DataFile, bool, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Preserve row lineage for v3 tables: include _row_id and
@@ -834,23 +931,24 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 	var factoryOpts []writerFactoryOption
 	var rowGroupFilter iceberg.BooleanExpression
 	if preserveRowLineage {
-		rowGroupFilter, err = iceberg.BindExpr(meta.CurrentSchema(), args.filter, args.caseSensitive)
-		if err != nil {
-			return nil, fmt.Errorf("failed to bind row-group filter: %w", err)
+		if args.preserveFilter == nil {
+			rowGroupFilter, err = iceberg.BindExpr(meta.CurrentSchema(), args.filter, args.caseSensitive)
+			if err != nil {
+				return nil, false, fmt.Errorf("failed to bind row-group filter: %w", err)
+			}
 		}
 
 		projectedSchema = iceberg.SchemaWithRowLineage(projectedSchema)
 		factoryOpts = append(factoryOpts, withFactoryFileSchema(projectedSchema))
 	}
 
-	// When preserving row lineage, the bound scan-time filter is replaced
-	// with AlwaysTrue and the rebound version inside prepareBatchFilter is
-	// the one actually applied. Skip the wasted BindExpr in that case.
+	// When preserving row lineage or running a preserveFilter (row matcher),
+	// the scanner reads unfiltered and filtering runs post-synthesis in releaseIter.
 	scanFilter := iceberg.BooleanExpression(iceberg.AlwaysTrue{})
-	if !preserveRowLineage {
+	if !preserveRowLineage && args.preserveFilter == nil {
 		boundFilter, err := iceberg.BindExpr(meta.CurrentSchema(), args.filter, args.caseSensitive)
 		if err != nil {
-			return nil, fmt.Errorf("failed to bind filter: %w", err)
+			return nil, false, fmt.Errorf("failed to bind filter: %w", err)
 		}
 		scanFilter = boundFilter
 	}
@@ -869,7 +967,7 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 
 	arrowSchema, recordIter, err := scanner.GetRecords(ctx, []FileScanTask{args.task})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get records from original file: %w", err)
+		return nil, false, fmt.Errorf("failed to get records from original file: %w", err)
 	}
 
 	// When preserving row lineage, use an Arrow schema with field IDs so that
@@ -881,13 +979,14 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 			TableProperties: args.builtMeta.Properties(),
 		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to build arrow schema with field IDs: %w", err)
+			return nil, false, fmt.Errorf("failed to build arrow schema with field IDs: %w", err)
 		}
 	}
 
+	var deletedRows int64
 	// Wrap the iterator to release records after consumption.
-	// When preserving row lineage, also apply the (pre-bound) filter here
-	// post-synthesis so _row_id positions stay correct.
+	// When preserving row lineage or using a row matcher, also apply the filter
+	// here post-synthesis so _row_id positions stay correct.
 	releaseIter := func(yield func(arrow.RecordBatch, error) bool) {
 		for rec, err := range recordIter {
 			if err != nil {
@@ -896,7 +995,21 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 				return
 			}
 
-			if preserveRowLineage {
+			if args.preserveFilter != nil {
+				var deleted int64
+				rec, deleted, err = args.preserveFilter(ctx, rec)
+				if err != nil {
+					yield(nil, err)
+
+					return
+				}
+				deletedRows += deleted
+				if rec.NumRows() == 0 {
+					rec.Release()
+
+					continue
+				}
+			} else if preserveRowLineage {
 				rec, err = args.postFilter(ctx, rec)
 				if err != nil {
 					yield(nil, err)
@@ -921,7 +1034,7 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 
 	wfs, err := requireWriteFileIO(args.fs)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var result []iceberg.DataFile
@@ -937,12 +1050,265 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 		if err != nil {
 			_, removeErr := removeDataFiles(context.WithoutCancel(ctx), wfs, result)
 
-			return nil, errors.Join(err, removeErr)
+			return nil, false, errors.Join(err, removeErr)
 		}
 		result = append(result, df)
 	}
 
-	return result, nil
+	if args.skipIfUnchanged && deletedRows == 0 {
+		// Cleanup is best-effort so a transient remove failure does not fail an unchanged file.
+		if _, removeErr := removeDataFiles(context.WithoutCancel(ctx), wfs, result); removeErr != nil {
+			slog.Warn("failed to remove unchanged rewritten files", "file", args.task.File.FilePath(), "error", removeErr)
+		}
+
+		return nil, false, nil
+	}
+
+	return result, true, nil
+}
+
+func preparePreserveBatchFilter(filter iceberg.BooleanExpression, schema *iceberg.Schema, caseSensitive bool, matcher *deleteRowMatcher) (preserveBatchFunc, error) {
+	userCols := len(schema.Fields())
+	keepNone := func(ctx context.Context, rec arrow.RecordBatch) (arrow.RecordBatch, int64, error) {
+		if matcher != nil {
+			return preserveWithMatcherOnly(ctx, rec, matcher, userCols)
+		}
+		deleted := rec.NumRows()
+		defer rec.Release()
+
+		return rec.NewSlice(0, 0), deleted, nil
+	}
+	keepAll := func(_ context.Context, rec arrow.RecordBatch) (arrow.RecordBatch, int64, error) {
+		return rec, 0, nil
+	}
+	if filter == nil || filter.Equals(iceberg.AlwaysTrue{}) {
+		return keepNone, nil
+	}
+
+	bound, err := iceberg.BindExpr(schema, filter, caseSensitive)
+	if err != nil {
+		return nil, fmt.Errorf("preparePreserveBatchFilter: bind expression: %w", err)
+	}
+	if bound == nil || bound.Equals(iceberg.AlwaysTrue{}) {
+		return keepNone, nil
+	}
+	if bound.Equals(iceberg.AlwaysFalse{}) {
+		return keepAll, nil
+	}
+
+	extSet, substraitFilter, err := substrait.ConvertExpr(schema, bound)
+	if err != nil {
+		return nil, fmt.Errorf("preparePreserveBatchFilter: convert expression: %w", err)
+	}
+
+	return func(ctx context.Context, rec arrow.RecordBatch) (arrow.RecordBatch, int64, error) {
+		ctx = exprs.WithExtensionIDSet(ctx, exprs.NewExtensionSetDefault(*extSet))
+		input := compute.NewDatumWithoutOwning(rec)
+		matched, err := exprs.ExecuteScalarExpression(ctx, rec.Schema(), substraitFilter, input)
+		if err != nil {
+			rec.Release()
+
+			return nil, 0, err
+		}
+		defer matched.Release()
+
+		if matcher != nil {
+			return preserveWithFilterAndMatcher(ctx, rec, matched, matcher, userCols)
+		}
+
+		keep, deleted, err := datumMask(compute.GetAllocator(ctx), matched, int(rec.NumRows()), true)
+		if err != nil {
+			rec.Release()
+
+			return nil, 0, err
+		}
+		defer keep.Release()
+
+		return filterKeepRows(ctx, rec, keep, deleted)
+	}, nil
+}
+
+func preserveWithMatcherOnly(ctx context.Context, rec arrow.RecordBatch, matcher *deleteRowMatcher, userCols int) (arrow.RecordBatch, int64, error) {
+	if rec.NumRows() == 0 {
+		return rec, 0, nil
+	}
+	mask, err := evalDeleteRowMatcher(ctx, matcher, rec, userCols)
+	if err != nil {
+		rec.Release()
+
+		return nil, 0, err
+	}
+	defer mask.Release()
+
+	alloc := compute.GetAllocator(ctx)
+	builder := array.NewBooleanBuilder(alloc)
+	defer builder.Release()
+	numRows := int(rec.NumRows())
+	builder.Reserve(numRows)
+
+	var deleted int64
+	for i := range numRows {
+		if mask.IsValid(i) && mask.Value(i) {
+			builder.UnsafeAppend(false)
+			deleted++
+
+			continue
+		}
+		builder.UnsafeAppend(true)
+	}
+	keep := builder.NewBooleanArray()
+	defer keep.Release()
+
+	return filterKeepRows(ctx, rec, keep, deleted)
+}
+
+func preserveWithFilterAndMatcher(ctx context.Context, rec arrow.RecordBatch, filterDatum compute.Datum, matcher *deleteRowMatcher, userCols int) (arrow.RecordBatch, int64, error) {
+	alloc := compute.GetAllocator(ctx)
+	numRows := int(rec.NumRows())
+	filterTrue, matchedCount, err := datumMask(alloc, filterDatum, numRows, false)
+	if err != nil {
+		rec.Release()
+
+		return nil, 0, err
+	}
+	defer filterTrue.Release()
+	if matchedCount == 0 {
+		return rec, 0, nil
+	}
+	if int(matchedCount) == numRows {
+		return preserveWithMatcherOnly(ctx, rec, matcher, userCols)
+	}
+
+	candidates, err := compute.FilterRecordBatch(ctx, rec, filterTrue, compute.DefaultFilterOptions())
+	if err != nil {
+		rec.Release()
+
+		return nil, 0, err
+	}
+	defer candidates.Release()
+
+	matcherMask, err := evalDeleteRowMatcher(ctx, matcher, candidates, userCols)
+	if err != nil {
+		rec.Release()
+
+		return nil, 0, err
+	}
+	defer matcherMask.Release()
+
+	builder := array.NewBooleanBuilder(alloc)
+	defer builder.Release()
+	builder.Reserve(numRows)
+
+	var deleted int64
+	candIdx := 0
+	for i := range numRows {
+		if !filterTrue.Value(i) {
+			builder.UnsafeAppend(true)
+
+			continue
+		}
+		deleteRow := false
+		if matcherMask.IsValid(candIdx) {
+			deleteRow = matcherMask.Value(candIdx)
+		}
+		candIdx++
+		if deleteRow {
+			builder.UnsafeAppend(false)
+			deleted++
+
+			continue
+		}
+		builder.UnsafeAppend(true)
+	}
+	keep := builder.NewBooleanArray()
+	defer keep.Release()
+
+	return filterKeepRows(ctx, rec, keep, deleted)
+}
+
+func evalDeleteRowMatcher(ctx context.Context, matcher *deleteRowMatcher, batch arrow.RecordBatch, userCols int) (*array.Boolean, error) {
+	matcherInput := batch
+	if int(batch.NumCols()) > userCols {
+		userSchema := arrow.NewSchema(batch.Schema().Fields()[:userCols], nil)
+		matcherInput = array.NewRecordBatch(userSchema, batch.Columns()[:userCols], batch.NumRows())
+		defer matcherInput.Release()
+	}
+	mask, err := matcher.match(ctx, matcherInput)
+	if err != nil {
+		return nil, err
+	}
+	if mask == nil {
+		return nil, errors.New("delete row matcher returned no mask")
+	}
+	if mask.Len() != int(batch.NumRows()) {
+		length := mask.Len()
+		mask.Release()
+
+		return nil, fmt.Errorf("delete row matcher returned %d values for %d rows", length, batch.NumRows())
+	}
+
+	return mask, nil
+}
+
+func filterKeepRows(ctx context.Context, rec arrow.RecordBatch, keep *array.Boolean, deleted int64) (arrow.RecordBatch, int64, error) {
+	if deleted == 0 {
+		return rec, 0, nil
+	}
+	defer rec.Release()
+
+	filtered, err := compute.FilterRecordBatch(ctx, rec, keep, compute.DefaultFilterOptions())
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return filtered, deleted, nil
+}
+
+// datumMask converts a boolean filter datum into a non-null mask of length numRows and returns the count of rows where
+// matched is valid and true. When invert is false, the mask marks matched rows; when invert is true, it marks surviving
+// (false or null) rows.
+func datumMask(alloc memory.Allocator, matched compute.Datum, numRows int, invert bool) (*array.Boolean, int64, error) {
+	builder := array.NewBooleanBuilder(alloc)
+	defer builder.Release()
+	builder.Reserve(numRows)
+
+	var trueCount int64
+	switch matched := matched.(type) {
+	case *compute.ArrayDatum:
+		arr := matched.MakeArray()
+		defer arr.Release()
+		values, ok := arr.(*array.Boolean)
+		if !ok {
+			return nil, 0, fmt.Errorf("delete filter returned %s, not boolean", matched.Type())
+		}
+		if values.Len() != numRows {
+			return nil, 0, fmt.Errorf("delete filter returned %d values for %d rows", values.Len(), numRows)
+		}
+		for i := range values.Len() {
+			isTrue := values.IsValid(i) && values.Value(i)
+			if isTrue {
+				trueCount++
+			}
+			builder.UnsafeAppend(isTrue != invert)
+		}
+	case *compute.ScalarDatum:
+		value, ok := matched.Value.(*scalar.Boolean)
+		if !ok {
+			return nil, 0, fmt.Errorf("delete filter returned %s, not boolean", matched.Type())
+		}
+		isTrue := value.IsValid() && value.Value
+		if isTrue {
+			trueCount = int64(numRows)
+		}
+		bit := isTrue != invert
+		for range numRows {
+			builder.UnsafeAppend(bit)
+		}
+	default:
+		return nil, 0, fmt.Errorf("delete filter returned unexpected %s datum", matched.Kind())
+	}
+
+	return builder.NewBooleanArray(), trueCount, nil
 }
 
 func isNullPositionDeletePath(values arrow.TypedArray[string], column arrow.Array, i int) bool {
@@ -1249,7 +1615,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 		return nil, fmt.Errorf("failed to bind filter: %w", err)
 	}
 
-	builtMeta, err := meta.Build()
+	builtMeta, err := buildScanMetadata(meta)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build metadata: %w", err)
 	}
@@ -1262,17 +1628,12 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 	for _, id := range filterIDs {
 		selected[id] = iceberg.Void{}
 	}
-	if matcher != nil {
-		for _, name := range matcher.columns {
-			field, ok := meta.CurrentSchema().FindFieldByNameCaseInsensitive(name)
-			if caseSensitive {
-				field, ok = meta.CurrentSchema().FindFieldByName(name)
-			}
-			if !ok {
-				return nil, fmt.Errorf("delete row matcher column %q is not in the table schema", name)
-			}
-			selected[field.ID] = iceberg.Void{}
-		}
+	matcherIDs, err := resolveDeleteRowMatcherFieldIDs(meta.CurrentSchema(), matcher, caseSensitive)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range matcherIDs {
+		selected[id] = iceberg.Void{}
 	}
 	projection, err := iceberg.PruneColumns(meta.CurrentSchema(), selected, false)
 	if err != nil {
