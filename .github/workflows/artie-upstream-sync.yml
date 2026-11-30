@@ -27,6 +27,8 @@ name: artie-upstream-sync
 #                        artie-integration and artie-license workflows must
 #                        accept workflow_dispatch.
 #   UPSTREAM_SYNC_START  upstream commit already contained in that branch
+# Also turn on "Allow GitHub Actions to create and approve pull requests" in
+# Settings > Actions > General.
 # Scheduled runs use this file from the default branch, and the script comes
 # from the same ref.
 on:
@@ -38,6 +40,10 @@ concurrency:
   group: ${{ github.workflow }}
 
 permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   sync:
@@ -82,6 +88,7 @@ jobs:
         COMMIT: ${{ steps.apply.outputs.commit }}
         BRANCH: ${{ steps.apply.outputs.branch }}
         CONFLICT: ${{ steps.apply.outputs.conflict }}
+        CONFLICTS: ${{ steps.apply.outputs.conflicts }}
         EMPTY: ${{ steps.apply.outputs.empty }}
       run: |
         # A failed earlier run may have left this branch behind; the rebuilt commit replaces it.
@@ -89,15 +96,18 @@ jobs:
 
         gh label create upstream-sync --repo "$GITHUB_REPOSITORY" --color 0e8a16 --force
         labels=upstream-sync
-        body="Upstream commit: https://github.com/apache/iceberg-go/commit/$COMMIT
+        body="Upstream: https://github.com/apache/iceberg-go/commit/$COMMIT
 
-        Merge to record it as synced. Close without merging to skip it."
+        Merge to record it as synced. Close without merging to skip it.
+
+        Upstream-Commit: $COMMIT"
         if [ "$CONFLICT" = true ]; then
           gh label create conflict --repo "$GITHUB_REPOSITORY" --color d93f0b --force
           labels="$labels,conflict"
           body="$body
 
-        The commit did not apply cleanly. Conflict markers are committed on this branch; resolve them here."
+        The commit did not apply cleanly. Unmerged paths: $CONFLICTS
+        Text conflicts are committed with markers. Check modify/delete, rename and binary conflicts by hand: they leave no markers."
         elif [ "$EMPTY" = true ]; then
           gh label create no-changes --repo "$GITHUB_REPOSITORY" --color cccccc --force
           labels="$labels,no-changes"
