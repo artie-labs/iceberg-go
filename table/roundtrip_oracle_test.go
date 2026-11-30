@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -51,6 +52,7 @@ import (
 // merge-on-read table. It keeps the expected rows in memory, checks a Go scan
 // after every op and a Spark read at the end.
 // Opt-in: ORACLE_SEEDS=2,3,4 make integration-oracle. Replay a failure with its seed.
+// ORACLE_CATALOG=glue make integration-oracle-glue runs it against Glue instead (see glue_oracle_test.go).
 
 type oracleCol struct {
 	name string
@@ -71,8 +73,9 @@ type oracle struct {
 	cols    []oracleCol // cols[0] is the required int64 "id"
 	rows    map[int64]map[string]any
 	nextID  int64
-	written int // rows ever written, old versions included
-	eqDead  int // rows removed by equality deletes and not yet given a position delete
+	written int              // rows ever written, old versions included
+	dead    []map[string]any // old row versions removed by equality deletes that a later delete may still match
+	eqKeys  int              // equality delete keys ever written
 	ops     []string
 }
 
@@ -157,16 +160,25 @@ func (o *oracle) randomFilter() (iceberg.BooleanExpression, func(map[string]any)
 // with the delete that removes the old ones. The filter is base's keyFilter (lookupFilter per column for a composite
 // key): each key column IN the batch's values and inside their min/max. A composite key is (id, c0); its filter also
 // names decoy rows, and a row matcher keeps only the batch's exact (id, c0) keys. The model is updated by key.
-func (o *oracle) upsert(composite bool) ([]map[string]any, iceberg.BooleanExpression, []table.DeleteOption, string) {
+// deletes is the delete's predicate on a model row, for charging position deletes to dead rows.
+func (o *oracle) upsert(composite bool) (
+	rows []map[string]any, filter iceberg.BooleanExpression, opts []table.DeleteOption, deletes func(map[string]any) bool, desc string,
+) {
 	rows, picked, existing := o.pickRows(composite)
-	desc := fmt.Sprintf("merge %d existing + %d new keys", len(picked), len(rows)-len(picked))
+	desc = fmt.Sprintf("merge %d existing + %d new keys", len(picked), len(rows)-len(picked))
 
 	if !composite {
 		if len(picked) == 0 { // base skips the delete when no live row has a batch key
-			return rows, nil, nil, desc
+			return rows, nil, nil, nil, desc
 		}
-		filter := o.lookupFilter(o.cols[0], rows)
-		return rows, filter, nil, desc + " on id, filter " + filter.String()
+		ids := map[string]bool{}
+		for _, r := range rows {
+			ids[canon(r["id"])] = true
+		}
+		filter = o.lookupFilter(o.cols[0], rows)
+		deletes = func(r map[string]any) bool { return ids[canon(r["id"])] }
+
+		return rows, filter, nil, deletes, desc + " on id, filter " + filter.String()
 	}
 
 	keys := map[string]bool{}
@@ -176,13 +188,13 @@ func (o *oracle) upsert(composite bool) ([]map[string]any, iceberg.BooleanExpres
 	decoys := existing[len(picked):]
 	decoys = decoys[:min(len(decoys), 2)]
 	if len(picked)+len(decoys) == 0 {
-		return rows, nil, nil, desc
+		return rows, nil, nil, nil, desc
 	}
 	filterRows := slices.Clone(rows)
 	for _, id := range decoys {
 		filterRows = append(filterRows, o.rows[id])
 	}
-	filter := iceberg.NewAnd(o.lookupFilter(o.cols[0], filterRows), o.lookupFilter(o.cols[1], filterRows))
+	filter = iceberg.NewAnd(o.lookupFilter(o.cols[0], filterRows), o.lookupFilter(o.cols[1], filterRows))
 	match := func(_ context.Context, batch arrow.RecordBatch) (*array.Boolean, error) {
 		b, err := batch.MarshalJSON()
 		if err != nil {
@@ -200,9 +212,10 @@ func (o *oracle) upsert(composite bool) ([]map[string]any, iceberg.BooleanExpres
 
 		return bldr.NewBooleanArray(), nil
 	}
-	opts := []table.DeleteOption{table.WithDeleteRowMatcher([]string{"id", "c0"}, match)}
+	opts = []table.DeleteOption{table.WithDeleteRowMatcher([]string{"id", "c0"}, match)}
+	deletes = func(r map[string]any) bool { return keys[canon(r["id"])+"|"+canon(r["c0"])] }
 
-	return rows, filter, opts, desc + fmt.Sprintf(" on (id, c0), decoys %v, filter %s", decoys, filter)
+	return rows, filter, opts, deletes, desc + fmt.Sprintf(" on (id, c0), decoys %v, filter %s", decoys, filter)
 }
 
 // pickRows returns new versions of up to 5 random existing keys followed by 1-5 new rows, and updates the model.
@@ -240,10 +253,14 @@ func (o *oracle) pickRows(composite bool) (rows []map[string]any, picked, existi
 }
 
 // eqMerge picks a batch like upsert and makes some existing keys CDC deletes: the key is in the batch, the row is not.
-// It returns every batch key, which base's equality path deletes whether or not it is live, and the rows to write.
+// It returns every batch key, which an equality delete removes whether or not it is live, and the rows to write. A
+// composite key also gets decoys: a live, unpicked id with another c0, which must not delete that row.
 func (o *oracle) eqMerge(composite bool) (keys, rows []map[string]any, desc string) {
-	batch, picked, _ := o.pickRows(composite)
-	o.eqDead += len(picked)
+	old := maps.Clone(o.rows)
+	batch, picked, existing := o.pickRows(composite)
+	for _, id := range picked {
+		o.dead = append(o.dead, old[id])
+	}
 	keyCols := o.cols[:1]
 	if composite {
 		keyCols = o.cols[:2]
@@ -259,16 +276,30 @@ func (o *oracle) eqMerge(composite bool) (keys, rows []map[string]any, desc stri
 			delete(o.rows, r["id"].(int64))
 			o.written--
 			deleted++
+
 			continue
 		}
 		rows = append(rows, r)
 	}
 
-	return keys, rows, fmt.Sprintf("equality merge %d existing (%d deleted) + %d new keys on %v",
-		len(picked), deleted, len(batch)-len(picked), keyCols)
+	var decoys []map[string]any
+	if composite {
+		for _, id := range existing[len(picked):min(len(existing), len(picked)+2)] {
+			c0 := o.value(o.cols[1].typ)
+			for c0 == nil || canon(c0) == canon(o.rows[id]["c0"]) {
+				c0 = o.value(o.cols[1].typ)
+			}
+			decoys = append(decoys, map[string]any{"id": id, "c0": c0})
+		}
+		keys = append(keys, decoys...)
+	}
+	o.eqKeys += len(keys)
+
+	return keys, rows, fmt.Sprintf("equality merge %d existing (%d deleted) + %d new keys on %v, decoys %v",
+		len(picked), deleted, len(batch)-len(picked), keyCols, decoys)
 }
 
-// eqDelta commits like base's stageEqualityDeletes: one row delta with an equality delete for every key, and the rows.
+// eqDelta commits like a CDC writer's equality path: one row delta with an equality delete for every key, and the rows.
 func eqDelta(ctx context.Context, tbl *table.Table, keys, rows []map[string]any) (*table.Table, error) {
 	arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
 	if err != nil {
@@ -316,7 +347,7 @@ func eqDelta(ctx context.Context, tbl *table.Table, keys, rows []map[string]any)
 	return tx.Commit(ctx)
 }
 
-// dedupeRewrite rewrites like base's Dedupe: it removes every live file outside newFiles that holds an id in ids, and
+// dedupeRewrite rewrites like a CDC writer's dedupe: it removes every live file outside newFiles that holds an id in ids, and
 // appends the rows of those files without such ids, in one transaction. It returns how many files it rewrote.
 func dedupeRewrite(ctx context.Context, tbl *table.Table, newFiles map[string]bool, ids map[int64]bool) (*table.Table, int, int, error) {
 	scan := tbl.Scan()
@@ -395,7 +426,7 @@ func dedupeRewrite(ctx context.Context, tbl *table.Table, newFiles map[string]bo
 	if err := tx.AssertRefSnapshotID(""); err != nil {
 		return nil, 0, 0, err
 	}
-	props := iceberg.Properties{"artie.dedupe": "removed duplicate rows"}
+	props := iceberg.Properties{"oracle.dedupe": "removed duplicate rows"}
 	drop := append(deadDeletes, dvs...)
 	if err := tx.ReplaceFiles(ctx, remove, nil, drop, props); err != nil {
 		return nil, 0, 0, err
@@ -624,13 +655,65 @@ func goScan(ctx context.Context, tbl *table.Table) ([]map[string]any, error) {
 	return rows, rdr.Err()
 }
 
-func (s *SparkIntegrationTestSuite) sparkRows(o *oracle, name string) ([]map[string]any, error) {
+// oracleEnv is where the oracle runs. spark is the Spark namespace that holds the table ("" when Spark cannot reach
+// the catalog); glue is set only on a Glue catalog and enables the Glue ops.
+type oracleEnv struct {
+	t      *testing.T
+	ctx    context.Context
+	cat    catalog.Catalog
+	ns     string
+	prefix string
+	spark  string
+	glue   *glueOracle
+}
+
+func oracleSeeds() ([]int64, int, error) {
+	steps := 12
+	if v, err := strconv.Atoi(os.Getenv("ORACLE_STEPS")); err == nil {
+		steps = v
+	}
+	var seeds []int64
+	for _, seedStr := range strings.Split(os.Getenv("ORACLE_SEEDS"), ",") {
+		if strings.TrimSpace(seedStr) == "" {
+			continue
+		}
+		seed, err := strconv.ParseInt(strings.TrimSpace(seedStr), 10, 64)
+		if err != nil {
+			return nil, 0, err
+		}
+		seeds = append(seeds, seed)
+	}
+
+	return seeds, steps, nil
+}
+
+func arrowRows(tbl *table.Table, rows []map[string]any) (arrow.Table, error) {
+	arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+	if err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(rows)
+
+	return array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{string(b)})
+}
+
+func goAppend(ctx context.Context, tbl *table.Table, rows []map[string]any) (*table.Table, error) {
+	arrTbl, err := arrowRows(tbl, rows)
+	if err != nil {
+		return nil, err
+	}
+	defer arrTbl.Release()
+
+	return tbl.AppendTable(ctx, arrTbl, 1000, nil)
+}
+
+func (e *oracleEnv) sparkRows(o *oracle, name string) ([]map[string]any, error) {
 	cols := make([]string, len(o.cols))
 	for i, c := range o.cols {
 		cols[i] = "`" + c.name + "`"
 	}
-	sql := fmt.Sprintf("SELECT to_json(array_sort(collect_list(struct(%s)))) AS j FROM default.%s", strings.Join(cols, ", "), name)
-	out, err := recipe.ExecuteSpark(s.T(), "./validation.py", "--sql", sql)
+	sql := fmt.Sprintf("SELECT to_json(array_sort(collect_list(struct(%s)))) AS j FROM %s.%s", strings.Join(cols, ", "), e.spark, name)
+	out, err := recipe.ExecuteSpark(e.t, "./validation.py", "--sql", sql)
 	if err != nil {
 		return nil, err
 	}
@@ -665,18 +748,12 @@ func (s *SparkIntegrationTestSuite) TestRoundTripOracle() {
 	if seeds == "" {
 		s.T().Skip("set ORACLE_SEEDS (e.g. 2,3,4) to run the round-trip oracle")
 	}
-	steps := 12
-	if v, err := strconv.Atoi(os.Getenv("ORACLE_STEPS")); err == nil {
-		steps = v
-	}
-	for _, seedStr := range strings.Split(seeds, ",") {
-		if strings.TrimSpace(seedStr) == "" {
-			continue
-		}
-		seed, err := strconv.ParseInt(strings.TrimSpace(seedStr), 10, 64)
-		s.Require().NoError(err)
+	seedList, steps, err := oracleSeeds()
+	s.Require().NoError(err)
+	for _, seed := range seedList {
 		s.Run(fmt.Sprintf("seed=%d", seed), func() {
-			if msg := s.runOracle(seed, steps); msg != "" {
+			e := &oracleEnv{t: s.T(), ctx: s.ctx, cat: s.cat, ns: "default", prefix: "go_oracle", spark: "default"}
+			if msg := e.runOracle(seed, steps); msg != "" {
 				s.Failf("oracle mismatch", "replay with ORACLE_SEEDS=%d ORACLE_STEPS=%d\n%s", seed, steps, msg)
 			}
 		})
@@ -684,7 +761,7 @@ func (s *SparkIntegrationTestSuite) TestRoundTripOracle() {
 }
 
 // runOracle returns "" on success, else the op log and what went wrong.
-func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
+func (e *oracleEnv) runOracle(seed int64, steps int) string {
 	o := &oracle{rng: rand.New(rand.NewSource(seed)), rows: map[int64]map[string]any{}}
 	fail := func(format string, args ...any) string {
 		return "ops:\n  " + strings.Join(o.ops, "\n  ") + "\n" + fmt.Sprintf(format, args...)
@@ -697,16 +774,16 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 		o.cols = append(o.cols, c)
 		fields = append(fields, iceberg.NestedField{ID: i + 2, Name: c.name, Type: c.typ})
 	}
-	name := fmt.Sprintf("go_oracle_%d_%d", seed, os.Getpid()) // the Docker stack is shared between runs
-	ident := catalog.ToIdentifier("default", name)
-	_ = s.cat.DropTable(s.ctx, ident)
+	name := fmt.Sprintf("%s_%d_%d", e.prefix, seed, os.Getpid()) // the Docker stack is shared between runs
+	ident := catalog.ToIdentifier(e.ns, name)
+	_ = e.cat.DropTable(e.ctx, ident)
 	version := strconv.Itoa(2 + o.rng.Intn(2)) // v3 merges write deletion vectors
-	tbl, err := s.cat.CreateTable(s.ctx, ident, iceberg.NewSchema(0, fields...),
-		catalog.WithProperties(iceberg.Properties{
-			table.PropertyFormatVersion:   version,
-			table.WriteDeleteModeKey:      table.WriteModeMergeOnRead, // what transfer uses
-			table.ParquetRowGroupLimitKey: "5",
-		}))
+	props := iceberg.Properties{
+		table.PropertyFormatVersion:   version,
+		table.WriteDeleteModeKey:      table.WriteModeMergeOnRead,
+		table.ParquetRowGroupLimitKey: "5",
+	}
+	tbl, err := e.cat.CreateTable(e.ctx, ident, iceberg.NewSchema(0, fields...), catalog.WithProperties(props))
 	if err != nil {
 		return fail("create: %v", err)
 	}
@@ -715,29 +792,25 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 	prevDels := 0
 	for step := range steps {
 		written, live := o.written, len(o.rows)
+		var deletes func(map[string]any) bool // the op's delete predicate, nil for an op that writes no position deletes
+		eqOp := false
 		op := o.rng.Intn(100)
-		for version == "3" && op >= 30 && op < 45 { // no Spark appends on v3: redraw so the other ops keep their share
-			op = o.rng.Intn(100)
-		}
 		switch {
-		case step == 0 || op < 30:
+		case e.glue != nil && step > 0 && o.rng.Intn(4) == 0: // never draws on REST, so REST seeds replay unchanged
+			var recreated bool
+			if tbl, recreated, err = e.glueStep(o, tbl, ident, props); err != nil {
+				return fail("%v", err)
+			}
+			if recreated {
+				prevDels, o.dead, o.eqKeys = 0, nil, 0
+			}
+		case step == 0 || op < 30 || (version == "3" && op < 45) || (e.spark == "" && op < 45): // Spark 1.8 in the stack cannot write v3 (first-row-id is null)
 			rows := o.newRows(1 + o.rng.Intn(20))
 			o.ops = append(o.ops, fmt.Sprintf("go append %d rows", len(rows)))
-			arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
-			if err != nil {
-				return fail("arrow schema: %v", err)
-			}
-			b, _ := json.Marshal(rows)
-			arrTbl, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{string(b)})
-			if err != nil {
-				return fail("build arrow: %v", err)
-			}
-			tbl, err = tbl.AppendTable(s.ctx, arrTbl, 1000, nil)
-			arrTbl.Release()
-			if err != nil {
+			if tbl, err = goAppend(e.ctx, tbl, rows); err != nil {
 				return fail("go append: %v", err)
 			}
-		case op < 45: // never on v3: Spark 1.8 in the stack cannot write v3 (first-row-id is null)
+		case op < 45:
 			rows := o.newRows(1 + o.rng.Intn(10))
 			o.ops = append(o.ops, fmt.Sprintf("spark append %d rows", len(rows)))
 			names := make([]string, len(o.cols))
@@ -752,42 +825,42 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 				}
 				vals[i] = "(" + strings.Join(lits, ", ") + ")"
 			}
-			sql := fmt.Sprintf("INSERT INTO default.%s (%s) VALUES %s", name, strings.Join(names, ", "), strings.Join(vals, ", "))
-			if _, err := recipe.ExecuteSpark(s.T(), "./validation.py", "--sql", sql); err != nil {
+			sql := fmt.Sprintf("INSERT INTO %s.%s (%s) VALUES %s", e.spark, name, strings.Join(names, ", "), strings.Join(vals, ", "))
+			if _, err := recipe.ExecuteSpark(e.t, "./validation.py", "--sql", sql); err != nil {
 				return fail("spark append: %v", err)
 			}
-			if tbl, err = s.cat.LoadTable(s.ctx, ident); err != nil {
+			if tbl, err = e.cat.LoadTable(e.ctx, ident); err != nil {
 				return fail("reload: %v", err)
 			}
 		case op < 60:
 			filter, match, desc := o.randomFilter()
 			o.ops = append(o.ops, "go delete where "+desc)
-			if tbl, err = tbl.Delete(s.ctx, filter, nil); err != nil {
+			if tbl, err = tbl.Delete(e.ctx, filter, nil); err != nil {
 				return fail("go delete: %v", err)
 			}
 			maps.DeleteFunc(o.rows, func(_ int64, r map[string]any) bool { return match(r) })
+			deletes = match
 		case op < 73:
-			rows, filter, opts, desc := o.upsert(o.rng.Intn(2) == 0)
+			var rows []map[string]any
+			var filter iceberg.BooleanExpression
+			var opts []table.DeleteOption
+			var desc string
+			rows, filter, opts, deletes, desc = o.upsert(o.rng.Intn(2) == 0)
 			o.ops = append(o.ops, "go "+desc)
-			arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
-			if err != nil {
-				return fail("arrow schema: %v", err)
-			}
-			b, _ := json.Marshal(rows)
-			arrTbl, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{string(b)})
+			arrTbl, err := arrowRows(tbl, rows)
 			if err != nil {
 				return fail("build arrow: %v", err)
 			}
 			rdr := array.NewTableReader(arrTbl, -1)
 			tx := tbl.NewTransaction()
 			if filter != nil {
-				err = mergeDelete(s.ctx, tx, version, filter, opts)
+				err = mergeDelete(e.ctx, tx, version, filter, opts)
 			}
 			if err == nil {
-				err = tx.Append(s.ctx, rdr, nil)
+				err = tx.Append(e.ctx, rdr, nil)
 			}
 			if err == nil {
-				tbl, err = tx.Commit(s.ctx)
+				tbl, err = tx.Commit(e.ctx)
 			}
 			rdr.Release()
 			arrTbl.Release()
@@ -795,21 +868,14 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 				return fail("go merge: %v", err)
 			}
 		case op < 85:
-			eqBefore, _ := summaryInt(tbl, "total-equality-deletes") // missing before the first equality delete
+			eqOp = true
 			keys, rows, desc := o.eqMerge(o.rng.Intn(2) == 0 && o.cols[1].typ != iceberg.PrimitiveTypes.Float64)
 			o.ops = append(o.ops, "go "+desc)
-			if tbl, err = eqDelta(s.ctx, tbl, keys, rows); err != nil {
+			if tbl, err = eqDelta(e.ctx, tbl, keys, rows); err != nil {
 				return fail("go equality merge: %v", err)
 			}
-			eqAfter, err := summaryInt(tbl, "total-equality-deletes")
-			if err != nil {
-				return fail("%v", err)
-			}
-			if eqAfter-eqBefore != len(keys) {
-				return fail("total-equality-deletes went %d -> %d, but the op wrote %d keys", eqBefore, eqAfter, len(keys))
-			}
 		case op < 95:
-			before, err := livePaths(s.ctx, tbl)
+			before, err := livePaths(e.ctx, tbl)
 			if err != nil {
 				return fail("plan: %v", err)
 			}
@@ -819,25 +885,10 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 			for _, id := range picked {
 				ids[id] = true
 			}
-			arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
-			if err != nil {
-				return fail("arrow schema: %v", err)
-			}
-			rec, err := recordFromRows(arrSchema, rows)
-			if err != nil {
-				return fail("build arrow: %v", err)
-			}
-			rdr, err := array.NewRecordReader(arrSchema, []arrow.RecordBatch{rec})
-			rec.Release()
-			if err != nil {
-				return fail("reader: %v", err)
-			}
-			tbl, err = tbl.Append(s.ctx, rdr, nil)
-			rdr.Release()
-			if err != nil {
+			if tbl, err = goAppend(e.ctx, tbl, rows); err != nil {
 				return fail("dedupe append: %v", err)
 			}
-			after, err := livePaths(s.ctx, tbl)
+			after, err := livePaths(e.ctx, tbl)
 			if err != nil {
 				return fail("plan: %v", err)
 			}
@@ -849,7 +900,7 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 				return fail("%v", err)
 			}
 			var n, drop int
-			if tbl, n, drop, err = dedupeRewrite(s.ctx, tbl, after, ids); err != nil {
+			if tbl, n, drop, err = dedupeRewrite(e.ctx, tbl, after, ids); err != nil {
 				return fail("dedupe: %v", err)
 			}
 			o.ops[len(o.ops)-1] += fmt.Sprintf(" rewrote %d files, dropped %d delete files", n, drop)
@@ -868,13 +919,18 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 			if err := tx.UpdateSchema(true, false).AddColumn([]string{c.name}, c.typ, "", false, nil).Commit(); err != nil {
 				return fail("add column: %v", err)
 			}
-			if tbl, err = tx.Commit(s.ctx); err != nil {
+			if tbl, err = tx.Commit(e.ctx); err != nil {
 				return fail("add column commit: %v", err)
 			}
 			o.cols = append(o.cols, c)
+			if e.glue != nil {
+				if err := e.glue.checkColumns(e.ctx, ident, tbl); err != nil {
+					return fail("%v", err)
+				}
+			}
 		}
 
-		got, err := goScan(s.ctx, tbl)
+		got, err := goScan(e.ctx, tbl)
 		if err != nil {
 			return fail("go scan: %v", err)
 		}
@@ -887,27 +943,50 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 		if err != nil {
 			return fail("%v", err)
 		}
-		// Known bug: a filter delete also writes position deletes for rows that equality deletes already removed, as its
-		// scan applies only position deletes (positionDeletesForFilter drops a task's EqualityDeleteFiles). Each such row
-		// gets at most one, so the excess is charged to eqDead until this is fixed.
+		// Documented limitation (see positionDeletesForFilter): a delete's scan does not apply equality deletes, so a
+		// dead row the delete matches may get a position delete too. Allow one per such row, then forget the row.
 		removed := (o.written - written) - (len(o.rows) - live)
-		if excess := dels - prevDels - removed; excess > 0 {
-			o.eqDead -= excess
-			if o.eqDead < 0 {
-				return fail("total-position-deletes went %d -> %d, but the op removed %d rows", prevDels, dels, removed)
-			}
+		allowed := 0
+		if deletes != nil {
+			o.dead = slices.DeleteFunc(o.dead, func(r map[string]any) bool {
+				if deletes(r) {
+					allowed++
+
+					return true
+				}
+
+				return false
+			})
+		}
+		if eqOp && dels != prevDels {
+			return fail("total-position-deletes went %d -> %d on an equality merge", prevDels, dels)
+		}
+		if dels-prevDels > removed+allowed {
+			return fail("total-position-deletes went %d -> %d, but the op removed %d rows and matched %d equality-deleted rows",
+				prevDels, dels, removed, allowed)
+		}
+		eqDels, err := summaryInt(tbl, "total-equality-deletes")
+		if err != nil && o.eqKeys > 0 { // missing before the first equality delete
+			return fail("%v", err)
+		}
+		if eqDels != o.eqKeys {
+			return fail("total-equality-deletes is %d, want %d", eqDels, o.eqKeys)
 		}
 		prevDels = dels
 	}
 
-	got, err := s.sparkRows(o, name)
-	if err != nil {
-		return fail("spark read: %v", err)
+	if e.spark == "" {
+		e.t.Logf("seed=%d: Spark read skipped: no Spark catalog reaches this Glue catalog (set ORACLE_SPARK_GLUE_CATALOG)", seed)
+	} else {
+		got, err := e.sparkRows(o, name)
+		if err != nil {
+			return fail("spark read: %v", err)
+		}
+		if d := o.diff(got); d != "" {
+			return fail("spark read differs from model:\n%s", d)
+		}
 	}
-	if d := o.diff(got); d != "" {
-		return fail("spark read differs from model:\n%s", d)
-	}
-	_ = s.cat.DropTable(s.ctx, ident)
+	_ = e.cat.DropTable(e.ctx, ident)
 
 	return ""
 }
