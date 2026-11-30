@@ -2637,6 +2637,58 @@ func (s *SqliteCatalogTestSuite) TestCommitFromStaleHandleIsRetryableConflict() 
 	s.Len(dataFiles, 1, "the losing commit's data file must be cleaned up")
 }
 
+// A stale handle that already saw a snapshot fails "branch main has changed": with no retries the commit fails cleanly,
+// and with retries it refreshes and replays on top of the winner.
+func (s *SqliteCatalogTestSuite) TestCommitFromStaleHandleWithSnapshot() {
+	for _, retries := range []string{"0", "1"} {
+		s.Run("retries="+retries, func() {
+			ctx := context.Background()
+			cat := s.getCatalogSqlite()
+			tblID := s.randomTableIdentifier()
+			s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+			schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+			winner, err := cat.CreateTable(ctx, tblID, schema, catalog.WithProperties(iceberg.Properties{table.CommitNumRetriesKey: retries}))
+			s.Require().NoError(err)
+
+			arrSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
+			s.Require().NoError(err)
+			rows, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{`[{"id": 1}]`})
+			s.Require().NoError(err)
+			defer rows.Release()
+
+			winner, err = winner.AppendTable(ctx, rows, 1024, nil)
+			s.Require().NoError(err)
+			stale, err := cat.LoadTable(ctx, tblID)
+			s.Require().NoError(err)
+			_, err = winner.AppendTable(ctx, rows, 1024, nil)
+			s.Require().NoError(err)
+
+			tx := stale.NewTransaction()
+			s.Require().NoError(tx.AppendTable(ctx, rows, 1024, nil))
+			_, err = tx.Commit(ctx)
+			dataDir := filepath.Join(strings.TrimPrefix(winner.Location(), "file://"), "data", "*.parquet")
+			if retries == "0" {
+				s.Require().ErrorIs(err, table.ErrCommitFailed)
+				s.Contains(err.Error(), "has changed")
+				s.Require().NoError(tx.CleanupStagedFiles(ctx))
+				dataFiles, err := filepath.Glob(dataDir)
+				s.Require().NoError(err)
+				s.Len(dataFiles, 2, "the losing commit's data file must be cleaned up")
+
+				return
+			}
+			s.Require().NoError(err)
+			reloaded, err := cat.LoadTable(ctx, tblID)
+			s.Require().NoError(err)
+			s.Len(reloaded.Metadata().Snapshots(), 3)
+			got, err := reloaded.Scan().ToArrowTable(ctx)
+			s.Require().NoError(err)
+			defer got.Release()
+			s.EqualValues(3, got.NumRows())
+		})
+	}
+}
+
 func (s *SqliteCatalogTestSuite) TestCreateView() {
 	db := s.getCatalogSqlite()
 	s.Require().NoError(db.CreateSQLTables(context.Background()))
