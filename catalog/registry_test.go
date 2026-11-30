@@ -25,11 +25,11 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	_ "github.com/apache/iceberg-go/catalog/glue"
-	"github.com/apache/iceberg-go/catalog/rest"
-	"github.com/apache/iceberg-go/config"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	_ "github.com/artie-labs/iceberg-go/catalog/glue"
+	"github.com/artie-labs/iceberg-go/catalog/rest"
+	"github.com/artie-labs/iceberg-go/config"
 	"github.com/stretchr/testify/assert"
 )
 

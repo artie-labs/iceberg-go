@@ -22,7 +22,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 var manifestEvaluatorBenchmarkSink int

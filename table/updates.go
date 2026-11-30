@@ -27,8 +27,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/io"
 	"github.com/google/uuid"
 )
 

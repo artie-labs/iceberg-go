@@ -21,12 +21,12 @@ import (
 	"context"
 	"testing"
 
-	"github.com/apache/iceberg-go/internal/schemes"
-	"github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/io/gocloud"
-	"github.com/apache/iceberg-go/io/gocloud/blobfs"
-	"github.com/apache/iceberg-go/io/gocloud/gcs"
-	"github.com/apache/iceberg-go/io/gocloud/s3"
+	"github.com/artie-labs/iceberg-go/internal/schemes"
+	"github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/io/gocloud"
+	"github.com/artie-labs/iceberg-go/io/gocloud/blobfs"
+	"github.com/artie-labs/iceberg-go/io/gocloud/gcs"
+	"github.com/artie-labs/iceberg-go/io/gocloud/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

@@ -24,13 +24,13 @@ package gocloud
 import (
 	"context"
 
-	"github.com/apache/iceberg-go/io/gocloud/blobfs"
+	"github.com/artie-labs/iceberg-go/io/gocloud/blobfs"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"gocloud.dev/blob/gcsblob"
 
-	_ "github.com/apache/iceberg-go/io/gocloud/azure"
-	"github.com/apache/iceberg-go/io/gocloud/gcs"
-	"github.com/apache/iceberg-go/io/gocloud/s3"
+	_ "github.com/artie-labs/iceberg-go/io/gocloud/azure"
+	"github.com/artie-labs/iceberg-go/io/gocloud/gcs"
+	"github.com/artie-labs/iceberg-go/io/gocloud/s3"
 )
 
 var (

@@ -23,7 +23,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 // AllManifests returns every manifest referenced by every snapshot currently

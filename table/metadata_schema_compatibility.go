@@ -25,7 +25,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 type ErrIncompatibleSchema struct {

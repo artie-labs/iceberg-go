@@ -23,9 +23,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/apache/iceberg-go"
-	iceio "github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/puffin"
+	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/puffin"
 )
 
 var benchmarkSerializedDV []byte

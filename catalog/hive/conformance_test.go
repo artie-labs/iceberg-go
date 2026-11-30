@@ -22,9 +22,9 @@ package hive
 import (
 	"testing"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	"github.com/apache/iceberg-go/catalog/catalogtest"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/catalog/catalogtest"
 	"github.com/stretchr/testify/require"
 )
 

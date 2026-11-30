@@ -30,9 +30,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
-	"github.com/apache/iceberg-go"
-	iceinternal "github.com/apache/iceberg-go/internal"
-	iceio "github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go"
+	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/google/uuid"
 )
 

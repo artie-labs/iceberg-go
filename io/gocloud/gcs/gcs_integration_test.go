@@ -28,11 +28,11 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	sqlcat "github.com/apache/iceberg-go/catalog/sql"
-	"github.com/apache/iceberg-go/io"
-	_ "github.com/apache/iceberg-go/io/gocloud/gcs"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	sqlcat "github.com/artie-labs/iceberg-go/catalog/sql"
+	"github.com/artie-labs/iceberg-go/io"
+	_ "github.com/artie-labs/iceberg-go/io/gocloud/gcs"
 	"github.com/stretchr/testify/suite"
 	"github.com/uptrace/bun/driver/sqliteshim"
 )

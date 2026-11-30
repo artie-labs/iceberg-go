@@ -20,7 +20,7 @@ package table
 import (
 	"fmt"
 
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 // ChangelogOperation is the kind of change a changelog scan task produces.

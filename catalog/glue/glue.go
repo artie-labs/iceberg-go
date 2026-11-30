@@ -29,14 +29,14 @@ import (
 	"time"
 	_ "unsafe"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	"github.com/apache/iceberg-go/catalog/internal"
-	internalaws "github.com/apache/iceberg-go/internal/awsconfig"
-	"github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/metrics"
-	"github.com/apache/iceberg-go/table"
-	"github.com/apache/iceberg-go/utils"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/catalog/internal"
+	internalaws "github.com/artie-labs/iceberg-go/internal/awsconfig"
+	"github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/metrics"
+	"github.com/artie-labs/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go/utils"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -769,7 +769,7 @@ func (c *Catalog) LoadNamespaceProperties(ctx context.Context, namespace table.I
 // avoid circular dependency while still avoiding having to export the getUpdatedPropsAndUpdateSummary function
 // so that we can re-use it in the catalog implementations without duplicating the code.
 
-//go:linkname getUpdatedPropsAndUpdateSummary github.com/apache/iceberg-go/catalog.getUpdatedPropsAndUpdateSummary
+//go:linkname getUpdatedPropsAndUpdateSummary github.com/artie-labs/iceberg-go/catalog.getUpdatedPropsAndUpdateSummary
 func getUpdatedPropsAndUpdateSummary(currentProps iceberg.Properties, removals []string, updates iceberg.Properties) (iceberg.Properties, catalog.PropertiesUpdateSummary, error)
 
 // UpdateNamespaceProperties updates the properties of an Iceberg namespace in the Glue catalog.

@@ -23,7 +23,7 @@ import (
 	"iter"
 	"testing"
 
-	iceio "github.com/apache/iceberg-go/io"
+	iceio "github.com/artie-labs/iceberg-go/io"
 )
 
 var manifestProjectionBenchmarkSink int

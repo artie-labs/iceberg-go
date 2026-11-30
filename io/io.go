@@ -22,7 +22,7 @@
 // which will register themselves if imported. For instance, adding the following
 // import:
 //
-//	import _ "github.com/apache/iceberg-go/io/gocloud"
+//	import _ "github.com/artie-labs/iceberg-go/io/gocloud"
 //
 // Will register S3, GCS and Azure, and link all three cloud SDKs.
 // Importing io/gocloud/s3, io/gocloud/gcs or io/gocloud/azure instead registers only that backend.
@@ -344,7 +344,7 @@ func (f ioFile) ReadDir(count int) ([]fs.DirEntry, error) {
 // Additional schemes can be registered by importing subpackages.
 // Import the backend for each cloud in use, or io/gocloud for all of them:
 //
-//	import _ "github.com/apache/iceberg-go/io/gocloud/s3"
+//	import _ "github.com/artie-labs/iceberg-go/io/gocloud/s3"
 func LoadFS(ctx context.Context, props map[string]string, location string) (IO, error) {
 	if location == "" {
 		location = props["warehouse"]

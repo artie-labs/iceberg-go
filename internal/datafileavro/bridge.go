@@ -16,7 +16,7 @@
 // under the License.
 
 // Package datafileavro is an internal bridge that lets the
-// github.com/apache/iceberg-go/codec package consume the iceberg
+// github.com/artie-labs/iceberg-go/codec package consume the iceberg
 // package's manifest-entry Avro decoder without iceberg having to
 // export it publicly.
 //

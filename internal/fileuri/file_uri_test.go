@@ -21,7 +21,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/apache/iceberg-go/internal/fileuri"
+	"github.com/artie-labs/iceberg-go/internal/fileuri"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

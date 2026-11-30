@@ -23,7 +23,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal"
 )
 
 func TestPackingFIFOSingleLookback(t *testing.T) {

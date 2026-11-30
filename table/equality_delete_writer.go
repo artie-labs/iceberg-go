@@ -24,9 +24,9 @@ import (
 	"iter"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/config"
-	"github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/config"
+	"github.com/artie-labs/iceberg-go/internal"
 	"github.com/google/uuid"
 )
 

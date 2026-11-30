@@ -23,8 +23,8 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal"
 )
 
 type inspectPublicStatsDataFile struct {

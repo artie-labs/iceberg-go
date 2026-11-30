@@ -27,8 +27,8 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/twmb/avro/atype"
 )
 

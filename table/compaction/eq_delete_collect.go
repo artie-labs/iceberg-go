@@ -20,10 +20,10 @@ package compaction
 import (
 	"context"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/internal"
-	iceio "github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal"
+	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/table"
 )
 
 // CollectDeadEqualityDeletes walks the given snapshot's manifests and returns

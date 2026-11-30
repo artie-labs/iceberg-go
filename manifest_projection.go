@@ -23,7 +23,7 @@ import (
 	"iter"
 	"slices"
 
-	iceio "github.com/apache/iceberg-go/io"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/twmb/avro"
 )

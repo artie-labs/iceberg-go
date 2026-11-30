@@ -25,8 +25,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/metrics"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/metrics"
 )
 
 // IncrementalChangelogScan plans data-file changes between snapshots. It

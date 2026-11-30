@@ -22,7 +22,7 @@
 // catalog types which will register themselves if imported. For instance,
 // adding the following import:
 //
-//	import _ "github.com/apache/iceberg-go/catalog/rest"
+//	import _ "github.com/artie-labs/iceberg-go/catalog/rest"
 //
 // Will register the REST catalog implementation.
 package catalog
@@ -36,9 +36,9 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/apache/iceberg-go"
-	iceinternal "github.com/apache/iceberg-go/internal"
-	"github.com/apache/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go"
+	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/table"
 )
 
 type Type string

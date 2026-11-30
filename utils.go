@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	icebergModulePath = "github.com/apache/iceberg-go"
+	icebergModulePath = "github.com/artie-labs/iceberg-go"
 	unknownVersion    = "(unknown version)"
 )
 

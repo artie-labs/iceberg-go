@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 // incrementalSnapshotsBetween returns the snapshots in one ancestry chain

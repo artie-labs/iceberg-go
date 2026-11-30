@@ -29,8 +29,8 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
-	"github.com/apache/iceberg-go"
-	tblutils "github.com/apache/iceberg-go/table/internal"
+	"github.com/artie-labs/iceberg-go"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

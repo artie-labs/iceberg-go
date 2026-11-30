@@ -22,7 +22,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

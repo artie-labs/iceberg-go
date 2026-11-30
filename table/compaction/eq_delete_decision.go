@@ -23,8 +23,8 @@ import (
 	"math"
 	"slices"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal"
 )
 
 // SurvivorSurvey describes the surviving data files in a snapshot after a

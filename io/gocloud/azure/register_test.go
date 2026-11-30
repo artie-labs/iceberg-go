@@ -21,9 +21,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/apache/iceberg-go/internal/schemes"
-	"github.com/apache/iceberg-go/io"
-	_ "github.com/apache/iceberg-go/io/gocloud/azure"
+	"github.com/artie-labs/iceberg-go/internal/schemes"
+	"github.com/artie-labs/iceberg-go/io"
+	_ "github.com/artie-labs/iceberg-go/io/gocloud/azure"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

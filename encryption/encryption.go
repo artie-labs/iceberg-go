@@ -33,7 +33,7 @@ import (
 	"context"
 	"errors"
 
-	icebergio "github.com/apache/iceberg-go/io"
+	icebergio "github.com/artie-labs/iceberg-go/io"
 )
 
 var (

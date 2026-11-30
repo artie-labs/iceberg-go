@@ -20,7 +20,7 @@ package iceberg_test
 import (
 	"testing"
 
-	iceberg "github.com/apache/iceberg-go"
+	iceberg "github.com/artie-labs/iceberg-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

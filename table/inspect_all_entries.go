@@ -20,7 +20,7 @@ import (
 	"context"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 // AllEntries returns every entry from each manifest reachable from any
