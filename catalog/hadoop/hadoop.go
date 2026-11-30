@@ -660,7 +660,7 @@ func (c *Catalog) CommitTable(ctx context.Context, ident table.Identifier, reqs 
 	}
 	for _, r := range reqs {
 		if err := r.Validate(currentMetadata); err != nil {
-			return nil, "", err
+			return nil, "", fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
 		}
 	}
 
