@@ -45,8 +45,10 @@ import (
 
 // The round-trip oracle on a Glue catalog. The Go scan runs after every op; the Spark read at the end runs only when
 // ORACLE_SPARK_GLUE_CATALOG names a Spark catalog on the same Glue catalog. Glue-only ops join the random mix:
-// rename a column, drop and recreate the table, a commit whose UpdateTable fails after the metadata file is written,
-// and (ORACLE_GLUE_LOCKING=1, real Glue only) two writers committing from the same snapshot.
+// rename a column, drop and recreate the table, a commit whose UpdateTable fails before Glue sees it (the new metadata
+// file is already written), one whose UpdateTable Glue accepts but the client sees fail, and (ORACLE_GLUE_LOCKING=1,
+// real Glue only) two writers committing from the same snapshot. ORACLE_GLUE_CONCURRENT=gated or staggered makes every
+// Glue-only op that concurrent commit, of that kind, to race Glue's lock more often.
 //
 //	ORACLE_CATALOG=glue ICEBERG_GLUE_DATABASE=db ICEBERG_GLUE_WAREHOUSE=s3://bucket/wh ORACLE_SEEDS=1,2 make integration-oracle-glue
 //
@@ -60,7 +62,13 @@ func TestGlueRoundTripOracle(t *testing.T) {
 		t.Fatal("set ICEBERG_GLUE_DATABASE and ICEBERG_GLUE_WAREHOUSE")
 	}
 	endpoint := os.Getenv("ICEBERG_GLUE_ENDPOINT")
-	g := &glueOracle{locking: os.Getenv("ORACLE_GLUE_LOCKING") == "1", strict: os.Getenv("ORACLE_GLUE_STRICT") == "1"}
+	g := &glueOracle{locking: os.Getenv("ORACLE_GLUE_LOCKING") == "1", strict: os.Getenv("ORACLE_GLUE_STRICT") == "1", force: os.Getenv("ORACLE_GLUE_CONCURRENT")}
+	if g.force != "" && g.force != "gated" && g.force != "staggered" {
+		t.Fatalf("ORACLE_GLUE_CONCURRENT must be gated or staggered, not %q", g.force)
+	}
+	if g.force != "" && !g.locking {
+		t.Fatal("ORACLE_GLUE_CONCURRENT needs ORACLE_GLUE_LOCKING=1")
+	}
 
 	ctx := context.Background()
 	opts := []func(*config.LoadOptions) error{config.WithAPIOptions([]func(*middleware.Stack) error{g.middleware})}
@@ -141,6 +149,7 @@ type glueOracle struct {
 	client  *glue.Client
 	locking bool
 	strict  bool
+	force   string
 	fault   atomic.Int32
 	barrier atomic.Pointer[barrier]
 	tally   map[string]int
@@ -231,6 +240,9 @@ func (e *oracleEnv) glueStep(o *oracle, tbl *table.Table, ident table.Identifier
 		ops = append(ops, "concurrent")
 	}
 	op := ops[o.rng.Intn(len(ops))]
+	if e.glue.force != "" {
+		op = "concurrent"
+	}
 	if op != "concurrent" {
 		e.glue.tally[op]++
 	}
@@ -280,7 +292,7 @@ func (e *oracleEnv) glueStep(o *oracle, tbl *table.Table, ident table.Identifier
 
 	case "fault":
 		rows := o.scratchRows(1 + o.rng.Intn(10))
-		o.ops = append(o.ops, fmt.Sprintf("glue append %d rows, UpdateTable fails after the metadata write", len(rows)))
+		o.ops = append(o.ops, fmt.Sprintf("glue append %d rows, UpdateTable fails before Glue sees it", len(rows)))
 		before := tbl.MetadataLocation()
 		e.glue.fault.Store(faultBefore)
 		_, err = goAppend(e.ctx, tbl, rows)
@@ -340,6 +352,9 @@ func (e *oracleEnv) concurrentAppend(o *oracle, ident table.Identifier) (*table.
 	}
 	rows := [2][]map[string]any{o.newRows(1 + o.rng.Intn(5)), o.newRows(1 + o.rng.Intn(5))}
 	gated := o.rng.Intn(2) == 0
+	if e.glue.force != "" {
+		gated = e.glue.force == "gated"
+	}
 	o.ops = append(o.ops, fmt.Sprintf("glue concurrent append %d + %d rows from snapshot %d, gated=%v",
 		len(rows[0]), len(rows[1]), handles[0].CurrentSnapshot().SnapshotID, gated))
 	e.glue.tally[fmt.Sprintf("concurrent gated=%v", gated)]++
