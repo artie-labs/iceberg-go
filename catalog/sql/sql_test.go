@@ -2605,6 +2605,38 @@ func (s *SqliteCatalogTestSuite) TestCommitTableValidatesRequirementsForMissingT
 	s.Require().NoError(err)
 }
 
+func (s *SqliteCatalogTestSuite) TestCommitFromStaleHandleIsRetryableConflict() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+	winner, err := cat.CreateTable(ctx, tblID, schema)
+	s.Require().NoError(err)
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+
+	arrSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
+	s.Require().NoError(err)
+	rows, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{`[{"id": 1}]`})
+	s.Require().NoError(err)
+	defer rows.Release()
+
+	_, err = winner.AppendTable(ctx, rows, 1024, nil)
+	s.Require().NoError(err)
+
+	tx := stale.NewTransaction()
+	s.Require().NoError(tx.AppendTable(ctx, rows, 1024, nil))
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+	s.Contains(err.Error(), "requirement failed")
+
+	s.Require().NoError(tx.CleanupStagedFiles(ctx))
+	dataFiles, err := filepath.Glob(filepath.Join(strings.TrimPrefix(winner.Location(), "file://"), "data", "*.parquet"))
+	s.Require().NoError(err)
+	s.Len(dataFiles, 1, "the losing commit's data file must be cleaned up")
+}
+
 func (s *SqliteCatalogTestSuite) TestCreateView() {
 	db := s.getCatalogSqlite()
 	s.Require().NoError(db.CreateSQLTables(context.Background()))
