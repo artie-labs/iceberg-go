@@ -839,6 +839,36 @@ func (sp *snapshotProducer) deleteFileRemoved(df iceberg.DataFile) bool {
 	return false
 }
 
+func (sp *snapshotProducer) hasChanges() bool {
+	if len(sp.addedFiles) > 0 {
+		return true
+	}
+	if len(sp.addedDeleteFiles) > 0 {
+		return true
+	}
+	if len(sp.deletedFiles) > 0 {
+		return true
+	}
+	if len(sp.deletedDeleteFiles) > 0 {
+		return true
+	}
+
+	return len(sp.deletedDVsByRef) > 0
+}
+
+func (sp *snapshotProducer) registerValidator() {
+	impl := sp.producerImpl
+	if impl == nil {
+		return
+	}
+	if !impl.needsValidation() {
+		return
+	}
+	sp.txn.addValidator(func(cc *conflictContext) error {
+		return impl.validate(cc)
+	})
+}
+
 func (sp *snapshotProducer) newManifestWriter(spec iceberg.PartitionSpec, opts ...iceberg.ManifestWriterOption) (_ *iceberg.ManifestWriter, _ string, _ *internal.CountingWriter, _ io.Closer, err error) {
 	out, path, err := sp.newManifestOutput()
 	if err != nil {
@@ -851,6 +881,7 @@ func (sp *snapshotProducer) newManifestWriter(spec iceberg.PartitionSpec, opts .
 	if err != nil {
 		return nil, "", nil, nil, errors.Join(err, out.Close(), sp.io.Remove(path))
 	}
+	sp.txn.recordStagedFile(path)
 
 	return wr, path, counter, out, nil
 }
@@ -1570,6 +1601,7 @@ func (sp *snapshotProducer) commitManifests(newManifests, addedContent []iceberg
 	if err != nil {
 		return nil, nil, err
 	}
+	sp.txn.recordStagedFile(manifestListFilePath)
 
 	snapshot := Snapshot{
 		SnapshotID:       sp.snapshotID,
@@ -1598,11 +1630,7 @@ func (sp *snapshotProducer) commitManifests(newManifests, addedContent []iceberg
 	// appends (fast-append, merge-append) opt out via needsValidation()
 	// == false and skip registration entirely. The nil guard remains for
 	// unit tests that drive commit() on a bare snapshotProducer.
-	if impl := sp.producerImpl; impl != nil && impl.needsValidation() {
-		sp.txn.validators = append(sp.txn.validators, func(cc *conflictContext) error {
-			return impl.validate(cc)
-		})
-	}
+	sp.registerValidator()
 
 	// Delete-file removals (path-keyed delete files and ref-keyed
 	// deletion vectors) are resolved against the snapshot this producer
@@ -1732,6 +1760,7 @@ func (sp *snapshotProducer) commitManifests(newManifests, addedContent []iceberg
 		if writeErr != nil {
 			return nil, fmt.Errorf("rebuild manifest list: write: %w", writeErr)
 		}
+		sp.txn.recordStagedFile(manifestListPath)
 
 		rebuilt := capturedSnapshot
 		rebuilt.ManifestList = manifestListPath
