@@ -82,6 +82,9 @@ integration-spark:
 integration-oracle:
 	go test -tags=integration -count=1 -v -run="^TestSparkIntegration$$/^TestRoundTripOracle$$" ./table
 
+integration-oracle-glue:
+	ORACLE_CATALOG=glue go test -tags=integration -count=1 -timeout=60m -v -run="^TestGlueRoundTripOracle$$" ./table
+
 integration-hive:
 	go test -tags=integration -v ./catalog/hive/...
 

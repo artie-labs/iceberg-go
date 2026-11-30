@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -48,6 +49,7 @@ import (
 // adds against one merge-on-read table. It keeps the expected rows in memory,
 // checks a Go scan after every op and a Spark read at the end.
 // Opt-in: ORACLE_SEEDS=2,3,4 make integration-oracle. Replay a failure with its seed.
+// ORACLE_CATALOG=glue make integration-oracle-glue runs it against Glue instead (see glue_oracle_test.go).
 // Seeds 1 and 13 fail until arrow-go's IsIn on bool arrays is fixed: a bool IN (true, false) misses rows.
 
 type oracleCol struct {
@@ -400,13 +402,65 @@ func goScan(ctx context.Context, tbl *table.Table) ([]map[string]any, error) {
 	return rows, rdr.Err()
 }
 
-func (s *SparkIntegrationTestSuite) sparkRows(o *oracle, name string) ([]map[string]any, error) {
+// oracleEnv is where the oracle runs. spark is the Spark namespace that holds the table ("" when Spark cannot reach
+// the catalog); glue is set only on a Glue catalog and enables the Glue ops.
+type oracleEnv struct {
+	t      *testing.T
+	ctx    context.Context
+	cat    catalog.Catalog
+	ns     string
+	prefix string
+	spark  string
+	glue   *glueOracle
+}
+
+func oracleSeeds() ([]int64, int, error) {
+	steps := 12
+	if v, err := strconv.Atoi(os.Getenv("ORACLE_STEPS")); err == nil {
+		steps = v
+	}
+	var seeds []int64
+	for _, seedStr := range strings.Split(os.Getenv("ORACLE_SEEDS"), ",") {
+		if strings.TrimSpace(seedStr) == "" {
+			continue
+		}
+		seed, err := strconv.ParseInt(strings.TrimSpace(seedStr), 10, 64)
+		if err != nil {
+			return nil, 0, err
+		}
+		seeds = append(seeds, seed)
+	}
+
+	return seeds, steps, nil
+}
+
+func arrowRows(tbl *table.Table, rows []map[string]any) (arrow.Table, error) {
+	arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+	if err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(rows)
+
+	return array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{string(b)})
+}
+
+func goAppend(ctx context.Context, tbl *table.Table, rows []map[string]any) (*table.Table, error) {
+	arrTbl, err := arrowRows(tbl, rows)
+	if err != nil {
+		return nil, err
+	}
+	defer arrTbl.Release()
+
+	return tbl.AppendTable(ctx, arrTbl, 1000, nil)
+}
+
+func (e *oracleEnv) sparkRows(o *oracle, name string) ([]map[string]any, error) {
 	cols := make([]string, len(o.cols))
 	for i, c := range o.cols {
 		cols[i] = "`" + c.name + "`"
 	}
-	sql := fmt.Sprintf("SELECT to_json(array_sort(collect_list(struct(%s)))) AS j FROM default.%s", strings.Join(cols, ", "), name)
-	out, err := recipe.ExecuteSpark(s.T(), "./validation.py", "--sql", sql)
+	sql := fmt.Sprintf("SELECT to_json(array_sort(collect_list(struct(%s)))) AS j FROM %s.%s", strings.Join(cols, ", "), e.spark, name)
+	out, err := recipe.ExecuteSpark(e.t, "./validation.py", "--sql", sql)
 	if err != nil {
 		return nil, err
 	}
@@ -441,18 +495,12 @@ func (s *SparkIntegrationTestSuite) TestRoundTripOracle() {
 	if seeds == "" {
 		s.T().Skip("set ORACLE_SEEDS (e.g. 2,3,4) to run the round-trip oracle")
 	}
-	steps := 12
-	if v, err := strconv.Atoi(os.Getenv("ORACLE_STEPS")); err == nil {
-		steps = v
-	}
-	for _, seedStr := range strings.Split(seeds, ",") {
-		if strings.TrimSpace(seedStr) == "" {
-			continue
-		}
-		seed, err := strconv.ParseInt(strings.TrimSpace(seedStr), 10, 64)
-		s.Require().NoError(err)
+	seedList, steps, err := oracleSeeds()
+	s.Require().NoError(err)
+	for _, seed := range seedList {
 		s.Run(fmt.Sprintf("seed=%d", seed), func() {
-			if msg := s.runOracle(seed, steps); msg != "" {
+			e := &oracleEnv{t: s.T(), ctx: s.ctx, cat: s.cat, ns: "default", prefix: "go_oracle", spark: "default"}
+			if msg := e.runOracle(seed, steps); msg != "" {
 				s.Failf("oracle mismatch", "replay with ORACLE_SEEDS=%d ORACLE_STEPS=%d\n%s", seed, steps, msg)
 			}
 		})
@@ -460,7 +508,7 @@ func (s *SparkIntegrationTestSuite) TestRoundTripOracle() {
 }
 
 // runOracle returns "" on success, else the op log and what went wrong.
-func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
+func (e *oracleEnv) runOracle(seed int64, steps int) string {
 	o := &oracle{rng: rand.New(rand.NewSource(seed)), rows: map[int64]map[string]any{}}
 	fail := func(format string, args ...any) string {
 		return "ops:\n  " + strings.Join(o.ops, "\n  ") + "\n" + fmt.Sprintf(format, args...)
@@ -473,16 +521,16 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 		o.cols = append(o.cols, c)
 		fields = append(fields, iceberg.NestedField{ID: i + 2, Name: c.name, Type: c.typ})
 	}
-	name := fmt.Sprintf("go_oracle_%d_%d", seed, os.Getpid()) // the Docker stack is shared between runs
-	ident := catalog.ToIdentifier("default", name)
-	_ = s.cat.DropTable(s.ctx, ident)
+	name := fmt.Sprintf("%s_%d_%d", e.prefix, seed, os.Getpid()) // the Docker stack is shared between runs
+	ident := catalog.ToIdentifier(e.ns, name)
+	_ = e.cat.DropTable(e.ctx, ident)
 	version := strconv.Itoa(2 + o.rng.Intn(2)) // v3 merges write deletion vectors
-	tbl, err := s.cat.CreateTable(s.ctx, ident, iceberg.NewSchema(0, fields...),
-		catalog.WithProperties(iceberg.Properties{
-			table.PropertyFormatVersion:   version,
-			table.WriteDeleteModeKey:      table.WriteModeMergeOnRead, // what transfer uses
-			table.ParquetRowGroupLimitKey: "5",
-		}))
+	props := iceberg.Properties{
+		table.PropertyFormatVersion:   version,
+		table.WriteDeleteModeKey:      table.WriteModeMergeOnRead, // what transfer uses
+		table.ParquetRowGroupLimitKey: "5",
+	}
+	tbl, err := e.cat.CreateTable(e.ctx, ident, iceberg.NewSchema(0, fields...), catalog.WithProperties(props))
 	if err != nil {
 		return fail("create: %v", err)
 	}
@@ -493,21 +541,18 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 		written, live := o.written, len(o.rows)
 		op := o.rng.Intn(100)
 		switch {
-		case step == 0 || op < 30 || (version == "3" && op < 45): // Spark 1.8 in the stack cannot write v3 (first-row-id is null)
+		case e.glue != nil && step > 0 && o.rng.Intn(4) == 0: // never draws on REST, so REST seeds replay unchanged
+			var recreated bool
+			if tbl, recreated, err = e.glueStep(o, tbl, ident, props); err != nil {
+				return fail("%v", err)
+			}
+			if recreated {
+				prevDels = 0
+			}
+		case step == 0 || op < 30 || (version == "3" && op < 45) || (e.spark == "" && op < 45): // Spark 1.8 in the stack cannot write v3 (first-row-id is null)
 			rows := o.newRows(1 + o.rng.Intn(20))
 			o.ops = append(o.ops, fmt.Sprintf("go append %d rows", len(rows)))
-			arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
-			if err != nil {
-				return fail("arrow schema: %v", err)
-			}
-			b, _ := json.Marshal(rows)
-			arrTbl, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{string(b)})
-			if err != nil {
-				return fail("build arrow: %v", err)
-			}
-			tbl, err = tbl.AppendTable(s.ctx, arrTbl, 1000, nil)
-			arrTbl.Release()
-			if err != nil {
+			if tbl, err = goAppend(e.ctx, tbl, rows); err != nil {
 				return fail("go append: %v", err)
 			}
 		case op < 45:
@@ -525,42 +570,37 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 				}
 				vals[i] = "(" + strings.Join(lits, ", ") + ")"
 			}
-			sql := fmt.Sprintf("INSERT INTO default.%s (%s) VALUES %s", name, strings.Join(names, ", "), strings.Join(vals, ", "))
-			if _, err := recipe.ExecuteSpark(s.T(), "./validation.py", "--sql", sql); err != nil {
+			sql := fmt.Sprintf("INSERT INTO %s.%s (%s) VALUES %s", e.spark, name, strings.Join(names, ", "), strings.Join(vals, ", "))
+			if _, err := recipe.ExecuteSpark(e.t, "./validation.py", "--sql", sql); err != nil {
 				return fail("spark append: %v", err)
 			}
-			if tbl, err = s.cat.LoadTable(s.ctx, ident); err != nil {
+			if tbl, err = e.cat.LoadTable(e.ctx, ident); err != nil {
 				return fail("reload: %v", err)
 			}
 		case op < 65:
 			filter, match, desc := o.randomFilter()
 			o.ops = append(o.ops, "go delete where "+desc)
-			if tbl, err = tbl.Delete(s.ctx, filter, nil); err != nil {
+			if tbl, err = tbl.Delete(e.ctx, filter, nil); err != nil {
 				return fail("go delete: %v", err)
 			}
 			maps.DeleteFunc(o.rows, func(_ int64, r map[string]any) bool { return match(r) })
 		case op < 85:
 			rows, filter, opts, desc := o.upsert(o.rng.Intn(2) == 0)
 			o.ops = append(o.ops, "go "+desc)
-			arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
-			if err != nil {
-				return fail("arrow schema: %v", err)
-			}
-			b, _ := json.Marshal(rows)
-			arrTbl, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{string(b)})
+			arrTbl, err := arrowRows(tbl, rows)
 			if err != nil {
 				return fail("build arrow: %v", err)
 			}
 			rdr := array.NewTableReader(arrTbl, -1)
 			tx := tbl.NewTransaction()
 			if filter != nil {
-				err = mergeDelete(s.ctx, tx, version, filter, opts)
+				err = mergeDelete(e.ctx, tx, version, filter, opts)
 			}
 			if err == nil {
-				err = tx.Append(s.ctx, rdr, nil)
+				err = tx.Append(e.ctx, rdr, nil)
 			}
 			if err == nil {
-				tbl, err = tx.Commit(s.ctx)
+				tbl, err = tx.Commit(e.ctx)
 			}
 			rdr.Release()
 			arrTbl.Release()
@@ -574,13 +614,18 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 			if err := tx.UpdateSchema(true, false).AddColumn([]string{c.name}, c.typ, "", false, nil).Commit(); err != nil {
 				return fail("add column: %v", err)
 			}
-			if tbl, err = tx.Commit(s.ctx); err != nil {
+			if tbl, err = tx.Commit(e.ctx); err != nil {
 				return fail("add column commit: %v", err)
 			}
 			o.cols = append(o.cols, c)
+			if e.glue != nil {
+				if err := e.glue.checkColumns(e.ctx, ident, tbl); err != nil {
+					return fail("%v", err)
+				}
+			}
 		}
 
-		got, err := goScan(s.ctx, tbl)
+		got, err := goScan(e.ctx, tbl)
 		if err != nil {
 			return fail("go scan: %v", err)
 		}
@@ -600,14 +645,18 @@ func (s *SparkIntegrationTestSuite) runOracle(seed int64, steps int) string {
 		prevDels = dels
 	}
 
-	got, err := s.sparkRows(o, name)
-	if err != nil {
-		return fail("spark read: %v", err)
+	if e.spark == "" {
+		e.t.Logf("seed=%d: Spark read skipped: no Spark catalog reaches this Glue catalog (set ORACLE_SPARK_GLUE_CATALOG)", seed)
+	} else {
+		got, err := e.sparkRows(o, name)
+		if err != nil {
+			return fail("spark read: %v", err)
+		}
+		if d := o.diff(got); d != "" {
+			return fail("spark read differs from model:\n%s", d)
+		}
 	}
-	if d := o.diff(got); d != "" {
-		return fail("spark read differs from model:\n%s", d)
-	}
-	_ = s.cat.DropTable(s.ctx, ident)
+	_ = e.cat.DropTable(e.ctx, ident)
 
 	return ""
 }
