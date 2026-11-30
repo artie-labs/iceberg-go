@@ -2758,7 +2758,7 @@ func (s *HadoopCatalogTestSuite) TestCommitTableRequirementFailure() {
 			table.NewSetPropertiesUpdate(iceberg.Properties{"k": "v"}),
 		},
 	)
-	s.Require().Error(err)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
 	s.Contains(err.Error(), "UUID")
 }
 
