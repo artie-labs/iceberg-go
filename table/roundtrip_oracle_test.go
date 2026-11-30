@@ -45,12 +45,12 @@ import (
 )
 
 // The round-trip oracle runs a random, seeded sequence of appends (from Go and
-// from Spark), deletes, merges (delete + append in one transaction) and column
-// adds against one merge-on-read table. It keeps the expected rows in memory,
-// checks a Go scan after every op and a Spark read at the end.
+// from Spark), deletes, merges (a filter delete + append in one transaction, or
+// equality deletes + rows in one row delta) and column adds against one
+// merge-on-read table. It keeps the expected rows in memory, checks a Go scan
+// after every op and a Spark read at the end.
 // Opt-in: ORACLE_SEEDS=2,3,4 make integration-oracle. Replay a failure with its seed.
 // ORACLE_CATALOG=glue make integration-oracle-glue runs it against Glue instead (see glue_oracle_test.go).
-// Seeds 1 and 13 fail until arrow-go's IsIn on bool arrays is fixed: a bool IN (true, false) misses rows.
 
 type oracleCol struct {
 	name string
@@ -71,7 +71,9 @@ type oracle struct {
 	cols    []oracleCol // cols[0] is the required int64 "id"
 	rows    map[int64]map[string]any
 	nextID  int64
-	written int // rows ever written, old versions included
+	written int              // rows ever written, old versions included
+	dead    []map[string]any // old row versions removed by equality deletes that a later delete may still match
+	eqKeys  int              // equality delete keys ever written
 	ops     []string
 }
 
@@ -156,43 +158,25 @@ func (o *oracle) randomFilter() (iceberg.BooleanExpression, func(map[string]any)
 // with the delete that removes the old ones. The filter is base's keyFilter (lookupFilter per column for a composite
 // key): each key column IN the batch's values and inside their min/max. A composite key is (id, c0); its filter also
 // names decoy rows, and a row matcher keeps only the batch's exact (id, c0) keys. The model is updated by key.
-func (o *oracle) upsert(composite bool) ([]map[string]any, iceberg.BooleanExpression, []table.DeleteOption, string) {
-	var existing []int64
-	for _, id := range slices.Sorted(maps.Keys(o.rows)) {
-		if !composite || o.rows[id]["c0"] != nil {
-			existing = append(existing, id)
-		}
-	}
-	o.rng.Shuffle(len(existing), func(i, j int) { existing[i], existing[j] = existing[j], existing[i] })
-	picked := existing[:min(len(existing), o.rng.Intn(6))]
-	o.written += len(picked)
-
-	var rows []map[string]any
-	for _, id := range picked {
-		row := map[string]any{"id": id}
-		for _, c := range o.cols[1:] {
-			row[c.name] = o.value(c.typ)
-		}
-		if composite {
-			row["c0"] = o.rows[id]["c0"]
-		}
-		rows = append(rows, row)
-		o.rows[id] = row
-	}
-	for _, row := range o.newRows(1 + o.rng.Intn(5)) {
-		for composite && row["c0"] == nil {
-			row["c0"] = o.value(o.cols[1].typ)
-		}
-		rows = append(rows, row)
-	}
-	desc := fmt.Sprintf("merge %d existing + %d new keys", len(picked), len(rows)-len(picked))
+// deletes is the delete's predicate on a model row, for charging position deletes to dead rows.
+func (o *oracle) upsert(composite bool) (
+	rows []map[string]any, filter iceberg.BooleanExpression, opts []table.DeleteOption, deletes func(map[string]any) bool, desc string,
+) {
+	rows, picked, existing := o.pickRows(composite)
+	desc = fmt.Sprintf("merge %d existing + %d new keys", len(picked), len(rows)-len(picked))
 
 	if !composite {
 		if len(picked) == 0 { // base skips the delete when no live row has a batch key
-			return rows, nil, nil, desc
+			return rows, nil, nil, nil, desc
 		}
-		filter := o.lookupFilter(o.cols[0], rows)
-		return rows, filter, nil, desc + " on id, filter " + filter.String()
+		ids := map[string]bool{}
+		for _, r := range rows {
+			ids[canon(r["id"])] = true
+		}
+		filter = o.lookupFilter(o.cols[0], rows)
+		deletes = func(r map[string]any) bool { return ids[canon(r["id"])] }
+
+		return rows, filter, nil, deletes, desc + " on id, filter " + filter.String()
 	}
 
 	keys := map[string]bool{}
@@ -202,13 +186,13 @@ func (o *oracle) upsert(composite bool) ([]map[string]any, iceberg.BooleanExpres
 	decoys := existing[len(picked):]
 	decoys = decoys[:min(len(decoys), 2)]
 	if len(picked)+len(decoys) == 0 {
-		return rows, nil, nil, desc
+		return rows, nil, nil, nil, desc
 	}
 	filterRows := slices.Clone(rows)
 	for _, id := range decoys {
 		filterRows = append(filterRows, o.rows[id])
 	}
-	filter := iceberg.NewAnd(o.lookupFilter(o.cols[0], filterRows), o.lookupFilter(o.cols[1], filterRows))
+	filter = iceberg.NewAnd(o.lookupFilter(o.cols[0], filterRows), o.lookupFilter(o.cols[1], filterRows))
 	match := func(_ context.Context, batch arrow.RecordBatch) (*array.Boolean, error) {
 		b, err := batch.MarshalJSON()
 		if err != nil {
@@ -226,9 +210,159 @@ func (o *oracle) upsert(composite bool) ([]map[string]any, iceberg.BooleanExpres
 
 		return bldr.NewBooleanArray(), nil
 	}
-	opts := []table.DeleteOption{table.WithDeleteRowMatcher([]string{"id", "c0"}, match)}
+	opts = []table.DeleteOption{table.WithDeleteRowMatcher([]string{"id", "c0"}, match)}
+	deletes = func(r map[string]any) bool { return keys[canon(r["id"])+"|"+canon(r["c0"])] }
 
-	return rows, filter, opts, desc + fmt.Sprintf(" on (id, c0), decoys %v, filter %s", decoys, filter)
+	return rows, filter, opts, deletes, desc + fmt.Sprintf(" on (id, c0), decoys %v, filter %s", decoys, filter)
+}
+
+// pickRows returns new versions of up to 5 random existing keys followed by 1-5 new rows, and updates the model.
+// picked are the existing keys in rows, existing every live key it drew from (picked first). A composite key keeps c0
+// and never draws a row with a null c0.
+func (o *oracle) pickRows(composite bool) (rows []map[string]any, picked, existing []int64) {
+	for _, id := range slices.Sorted(maps.Keys(o.rows)) {
+		if !composite || o.rows[id]["c0"] != nil {
+			existing = append(existing, id)
+		}
+	}
+	o.rng.Shuffle(len(existing), func(i, j int) { existing[i], existing[j] = existing[j], existing[i] })
+	picked = existing[:min(len(existing), o.rng.Intn(6))]
+	o.written += len(picked)
+
+	for _, id := range picked {
+		row := map[string]any{"id": id}
+		for _, c := range o.cols[1:] {
+			row[c.name] = o.value(c.typ)
+		}
+		if composite {
+			row["c0"] = o.rows[id]["c0"]
+		}
+		rows = append(rows, row)
+		o.rows[id] = row
+	}
+	for _, row := range o.newRows(1 + o.rng.Intn(5)) {
+		for composite && row["c0"] == nil {
+			row["c0"] = o.value(o.cols[1].typ)
+		}
+		rows = append(rows, row)
+	}
+
+	return rows, picked, existing
+}
+
+// eqMerge picks a batch like upsert and makes some existing keys CDC deletes: the key is in the batch, the row is not.
+// It returns every batch key, which an equality delete removes whether or not it is live, and the rows to write. A
+// composite key also gets decoys: a live, unpicked id with another c0, which must not delete that row.
+func (o *oracle) eqMerge(composite bool) (keys, rows []map[string]any, desc string) {
+	old := maps.Clone(o.rows)
+	batch, picked, existing := o.pickRows(composite)
+	for _, id := range picked {
+		o.dead = append(o.dead, old[id])
+	}
+	keyCols := o.cols[:1]
+	if composite {
+		keyCols = o.cols[:2]
+	}
+	deleted := 0
+	for i, r := range batch {
+		k := map[string]any{}
+		for _, c := range keyCols {
+			k[c.name] = r[c.name]
+		}
+		keys = append(keys, k)
+		if i < len(picked) && o.rng.Intn(3) == 0 {
+			delete(o.rows, r["id"].(int64))
+			o.written--
+			deleted++
+
+			continue
+		}
+		rows = append(rows, r)
+	}
+
+	var decoys []map[string]any
+	if composite {
+		for _, id := range existing[len(picked):min(len(existing), len(picked)+2)] {
+			c0 := o.value(o.cols[1].typ)
+			for c0 == nil || canon(c0) == canon(o.rows[id]["c0"]) {
+				c0 = o.value(o.cols[1].typ)
+			}
+			decoys = append(decoys, map[string]any{"id": id, "c0": c0})
+		}
+		keys = append(keys, decoys...)
+	}
+	o.eqKeys += len(keys)
+
+	return keys, rows, fmt.Sprintf("equality merge %d existing (%d deleted) + %d new keys on %v, decoys %v",
+		len(picked), deleted, len(batch)-len(picked), keyCols, decoys)
+}
+
+// eqDelta commits like a CDC writer's equality path: one row delta with an equality delete for every key, and the rows.
+func eqDelta(ctx context.Context, tbl *table.Table, keys, rows []map[string]any) (*table.Table, error) {
+	arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+	if err != nil {
+		return nil, err
+	}
+	var keyFields []arrow.Field
+	var fieldIDs []int
+	for i, f := range tbl.Schema().Fields() {
+		if _, ok := keys[0][f.Name]; ok {
+			keyFields = append(keyFields, arrSchema.Field(i))
+			fieldIDs = append(fieldIDs, f.ID)
+		}
+	}
+	keyRec, err := recordFromRows(arrow.NewSchema(keyFields, nil), keys)
+	if err != nil {
+		return nil, err
+	}
+	defer keyRec.Release()
+
+	tx := tbl.NewTransaction()
+	delFiles, err := tx.WriteEqualityDeletes(ctx, fieldIDs, func(yield func(arrow.RecordBatch, error) bool) {
+		yield(keyRec, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	rd := tx.NewRowDelta(nil).AddDeletes(delFiles...)
+	if len(rows) > 0 {
+		rec, err := recordFromRows(arrSchema, rows)
+		if err != nil {
+			return nil, err
+		}
+		// WriteRecords releases rec.
+		for df, err := range table.WriteRecords(ctx, tbl, arrSchema, func(yield func(arrow.RecordBatch, error) bool) { yield(rec, nil) }) {
+			if err != nil {
+				return nil, err
+			}
+			rd.AddRows(df)
+		}
+	}
+	if err := rd.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func recordFromRows(sc *arrow.Schema, rows []map[string]any) (arrow.RecordBatch, error) {
+	b, err := json.Marshal(rows)
+	if err != nil {
+		return nil, err
+	}
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc, bytes.NewReader(b))
+
+	return rec, err
+}
+
+func summaryInt(tbl *table.Table, key string) (int, error) {
+	raw, ok := tbl.CurrentSnapshot().Summary.Properties[key]
+	n, err := strconv.Atoi(raw)
+	if !ok || err != nil {
+		return 0, fmt.Errorf("%s is %q (present=%v)", key, raw, ok)
+	}
+
+	return n, nil
 }
 
 // lookupFilter is c IN the rows' values, and for ordered types also inside their min/max, like base's lookupFilter.
@@ -539,6 +673,8 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 	prevDels := 0
 	for step := range steps {
 		written, live := o.written, len(o.rows)
+		var deletes func(map[string]any) bool // the op's delete predicate, nil for an op that writes no position deletes
+		eqOp := false
 		op := o.rng.Intn(100)
 		switch {
 		case e.glue != nil && step > 0 && o.rng.Intn(4) == 0: // never draws on REST, so REST seeds replay unchanged
@@ -547,7 +683,7 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 				return fail("%v", err)
 			}
 			if recreated {
-				prevDels = 0
+				prevDels, o.dead, o.eqKeys = 0, nil, 0
 			}
 		case step == 0 || op < 30 || (version == "3" && op < 45) || (e.spark == "" && op < 45): // Spark 1.8 in the stack cannot write v3 (first-row-id is null)
 			rows := o.newRows(1 + o.rng.Intn(20))
@@ -577,15 +713,20 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 			if tbl, err = e.cat.LoadTable(e.ctx, ident); err != nil {
 				return fail("reload: %v", err)
 			}
-		case op < 65:
+		case op < 60:
 			filter, match, desc := o.randomFilter()
 			o.ops = append(o.ops, "go delete where "+desc)
 			if tbl, err = tbl.Delete(e.ctx, filter, nil); err != nil {
 				return fail("go delete: %v", err)
 			}
 			maps.DeleteFunc(o.rows, func(_ int64, r map[string]any) bool { return match(r) })
-		case op < 85:
-			rows, filter, opts, desc := o.upsert(o.rng.Intn(2) == 0)
+			deletes = match
+		case op < 73:
+			var rows []map[string]any
+			var filter iceberg.BooleanExpression
+			var opts []table.DeleteOption
+			var desc string
+			rows, filter, opts, deletes, desc = o.upsert(o.rng.Intn(2) == 0)
 			o.ops = append(o.ops, "go "+desc)
 			arrTbl, err := arrowRows(tbl, rows)
 			if err != nil {
@@ -606,6 +747,13 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 			arrTbl.Release()
 			if err != nil {
 				return fail("go merge: %v", err)
+			}
+		case op < 87:
+			eqOp = true
+			keys, rows, desc := o.eqMerge(o.rng.Intn(2) == 0 && o.cols[1].typ != iceberg.PrimitiveTypes.Float64)
+			o.ops = append(o.ops, "go "+desc)
+			if tbl, err = eqDelta(e.ctx, tbl, keys, rows); err != nil {
+				return fail("go equality merge: %v", err)
 			}
 		default:
 			c := oracleCol{fmt.Sprintf("c%d", len(o.cols)-1), oracleTypes[o.rng.Intn(len(oracleTypes))]}
@@ -634,13 +782,38 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 		}
 		// A repeated position delete leaves reads unchanged but inflates the total that production derives row counts
 		// from. Dropping a file can lower the total, so this is a bound: an op adds at most one delete per row it removed.
-		raw, ok := tbl.CurrentSnapshot().Summary.Properties["total-position-deletes"]
-		dels, err := strconv.Atoi(raw)
-		if !ok || err != nil {
-			return fail("total-position-deletes is %q (present=%v)", raw, ok)
+		dels, err := summaryInt(tbl, "total-position-deletes")
+		if err != nil {
+			return fail("%v", err)
 		}
-		if removed := (o.written - written) - (len(o.rows) - live); dels-prevDels > removed {
-			return fail("total-position-deletes went %d -> %d, but the op removed %d rows", prevDels, dels, removed)
+		// Documented limitation (see positionDeletesForFilter): a delete's scan does not apply equality deletes, so a
+		// dead row the delete matches may get a position delete too. Allow one per such row, then forget the row.
+		removed := (o.written - written) - (len(o.rows) - live)
+		allowed := 0
+		if deletes != nil {
+			o.dead = slices.DeleteFunc(o.dead, func(r map[string]any) bool {
+				if deletes(r) {
+					allowed++
+
+					return true
+				}
+
+				return false
+			})
+		}
+		if eqOp && dels != prevDels {
+			return fail("total-position-deletes went %d -> %d on an equality merge", prevDels, dels)
+		}
+		if dels-prevDels > removed+allowed {
+			return fail("total-position-deletes went %d -> %d, but the op removed %d rows and matched %d equality-deleted rows",
+				prevDels, dels, removed, allowed)
+		}
+		eqDels, err := summaryInt(tbl, "total-equality-deletes")
+		if err != nil && o.eqKeys > 0 { // missing before the first equality delete
+			return fail("%v", err)
+		}
+		if eqDels != o.eqKeys {
+			return fail("total-equality-deletes is %d, want %d", eqDels, o.eqKeys)
 		}
 		prevDels = dels
 	}
