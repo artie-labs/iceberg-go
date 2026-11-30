@@ -1,0 +1,95 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: artie-upstream-sync
+
+# Opens one draft PR per apache/iceberg-go main commit, one at a time. The
+# next PR opens after the previous one is merged or closed.
+#
+# Off until these repository variables are set:
+#   UPSTREAM_SYNC_BASE   branch to sync into, e.g. artie/v0.8.0
+#   UPSTREAM_SYNC_START  upstream commit or tag already contained in that branch
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions: {}
+
+jobs:
+  sync:
+    if: vars.UPSTREAM_SYNC_BASE != '' && vars.UPSTREAM_SYNC_START != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BASE: ${{ vars.UPSTREAM_SYNC_BASE }}
+      START: ${{ vars.UPSTREAM_SYNC_START }}
+    steps:
+    - name: Skip if a sync PR is open
+      id: open
+      run: |
+        n=$(gh pr list --repo "$GITHUB_REPOSITORY" --label upstream-sync --state open --json number --jq length)
+        echo "count=$n" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      if: steps.open.outputs.count == '0'
+      with:
+        ref: ${{ vars.UPSTREAM_SYNC_BASE }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Apply the next upstream commit
+      id: apply
+      if: steps.open.outputs.count == '0'
+      run: |
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git remote add upstream https://github.com/apache/iceberg-go.git
+        git fetch -q upstream main
+        dev/artie-upstream-sync.sh >> "$GITHUB_OUTPUT"
+    - name: Open the PR and start CI
+      if: steps.apply.outputs.branch != ''
+      env:
+        COMMIT: ${{ steps.apply.outputs.commit }}
+        BRANCH: ${{ steps.apply.outputs.branch }}
+        CONFLICT: ${{ steps.apply.outputs.conflict }}
+      run: |
+        git push -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+
+        gh label create upstream-sync --repo "$GITHUB_REPOSITORY" --color 0e8a16 --force
+        labels=upstream-sync
+        body="Upstream commit: https://github.com/apache/iceberg-go/commit/$COMMIT"
+        if [ "$CONFLICT" = true ]; then
+          gh label create conflict --repo "$GITHUB_REPOSITORY" --color d93f0b --force
+          labels=upstream-sync,conflict
+          body="$body
+
+        The commit did not apply cleanly. Conflict markers are committed on this branch; resolve them here."
+        fi
+
+        gh pr create --repo "$GITHUB_REPOSITORY" --draft --base "$BASE" --head "$BRANCH" \
+          --title "$(git log -1 --format=%s)" --body "$body" --label "$labels"
+
+        # PRs opened with GITHUB_TOKEN start no pull_request runs, so dispatch CI on the branch.
+        for wf in artie-go.yml artie-integration.yml artie-license.yml; do
+          gh workflow run "$wf" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+        done

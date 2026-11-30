@@ -18,6 +18,7 @@
 name: artie-integration
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - 'artie/v0.7.0'
