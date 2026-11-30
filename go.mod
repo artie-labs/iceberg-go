@@ -282,3 +282,6 @@ require (
 	modernc.org/sqlite v1.57.0 // indirect
 	tags.cncf.io/container-device-interface v1.1.0 // indirect
 )
+
+// v0.7.1 was tagged by mistake; it is identical to v0.7.16.
+retract v0.7.1
