@@ -108,3 +108,15 @@ func TestUpdateAndStageTableUsesVersionZeroForCreate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, ParseMetadataVersion(staged.MetadataLocation()))
 }
+
+func TestUpdateAndStageTableFailedRequirementIsCommitConflict(t *testing.T) {
+	metadata, err := table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, "file:///tmp/table", nil)
+	require.NoError(t, err)
+	current := table.New([]string{"db", "tbl"}, metadata, "file:///tmp/table/metadata/00001-0b3d7a0e-4a3c-4f5e-9d3e-2f1c8b6a9e10.metadata.json", nil, nil)
+
+	snapshotID := int64(1)
+	_, err = UpdateAndStageTable(context.Background(), nil, current, current.Identifier(),
+		[]table.Requirement{table.AssertRefSnapshotID(table.MainBranch, &snapshotID)}, nil, nil)
+	require.ErrorIs(t, err, table.ErrCommitFailed)
+	require.ErrorContains(t, err, "requirement failed")
+}

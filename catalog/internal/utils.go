@@ -287,9 +287,11 @@ func UpdateAndStageTable(ctx context.Context, catprops iceberg.Properties, curre
 		}
 		newVersion = metadataVersion + 1
 	}
+	// A failed requirement means another writer changed the table first: a retryable conflict, as the REST
+	// catalog reports it, so callers can reload and retry and clean up the files the losing commit staged.
 	for _, r := range reqs {
 		if err := r.Validate(currentMetadata); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
 		}
 	}
 
