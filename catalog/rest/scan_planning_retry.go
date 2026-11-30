@@ -22,7 +22,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/apache/iceberg-go/internal/scanmetrics"
+	"github.com/artie-labs/iceberg-go/internal/scanmetrics"
 )
 
 // retryScanPlanning retries only explicit transient HTTP responses. In

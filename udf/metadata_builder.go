@@ -25,7 +25,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 
 	"github.com/google/uuid"
 )

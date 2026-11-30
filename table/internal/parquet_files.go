@@ -45,9 +45,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/internal"
-	iceio "github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/geoarrow/geoarrow-go"
 	"github.com/google/uuid"
 )

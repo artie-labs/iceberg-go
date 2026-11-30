@@ -24,9 +24,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
-	"github.com/apache/iceberg-go/metrics"
+	"github.com/artie-labs/iceberg-go"
+	iceberginternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/metrics"
 )
 
 // scanMetricsAccumulator gathers scan-planning counts. Every field is written

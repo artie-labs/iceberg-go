@@ -27,13 +27,13 @@ import (
 	"strings"
 	_ "unsafe"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	"github.com/apache/iceberg-go/catalog/internal"
-	"github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/metrics"
-	"github.com/apache/iceberg-go/table"
-	"github.com/apache/iceberg-go/view"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/catalog/internal"
+	"github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/metrics"
+	"github.com/artie-labs/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go/view"
 	"github.com/beltran/gohive/hive_metastore"
 )
 
@@ -934,7 +934,7 @@ func (c *Catalog) LoadNamespaceProperties(ctx context.Context, namespace table.I
 	return props, nil
 }
 
-//go:linkname getUpdatedPropsAndUpdateSummary github.com/apache/iceberg-go/catalog.getUpdatedPropsAndUpdateSummary
+//go:linkname getUpdatedPropsAndUpdateSummary github.com/artie-labs/iceberg-go/catalog.getUpdatedPropsAndUpdateSummary
 func getUpdatedPropsAndUpdateSummary(currentProps iceberg.Properties, removals []string, updates iceberg.Properties) (iceberg.Properties, catalog.PropertiesUpdateSummary, error)
 
 // UpdateNamespaceProperties updates the properties for a namespace.

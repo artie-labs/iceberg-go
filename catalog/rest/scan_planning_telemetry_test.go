@@ -23,9 +23,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/apache/iceberg-go"
-	iceio "github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -137,7 +137,7 @@ func TestScanPlanningTelemetryWiring(t *testing.T) {
 	for _, span := range spans {
 		assert.Equal(t, parent.SpanContext().SpanID(), span.Parent().SpanID())
 		assert.Equal(t, trace.SpanKindClient, span.SpanKind())
-		assert.Equal(t, "github.com/apache/iceberg-go/scan-planning", span.InstrumentationScope().Name)
+		assert.Equal(t, "github.com/artie-labs/iceberg-go/scan-planning", span.InstrumentationScope().Name)
 		require.Len(t, span.Attributes(), 1)
 		assert.Equal(t, attribute.Key("iceberg.scan.planning.operation"), span.Attributes()[0].Key)
 		assert.Empty(t, span.Events())

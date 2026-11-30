@@ -31,7 +31,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const scope = "github.com/apache/iceberg-go/scan-planning"
+const scope = "github.com/artie-labs/iceberg-go/scan-planning"
 
 // Start traces a logical operation, including its retries. Instruments come
 // from the application's global provider and are no-ops without an SDK.

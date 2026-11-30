@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 var dataFileFinalizationBenchmarkSink int64

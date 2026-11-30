@@ -31,8 +31,8 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
-	"github.com/apache/iceberg-go"
-	iceio "github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
 )
 
 func benchmarkScanSchema(fieldCount int) *iceberg.Schema {

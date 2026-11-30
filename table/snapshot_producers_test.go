@@ -32,9 +32,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/internal"
-	iceio "github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

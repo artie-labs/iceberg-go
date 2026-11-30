@@ -21,7 +21,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 var partitionSpecLookupBenchmarkSink int

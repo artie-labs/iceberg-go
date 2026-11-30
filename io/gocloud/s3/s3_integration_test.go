@@ -23,13 +23,13 @@ import (
 	"context"
 	"testing"
 
-	"github.com/apache/iceberg-go/internal/recipe"
+	"github.com/artie-labs/iceberg-go/internal/recipe"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	sqlcat "github.com/apache/iceberg-go/catalog/sql"
-	"github.com/apache/iceberg-go/io"
-	_ "github.com/apache/iceberg-go/io/gocloud/s3"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	sqlcat "github.com/artie-labs/iceberg-go/catalog/sql"
+	"github.com/artie-labs/iceberg-go/io"
+	_ "github.com/artie-labs/iceberg-go/io/gocloud/s3"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/driver/sqliteshim"
 )

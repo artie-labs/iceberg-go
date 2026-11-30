@@ -18,8 +18,8 @@
 package table
 
 import (
-	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go"
+	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 )
 
 // manifestFilePartitions returns partition summaries without copying for the

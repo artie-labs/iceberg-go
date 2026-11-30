@@ -24,8 +24,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/codec"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/codec"
 	"github.com/stretchr/testify/require"
 )
 

@@ -30,8 +30,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/apache/iceberg-go/internal/schemes"
-	icebergio "github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/internal/schemes"
+	icebergio "github.com/artie-labs/iceberg-go/io"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/driver"
 	"gocloud.dev/blob/memblob"

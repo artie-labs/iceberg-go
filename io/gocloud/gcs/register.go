@@ -19,16 +19,16 @@
 // Import it for its side effects to register the gs schemes without linking the other clouds'
 // SDKs:
 //
-//	import _ "github.com/apache/iceberg-go/io/gocloud/gcs"
+//	import _ "github.com/artie-labs/iceberg-go/io/gocloud/gcs"
 package gcs
 
 import (
 	"context"
 	"net/url"
 
-	"github.com/apache/iceberg-go/internal/schemes"
-	"github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/io/gocloud/blobfs"
+	"github.com/artie-labs/iceberg-go/internal/schemes"
+	"github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/io/gocloud/blobfs"
 )
 
 func init() {

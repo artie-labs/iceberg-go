@@ -23,7 +23,7 @@ import (
 	sio "io"
 	"io/fs"
 
-	"github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/mock"
 )
 

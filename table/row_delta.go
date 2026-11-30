@@ -23,9 +23,9 @@ import (
 	"fmt"
 	"maps"
 
-	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
-	iceio "github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go"
+	iceberginternal "github.com/artie-labs/iceberg-go/internal"
+	iceio "github.com/artie-labs/iceberg-go/io"
 )
 
 // RowDelta encodes a set of row-level changes to a table: new data files

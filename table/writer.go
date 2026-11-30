@@ -24,10 +24,10 @@ import (
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/config"
-	"github.com/apache/iceberg-go/io"
-	tblutils "github.com/apache/iceberg-go/table/internal"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/config"
+	"github.com/artie-labs/iceberg-go/io"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
 )
 

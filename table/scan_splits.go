@@ -17,7 +17,7 @@
 
 package table
 
-import "github.com/apache/iceberg-go"
+import "github.com/artie-labs/iceberg-go"
 
 // splitParquetScanTask returns coalesced byte-range tasks when a complete,
 // large-file task can be split safely. The boolean is false when the original

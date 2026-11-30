@@ -32,7 +32,7 @@ import (
 	"sync"
 	"time"
 
-	icebergio "github.com/apache/iceberg-go/io"
+	icebergio "github.com/artie-labs/iceberg-go/io"
 	"gocloud.dev/blob"
 	"gocloud.dev/gcerrors"
 )

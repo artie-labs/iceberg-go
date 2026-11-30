@@ -31,8 +31,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/apache/iceberg-go"
-	iceinternal "github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go"
+	iceinternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/google/uuid"
 )
 

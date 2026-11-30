@@ -23,8 +23,8 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/apache/iceberg-go/internal"
-	"github.com/apache/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/google/uuid"
 )
 

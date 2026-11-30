@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-go/v18/parquet/variant"
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"

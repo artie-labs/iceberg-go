@@ -47,7 +47,7 @@ package otel
 import (
 	"context"
 
-	"github.com/apache/iceberg-go/metrics"
+	"github.com/artie-labs/iceberg-go/metrics"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -55,7 +55,7 @@ import (
 
 // instrumentationName scopes the emitted instruments, mirroring Java's
 // "org.apache.iceberg" meter name.
-const instrumentationName = "github.com/apache/iceberg-go"
+const instrumentationName = "github.com/artie-labs/iceberg-go"
 
 // unitBytes is the UCUM unit emitted for byte-valued counters, matching Java.
 const unitBytes = "By"

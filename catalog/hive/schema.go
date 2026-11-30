@@ -23,8 +23,8 @@ import (
 	"maps"
 	"strings"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/beltran/gohive/hive_metastore"
 )
 

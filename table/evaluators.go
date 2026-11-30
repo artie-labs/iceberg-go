@@ -27,9 +27,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	parquetschema "github.com/apache/arrow-go/v18/parquet/schema"
-	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
-	"github.com/apache/iceberg-go/table/internal"
+	"github.com/artie-labs/iceberg-go"
+	iceberginternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
 )
 

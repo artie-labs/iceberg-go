@@ -29,8 +29,8 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
-	"github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/io/gocloud/blobfs"
+	"github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/io/gocloud/blobfs"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/azureblob"
 )

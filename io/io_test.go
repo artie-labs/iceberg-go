@@ -22,7 +22,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	iceio "github.com/apache/iceberg-go/io"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/require"
 )
 

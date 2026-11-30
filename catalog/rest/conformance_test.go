@@ -23,10 +23,10 @@ import (
 	"context"
 	"testing"
 
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	"github.com/apache/iceberg-go/catalog/catalogtest"
-	"github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/catalog/catalogtest"
+	"github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/require"
 )
 

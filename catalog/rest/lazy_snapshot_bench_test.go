@@ -23,7 +23,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/apache/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/require"
 )
 

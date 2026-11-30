@@ -20,7 +20,7 @@ package iceberg
 import (
 	"fmt"
 
-	"github.com/apache/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/atype"
 )

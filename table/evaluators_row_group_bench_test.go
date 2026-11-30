@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-go/v18/parquet/metadata"
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 )
 
 func BenchmarkParquetRowGroupMetricsMaps(b *testing.B) {

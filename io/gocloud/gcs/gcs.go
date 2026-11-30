@@ -27,7 +27,7 @@ import (
 
 	"cloud.google.com/go/storage"
 
-	"github.com/apache/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/io"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/gcsblob"
 	"gocloud.dev/gcp"

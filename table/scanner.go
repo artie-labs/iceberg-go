@@ -32,11 +32,11 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
-	"github.com/apache/iceberg-go/internal/scanmetrics"
-	"github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/metrics"
+	"github.com/artie-labs/iceberg-go"
+	iceberginternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/scanmetrics"
+	"github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/metrics"
 	"golang.org/x/sync/errgroup"
 )
 

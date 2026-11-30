@@ -27,11 +27,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
-	"github.com/apache/iceberg-go"
-	iceinternal "github.com/apache/iceberg-go/internal"
-	iceio "github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/table/dv"
-	tblutils "github.com/apache/iceberg-go/table/internal"
+	"github.com/artie-labs/iceberg-go"
+	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/table/dv"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 )
 
 const (

@@ -17,7 +17,7 @@
 
 package iceberg
 
-import "github.com/apache/iceberg-go/internal"
+import "github.com/artie-labs/iceberg-go/internal"
 
 // ManifestFilePartitionRef returns the manifest's partition summaries without
 // copying for trusted in-module callers. The returned slice and all nested

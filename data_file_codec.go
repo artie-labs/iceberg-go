@@ -23,8 +23,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/apache/iceberg-go/internal"
-	"github.com/apache/iceberg-go/internal/datafileavro"
+	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/datafileavro"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/twmb/avro"
 )
@@ -58,7 +58,7 @@ func init() {
 // encoded using the manifest-entry Avro encoding. The iceberg
 // package's built-in DataFile implementation satisfies it; external
 // implementations can also satisfy it to participate in the
-// [github.com/apache/iceberg-go/codec] DataFile codec.
+// [github.com/artie-labs/iceberg-go/codec] DataFile codec.
 //
 // The encoded bytes are the same bytes a manifest carries for this
 // data file. Implementations must produce output that the iceberg
@@ -78,7 +78,7 @@ type AvroEntryMarshaler interface {
 // struct to keep in sync.
 //
 // MarshalAvroEntry is the iceberg-package side of the
-// [github.com/apache/iceberg-go/codec] DataFile codec; callers
+// [github.com/artie-labs/iceberg-go/codec] DataFile codec; callers
 // performing cross-process transport should prefer that package's
 // high-level API.
 //
@@ -134,7 +134,7 @@ func (d *dataFile) MarshalAvroEntry(spec PartitionSpec, schema *Schema, version 
 // lookup tables, so Partition() and the stats accessors return id-keyed
 // maps as if the file had been read from a manifest.
 //
-// It is reachable from the [github.com/apache/iceberg-go/codec]
+// It is reachable from the [github.com/artie-labs/iceberg-go/codec]
 // package through the [datafileavro] bridge.
 func unmarshalAvroDataFileEntry(data []byte, spec PartitionSpec, schema *Schema, version int) (DataFile, error) {
 	if version < 1 || version > 3 {
