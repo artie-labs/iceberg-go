@@ -527,7 +527,7 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 	version := strconv.Itoa(2 + o.rng.Intn(2)) // v3 merges write deletion vectors
 	props := iceberg.Properties{
 		table.PropertyFormatVersion:   version,
-		table.WriteDeleteModeKey:      table.WriteModeMergeOnRead, // what transfer uses
+		table.WriteDeleteModeKey:      table.WriteModeMergeOnRead,
 		table.ParquetRowGroupLimitKey: "5",
 	}
 	tbl, err := e.cat.CreateTable(e.ctx, ident, iceberg.NewSchema(0, fields...), catalog.WithProperties(props))
