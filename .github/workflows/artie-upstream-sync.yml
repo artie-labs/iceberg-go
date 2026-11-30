@@ -18,11 +18,17 @@
 name: artie-upstream-sync
 
 # Opens one draft PR per apache/iceberg-go main commit, one at a time. The
-# next PR opens after the previous one is merged or closed.
+# next PR opens after the previous one is merged. Close a PR without merging
+# to skip that upstream commit.
 #
 # Off until these repository variables are set:
-#   UPSTREAM_SYNC_BASE   branch to sync into, e.g. artie/v0.8.0
-#   UPSTREAM_SYNC_START  upstream commit or tag already contained in that branch
+#   UPSTREAM_SYNC_BASE   branch to sync into, e.g. artie/v0.8.0. It must declare
+#                        this fork's module path, and its artie-go,
+#                        artie-integration and artie-license workflows must
+#                        accept workflow_dispatch.
+#   UPSTREAM_SYNC_START  upstream commit already contained in that branch
+# Scheduled runs use this file from the default branch, and the script comes
+# from the same ref.
 on:
   schedule:
     - cron: '17 * * * *'
@@ -54,7 +60,6 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       if: steps.open.outputs.count == '0'
       with:
-        ref: ${{ vars.UPSTREAM_SYNC_BASE }}
         fetch-depth: 0
         persist-credentials: false
     - name: Apply the next upstream commit
@@ -65,25 +70,40 @@ jobs:
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         git remote add upstream https://github.com/apache/iceberg-go.git
         git fetch -q upstream main
-        dev/artie-upstream-sync.sh >> "$GITHUB_OUTPUT"
+        # Upstream commits whose sync PR was closed without merging.
+        SKIP=$(gh pr list --repo "$GITHUB_REPOSITORY" --label upstream-sync --state closed --limit 1000 \
+          --json headRefName,mergedAt --jq '.[] | select(.mergedAt == null) | .headRefName | ltrimstr("artie/upstream-")' | tr '\n' ' ')
+        export SKIP
+        cp dev/artie-upstream-sync.sh "$RUNNER_TEMP/"
+        "$RUNNER_TEMP/artie-upstream-sync.sh" >> "$GITHUB_OUTPUT"
     - name: Open the PR and start CI
       if: steps.apply.outputs.branch != ''
       env:
         COMMIT: ${{ steps.apply.outputs.commit }}
         BRANCH: ${{ steps.apply.outputs.branch }}
         CONFLICT: ${{ steps.apply.outputs.conflict }}
+        EMPTY: ${{ steps.apply.outputs.empty }}
       run: |
-        git push -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+        # A failed earlier run may have left this branch behind; the rebuilt commit replaces it.
+        git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
 
         gh label create upstream-sync --repo "$GITHUB_REPOSITORY" --color 0e8a16 --force
         labels=upstream-sync
-        body="Upstream commit: https://github.com/apache/iceberg-go/commit/$COMMIT"
+        body="Upstream commit: https://github.com/apache/iceberg-go/commit/$COMMIT
+
+        Merge to record it as synced. Close without merging to skip it."
         if [ "$CONFLICT" = true ]; then
           gh label create conflict --repo "$GITHUB_REPOSITORY" --color d93f0b --force
-          labels=upstream-sync,conflict
+          labels="$labels,conflict"
           body="$body
 
         The commit did not apply cleanly. Conflict markers are committed on this branch; resolve them here."
+        elif [ "$EMPTY" = true ]; then
+          gh label create no-changes --repo "$GITHUB_REPOSITORY" --color cccccc --force
+          labels="$labels,no-changes"
+          body="$body
+
+        No file changes: the change is already on the base branch, or it only touches .github/. Merge to record it."
         fi
 
         gh pr create --repo "$GITHUB_REPOSITORY" --draft --base "$BASE" --head "$BRANCH" \

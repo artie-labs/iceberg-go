@@ -16,50 +16,76 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Applies the next unsynced apache/iceberg-go main commit onto BASE as one
-# branch. Import paths are rewritten to this fork's module path first.
+# Applies the next unsynced apache/iceberg-go main commit onto origin/BASE
+# as a new local branch.
 #
-# The last synced commit is the newest "Upstream-Commit:" trailer on BASE,
-# or START if there is none.
+# The upstream commit and its parent are first copied into a synthetic
+# commit pair with .github/ removed and the module path rewritten to BASE's,
+# then cherry-picked, so the 3-way merge sees real blobs on both sides.
 #
-# Prints key=value lines: commit, branch, conflict (true/false), or nothing
-# when there is no new commit.
+# The last synced commit is the newest "Upstream-Commit:" line on BASE, or
+# START if there is none. SKIP lists upstream commits (12-char prefixes) to
+# pass over.
+#
+# Prints key=value lines on stdout: commit, branch, conflict, empty. Prints
+# nothing when there is no new commit. Everything else goes to stderr.
 set -euo pipefail
+exec 3>&1 1>&2
 
 : "${BASE:?}" "${START:?}"
 UPSTREAM_REF=${UPSTREAM_REF:-upstream/main}
+SKIP=${SKIP:-}
 
-last=$(git log "origin/$BASE" -1 --format='%(trailers:key=Upstream-Commit,valueonly)' --grep='^Upstream-Commit:' | tr -d '[:space:]')
+mod=$(git show "origin/$BASE:go.mod" | awk '$1 == "module" { print $2; exit }')
+
+last=$(git log "origin/$BASE" -1 --format=%B --grep='^Upstream-Commit: ' |
+	sed -n 's/^Upstream-Commit: *\([0-9a-f]\{40\}\).*/\1/p' | tail -1)
 last=${last:-$START}
 
-next=$(git rev-list --reverse --first-parent "$last..$UPSTREAM_REF" | sed -n 1p)
+next=
+for c in $(git rev-list --reverse --first-parent "$last..$UPSTREAM_REF"); do
+	case " $SKIP " in *" ${c:0:12} "*) continue ;; esac
+	next=$c
+	break
+done
 [ -z "$next" ] && exit 0
 
-branch="artie/upstream-$(git rev-parse --short=12 "$next")"
+tmp=$(mktemp -d)
+trap 'git worktree remove --force "$tmp" 2>/dev/null || true' EXIT
+git worktree add -q --detach "$tmp" "$next^"
+
+prepare() {
+	git -C "$tmp" rm -rq --cached --ignore-unmatch .github
+	rm -rf "$tmp/.github"
+	if [ "$mod" != github.com/apache/iceberg-go ]; then
+		(cd "$tmp" && { git grep -lz 'github.com/apache/iceberg-go' -- '*.go' go.mod || true; } |
+			xargs -0 perl -pi -e "s{(?<!://)github\.com/apache/iceberg-go(?!/(?:issues|pull|blob|tree|releases))}{$mod}g")
+	fi
+	git -C "$tmp" add -A
+}
+
+prepare
+git -C "$tmp" commit -q --allow-empty --no-verify -m parent
+git -C "$tmp" read-tree -u --reset "$next"
+prepare
+git -C "$tmp" commit -q --allow-empty --no-verify -C "$next"
+git -C "$tmp" commit -q --allow-empty --no-verify --amend --no-edit --trailer "Upstream-Commit: $next"
+synth=$(git -C "$tmp" rev-parse HEAD)
+
+branch="artie/upstream-${next:0:12}"
 git switch -q -C "$branch" "origin/$BASE"
 
 conflict=false
-if ! git format-patch -1 --stdout "$next" |
-	perl -pe 's{(?<!://)github\.com/apache/iceberg-go(?!/(?:issues|pull|blob|tree|releases))}{github.com/artie-labs/iceberg-go}g' |
-	git am -3 -q; then
-	if git diff --quiet --diff-filter=U && git diff --cached --quiet; then
-		# Nothing left to apply: the change is already on BASE. Record it so the next run moves on.
-		git am --skip
-		git commit -q --allow-empty -F - <<MSG
-chore: sync upstream $(git rev-parse --short=12 "$next") (already applied)
-
-Upstream-Commit: $next
-MSG
-	else
-		conflict=true
-		git add -A
-		GIT_EDITOR=true git am --continue
-	fi
+if ! git cherry-pick --allow-empty --empty=keep "$synth"; then
+	conflict=true
+	git add -A
+	git commit -q --allow-empty --no-verify -C "$synth"
 fi
 
-# Keep the upstream message and add the trailer.
-git commit -q --amend --no-edit --trailer "Upstream-Commit: $next"
+empty=false
+git diff --quiet "origin/$BASE" HEAD && empty=true
 
-echo "commit=$next"
-echo "branch=$branch"
-echo "conflict=$conflict"
+echo "commit=$next" >&3
+echo "branch=$branch" >&3
+echo "conflict=$conflict" >&3
+echo "empty=$empty" >&3
