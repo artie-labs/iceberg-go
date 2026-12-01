@@ -55,27 +55,16 @@ func newManifestEvaluator(spec iceberg.PartitionSpec, schema *iceberg.Schema, pa
 		return nil, err
 	}
 
-<<<<<<< HEAD
-	return (&manifestEvalVisitor{partitionFilter: boundFilter}).Eval, nil
+	return (&manifestEvalVisitor{
+		partitionFilter: boundFilter,
+		sortedInSets:    collectSortedInSets(boundFilter),
+	}).Eval, nil
 }
 
 type manifestEvalVisitor struct {
 	partitionFields []iceberg.FieldSummary
 	partitionFilter iceberg.BooleanExpression
-=======
-	return (&manifestEvalVisitor{
-		partitionFilter:     boundFilter,
-		partitionFieldCount: spec.NumFields(),
-		sortedInSets:        collectSortedInSets(boundFilter),
-	}).Eval, nil
-}
-
-type manifestEvalVisitor struct {
-	partitionFields     []iceberg.FieldSummary
-	partitionFilter     iceberg.BooleanExpression
-	partitionFieldCount int
-	sortedInSets        map[iceberg.BoundPredicate][]iceberg.Literal
->>>>>>> f620c923 (perf(table): binary-search pre-sorted IN sets to prune gaps past 200 literals (#50))
+	sortedInSets    map[iceberg.BoundPredicate][]iceberg.Literal
 }
 
 func (m *manifestEvalVisitor) Eval(manifest iceberg.ManifestFile) (bool, error) {
@@ -626,8 +615,6 @@ func (m *manifestEvalVisitor) VisitBound(pred iceberg.BoundPredicate) bool {
 	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
 }
 
-<<<<<<< HEAD
-=======
 func (m *manifestEvalVisitor) visitInSorted(term iceberg.BoundTerm, sorted []iceberg.Literal) bool {
 	pos := term.Ref().Pos()
 	field := m.partitionFields[pos]
@@ -664,7 +651,6 @@ func (m *manifestEvalVisitor) visitInSorted(term iceberg.BoundTerm, sorted []ice
 // BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
 func (*manifestEvalVisitor) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
->>>>>>> f620c923 (perf(table): binary-search pre-sorted IN sets to prune gaps past 200 literals (#50))
 func (m *manifestEvalVisitor) VisitNot(child bool) bool       { return !child }
 func (m *manifestEvalVisitor) VisitAnd(left, right bool) bool { return left && right }
 func (m *manifestEvalVisitor) VisitOr(left, right bool) bool  { return left || right }
@@ -905,6 +891,12 @@ func collectSortedInSets(expr iceberg.BooleanExpression) map[iceberg.BoundPredic
 	_, _ = iceberg.VisitExpr(expr, &collector)
 
 	return collector.sets
+}
+
+// compareBoundLiterals compares two bound literals of the same type using the
+// existing comparator dispatch.
+func compareBoundLiterals(left, right iceberg.Literal) int {
+	return getCmpLiteral(left)(left, right)
 }
 
 // sortedSetOverlapsBounds reports whether any literal in the non-empty,

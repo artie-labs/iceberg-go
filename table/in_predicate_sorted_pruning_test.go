@@ -24,7 +24,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
-	"github.com/apache/iceberg-go"
+	"github.com/artie-labs/iceberg-go"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -167,7 +167,7 @@ func TestInclusiveMetricsEvaluatorLargeInTypes(t *testing.T) {
 	{
 		// Decimal keys with >200 values and a gap.
 		dec := func(v int64) iceberg.Decimal { return iceberg.Decimal{Val: decimal128.FromI64(v), Scale: 2} }
-		schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "k", Type: iceberg.MustDecimalTypeOf(12, 2)})
+		schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "k", Type: iceberg.DecimalTypeOf(12, 2)})
 		keys := make([]iceberg.Decimal, 0, 250)
 		for i := range int64(125) {
 			keys = append(keys, dec(i), dec(100_000+i))
@@ -215,7 +215,7 @@ func TestManifestEvaluatorLargeInPrunesGaps(t *testing.T) {
 		hiBytes, err := iceberg.NewLiteral(hi).MarshalBinary()
 		require.NoError(t, err)
 
-		return iceberg.NewManifestBuilder(2, "manifest.avro", 1, 0, 1).Partitions(
+		return iceberg.NewManifestFile(2, "manifest.avro", 1, 0, 1).Partitions(
 			[]iceberg.FieldSummary{{LowerBound: &loBytes, UpperBound: &hiBytes}},
 		).Build()
 	}
@@ -230,4 +230,31 @@ func TestManifestEvaluatorLargeInPrunesGaps(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, got)
 	}
+}
+
+func inclusiveMetricsInTestFile(t testing.TB, lowerBound, upperBound []byte) iceberg.DataFile {
+	t.Helper()
+
+	builder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "file.parquet", iceberg.ParquetFile,
+		nil, nil, nil, 10, 100,
+	)
+	require.NoError(t, err)
+
+	lowerBounds := map[int][]byte{}
+	if lowerBound != nil {
+		lowerBounds[1] = lowerBound
+	}
+	upperBounds := map[int][]byte{}
+	if upperBound != nil {
+		upperBounds[1] = upperBound
+	}
+
+	return builder.
+		ValueCounts(map[int]int64{1: 10}).
+		NullValueCounts(map[int]int64{1: 0}).
+		NaNValueCounts(map[int]int64{1: 0}).
+		LowerBoundValues(lowerBounds).
+		UpperBoundValues(upperBounds).
+		Build()
 }
