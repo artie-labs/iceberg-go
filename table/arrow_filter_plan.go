@@ -39,10 +39,11 @@ import (
 // from statsFilter for each file because inclusiveMetricsEval stores mutable
 // per-row-group maps.
 type compiledFileFilterPlan struct {
-	statsFilter     iceberg.BooleanExpression
-	statsFieldIDs   []int
-	bloomPreds      []tblutils.RowGroupBloomPred
-	dictionaryPreds []tblutils.RowGroupDictionaryPred
+	statsFilter       iceberg.BooleanExpression
+	statsSortedInSets map[iceberg.BoundPredicate][]iceberg.Literal
+	statsFieldIDs     []int
+	bloomPreds        []tblutils.RowGroupBloomPred
+	dictionaryPreds   []tblutils.RowGroupDictionaryPred
 
 	recordFilter      expr.Expression
 	extensionRegistry *expr.ExtensionRegistry
@@ -80,6 +81,10 @@ func (p *compiledFileFilterPlan) statsEvaluator() func(*metadata.RowGroupMetaDat
 	// the Parquet reader take its no-pruning path.
 	if p == nil || p.statsFilter == nil || p.statsFilter.Equals(iceberg.AlwaysTrue{}) {
 		return nil
+	}
+
+	if p.statsSortedInSets != nil {
+		return newParquetRowGroupStatsEvaluatorWithSortedSets(p.statsFilter, p.statsSortedInSets, false)
 	}
 
 	return newParquetRowGroupStatsEvaluatorFromRewritten(p.statsFilter, false)
@@ -372,6 +377,7 @@ func compileFileFilterPlan(
 		}
 
 		plan.statsFilter = statsFilter
+		plan.statsSortedInSets = collectSortedInSets(statsFilter)
 		plan.statsFieldIDs = statsFieldIDs
 		plan.bloomPreds = bloomPreds
 		plan.dictionaryPreds = dictionaryPreds

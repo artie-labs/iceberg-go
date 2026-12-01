@@ -698,7 +698,7 @@ func variantMetricBoundInt64(t *testing.T, path string, value int64) []byte {
 	return append(append([]byte{}, v.Metadata().Bytes()...), v.Bytes()...)
 }
 
-func inclusiveMetricsInTestFile(t *testing.T, lowerBound, upperBound []byte) iceberg.DataFile {
+func inclusiveMetricsInTestFile(t testing.TB, lowerBound, upperBound []byte) iceberg.DataFile {
 	t.Helper()
 
 	builder, err := iceberg.NewDataFileBuilder(
