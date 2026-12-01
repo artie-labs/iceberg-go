@@ -108,6 +108,12 @@ DYNAMODB_ENDPOINT ?= http://localhost:8000
 integration-dynamodb:
 	DYNAMODB_ENDPOINT='$(DYNAMODB_ENDPOINT)' go test -tags=integration -v ./catalog/dynamodb
 
+integration-oracle:
+	go test -tags=integration -count=1 -timeout=30m -v -run="^TestSparkIntegration$$/^TestRoundTripOracle$$" ./table
+
+integration-oracle-glue:
+	ORACLE_CATALOG=glue go test -tags=integration -count=1 -timeout=60m -v -run="^TestGlueRoundTripOracle$$" ./table
+
 integration-hive:
 	go test -tags=integration -v ./catalog/hive/...
 

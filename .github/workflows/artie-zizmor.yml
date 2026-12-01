@@ -22,7 +22,7 @@ name: artie-zizmor
 on:
   push:
     branches:
-      - 'artie/v0.7.0'
+      - 'artie/v0.8.0'
   pull_request:
     branches:
       - 'artie/**'
