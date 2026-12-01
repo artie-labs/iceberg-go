@@ -28,6 +28,7 @@ import (
 	"github.com/artie-labs/iceberg-go/catalog"
 	icebergio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go/table/maintenance"
 	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -65,19 +66,21 @@ func TestRunCleanOrphanFilesPreviewsPlanBeforeDeletion(t *testing.T) {
 
 	meta, err := table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, location, nil)
 	require.NoError(t, err)
-	require.NoError(t, memFS.WriteFile(metadataLocation, nil))
-	require.NoError(t, memFS.WriteFile(orphanPath, []byte("orphan")))
+	require.NoError(t, memFS.WriteFile(context.Background(), metadataLocation, nil))
+	require.NoError(t, memFS.WriteFile(context.Background(), orphanPath, []byte("orphan")))
 
+	testCatalog := &cleanOrphanCatalog{}
 	tbl := table.New(
 		table.Identifier{"db", "preview"},
 		meta,
 		metadataLocation,
 		func(context.Context) (icebergio.IO, error) { return memFS, nil },
-		nil,
+		testCatalog,
 	)
+	testCatalog.table = tbl
 	output := &cleanOrphanOutput{}
 
-	runCleanOrphanFiles(ctx, output, cleanOrphanCatalog{table: tbl}, &CleanOrphanFilesCmd{
+	runCleanOrphanFiles(ctx, output, testCatalog, &CleanOrphanFilesCmd{
 		TableID:   "db.preview",
 		OlderThan: "1h",
 		Yes:       true,
@@ -95,7 +98,7 @@ func TestRunCleanOrphanFilesPreviewsPlanBeforeDeletion(t *testing.T) {
 	assert.False(t, deleted.DryRun)
 	assert.Equal(t, 1, deleted.OrphanFileCount)
 	assert.Equal(t, orphanPath, deleted.OrphanFiles[0].Path)
-	_, err = memFS.Open(orphanPath)
+	_, err = memFS.Open(context.Background(), orphanPath)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 }
 
@@ -127,9 +130,8 @@ func TestBuildCleanOrphanFilesResultDryRun(t *testing.T) {
 
 	tbl := table.New([]string{"db", "orphans"}, meta, "", nil, nil)
 
-	orphanResult := table.OrphanCleanupResult{
-		OrphanFileLocations: []string{"s3://bucket/data/file1.parquet", "s3://bucket/data/file2.parquet"},
-		OrphanFiles: []table.OrphanFile{
+	orphanResult := maintenance.OrphanCleanupResult{
+		OrphanFiles: []maintenance.OrphanFile{
 			{Path: "s3://bucket/data/file1.parquet", SizeBytes: 1024},
 			{Path: "s3://bucket/data/file2.parquet", SizeBytes: 2048},
 		},
@@ -175,9 +177,8 @@ func TestBuildCleanOrphanFilesResultDeleted(t *testing.T) {
 
 	tbl := table.New([]string{"db", "orphans"}, meta, "", nil, nil)
 
-	orphanResult := table.OrphanCleanupResult{
-		OrphanFileLocations: []string{"s3://bucket/data/file1.parquet"},
-		OrphanFiles: []table.OrphanFile{
+	orphanResult := maintenance.OrphanCleanupResult{
+		OrphanFiles: []maintenance.OrphanFile{
 			{Path: "s3://bucket/data/file1.parquet", SizeBytes: 2048},
 		},
 		DeletedFiles:   []string{"s3://bucket/data/file1.parquet"},
@@ -220,12 +221,8 @@ func TestBuildCleanOrphanFilesResultDeletedFiltersToDeletedFiles(t *testing.T) {
 
 	tbl := table.New([]string{"db", "orphans"}, meta, "", nil, nil)
 
-	orphanResult := table.OrphanCleanupResult{
-		OrphanFileLocations: []string{
-			"s3://bucket/data/file1.parquet",
-			"s3://bucket/data/file2.parquet",
-		},
-		OrphanFiles: []table.OrphanFile{
+	orphanResult := maintenance.OrphanCleanupResult{
+		OrphanFiles: []maintenance.OrphanFile{
 			{Path: "s3://bucket/data/file1.parquet", SizeBytes: 1024},
 			{Path: "s3://bucket/data/file2.parquet", SizeBytes: 2048},
 		},

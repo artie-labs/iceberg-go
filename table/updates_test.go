@@ -52,20 +52,20 @@ func newTrackingCallsIO() *trackingCallsIO {
 	}
 }
 
-func (c *trackingCallsIO) Open(name string) (iceio.File, error) {
+func (c *trackingCallsIO) Open(_ context.Context, name string) (iceio.File, error) {
 	c.mu.Lock()
 	c.openCount[name]++
 	c.mu.Unlock()
 
-	return c.trackingIO.Open(name)
+	return c.trackingIO.Open(context.Background(), name)
 }
 
-func (c *trackingCallsIO) Remove(name string) error {
+func (c *trackingCallsIO) Remove(_ context.Context, name string) error {
 	c.mu.Lock()
 	c.removeCount[name]++
 	c.mu.Unlock()
 
-	return c.trackingIO.Remove(name)
+	return c.trackingIO.Remove(context.Background(), name)
 }
 
 // writeManifest writes a v2 data manifest with a single ADDED
@@ -87,16 +87,16 @@ func writeManifest(t testing.TB, tio *trackingIO, snapshotID, seqNum int64, mani
 	require.NoError(t, err)
 
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df.Build()).
-		SequenceNum(seqNum).
+		DataSequenceNumber(seqNum).
 		Build()
 
 	var buf bytes.Buffer
 	_, err = iceberg.WriteManifest(manifestPath, &buf, 2, spec, dataSchema, snapshotID, []iceberg.ManifestEntry{entry})
 	require.NoError(t, err)
-	require.NoError(t, tio.WriteFile(manifestPath, buf.Bytes()))
+	require.NoError(t, tio.WriteFile(context.Background(), manifestPath, buf.Bytes()))
 
-	return iceberg.NewManifestFile(2, manifestPath, int64(buf.Len()), 0, snapshotID).
-		SequenceNum(seqNum, seqNum).
+	return iceberg.NewManifestBuilder(2, manifestPath, int64(buf.Len()), 0, snapshotID).
+		SequenceNumber(seqNum, seqNum).
 		AddedFiles(1).
 		AddedRows(1).
 		Build()
@@ -110,7 +110,7 @@ func writeManifestList(t testing.TB, tio *trackingIO, snapshotID int64, listPath
 	var buf bytes.Buffer
 	seqNum := int64(1)
 	require.NoError(t, iceberg.WriteManifestList(2, &buf, snapshotID, nil, &seqNum, 0, manifests))
-	require.NoError(t, tio.WriteFile(listPath, buf.Bytes()))
+	require.NoError(t, tio.WriteFile(context.Background(), listPath, buf.Bytes()))
 }
 
 // metaJSONOpts configures the metadata document built by buildMetaJSON.
@@ -228,6 +228,45 @@ func TestRemoveSnapshotsPostCommitDeletesStatisticsFiles(t *testing.T) {
 	assert.NotContains(t, tio.files, "s3://bucket/stats/snap1-part.puffin")
 }
 
+func TestRemoveSnapshotsPostCommitDeletesEveryStatisticsFileOfSnapshot(t *testing.T) {
+	paths := []string{
+		"s3://bucket/stats/snap1-a.puffin",
+		"s3://bucket/stats/snap1-b.puffin",
+		"s3://bucket/stats/snap1-part-a.puffin",
+		"s3://bucket/stats/snap1-part-b.puffin",
+	}
+	stat := func(path string) string {
+		return `{"snapshot-id":1,"statistics-path":"` + path + `","file-size-in-bytes":100,"file-footer-size-in-bytes":10,"blob-metadata":[]}`
+	}
+	partStat := func(path string) string {
+		return `{"snapshot-id":1,"statistics-path":"` + path + `","file-size-in-bytes":50}`
+	}
+	pre, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{
+		snapshots:           `{"snapshot-id":1,"timestamp-ms":1000}`,
+		statistics:          stat(paths[0]) + "," + stat(paths[1]),
+		partitionStatistics: partStat(paths[2]) + "," + partStat(paths[3]),
+	}))
+	require.NoError(t, err)
+	post, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{}))
+	require.NoError(t, err)
+
+	tio := newTrackingIO()
+	for _, path := range paths {
+		tio.files[path] = []byte("puffin")
+	}
+
+	fsF := testFSF(tio)
+	preTable := New(Identifier{"ns", "tbl"}, pre, "metadata.json", fsF, nil)
+	postTable := New(Identifier{"ns", "tbl"}, post, "metadata.json", fsF, nil)
+
+	update := NewRemoveSnapshotsUpdate([]int64{1}, true)
+	require.NoError(t, update.PostCommit(context.Background(), preTable, postTable))
+
+	for _, path := range paths {
+		assert.NotContains(t, tio.files, path)
+	}
+}
+
 func TestRemoveSnapshotsPostCommitPreservesStatisticsOfSurvivingSnapshots(t *testing.T) {
 	// pre:  snapshots 1 and 2, statistics for both.
 	// post: snapshot 1 expired, snapshot 2 kept with its statistics still present.
@@ -322,6 +361,64 @@ func TestRemoveSnapshotsPostCommitSharedManifestRetained(t *testing.T) {
 	assert.Contains(t, tio.files, manifestPath)
 	assert.Contains(t, tio.files, dataPath)
 	assert.Contains(t, tio.files, manifestList2)
+}
+
+func TestRemoveSnapshotsPostCommitKeepsFilesOfSnapshotStillInPostTable(t *testing.T) {
+	const (
+		dataPath     = "s3://bucket/data/file-1.parquet"
+		manifestPath = "s3://bucket/meta/manifest-1.avro"
+		manifestList = "s3://bucket/meta/snap-1.avro"
+	)
+
+	tio := newTrackingIO()
+	mf := writeManifest(t, tio, 1, 1, manifestPath, dataPath)
+	writeManifestList(t, tio, 1, manifestList, []iceberg.ManifestFile{mf})
+	tio.files[dataPath] = []byte("data")
+
+	meta, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{
+		snapshots: fmt.Sprintf(`{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":%q}`, manifestList),
+	}))
+	require.NoError(t, err)
+	tbl := New(Identifier{"ns", "tbl"}, meta, "metadata.json", testFSF(tio), nil)
+
+	update := NewRemoveSnapshotsUpdate([]int64{1}, true)
+	require.NoError(t, update.PostCommit(context.Background(), tbl, tbl))
+
+	assert.Contains(t, tio.files, manifestList)
+	assert.Contains(t, tio.files, manifestPath)
+	assert.Contains(t, tio.files, dataPath)
+}
+
+func TestRemoveSnapshotsPostCommitKeepsStatisticsOfSnapshotStillInPostTable(t *testing.T) {
+	// Omit statistics from postTable to verify that retaining the snapshot is sufficient.
+	const (
+		statsPath     = "s3://bucket/stats/snap1.puffin"
+		partStatsPath = "s3://bucket/stats/snap1-part.puffin"
+	)
+	pre, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{
+		snapshots:           `{"snapshot-id":1,"timestamp-ms":1000}`,
+		statistics:          `{"snapshot-id":1,"statistics-path":"` + statsPath + `","file-size-in-bytes":100,"file-footer-size-in-bytes":10,"blob-metadata":[]}`,
+		partitionStatistics: `{"snapshot-id":1,"statistics-path":"` + partStatsPath + `","file-size-in-bytes":50}`,
+	}))
+	require.NoError(t, err)
+	post, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{
+		snapshots: `{"snapshot-id":1,"timestamp-ms":1000}`,
+	}))
+	require.NoError(t, err)
+
+	tio := newTrackingIO()
+	tio.files[statsPath] = []byte("puffin")
+	tio.files[partStatsPath] = []byte("puffin")
+
+	fsF := testFSF(tio)
+	preTable := New(Identifier{"ns", "tbl"}, pre, "metadata.json", fsF, nil)
+	postTable := New(Identifier{"ns", "tbl"}, post, "metadata.json", fsF, nil)
+
+	update := NewRemoveSnapshotsUpdate([]int64{1}, true)
+	require.NoError(t, update.PostCommit(context.Background(), preTable, postTable))
+
+	assert.Contains(t, tio.files, statsPath)
+	assert.Contains(t, tio.files, partStatsPath)
 }
 
 func TestRemoveSnapshotsPostCommitSharedManifestExpiredOnce(t *testing.T) {
@@ -730,7 +827,7 @@ func TestUnmarshalUpdatesRejectsMissingRequiredFields(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.action, func(t *testing.T) {
 			var updates Updates
-			data := []byte(fmt.Sprintf(`[{"action":%q}]`, tt.action))
+			data := fmt.Appendf(nil, `[{"action":%q}]`, tt.action)
 			if tt.action == UpdateSetSnapshotRef {
 				data = snapshotRefPayload(tt.field, false)
 			}
@@ -797,7 +894,7 @@ func TestUnmarshalUpdatesRejectsNullRequiredPayload(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.action+"/"+tt.field, func(t *testing.T) {
 			var updates Updates
-			data := []byte(fmt.Sprintf(`[{"action":%q,%q:null}]`, tt.action, tt.field))
+			data := fmt.Appendf(nil, `[{"action":%q,%q:null}]`, tt.action, tt.field)
 			if tt.action == UpdateSetSnapshotRef {
 				data = snapshotRefPayload(tt.field, true)
 			}
@@ -1372,6 +1469,24 @@ func TestAddPartitionSpecUpdate_UnmarshalVoidTombstone(t *testing.T) {
 	require.Equal(t, 1, spec.NumFields())
 	assert.Equal(t, "x_bucket", spec.Field(0).Name)
 	assert.IsType(t, iceberg.VoidTransform{}, spec.Field(0).Transform)
+}
+
+func TestAddPartitionSpecUpdateUnmarshalRejectsMultipleSourcesForBuiltInTransform(t *testing.T) {
+	data := []byte(`[{"action":"add-spec","spec":{"spec-id":1,"fields":[{"source-ids":[1,2],"field-id":1000,"transform":"bucket[16]","name":"id_bucket"}]}}]`)
+
+	var updates Updates
+	err := json.Unmarshal(data, &updates)
+	require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
+	assert.ErrorContains(t, err, "requires exactly one source ID, got 2")
+
+	spec := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{
+		SourceIDs: []int{1, 2},
+		FieldID:   1000,
+		Name:      "id_bucket",
+		Transform: iceberg.BucketTransform{NumBuckets: 16},
+	})
+	_, err = json.Marshal(NewAddPartitionSpecUpdate(&spec, false))
+	require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
 }
 
 func TestAddPartitionSpecUpdate_UnmarshalUnresolvableSourceID(t *testing.T) {

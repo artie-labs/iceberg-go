@@ -33,6 +33,12 @@ import (
 func TestRestCatalogConformance(t *testing.T) {
 	catalogtest.RunCatalogTests(t, catalogtest.Config{
 		SupportsNamespaceProperties: true,
+		SupportsRenameTable:         true,
+		// SupportsNestedNamespaces stays off: the published fixture (1.10.1)
+		// drops a namespace that still has children, which apache/iceberg#16061
+		// fixed in 1.11.0, and no newer fixture image is published yet.
+		// TODO(#1880): set SupportsNestedNamespaces once a published fixture
+		// includes apache/iceberg#16061.
 		NewCatalog: func(t *testing.T) catalog.Catalog {
 			cat, err := catalog.Load(context.Background(), "local", iceberg.Properties{
 				"type":               "rest",
@@ -42,11 +48,7 @@ func TestRestCatalogConformance(t *testing.T) {
 				io.S3SecretAccessKey: "password",
 			})
 			require.NoError(t, err)
-			t.Cleanup(func() {
-				if closer, ok := cat.(catalog.Closer); ok {
-					require.NoError(t, closer.Close())
-				}
-			})
+			t.Cleanup(func() { require.NoError(t, cat.Close()) })
 
 			return cat
 		},

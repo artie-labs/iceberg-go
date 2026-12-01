@@ -25,12 +25,13 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/artie-labs/iceberg-go"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"golang.org/x/sync/errgroup"
 )
 
 // positionDeletePartitionedFanoutWriter distributes Arrow position delete records across multiple partitions based on
 // a partition specification, writing data to separate delete files for each partition using
-// a fanout pattern with configurable parallelism.
+// a fanout pattern.
 type positionDeletePartitionedFanoutWriter struct {
 	partitionContextByFilePath map[string]partitionContext
 	metadata                   Metadata
@@ -49,12 +50,11 @@ func newPositionDeletePartitionedFanoutWriter(metadata Metadata, partitionContex
 	}
 }
 
-// Write writes the Arrow records to the specified location using a fanout pattern with
-// the specified number of workers. The returned iterator yields the data files written
-// by the fanout process.
-func (p *positionDeletePartitionedFanoutWriter) Write(ctx context.Context, workers int) iter.Seq2[iceberg.DataFile, error] {
-	inputRecordsCh := make(chan arrow.RecordBatch, workers)
-	outputDataFilesCh := make(chan iceberg.DataFile, workers)
+// Write writes the Arrow records to the specified location using a fanout pattern.
+// The returned iterator yields the data files written by the fanout process.
+func (p *positionDeletePartitionedFanoutWriter) Write(ctx context.Context) iter.Seq2[iceberg.DataFile, error] {
+	inputRecordsCh := make(chan arrow.RecordBatch, 1)
+	outputDataFilesCh := make(chan iceberg.DataFile, 1)
 
 	fanoutBaseCtx, fanoutCancel := context.WithCancel(ctx)
 	fanoutWorkers, fanoutCtx := errgroup.WithContext(fanoutBaseCtx)
@@ -65,11 +65,10 @@ func (p *positionDeletePartitionedFanoutWriter) Write(ctx context.Context, worke
 	}
 	startRecordFeeder(fanoutCtx, p.itr, fanoutWorkers, inputRecordsCh)
 
-	for range workers {
-		fanoutWorkers.Go(func() error {
-			return p.fanout(fanoutCtx, writerCtx, inputRecordsCh, outputDataFilesCh)
-		})
-	}
+	// Dispatch in input order so each partition writer receives sorted deletes.
+	fanoutWorkers.Go(func() error {
+		return p.fanout(fanoutCtx, writerCtx, inputRecordsCh, outputDataFilesCh)
+	})
 
 	return p.yieldDataFiles(fanoutWorkers, inputRecordsCh, outputDataFilesCh, cancel)
 }
@@ -118,7 +117,7 @@ func (p *positionDeletePartitionedFanoutWriter) processBatch(ctx context.Context
 	if err != nil {
 		return err
 	}
-	rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, partitionContext.partitionData, dataFilesChannel)
+	rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, partitionContext.partitionData, dataFilesChannel, *p.metadata.PartitionSpecByID(int(partitionContext.specID)))
 	if err != nil {
 		return err
 	}
@@ -143,7 +142,7 @@ func (p *positionDeletePartitionedFanoutWriter) partitionPath(partitionContext p
 	// fields still present in CurrentSchema. Dropped partition source columns are assumed to
 	// be void-transformed per the Iceberg spec.
 	schema := p.metadata.CurrentSchema()
-	data := newPartitionRecord(partitionContext.partitionData, spec.PartitionType(schema))
+	data := tblutils.NewPartitionRecord(partitionContext.partitionData, spec.PartitionType(schema))
 
 	return spec.PartitionToPath(data, schema), nil
 }

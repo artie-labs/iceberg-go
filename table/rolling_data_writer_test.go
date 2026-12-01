@@ -20,8 +20,11 @@ package table
 import (
 	"context"
 	"errors"
+	"iter"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"sync"
@@ -78,7 +81,7 @@ func BenchmarkWriterFactoryCacheHit(b *testing.B) {
 			partitions := make([]string, partitionCount)
 			for i := range partitionCount {
 				partitions[i] = strconv.Itoa(i)
-				factory.writers.Store(partitions[i], &RollingDataWriter{})
+				factory.writers.Store(rollingWriterKey{factory.currentSpec.ID(), partitions[i]}, &RollingDataWriter{})
 			}
 
 			b.ReportAllocs()
@@ -86,7 +89,7 @@ func BenchmarkWriterFactoryCacheHit(b *testing.B) {
 				var i int
 				for pb.Next() {
 					writer, err := factory.getOrCreateRollingDataWriter(
-						context.Background(), partitions[i%partitionCount], nil, nil)
+						context.Background(), partitions[i%partitionCount], nil, nil, factory.currentSpec)
 					if err != nil || writer == nil {
 						b.Fatalf("get existing writer: writer=%v, err=%v", writer, err)
 					}
@@ -176,7 +179,7 @@ func (s *RollingDataWriterTestSuite) TestSingleFileUnderTarget() {
 	defer factory.closeAll()
 
 	outputCh := make(chan iceberg.DataFile, 10)
-	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh)
+	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 
 	record := s.buildRecord(arrSchema, 5)
 	defer record.Release()
@@ -205,7 +208,7 @@ func (s *RollingDataWriterTestSuite) TestRollsMultipleFiles() {
 	defer factory.closeAll()
 
 	outputCh := make(chan iceberg.DataFile, 100)
-	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh)
+	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 
 	totalRows := int64(0)
 	for range 10 {
@@ -278,7 +281,7 @@ func (s *RollingDataWriterTestSuite) TestCloseAllFinishesQueuedRecordsWithoutCan
 	writerCtx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 
-	writer, err := factory.getOrCreateRollingDataWriter(writerCtx, "", nil, outputCh)
+	writer, err := factory.getOrCreateRollingDataWriter(writerCtx, "", nil, outputCh, factory.currentSpec)
 	s.Require().NoError(err)
 	const totalBatches = 4
 	const rowsPerBatch = 25
@@ -315,16 +318,14 @@ func (s *RollingDataWriterTestSuite) TestConcurrentGetOrCreateCreatesOneWriter()
 
 	var wg sync.WaitGroup
 	for range goroutineCount {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
-			writer, err := factory.getOrCreateRollingDataWriter(s.ctx, "partition", nil, outputCh)
+			writer, err := factory.getOrCreateRollingDataWriter(s.ctx, "partition", nil, outputCh, factory.currentSpec)
 			results <- struct {
 				writer *RollingDataWriter
 				err    error
 			}{writer, err}
-		}()
+		})
 	}
 
 	close(start)
@@ -345,6 +346,26 @@ func (s *RollingDataWriterTestSuite) TestConcurrentGetOrCreateCreatesOneWriter()
 	s.Require().NoError(expected.closeAndWait())
 }
 
+func (s *RollingDataWriterTestSuite) TestWriterKeysIncludeSpecAndAreRemoved() {
+	factory := &writerFactory{}
+	output := make(chan iceberg.DataFile)
+	spec0 := iceberg.NewPartitionSpecID(0)
+	spec1 := iceberg.NewPartitionSpecID(1)
+	first, err := factory.getOrCreateRollingDataWriter(s.ctx, "same-path", nil, output, spec0)
+	s.Require().NoError(err)
+	second, err := factory.getOrCreateRollingDataWriter(s.ctx, "same-path", nil, output, spec1)
+	s.Require().NoError(err)
+	s.NotSame(first, second)
+	s.Require().NoError(first.closeAndWait())
+	_, firstExists := factory.writers.Load(first.key)
+	_, secondExists := factory.writers.Load(second.key)
+	s.False(firstExists)
+	s.True(secondExists)
+	second.abortAndWait()
+	_, secondExists = factory.writers.Load(second.key)
+	s.False(secondExists)
+}
+
 func (s *RollingDataWriterTestSuite) TestAbortAndWaitCancelsContext() {
 	arrSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
@@ -359,7 +380,7 @@ func (s *RollingDataWriterTestSuite) TestAbortAndWaitCancelsContext() {
 	writerCtx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 
-	writer, err := factory.getOrCreateRollingDataWriter(writerCtx, "", nil, outputCh)
+	writer, err := factory.getOrCreateRollingDataWriter(writerCtx, "", nil, outputCh, factory.currentSpec)
 	s.Require().NoError(err)
 	record := s.buildRecord(arrSchema, 5)
 	s.Require().NoError(writer.Add(record))
@@ -479,7 +500,7 @@ func (s *RollingDataWriterTestSuite) TestWriterFactoryDoesNotStampSortOrderID() 
 	defer factory.closeAll()
 
 	outputCh := make(chan iceberg.DataFile, 10)
-	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh)
+	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 
 	record := s.buildRecord(arrSchema, 5)
 	defer record.Release()
@@ -526,7 +547,7 @@ func (s *RollingDataWriterTestSuite) TestStreamErrorPathUsesAbort() {
 	defer factory.closeAll()
 
 	outputCh := make(chan iceberg.DataFile, 10)
-	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh)
+	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 
 	// Send a record with an incompatible schema to trigger a
 	// ToRequestedSchema error, exercising the deferred Abort() path.
@@ -590,7 +611,7 @@ func (s *RollingDataWriterTestSuite) TestStreamErrorRemovesWriterFromFactory() {
 	defer factory.closeAll()
 
 	outputCh := make(chan iceberg.DataFile, 10)
-	writer, err := factory.getOrCreateRollingDataWriter(s.ctx, "", nil, outputCh)
+	writer, err := factory.getOrCreateRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 	s.Require().NoError(err)
 
 	badSchema := arrow.NewSchema([]arrow.Field{
@@ -605,12 +626,72 @@ func (s *RollingDataWriterTestSuite) TestStreamErrorRemovesWriterFromFactory() {
 	s.Require().NoError(writer.Add(badRecord))
 	writer.wg.Wait()
 
-	_, ok := factory.writers.Load("")
+	_, ok := factory.writers.Load(writer.key)
 	s.False(ok, "failed writer should be removed from partition writer cache")
 
 	err, ok = <-writer.errorCh
 	s.True(ok)
 	s.Error(err)
+}
+
+// failingCloseFS fails Close on the first file it creates. Close reports that
+// it was entered, then blocks until release is closed, so a test can find the
+// writer while it is still in the factory.
+type failingCloseFS struct {
+	iceio.LocalFS
+
+	created atomic.Int64
+	closing chan struct{}
+	release chan struct{}
+}
+
+func newFailingCloseFS() *failingCloseFS {
+	return &failingCloseFS{closing: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (f *failingCloseFS) Create(ctx context.Context, name string) (iceio.FileWriter, error) {
+	w, err := f.LocalFS.Create(ctx, name)
+	if err != nil || f.created.Add(1) != 1 {
+		return w, err
+	}
+
+	return &failingCloseWriter{FileWriter: w, fs: f}, nil
+}
+
+type failingCloseWriter struct {
+	iceio.FileWriter
+
+	fs *failingCloseFS
+}
+
+func (w *failingCloseWriter) Close() error {
+	_ = w.FileWriter.Close()
+	close(w.fs.closing)
+	<-w.fs.release
+
+	return errors.New("upload failed")
+}
+
+// batchThenWriterExit yields batch, then returns only after the writer whose
+// Close fails has left factory. stream removes the writer from the factory
+// before it calls wg.Done, so closeAll cannot find the writer in the factory.
+func (f *failingCloseFS) batchThenWriterExit(factory *writerFactory, batch arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		if !yield(batch, nil) {
+			close(f.release)
+
+			return
+		}
+		<-f.closing
+		var writer *RollingDataWriter
+		factory.writers.Range(func(_, v any) bool {
+			writer = v.(*RollingDataWriter)
+
+			return false
+		})
+		close(f.release)
+		writer.wg.Wait()
+	}
 }
 
 func (s *RollingDataWriterTestSuite) TestBytesWrittenReflectsCompressedSize() {
@@ -657,12 +738,11 @@ func (s *RollingDataWriterTestSuite) TestBytesWrittenReflectsCompressedSize() {
 	s.Equal(int64(100), df.Count())
 }
 
-// TestPartitionLocProviderPreservesObjectStorageProps reproduces #1155: when
-// write.object-storage.enabled is true on a partitioned table, partition data
-// file paths must include entropy hash dirs from objectStoreLocationProvider.
-// Previously partitionLocProvider rebuilt props with only WriteDataPathKey, so
-// LoadLocationProvider fell back to simpleLocationProvider for partitions.
-func (s *RollingDataWriterTestSuite) TestPartitionLocProviderPreservesObjectStorageProps() {
+// TestPartitionedDataLocations checks partitioned data file paths against the
+// Java layout: with object storage the entropy hash comes right after the
+// data path, and write.object-storage.partitioned-paths=false drops the
+// partition directories (#2367). write.data.path is honored as well.
+func (s *RollingDataWriterTestSuite) TestPartitionedDataLocations() {
 	arrSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
 		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
@@ -671,42 +751,74 @@ func (s *RollingDataWriterTestSuite) TestPartitionLocProviderPreservesObjectStor
 	icebergSchema, err := ArrowSchemaToIcebergWithFreshIDs(arrSchema, false)
 	s.Require().NoError(err)
 
-	spec := iceberg.NewPartitionSpec()
-	loc := "table_location"
-	meta, err := NewMetadata(icebergSchema, &spec, UnsortedSortOrder, loc, iceberg.Properties{
-		ObjectStoreEnabledKey: "true",
-	})
-	s.Require().NoError(err)
-	metaBuilder, err := MetadataBuilderFromBase(meta, "")
-	s.Require().NoError(err)
+	const (
+		partition = "dt=2026-06-04"
+		hash      = `[01]{4}/[01]{4}/[01]{4}/[01]{8}`
+		file      = `[^/]+\.parquet`
+	)
 
-	writeUUID := uuid.New()
-	args := recordWritingArgs{
-		sc:        arrSchema,
-		fs:        iceio.LocalFS{},
-		writeUUID: &writeUUID,
-		counter: func(yield func(int) bool) {
-			for i := 0; ; i++ {
-				if !yield(i) {
-					break
-				}
+	for _, tt := range []struct {
+		name  string
+		props iceberg.Properties
+		want  string
+	}{
+		{"simple", iceberg.Properties{}, "data/" + partition + "/" + file},
+		{"simple custom path", iceberg.Properties{WriteDataPathKey: "custom"}, "custom/" + partition + "/" + file},
+		{"object storage", iceberg.Properties{ObjectStoreEnabledKey: "true"}, "data/" + hash + "/" + partition + "/" + file},
+		{"object storage without partition paths", iceberg.Properties{
+			ObjectStoreEnabledKey:               "true",
+			WriteObjectStorePartitionedPathsKey: "false",
+		}, "data/" + hash + "-" + file},
+		{"object storage custom path", iceberg.Properties{
+			ObjectStoreEnabledKey: "true",
+			WriteDataPathKey:      "custom",
+		}, "custom/" + hash + "/" + partition + "/" + file},
+	} {
+		s.Run(tt.name, func() {
+			loc := filepath.ToSlash(s.T().TempDir())
+			props := maps.Clone(tt.props)
+			if dataPath, ok := props[WriteDataPathKey]; ok {
+				props[WriteDataPathKey] = loc + "/" + dataPath
 			}
-		},
+
+			spec := iceberg.NewPartitionSpec()
+			meta, err := NewMetadata(icebergSchema, &spec, UnsortedSortOrder, loc, props)
+			s.Require().NoError(err)
+			metaBuilder, err := MetadataBuilderFromBase(meta, "")
+			s.Require().NoError(err)
+
+			writeUUID := uuid.New()
+			args := recordWritingArgs{
+				sc:        arrSchema,
+				fs:        iceio.LocalFS{},
+				writeUUID: &writeUUID,
+				counter: func(yield func(int) bool) {
+					for i := 0; ; i++ {
+						if !yield(i) {
+							break
+						}
+					}
+				},
+			}
+			factory, err := newWriterFactory(loc, args, metaBuilder, icebergSchema, 1024*1024)
+			s.Require().NoError(err)
+			defer factory.closeAll()
+
+			outputCh := make(chan iceberg.DataFile, 1)
+			writer := factory.newRollingDataWriter(s.ctx, partition, nil, outputCh, factory.currentSpec)
+
+			record := s.buildRecord(arrSchema, 5)
+			defer record.Release()
+
+			s.Require().NoError(writer.Add(record))
+			s.Require().NoError(writer.closeAndWait())
+			close(outputCh)
+
+			df := <-outputCh
+			s.Require().NotNil(df)
+			s.Regexp("^"+regexp.QuoteMeta(loc)+"/"+tt.want+"$", df.FilePath())
+		})
 	}
-	factory, err := newWriterFactory(loc, args, metaBuilder, icebergSchema, 1024*1024)
-	s.Require().NoError(err)
-	defer factory.closeAll()
-
-	provider, err := factory.partitionLocProvider("dt=2026-06-04")
-	s.Require().NoError(err)
-	_, ok := provider.(*objectStoreLocationProvider)
-	s.True(ok, "expected objectStoreLocationProvider for partitioned writes when write.object-storage.enabled=true")
-
-	// Hashed prefix should appear before the file name for object storage layout.
-	dataLoc := provider.NewDataLocation("a")
-	s.Contains(dataLoc, "table_location/data/dt=2026-06-04/")
-	s.NotEqual("table_location/data/dt=2026-06-04/a", dataLoc,
-		"object storage layout should inject an entropy hash prefix between partition dir and file")
 }
 
 // TestSortsRowsBeforeWriting exercises the sort-on-write path: the rolling
@@ -792,7 +904,7 @@ func (s *RollingDataWriterTestSuite) TestSortsRowsBeforeWriting() {
 	defer record.Release()
 
 	outputCh := make(chan iceberg.DataFile, 10)
-	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh)
+	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 	s.Require().NoError(writer.Add(record))
 	s.Require().NoError(writer.closeAndWait())
 	close(outputCh)
@@ -876,7 +988,7 @@ func (s *RollingDataWriterTestSuite) TestUnsortedOrderIsNoOp() {
 	defer record.Release()
 
 	outputCh := make(chan iceberg.DataFile, 10)
-	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh)
+	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 	s.Require().NoError(writer.Add(record))
 	s.Require().NoError(writer.closeAndWait())
 	close(outputCh)
@@ -966,7 +1078,7 @@ func (s *RollingDataWriterTestSuite) TestStreamRecoversWriterClosePanic() {
 			factory.format = panicOnCloseFormat{FileFormat: factory.format, bytesWritten: tt.bytesWritten}
 
 			outputCh := make(chan iceberg.DataFile, 1)
-			writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh)
+			writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
 
 			record := s.buildRecord(arrSchema, 5)
 			defer record.Release()
@@ -1129,16 +1241,14 @@ func (s *RollingDataWriterTestSuite) TestConcurrentAddDuringStreamErrorLeaksNoth
 	var atRetain, done sync.WaitGroup
 	atRetain.Add(senders)
 	for range senders {
-		done.Add(1)
-		go func() {
-			defer done.Done()
+		done.Go(func() {
 			record := s.buildRecord(arrSchema, 3)
 			// Add retains (via gatedRetainRecord.Retain, which parks the sender
 			// between the closed check and the enqueue) then enqueues or aborts;
 			// the caller always drops its own reference afterward.
 			_ = writer.Add(gatedRetainRecord{RecordBatch: record, retainGate: retainGate, atRetain: &atRetain})
 			record.Release()
-		}()
+		})
 	}
 
 	atRetain.Wait() // every sender is past its closed check, parked in Retain

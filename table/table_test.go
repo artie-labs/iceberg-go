@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -46,7 +47,7 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
 	"github.com/artie-labs/iceberg-go/catalog/sql"
-	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/iomock"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/google/uuid"
@@ -112,10 +113,10 @@ func (t *TableWritingTestSuite) mustDataFile(spec iceberg.PartitionSpec, path st
 }
 
 func (t *TableTestSuite) SetupSuite() {
-	var mockfs internal.MockFS
+	var mockfs iomock.MockFS
 	mockfs.Test(t.T())
 	mockfs.On("Open", "s3://bucket/test/location/uuid.metadata.json").
-		Return(&internal.MockFile{Contents: bytes.NewReader([]byte(table.ExampleTableMetadataV2))}, nil)
+		Return(&iomock.MockFile{Contents: bytes.NewReader([]byte(table.ExampleTableMetadataV2))}, nil)
 	defer mockfs.AssertExpectations(t.T())
 
 	tbl, err := table.NewFromLocation(
@@ -138,14 +139,16 @@ func (t *TableTestSuite) SetupSuite() {
 }
 
 func (t *TableTestSuite) TestNewTableFromReadFile() {
-	var mockfsReadFile internal.MockFSReadFile
+	type key struct{}
+	var mockfsReadFile iomock.MockFSReadFile
 	mockfsReadFile.Test(t.T())
 	mockfsReadFile.On("ReadFile", "s3://bucket/test/location/uuid.metadata.json").
 		Return([]byte(table.ExampleTableMetadataV2), nil)
 	defer mockfsReadFile.AssertExpectations(t.T())
 
+	ctx := context.WithValue(t.T().Context(), key{}, "caller")
 	tbl2, err := table.NewFromLocation(
-		t.T().Context(),
+		ctx,
 		[]string{"foo"},
 		"s3://bucket/test/location/uuid.metadata.json",
 		func(ctx context.Context) (iceio.IO, error) {
@@ -155,6 +158,8 @@ func (t *TableTestSuite) TestNewTableFromReadFile() {
 	)
 	t.Require().NoError(err)
 	t.Require().NotNil(tbl2)
+	t.Require().NotNil(mockfsReadFile.ReadFileCtx)
+	t.Equal("caller", mockfsReadFile.ReadFileCtx.Value(key{}))
 
 	t.True(t.tbl.Equals(*tbl2))
 }
@@ -172,7 +177,7 @@ func (t *TableTestSuite) TestNewTableFromReadFileGzipped() {
 		log.Fatalf("Error closing gzip writer: %v", err)
 	}
 
-	var mockfsReadFile internal.MockFSReadFile
+	var mockfsReadFile iomock.MockFSReadFile
 	mockfsReadFile.Test(t.T())
 	mockfsReadFile.On("ReadFile", "s3://bucket/test/location/uuid.gz.metadata.json").
 		Return(b.Bytes(), nil)
@@ -202,7 +207,7 @@ func (t *TableTestSuite) TestNewTableFromReadFileZstd() {
 	t.Require().NoError(err)
 	t.Require().NoError(enc.Close())
 
-	var mockfsReadFile internal.MockFSReadFile
+	var mockfsReadFile iomock.MockFSReadFile
 	mockfsReadFile.Test(t.T())
 	mockfsReadFile.On("ReadFile", "s3://bucket/test/location/uuid.zstd.metadata.json").
 		Return(b.Bytes(), nil)
@@ -232,7 +237,7 @@ func (t *TableTestSuite) TestNewTableFromReadFileZstdAlternateSuffix() {
 	t.Require().NoError(err)
 	t.Require().NoError(enc.Close())
 
-	var mockfsReadFile internal.MockFSReadFile
+	var mockfsReadFile iomock.MockFSReadFile
 	mockfsReadFile.Test(t.T())
 	mockfsReadFile.On("ReadFile", "s3://bucket/test/location/uuid.metadata.json.zstd").
 		Return(b.Bytes(), nil)
@@ -262,10 +267,10 @@ func (t *TableTestSuite) TestNewTableFromOpenZstd() {
 	t.Require().NoError(err)
 	t.Require().NoError(enc.Close())
 
-	var mockfs internal.MockFS
+	var mockfs iomock.MockFS
 	mockfs.Test(t.T())
 	mockfs.On("Open", "s3://bucket/test/location/uuid.zstd.metadata.json").
-		Return(&internal.MockFile{Contents: bytes.NewReader(b.Bytes())}, nil)
+		Return(&iomock.MockFile{Contents: bytes.NewReader(b.Bytes())}, nil)
 	defer mockfs.AssertExpectations(t.T())
 
 	tbl2, err := table.NewFromLocation(
@@ -292,10 +297,10 @@ func (t *TableTestSuite) TestNewTableFromOpenZstdAlternateSuffix() {
 	t.Require().NoError(err)
 	t.Require().NoError(enc.Close())
 
-	var mockfs internal.MockFS
+	var mockfs iomock.MockFS
 	mockfs.Test(t.T())
 	mockfs.On("Open", "s3://bucket/test/location/uuid.metadata.json.zstd").
-		Return(&internal.MockFile{Contents: bytes.NewReader(b.Bytes())}, nil)
+		Return(&iomock.MockFile{Contents: bytes.NewReader(b.Bytes())}, nil)
 	defer mockfs.AssertExpectations(t.T())
 
 	tbl2, err := table.NewFromLocation(
@@ -459,17 +464,12 @@ func (t *TableWritingTestSuite) SetupSuite() {
 		iceberg.NestedField{ID: 1, Name: "long", Type: iceberg.PrimitiveTypes.Int64},
 		iceberg.NestedField{
 			ID: 2, Name: "list",
-			Type:     &iceberg.ListType{ElementID: 4, Element: iceberg.PrimitiveTypes.Int64},
+			Type:     iceberg.NewListType(4, iceberg.PrimitiveTypes.Int64, false),
 			Required: true,
 		},
 		iceberg.NestedField{
 			ID: 3, Name: "map",
-			Type: &iceberg.MapType{
-				KeyID:     5,
-				KeyType:   iceberg.PrimitiveTypes.String,
-				ValueID:   6,
-				ValueType: iceberg.PrimitiveTypes.Int64,
-			},
+			Type:     iceberg.NewMapType(5, iceberg.PrimitiveTypes.String, 6, iceberg.PrimitiveTypes.Int64, false),
 			Required: true,
 		},
 		iceberg.NestedField{ID: 7, Name: "double", Type: iceberg.PrimitiveTypes.Float64})
@@ -510,7 +510,7 @@ func (t *TableWritingTestSuite) getMetadataLoc() string {
 }
 
 func (t *TableWritingTestSuite) writeParquet(fio iceio.WriteFileIO, filePath string, arrTbl arrow.Table) {
-	fo, err := fio.Create(filePath)
+	fo, err := fio.Create(context.Background(), filePath)
 	t.Require().NoError(err)
 
 	t.Require().NoError(pqarrow.WriteTable(arrTbl, fo, arrTbl.NumRows(),
@@ -518,7 +518,7 @@ func (t *TableWritingTestSuite) writeParquet(fio iceio.WriteFileIO, filePath str
 }
 
 func (t *TableWritingTestSuite) writeParquetWithStoredSchema(fio iceio.WriteFileIO, filePath string, arrTbl arrow.Table) {
-	fo, err := fio.Create(filePath)
+	fo, err := fio.Create(context.Background(), filePath)
 	t.Require().NoError(err)
 
 	t.Require().NoError(pqarrow.WriteTable(arrTbl, fo, arrTbl.NumRows(),
@@ -556,7 +556,7 @@ func (t *TableWritingTestSuite) TestAddFilesUnpartitioned() {
 	}
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, files, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files, nil, false))
 
 	stagedTbl, err := tx.StagedTable()
 	t.Require().NoError(err)
@@ -605,7 +605,7 @@ func (t *TableWritingTestSuite) TestAddFilesFileNotFound() {
 
 	files = append(files, t.location+"/unpartitioned_file_not_found/unknown.parquet")
 	tx := tbl.NewTransaction()
-	err := tx.AddFiles(t.ctx, files, nil, false)
+	err := tx.AddDataFilesByPath(t.ctx, files, nil, false)
 	t.Error(err)
 	t.ErrorIs(err, fs.ErrNotExist)
 }
@@ -624,7 +624,7 @@ func (t *TableWritingTestSuite) TestAddFilesUnpartitionedHasFieldIDs() {
 	}
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, files, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files, nil, false))
 
 	stagedTbl, err := tx.StagedTable()
 	t.Require().NoError(err)
@@ -679,7 +679,7 @@ func (t *TableWritingTestSuite) TestAddFilesFieldIDsWithDifferentNames() {
 	}
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, files, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files, nil, false))
 
 	stagedTbl, err := tx.StagedTable()
 	t.Require().NoError(err)
@@ -735,7 +735,7 @@ func (t *TableWritingTestSuite) TestAddFilesFailsSchemaMismatch() {
 	files := []string{filePath}
 
 	tx := tbl.NewTransaction()
-	err = tx.AddFiles(t.ctx, files, nil, false)
+	err = tx.AddDataFilesByPath(t.ctx, files, nil, false)
 	t.Error(err)
 	t.EqualError(err, `error encountered during file conversion: invalid schema: mismatch in fields:
    Table Field               Requested Field
@@ -775,7 +775,7 @@ func (t *TableWritingTestSuite) TestAddFilesPartitionedTable() {
 	}
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, files, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files, nil, false))
 
 	stagedTbl, err := tx.StagedTable()
 	t.Require().NoError(err)
@@ -799,11 +799,11 @@ func (t *TableWritingTestSuite) TestAddFilesPartitionedTable() {
 			},
 		})
 
-	m, err := stagedTbl.CurrentSnapshot().Manifests(mustFS(t.T(), tbl))
+	m, err := stagedTbl.CurrentSnapshot().Manifests(t.T().Context(), mustFS(t.T(), tbl))
 	t.Require().NoError(err)
 
 	for _, manifest := range m {
-		for e, err := range manifest.Entries(mustFS(t.T(), tbl), false) {
+		for e, err := range manifest.Entries(t.T().Context(), mustFS(t.T(), tbl), false) {
 			t.Require().NoError(err)
 			t.Equal(map[int]any{
 				1000: int32(123), 1001: int32(650),
@@ -832,9 +832,9 @@ func (t *TableWritingTestSuite) TestAddFilesToBucketPartitionedTableFails() {
 	}
 
 	tx := tbl.NewTransaction()
-	err := tx.AddFiles(t.ctx, files, nil, false)
+	err := tx.AddDataFilesByPath(t.ctx, files, nil, false)
 	t.Error(err)
-	t.ErrorContains(err, "cannot infer partition value from parquet metadata for a non-linear partition field: baz_bucket_3 with transform bucket[3]")
+	t.ErrorContains(err, "cannot infer partition field \"baz_bucket_3\"")
 }
 
 func (t *TableWritingTestSuite) TestAddFilesToPartitionedTableFailsLowerAndUpperMismatch() {
@@ -860,7 +860,7 @@ func (t *TableWritingTestSuite) TestAddFilesToPartitionedTableFailsLowerAndUpper
 	}
 
 	tx := tbl.NewTransaction()
-	err := tx.AddFiles(t.ctx, files, nil, false)
+	err := tx.AddDataFilesByPath(t.ctx, files, nil, false)
 	t.Error(err)
 	t.ErrorContains(err, "cannot infer partition value from parquet metadata as there is more than one value for partition field: baz. (low: 123, high: 124)")
 }
@@ -898,7 +898,7 @@ func (t *TableWritingTestSuite) TestAddFilesWithLargeAndRegular() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), filePathLarge, arrTableLarge)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{filePath, filePathLarge}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{filePath, filePathLarge}, nil, false))
 
 	scan, err := tx.Scan(table.WithOptions(iceberg.Properties{
 		table.ScanOptionArrowUseLargeTypes: "true",
@@ -921,7 +921,7 @@ func (t *TableWritingTestSuite) TestScanWithOptionsAliasing() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), filePath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{filePath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{filePath}, nil, false))
 
 	opts := iceberg.Properties{
 		table.ScanOptionArrowUseLargeTypes: "false",
@@ -946,7 +946,7 @@ func (t *TableWritingTestSuite) TestAddFilesValidUpcast() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), filePath, t.arrTablePromotedTypes)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{filePath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{filePath}, nil, false))
 
 	scan, err := tx.Scan()
 	t.Require().NoError(err)
@@ -994,7 +994,7 @@ func (t *TableWritingTestSuite) TestAddFilesSubsetOfSchema() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), filePath, withoutCol)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{filePath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{filePath}, nil, false))
 
 	scan, err := tx.Scan()
 	t.Require().NoError(err)
@@ -1029,9 +1029,9 @@ func (t *TableWritingTestSuite) TestAddFilesDuplicateFilesInFilePaths() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), filePath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	err := tx.AddFiles(t.ctx, []string{filePath, filePath}, nil, false)
+	err := tx.AddDataFilesByPath(t.ctx, []string{filePath, filePath}, nil, false)
 	t.Error(err)
-	t.ErrorContains(err, "file paths must be unique for AddFiles")
+	t.ErrorContains(err, "file paths must be unique for AddDataFilesByPath")
 }
 
 func (t *TableWritingTestSuite) TestAddFilesReferencedByCurrentSnapshot() {
@@ -1049,9 +1049,9 @@ func (t *TableWritingTestSuite) TestAddFilesReferencedByCurrentSnapshot() {
 	}
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, files, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files, nil, false))
 
-	err := tx.AddFiles(t.ctx, files[len(files)-1:], nil, false)
+	err := tx.AddDataFilesByPath(t.ctx, files[len(files)-1:], nil, false)
 	t.Error(err)
 	t.ErrorContains(err, "cannot add files that are already referenced by table, files:")
 }
@@ -1071,9 +1071,9 @@ func (t *TableWritingTestSuite) TestAddFilesReferencedCurrentSnapshotIgnoreDupli
 	}
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, files, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files, nil, false))
 
-	t.Require().NoError(tx.AddFiles(t.ctx, files[len(files)-1:], nil, true))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files[len(files)-1:], nil, true))
 	staged, err := tx.StagedTable()
 	t.Require().NoError(err)
 
@@ -1111,7 +1111,7 @@ func (m *mockedCatalog) CommitTable(ctx context.Context, ident table.Identifier,
 	return meta, "", nil
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFiles() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesByPath() {
 	fs := iceio.LocalFS{}
 
 	files := make([]string, 0)
@@ -1139,12 +1139,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFiles() {
 	)
 	for i := range 5 {
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.AddFiles(ctx, files[i:i+1], nil, false))
+		t.Require().NoError(tx.AddDataFilesByPath(ctx, files[i:i+1], nil, false))
 		tbl, err = tx.Commit(ctx)
 		t.Require().NoError(err)
 	}
 
-	mflist, err := tbl.CurrentSnapshot().Manifests(mustFS(t.T(), tbl))
+	mflist, err := tbl.CurrentSnapshot().Manifests(ctx, mustFS(t.T(), tbl))
 	t.Require().NoError(err)
 	t.Len(mflist, 5)
 
@@ -1169,7 +1169,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFiles() {
 	t.writeParquet(fs, combinedFilePath, combined)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ReplaceDataFiles(ctx, files[:2], []string{combinedFilePath}, nil))
+	t.Require().NoError(tx.ReplaceDataFilesByPath(ctx, files[:2], []string{combinedFilePath}, nil))
 
 	staged, err := tx.StagedTable()
 	t.Require().NoError(err)
@@ -1268,14 +1268,14 @@ func (t *TableWritingTestSuite) TestAddDataFilesMultipleSpecs() {
 	// One manifest per spec, each declaring its own spec id and carrying
 	// entries whose spec ids and partition tuples round-trip.
 	snap := tbl.CurrentSnapshot()
-	manifests, err := snap.Manifests(fs)
+	manifests, err := snap.Manifests(t.T().Context(), fs)
 	t.Require().NoError(err)
 	t.Require().Len(manifests, 2)
 
 	filesBySpec := map[int32]iceberg.DataFile{}
 	for _, m := range manifests {
 		numEntries := 0
-		for entry, err := range m.Entries(fs, false) {
+		for entry, err := range m.Entries(t.T().Context(), fs, false) {
 			t.Require().NoError(err)
 			numEntries++
 			df := entry.DataFile()
@@ -1383,7 +1383,7 @@ func (t *TableWritingTestSuite) TestAddDataFilesAutoNameMapping() {
 	}
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesAutoNameMapping() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesAutoNameMapping() {
 	for _, tc := range []struct {
 		name      string
 		opts      []table.WriteOption
@@ -1416,7 +1416,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesAutoNameMapping
 			addFile := t.mustDataFile(*iceberg.UnpartitionedSpec, replacementPath, nil, 1, mustFileSize(t.T(), replacementPath))
 
 			tx = tbl.NewTransaction()
-			t.Require().NoError(tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil, tc.opts...))
+			t.Require().NoError(tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil, tc.opts...))
 
 			staged, err := tx.StagedTable()
 			t.Require().NoError(err)
@@ -1426,7 +1426,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesAutoNameMapping
 	}
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFiles() {
+func (t *TableWritingTestSuite) TestReplaceDataFiles() {
 	ident := table.Identifier{"default", "replace_data_files_with_datafiles_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1438,7 +1438,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFiles() {
 	}
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, files, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, files, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1452,7 +1452,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFiles() {
 	addFile := t.mustDataFile(*iceberg.UnpartitionedSpec, replacementPath, nil, 1, mustFileSize(t.T(), replacementPath))
 
 	tx = tbl.NewTransaction()
-	t.Require().NoError(tx.ReplaceDataFilesWithDataFiles(t.ctx, deleteFiles, []iceberg.DataFile{addFile}, nil))
+	t.Require().NoError(tx.ReplaceDataFiles(t.ctx, deleteFiles, []iceberg.DataFile{addFile}, nil))
 
 	staged, err := tx.StagedTable()
 	t.Require().NoError(err)
@@ -1461,7 +1461,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFiles() {
 	t.Equal("2", staged.CurrentSnapshot().Summary.Properties["deleted-data-files"])
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDoesNotCarryEmptyManifests() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesDoesNotCarryEmptyManifests() {
 	ident := table.Identifier{"default", "replace_data_files_drops_empty_manifests_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1482,20 +1482,20 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDoesNotCarryEmp
 	for i := 1; i <= 5; i++ {
 		next := writeDataFile(fmt.Sprintf("data-%d", i))
 		tx = tbl.NewTransaction()
-		t.Require().NoError(tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{current}, []iceberg.DataFile{next}, nil))
+		t.Require().NoError(tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{current}, []iceberg.DataFile{next}, nil))
 		tbl, err = tx.Commit(t.ctx)
 		t.Require().NoError(err)
 		current = next
 	}
 
-	manifests, err := tbl.CurrentSnapshot().Manifests(mustFS(t.T(), tbl))
+	manifests, err := tbl.CurrentSnapshot().Manifests(t.T().Context(), mustFS(t.T(), tbl))
 	t.Require().NoError(err)
 	t.Len(manifests, 2, "repeated overwrites should keep only the current add manifest and current delete manifest")
 
 	var liveEntries, emptyCurrentManifests int
 	for _, manifest := range manifests {
 		manifestLiveEntries := 0
-		for entry, err := range manifest.Entries(mustFS(t.T(), tbl), true) {
+		for entry, err := range manifest.Entries(t.T().Context(), mustFS(t.T(), tbl), true) {
 			t.Require().NoError(err)
 			t.Equal(current.FilePath(), entry.DataFile().FilePath())
 			manifestLiveEntries++
@@ -1510,7 +1510,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDoesNotCarryEmp
 	t.Equal(1, emptyCurrentManifests)
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesValidatesPartitionSpecID() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesValidatesPartitionSpecID() {
 	ident := table.Identifier{"default", "replace_data_files_with_datafiles_spec_validation_v" + strconv.Itoa(t.formatVersion)}
 	spec := iceberg.NewPartitionSpec(
 		iceberg.PartitionField{SourceIDs: []int{4}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "baz"},
@@ -1521,7 +1521,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesValidatesPartit
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1535,12 +1535,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesValidatesPartit
 		map[int]any{1000: int32(123)}, 1, 1)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "unregistered partition spec id 999")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesValidatesPartitionData() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesValidatesPartitionData() {
 	ident := table.Identifier{"default", "replace_data_files_with_datafiles_partition_validation_v" + strconv.Itoa(t.formatVersion)}
 	spec := iceberg.NewPartitionSpec(
 		iceberg.PartitionField{SourceIDs: []int{4}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "baz"},
@@ -1551,7 +1551,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesValidatesPartit
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1561,7 +1561,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesValidatesPartit
 		map[int]any{}, 1, 1)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "missing partition value")
 }
@@ -1675,10 +1675,10 @@ func (t *TableWritingTestSuite) TestAddDataFilesEmptySlice() {
 }
 
 // ============================================================================
-// ReplaceDataFilesWithDataFiles Error Path Tests
+// ReplaceDataFiles Error Path Tests
 // ============================================================================
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDuplicateAddPaths() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateAddPaths() {
 	ident := table.Identifier{"default", "replace_data_files_dup_add_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1686,7 +1686,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDuplicateAddPat
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1695,12 +1695,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDuplicateAddPat
 		fmt.Sprintf("%s/replace_data_files_dup_add_v%d/new.parquet", t.location, t.formatVersion), nil, 1, 100)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile, addFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile, addFile}, nil)
 	t.Error(err)
-	t.ErrorContains(err, "add data file paths must be unique for ReplaceDataFilesWithDataFiles")
+	t.ErrorContains(err, "add data file paths must be unique for ReplaceDataFiles")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDuplicateDeletePaths() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateDeletePaths() {
 	ident := table.Identifier{"default", "replace_data_files_dup_del_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1708,7 +1708,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDuplicateDelete
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1717,12 +1717,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDuplicateDelete
 		fmt.Sprintf("%s/replace_data_files_dup_del_v%d/new.parquet", t.location, t.formatVersion), nil, 1, 100)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile, deleteFile}, []iceberg.DataFile{addFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile, deleteFile}, []iceberg.DataFile{addFile}, nil)
 	t.Error(err)
-	t.ErrorContains(err, "delete data file paths must be unique for ReplaceDataFilesWithDataFiles")
+	t.ErrorContains(err, "delete data file paths must be unique for ReplaceDataFiles")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesAddAlreadyReferenced() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesAddAlreadyReferenced() {
 	ident := table.Identifier{"default", "replace_data_files_add_ref_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1732,7 +1732,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesAddAlreadyRefer
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath2, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath1, existingPath2}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath1, existingPath2}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1740,12 +1740,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesAddAlreadyRefer
 	addFile := t.mustDataFile(*iceberg.UnpartitionedSpec, existingPath2, nil, 1, mustFileSize(t.T(), existingPath2))
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "cannot add files that are already referenced by table")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDeleteNotInTable() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesDeleteNotInTable() {
 	ident := table.Identifier{"default", "replace_data_files_del_not_found_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1753,7 +1753,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDeleteNotInTabl
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1763,12 +1763,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDeleteNotInTabl
 		fmt.Sprintf("%s/replace_data_files_del_not_found_v%d/new.parquet", t.location, t.formatVersion), nil, 1, 100)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{nonExistentFile}, []iceberg.DataFile{addFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{nonExistentFile}, []iceberg.DataFile{addFile}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "cannot delete files that do not belong to the table")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesNilDeleteFile() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesNilDeleteFile() {
 	ident := table.Identifier{"default", "replace_data_files_nil_del_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1776,7 +1776,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesNilDeleteFile()
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1784,12 +1784,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesNilDeleteFile()
 		fmt.Sprintf("%s/replace_data_files_nil_del_v%d/new.parquet", t.location, t.formatVersion), nil, 1, 100)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{nil}, []iceberg.DataFile{addFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{nil}, []iceberg.DataFile{addFile}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "nil data file at index 0")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesNilAddFile() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesNilAddFile() {
 	ident := table.Identifier{"default", "replace_data_files_nil_add_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1797,19 +1797,19 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesNilAddFile() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
 	deleteFile := t.mustDataFile(*iceberg.UnpartitionedSpec, existingPath, nil, 1, mustFileSize(t.T(), existingPath))
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{nil}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{nil}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "nil data file at index 0")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesNoSnapshot() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesNoSnapshot() {
 	ident := table.Identifier{"default", "replace_data_files_no_snapshot_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1819,12 +1819,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesNoSnapshot() {
 		fmt.Sprintf("%s/replace_data_files_no_snapshot_v%d/add.parquet", t.location, t.formatVersion), nil, 1, 100)
 
 	tx := tbl.NewTransaction()
-	err := tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
+	err := tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{addFile}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "cannot replace files in a table without an existing snapshot")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesInvalidAddContentType() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesInvalidAddContentType() {
 	ident := table.Identifier{"default", "replace_data_files_invalid_add_content_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1832,7 +1832,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesInvalidAddConte
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1845,17 +1845,17 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesInvalidAddConte
 	invalidAddFile := builder.Build()
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{invalidAddFile}, nil)
+	err = tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{deleteFile}, []iceberg.DataFile{invalidAddFile}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "adding files other than data files is not yet implemented")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesEmptyBoth() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesEmptyBoth() {
 	ident := table.Identifier{"default", "replace_data_files_empty_both_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
 	tx := tbl.NewTransaction()
-	err := tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{}, []iceberg.DataFile{}, nil)
+	err := tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{}, []iceberg.DataFile{}, nil)
 	t.NoError(err)
 
 	staged, err := tx.StagedTable()
@@ -1863,7 +1863,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesEmptyBoth() {
 	t.Nil(staged.CurrentSnapshot())
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDelegatesToAddDataFiles() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesDelegatesToAddDataFiles() {
 	ident := table.Identifier{"default", "replace_data_files_delegate_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1873,7 +1873,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDelegatesToAddD
 	addFile := t.mustDataFile(*iceberg.UnpartitionedSpec, filePath, nil, 1, mustFileSize(t.T(), filePath))
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ReplaceDataFilesWithDataFiles(t.ctx, []iceberg.DataFile{}, []iceberg.DataFile{addFile}, nil))
+	t.Require().NoError(tx.ReplaceDataFiles(t.ctx, []iceberg.DataFile{}, []iceberg.DataFile{addFile}, nil))
 
 	staged, err := tx.StagedTable()
 	t.Require().NoError(err)
@@ -1882,10 +1882,10 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesWithDataFilesDelegatesToAddD
 }
 
 // ============================================================================
-// ReplaceDataFiles (string paths) Error Path Tests
+// ReplaceDataFilesByPath (string paths) Error Path Tests
 // ============================================================================
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateDeletePaths() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesByPathDuplicateDeletePaths() {
 	ident := table.Identifier{"default", "replace_data_files_dup_del_paths_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1893,7 +1893,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateDeletePaths() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1901,12 +1901,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateDeletePaths() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), newPath, t.arrTbl)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFiles(t.ctx, []string{existingPath, existingPath}, []string{newPath}, nil)
+	err = tx.ReplaceDataFilesByPath(t.ctx, []string{existingPath, existingPath}, []string{newPath}, nil)
 	t.Error(err)
-	t.ErrorContains(err, "delete file paths must be unique for ReplaceDataFiles")
+	t.ErrorContains(err, "delete file paths must be unique for ReplaceDataFilesByPath")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateAddPaths() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesByPathDuplicateAddPaths() {
 	ident := table.Identifier{"default", "replace_data_files_dup_add_paths_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1914,7 +1914,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateAddPaths() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1922,12 +1922,12 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesDuplicateAddPaths() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), newPath, t.arrTbl)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFiles(t.ctx, []string{existingPath}, []string{newPath, newPath}, nil)
+	err = tx.ReplaceDataFilesByPath(t.ctx, []string{existingPath}, []string{newPath, newPath}, nil)
 	t.Error(err)
-	t.ErrorContains(err, "add file paths must be unique for ReplaceDataFiles")
+	t.ErrorContains(err, "add file paths must be unique for ReplaceDataFilesByPath")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesAddAlreadyReferenced() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesByPathAddAlreadyReferenced() {
 	ident := table.Identifier{"default", "replace_data_files_add_already_ref_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1937,17 +1937,17 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesAddAlreadyReferenced() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath2, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath1, existingPath2}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath1, existingPath2}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFiles(t.ctx, []string{existingPath1}, []string{existingPath2}, nil)
+	err = tx.ReplaceDataFilesByPath(t.ctx, []string{existingPath1}, []string{existingPath2}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "cannot add files that are already referenced by table")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesDeleteNotInTable() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesByPathDeleteNotInTable() {
 	ident := table.Identifier{"default", "replace_data_files_del_not_in_table_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
@@ -1955,7 +1955,7 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesDeleteNotInTable() {
 	t.writeParquet(mustFS(t.T(), tbl).(iceio.WriteFileIO), existingPath, t.arrTbl)
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.AddFiles(t.ctx, []string{existingPath}, nil, false))
+	t.Require().NoError(tx.AddDataFilesByPath(t.ctx, []string{existingPath}, nil, false))
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
 
@@ -1965,17 +1965,17 @@ func (t *TableWritingTestSuite) TestReplaceDataFilesDeleteNotInTable() {
 	nonExistentPath := fmt.Sprintf("%s/replace_data_files_del_not_in_table_v%d/nonexistent.parquet", t.location, t.formatVersion)
 
 	tx = tbl.NewTransaction()
-	err = tx.ReplaceDataFiles(t.ctx, []string{nonExistentPath}, []string{newPath}, nil)
+	err = tx.ReplaceDataFilesByPath(t.ctx, []string{nonExistentPath}, []string{newPath}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "cannot delete files that do not belong to the table")
 }
 
-func (t *TableWritingTestSuite) TestReplaceDataFilesNoSnapshot() {
+func (t *TableWritingTestSuite) TestReplaceDataFilesByPathNoSnapshot() {
 	ident := table.Identifier{"default", "replace_data_files_no_snapshot_paths_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchema)
 
 	tx := tbl.NewTransaction()
-	err := tx.ReplaceDataFiles(t.ctx, []string{"delete.parquet"}, []string{"add.parquet"}, nil)
+	err := tx.ReplaceDataFilesByPath(t.ctx, []string{"delete.parquet"}, []string{"add.parquet"}, nil)
 	t.Error(err)
 	t.ErrorContains(err, "cannot replace files in a table without an existing snapshot")
 }
@@ -2013,12 +2013,12 @@ func (t *TableWritingTestSuite) TestExpireSnapshots() {
 
 	for i := range 5 {
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.AddFiles(ctx, files[i:i+1], nil, false))
+		t.Require().NoError(tx.AddDataFilesByPath(ctx, files[i:i+1], nil, false))
 		tbl, err = tx.Commit(ctx)
 		t.Require().NoError(err)
 	}
 
-	mflist, err := tbl.CurrentSnapshot().Manifests(tblfs)
+	mflist, err := tbl.CurrentSnapshot().Manifests(ctx, tblfs)
 	t.Require().NoError(err)
 	t.Len(mflist, 5)
 	t.Require().Equal(5, len(tbl.Metadata().Snapshots()))
@@ -2064,7 +2064,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsNoOpWhenNothingToExpire() {
 	// Create 3 snapshots
 	for i := range 3 {
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.AddFiles(ctx, files[i:i+1], nil, false))
+		t.Require().NoError(tx.AddDataFilesByPath(ctx, files[i:i+1], nil, false))
 		tbl, err = tx.Commit(ctx)
 		t.Require().NoError(err)
 	}
@@ -2130,7 +2130,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsUsesTableProperties() {
 
 	for i := range 5 {
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.AddFiles(ctx, files[i:i+1], nil, false))
+		t.Require().NoError(tx.AddDataFilesByPath(ctx, files[i:i+1], nil, false))
 		tbl, err = tx.Commit(ctx)
 		t.Require().NoError(err)
 	}
@@ -2182,7 +2182,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsWithMissingParent() {
 	// Create 5 snapshots, each one with a parent pointing to the previous
 	for i := range 5 {
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.AddFiles(ctx, files[i:i+1], nil, false))
+		t.Require().NoError(tx.AddDataFilesByPath(ctx, files[i:i+1], nil, false))
 		tbl, err = tx.Commit(ctx)
 		t.Require().NoError(err)
 	}
@@ -2241,7 +2241,8 @@ type validatingCatalog struct {
 }
 
 func (m *validatingCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
-	return nil, nil
+	return table.New(ident, m.metadata, "",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, m), nil
 }
 
 func (m *validatingCatalog) CommitTable(ctx context.Context, ident table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
@@ -2262,166 +2263,120 @@ func (m *validatingCatalog) CommitTable(ctx context.Context, ident table.Identif
 	return meta, "", nil
 }
 
-// TestExpireSnapshotsRejectsOnRefRollback verifies that ExpireSnapshots fails
-// when a ref is rolled back to an ancestor snapshot concurrently.
-//
-// Scenario:
-//   - main -> snapshot 5 (newest), chain: 5 <- 4 <- 3 <- 2 <- 1
-//   - ExpireSnapshots calculates: keep {5, 4, 3}, delete {2, 1}
-//   - Concurrently, client rolls main -> snapshot 2
-//   - Without assertion: would delete snapshots 1, leaving main with only 1 accessible snapshot
-//   - With assertion: commit fails because main's snapshot ID changed
-func (t *TableWritingTestSuite) TestExpireSnapshotsRejectsOnRefRollback() {
-	fs := iceio.LocalFS{}
-
-	files := make([]string, 0)
-	for i := range 5 {
-		filePath := fmt.Sprintf("%s/expire_reject_rollback_v%d/data-%d.parquet", t.location, t.formatVersion, i)
-		t.writeParquet(fs, filePath, t.arrTablePromotedTypes)
-		files = append(files, filePath)
-	}
-
-	ident := table.Identifier{"default", "expire_reject_rollback_v" + strconv.Itoa(t.formatVersion)}
-	meta, err := table.NewMetadata(t.tableSchemaPromotedTypes, iceberg.UnpartitionedSpec,
-		table.UnsortedSortOrder, t.location, iceberg.Properties{table.PropertyFormatVersion: strconv.Itoa(t.formatVersion)})
-	t.Require().NoError(err)
-
-	ctx := context.Background()
-	cat := &validatingCatalog{meta}
-
-	tbl := table.New(
-		ident,
-		meta,
-		t.getMetadataLoc(),
-		func(ctx context.Context) (iceio.IO, error) {
-			return fs, nil
-		},
-		cat,
-	)
-
-	// Create 5 snapshots
-	for i := range 5 {
-		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.AddFiles(ctx, files[i:i+1], nil, false))
-		tbl, err = tx.Commit(ctx)
-		t.Require().NoError(err)
-	}
-
-	t.Require().Equal(5, len(tbl.Metadata().Snapshots()))
-
-	// Get snapshot IDs for later use
-	snapshots := tbl.Metadata().Snapshots()
-	snapshot2 := snapshots[1] // Second snapshot (index 1)
-
-	// Start ExpireSnapshots transaction (will calculate based on current main -> snapshot 5)
-	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(3)))
-
-	// Simulate concurrent rollback: update catalog's metadata to point main -> snapshot 2
-	// This simulates another client rolling back main before ExpireSnapshots commits
-	rollbackUpdates := []table.Update{
-		table.NewSetSnapshotRefUpdate("main", snapshot2.SnapshotID, table.BranchRef, -1, -1, -1),
-	}
-	cat.metadata, _, err = cat.CommitTable(ctx, ident, nil, rollbackUpdates)
-	t.Require().NoError(err)
-
-	// Attempt to commit ExpireSnapshots - should fail due to AssertRefSnapshotID
-	_, err = tx.Commit(ctx)
-	t.Require().Error(err)
-	t.Require().Contains(err.Error(), "requirement failed")
-	t.Require().Contains(err.Error(), "main")
+// A millisecond sleep makes earlier snapshots older than the expiry cutoff.
+func (t *TableWritingTestSuite) inBubble(f func()) {
+	outer := t.T()
+	synctest.Test(outer, func(st *testing.T) {
+		t.SetT(st)
+		defer t.SetT(outer)
+		f()
+	})
 }
 
-// TestExpireSnapshotsRejectsOnRefUpdate verifies that ExpireSnapshots fails
-// when a ref eligible for deletion is concurrently updated to a newer snapshot.
-//
-// Scenario:
-//   - tag1 -> old snapshot, eligible for deletion (maxRefAgeMs exceeded)
-//   - ExpireSnapshots decides to remove tag1
-//   - Concurrently, client updates tag1 -> newer snapshot (no longer eligible)
-//   - Without assertion: tag1 would be deleted despite being updated
-//   - With assertion: commit fails because tag1's snapshot ID changed
-func (t *TableWritingTestSuite) TestExpireSnapshotsRejectsOnRefUpdate() {
+func (t *TableWritingTestSuite) newExpireRetryTable(name string, count int, sleepAfterFirst time.Duration) (*table.Table, *validatingCatalog) {
 	fs := iceio.LocalFS{}
-
-	files := make([]string, 0)
-	for i := range 3 {
-		filePath := fmt.Sprintf("%s/expire_reject_update_v%d/data-%d.parquet", t.location, t.formatVersion, i)
-		t.writeParquet(fs, filePath, t.arrTablePromotedTypes)
-		files = append(files, filePath)
-	}
-
-	ident := table.Identifier{"default", "expire_reject_update_v" + strconv.Itoa(t.formatVersion)}
+	ident := table.Identifier{"default", name + "_v" + strconv.Itoa(t.formatVersion)}
 	meta, err := table.NewMetadata(t.tableSchemaPromotedTypes, iceberg.UnpartitionedSpec,
-		table.UnsortedSortOrder, t.location, iceberg.Properties{table.PropertyFormatVersion: strconv.Itoa(t.formatVersion)})
+		table.UnsortedSortOrder, t.location, iceberg.Properties{
+			table.PropertyFormatVersion:   strconv.Itoa(t.formatVersion),
+			table.CommitNumRetriesKey:     "1",
+			table.CommitMinRetryWaitMsKey: "1",
+			table.CommitMaxRetryWaitMsKey: "2",
+		})
 	t.Require().NoError(err)
 
 	ctx := context.Background()
 	cat := &validatingCatalog{meta}
-
-	tbl := table.New(
-		ident,
-		meta,
-		t.getMetadataLoc(),
-		func(ctx context.Context) (iceio.IO, error) {
-			return fs, nil
-		},
-		cat,
-	)
-
-	// Create 3 snapshots
-	for i := range 3 {
+	tbl := table.New(ident, meta, t.getMetadataLoc(),
+		func(ctx context.Context) (iceio.IO, error) { return fs, nil }, cat)
+	for i := range count {
+		file := fmt.Sprintf("%s/%s_v%d/data-%d.parquet", t.location, name, t.formatVersion, i)
+		t.writeParquet(fs, file, t.arrTablePromotedTypes)
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.AddFiles(ctx, files[i:i+1], nil, false))
+		t.Require().NoError(tx.AddDataFilesByPath(ctx, []string{file}, nil, false))
 		tbl, err = tx.Commit(ctx)
 		t.Require().NoError(err)
+		if i == 0 {
+			time.Sleep(sleepAfterFirst)
+		}
 	}
-	t.Require().Equal(3, len(tbl.Metadata().Snapshots()))
+	t.Require().Len(tbl.Metadata().Snapshots(), count)
 
-	snapshots := tbl.Metadata().Snapshots()
-	oldSnapshot := snapshots[0]   // Oldest snapshot
-	newerSnapshot := snapshots[2] // Newest snapshot
+	return tbl, cat
+}
 
-	// Create a tag pointing to the old snapshot with a short maxRefAgeMs
-	// This tag will be eligible for deletion
-	maxRefAgeMs := int64(1) // 1ms - will definitely be exceeded
-	tagUpdates := []table.Update{
-		table.NewSetSnapshotRefUpdate("expiring-tag", oldSnapshot.SnapshotID, table.TagRef, maxRefAgeMs, -1, -1),
+func snapshotIDsOf(meta table.Metadata) []int64 {
+	var ids []int64
+	for _, snap := range meta.Snapshots() {
+		ids = append(ids, snap.SnapshotID)
 	}
-	cat.metadata, _, err = cat.CommitTable(ctx, ident, nil, tagUpdates)
-	t.Require().NoError(err)
 
-	// Reload table with updated metadata
-	tbl = table.New(
-		ident,
-		cat.metadata,
-		t.getMetadataLoc(),
-		func(ctx context.Context) (iceio.IO, error) {
-			return fs, nil
-		},
-		cat,
-	)
+	return ids
+}
 
-	// Wait a bit to ensure the tag's ref age exceeds maxRefAgeMs
-	time.Sleep(10 * time.Millisecond)
+// Scenario:
+//   - main -> snapshot 5 (newest), chain: 5 <- 4 <- 3 <- 2 <- 1
+//   - Concurrently, client rolls main -> snapshot 2
+func (t *TableWritingTestSuite) TestExpireSnapshotsReplansAfterRefRollback() {
+	t.inBubble(func() {
+		tbl, cat := t.newExpireRetryTable("expire_replan_rollback", 5, 0)
+		snapshots := tbl.Metadata().Snapshots()
+		time.Sleep(time.Millisecond)
 
-	// Start ExpireSnapshots transaction (will identify expiring-tag as eligible for deletion)
-	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(time.Hour), table.WithRetainLast(1)))
+		ctx := context.Background()
+		tx := tbl.NewTransaction()
+		t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(3)))
 
-	// Simulate concurrent update: another client updates the tag to point to a newer snapshot
-	// This makes the tag no longer eligible for deletion
-	updateTagUpdates := []table.Update{
-		table.NewSetSnapshotRefUpdate("expiring-tag", newerSnapshot.SnapshotID, table.TagRef, maxRefAgeMs, -1, -1),
-	}
-	cat.metadata, _, err = cat.CommitTable(ctx, ident, nil, updateTagUpdates)
-	t.Require().NoError(err)
+		var err error
+		cat.metadata, _, err = cat.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
+			table.NewSetSnapshotRefUpdate("main", snapshots[1].SnapshotID, table.BranchRef, -1, -1, -1),
+		})
+		t.Require().NoError(err)
 
-	// Attempt to commit ExpireSnapshots - should fail due to AssertRefSnapshotID
-	_, err = tx.Commit(ctx)
-	t.Require().Error(err)
-	t.Require().Contains(err.Error(), "requirement failed")
-	t.Require().Contains(err.Error(), "expiring-tag")
+		committed, err := tx.Commit(ctx)
+		t.Require().NoError(err)
+		t.Equal([]int64{snapshots[0].SnapshotID, snapshots[1].SnapshotID}, snapshotIDsOf(committed.Metadata()))
+		t.Equal(snapshots[1].SnapshotID, committed.Metadata().CurrentSnapshot().SnapshotID)
+		t.Equal(snapshotIDsOf(committed.Metadata()), snapshotIDsOf(cat.metadata))
+	})
+}
+
+// Scenario:
+//   - snapshot 1 is two hours older than snapshots 2 and 3
+//   - expiring-tag -> snapshot 1, with a max ref age of one hour
+func (t *TableWritingTestSuite) TestExpireSnapshotsReplansAfterRefUpdate() {
+	t.inBubble(func() {
+		tbl, cat := t.newExpireRetryTable("expire_replan_update", 3, 2*time.Hour)
+		snapshots := tbl.Metadata().Snapshots()
+
+		ctx := context.Background()
+		maxRefAgeMs := time.Hour.Milliseconds()
+		var err error
+		cat.metadata, _, err = cat.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
+			table.NewSetSnapshotRefUpdate("expiring-tag", snapshots[0].SnapshotID, table.TagRef, maxRefAgeMs, -1, -1),
+		})
+		t.Require().NoError(err)
+		tbl = table.New(tbl.Identifier(), cat.metadata, t.getMetadataLoc(),
+			func(ctx context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
+
+		tx := tbl.NewTransaction()
+		t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(time.Hour), table.WithRetainLast(1)))
+		staged, err := tx.StagedTable()
+		t.Require().NoError(err)
+		t.Require().Nil(staged.Metadata().SnapshotByName("expiring-tag"), "the staged plan removes the tag")
+
+		cat.metadata, _, err = cat.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
+			table.NewSetSnapshotRefUpdate("expiring-tag", snapshots[2].SnapshotID, table.TagRef, maxRefAgeMs, -1, -1),
+		})
+		t.Require().NoError(err)
+
+		committed, err := tx.Commit(ctx)
+		t.Require().NoError(err)
+		t.Equal([]int64{snapshots[1].SnapshotID, snapshots[2].SnapshotID}, snapshotIDsOf(committed.Metadata()))
+		tag := committed.Metadata().SnapshotByName("expiring-tag")
+		t.Require().NotNil(tag)
+		t.Equal(snapshots[2].SnapshotID, tag.SnapshotID)
+	})
 }
 
 func (t *TableWritingTestSuite) TestWriteSpecialCharacterColumn() {
@@ -2432,14 +2387,12 @@ func (t *TableWritingTestSuite) TestWriteSpecialCharacterColumn() {
 		iceberg.NestedField{ID: 1, Name: colNameWithSpecialChar, Type: iceberg.PrimitiveTypes.String},
 		iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.Int32},
 		iceberg.NestedField{ID: 3, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: true},
-		iceberg.NestedField{ID: 4, Name: "address", Required: true, Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 5, Name: "street", Type: iceberg.PrimitiveTypes.String, Required: true},
-				{ID: 6, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: true},
-				{ID: 7, Name: "zip", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-				{ID: 8, Name: colNameWithSpecialChar, Type: iceberg.PrimitiveTypes.String, Required: true},
-			},
-		}})
+		iceberg.NestedField{ID: 4, Name: "address", Required: true, Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 5, Name: "street", Type: iceberg.PrimitiveTypes.String, Required: true},
+			iceberg.NestedField{ID: 6, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: true},
+			iceberg.NestedField{ID: 7, Name: "zip", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+			iceberg.NestedField{ID: 8, Name: colNameWithSpecialChar, Type: iceberg.PrimitiveTypes.String, Required: true},
+		)})
 
 	arrowSchema := arrow.NewSchema([]arrow.Field{
 		{Name: colNameWithSpecialChar, Type: arrow.BinaryTypes.String, Nullable: true},
@@ -2537,10 +2490,10 @@ func tableSchema() *iceberg.Schema {
 		iceberg.NestedField{ID: 11, Name: "date", Type: iceberg.PrimitiveTypes.Date},
 		iceberg.NestedField{ID: 12, Name: "uuid", Type: iceberg.PrimitiveTypes.UUID},
 		iceberg.NestedField{ID: 13, Name: "binary", Type: iceberg.PrimitiveTypes.Binary},
-		iceberg.NestedField{ID: 14, Name: "fixed", Type: iceberg.FixedTypeOf(16)},
-		iceberg.NestedField{ID: 15, Name: "small_dec", Type: iceberg.DecimalTypeOf(8, 2)},
-		iceberg.NestedField{ID: 16, Name: "med_dec", Type: iceberg.DecimalTypeOf(16, 2)},
-		iceberg.NestedField{ID: 17, Name: "large_dec", Type: iceberg.DecimalTypeOf(24, 2)},
+		iceberg.NestedField{ID: 14, Name: "fixed", Type: iceberg.MustFixedTypeOf(16)},
+		iceberg.NestedField{ID: 15, Name: "small_dec", Type: iceberg.MustDecimalTypeOf(8, 2)},
+		iceberg.NestedField{ID: 16, Name: "med_dec", Type: iceberg.MustDecimalTypeOf(16, 2)},
+		iceberg.NestedField{ID: 17, Name: "large_dec", Type: iceberg.MustDecimalTypeOf(24, 2)},
 	)
 }
 
@@ -2619,7 +2572,7 @@ func arrowTableWithNull() arrow.Table {
 }
 
 func (t *TableWritingTestSuite) validateManifestFileLength(fs iceio.IO, m iceberg.ManifestFile) {
-	f, err := fs.Open(m.FilePath())
+	f, err := fs.Open(context.Background(), m.FilePath())
 	t.Require().NoError(err)
 	defer f.Close()
 
@@ -2682,13 +2635,13 @@ func (t *TableWritingTestSuite) TestMergeManifests() {
 	tblC, err = tblC.AppendTable(t.ctx, arrTable, 1, nil)
 	t.Require().NoError(err)
 
-	manifestList, err := tblA.CurrentSnapshot().Manifests(mustFS(t.T(), tblA))
+	manifestList, err := tblA.CurrentSnapshot().Manifests(t.T().Context(), mustFS(t.T(), tblA))
 	t.Require().NoError(err)
 	t.Len(manifestList, 1)
 	t.validateManifestFileLength(mustFS(t.T(), tblA), manifestList[0])
 
 	entries := make([]iceberg.ManifestEntry, 0, 3)
-	for entry, err := range manifestList[0].Entries(mustFS(t.T(), tblA), false) {
+	for entry, err := range manifestList[0].Entries(t.T().Context(), mustFS(t.T(), tblA), false) {
 		t.Require().NoError(err)
 		entries = append(entries, entry)
 	}
@@ -2700,11 +2653,11 @@ func (t *TableWritingTestSuite) TestMergeManifests() {
 	for i, entry := range entries {
 		t.Equal(snapshotList[i].SnapshotID, entry.SnapshotID())
 		if t.formatVersion > 1 {
-			t.EqualValues(3-i, entry.SequenceNum())
+			t.EqualValues(3-i, entry.DataSequenceNumber())
 		}
 	}
 
-	manifestList, err = tblB.CurrentSnapshot().Manifests(mustFS(t.T(), tblB))
+	manifestList, err = tblB.CurrentSnapshot().Manifests(t.T().Context(), mustFS(t.T(), tblB))
 	t.Require().NoError(err)
 	t.Len(manifestList, 3)
 
@@ -2712,7 +2665,7 @@ func (t *TableWritingTestSuite) TestMergeManifests() {
 		t.validateManifestFileLength(mustFS(t.T(), tblB), m)
 	}
 
-	manifestList, err = tblC.CurrentSnapshot().Manifests(mustFS(t.T(), tblC))
+	manifestList, err = tblC.CurrentSnapshot().Manifests(t.T().Context(), mustFS(t.T(), tblC))
 	t.Require().NoError(err)
 	t.Len(manifestList, 3)
 
@@ -3152,13 +3105,13 @@ func (t *TableWritingTestSuite) TestDeleteOldMetadataLogsErrorOnFileNotFound() {
 
 	// transaction 1 to create metadata file
 	tx := tbl.NewTransaction()
-	tx.AddFiles(ctx, files[0:1], nil, false)
+	tx.AddDataFilesByPath(ctx, files[0:1], nil, false)
 	tbl_new, err := tx.Commit(ctx)
 	t.Require().NoError(err)
 
 	// transaction 2 to add files
 	tx_new := tbl_new.NewTransaction()
-	tx_new.AddFiles(ctx, files[1:2], nil, false)
+	tx_new.AddDataFilesByPath(ctx, files[1:2], nil, false)
 
 	_, err = tx_new.Commit(ctx)
 	t.Require().NoError(err)
@@ -3205,7 +3158,7 @@ func (t *TableWritingTestSuite) TestDeleteOldMetadataNoErrorLogsOnFileFound() {
 
 	// transaction 1 to create metadata file
 	tx := tbl.NewTransaction()
-	tx.AddFiles(ctx, files[0:1], nil, false)
+	tx.AddDataFilesByPath(ctx, files[0:1], nil, false)
 	tbl_new, err := tx.Commit(ctx)
 	t.Require().NoError(err)
 
@@ -3217,7 +3170,7 @@ func (t *TableWritingTestSuite) TestDeleteOldMetadataNoErrorLogsOnFileFound() {
 
 	// transaction 2 to add files
 	tx_new := tbl_new.NewTransaction()
-	tx_new.AddFiles(ctx, files[1:2], nil, false)
+	tx_new.AddDataFilesByPath(ctx, files[1:2], nil, false)
 	_, err = tx_new.Commit(ctx)
 	t.Require().NoError(err)
 
@@ -3250,13 +3203,7 @@ func TestWriteMapType(t *testing.T) {
 			ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: true,
 		},
 		iceberg.NestedField{
-			ID: 2, Name: "attrs", Required: true, Type: &iceberg.MapType{
-				KeyID:         3,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       4,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			},
+			ID: 2, Name: "attrs", Required: true, Type: iceberg.NewMapType(3, iceberg.PrimitiveTypes.String, 4, iceberg.PrimitiveTypes.String, false),
 		})
 
 	ident := catalog.ToIdentifier("default", "repro_map")
@@ -3416,7 +3363,7 @@ func (t *TableTestSuite) TestMetadataCompressionRoundTrip() {
 	t.Require().NoError(err)
 
 	// Read the metadata file and verify it's gzipped
-	file, err := fs.Open(metadataLoc)
+	file, err := fs.Open(context.Background(), metadataLoc)
 	t.Require().NoError(err)
 	defer file.Close()
 
@@ -3475,7 +3422,7 @@ func (t *TableTestSuite) TestMetadataCompressionRoundTripZstd() {
 	fs, err := tbl.FS(context.Background())
 	t.Require().NoError(err)
 
-	file, err := fs.Open(metadataLoc)
+	file, err := fs.Open(context.Background(), metadataLoc)
 	t.Require().NoError(err)
 	defer file.Close()
 
@@ -3602,7 +3549,7 @@ func TestWritesToUnknownTransformSpecFail(t *testing.T) {
 			location := filepath.ToSlash(strings.ReplaceAll(t.TempDir(), "#", ""))
 			ctx := context.Background()
 
-			t.Run("AddFiles", func(t *testing.T) {
+			t.Run("AddDataFilesByPath", func(t *testing.T) {
 				tbl := newTable(t, location, formatVersion, unknownSpec)
 				arrTable, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{
 					`[{"foo": true, "bar": "bar_string", "baz": 1, "qux": "2024-03-07"}]`,
@@ -3611,11 +3558,11 @@ func TestWritesToUnknownTransformSpecFail(t *testing.T) {
 				defer arrTable.Release()
 
 				filePath := location + "/data/add-files.parquet"
-				fo, err := mustFS(t, tbl).(iceio.WriteFileIO).Create(filePath)
+				fo, err := mustFS(t, tbl).(iceio.WriteFileIO).Create(context.Background(), filePath)
 				require.NoError(t, err)
 				require.NoError(t, pqarrow.WriteTable(arrTable, fo, arrTable.NumRows(), nil, pqarrow.DefaultWriterProps()))
 
-				err = tbl.NewTransaction().AddFiles(ctx, []string{filePath}, nil, false)
+				err = tbl.NewTransaction().AddDataFilesByPath(ctx, []string{filePath}, nil, false)
 				require.ErrorIs(t, err, iceberg.ErrInvalidTransform)
 				assert.ErrorContains(t, err, "custom_transform[42]")
 			})

@@ -32,10 +32,16 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
+	dynamocat "github.com/artie-labs/iceberg-go/catalog/dynamodb"
 	"github.com/artie-labs/iceberg-go/catalog/glue"
 	"github.com/artie-labs/iceberg-go/catalog/hadoop"
 	"github.com/artie-labs/iceberg-go/catalog/hive"
 	"github.com/artie-labs/iceberg-go/catalog/rest"
+
+	// Register the AWS SigV4 signer backend so the --sigv4 / signing-region /
+	// signing-name flags work. catalog/rest itself no longer links the AWS SDK;
+	// the CLI already pulls it in via catalog/glue, so this adds no new weight.
+	_ "github.com/artie-labs/iceberg-go/catalog/rest/sigv4"
 	sqlcat "github.com/artie-labs/iceberg-go/catalog/sql"
 	"github.com/artie-labs/iceberg-go/config"
 	_ "github.com/artie-labs/iceberg-go/io/gocloud"
@@ -77,8 +83,9 @@ type LocationCmd struct {
 }
 
 type FilesCmd struct {
-	TableID string `arg:"positional,required" help:"full path to a table"`
-	History bool   `arg:"--history" help:"show all snapshots"`
+	TableID          string `arg:"positional,required" help:"full path to a table"`
+	History          bool   `arg:"--history" help:"show all snapshots"`
+	ScanPlanningMode string `arg:"--scan-planning-mode" help:"local walks the manifests; remote or auto lists a scan plan's files (default: follow the catalog's scan-planning-mode)"`
 }
 
 type RenameCmd struct {
@@ -157,6 +164,8 @@ type PropertiesCmd struct {
 type CompactAnalyzeCmd struct {
 	TableID        string `arg:"positional,required" help:"full path to a table"`
 	TargetFileSize int64  `arg:"--target-file-size" default:"0" help:"target output file size in bytes"`
+	RewriteAll     bool   `arg:"--rewrite-all" help:"select every file regardless of size, deletes or minimum group size"`
+	MaxGroupSize   int64  `arg:"--max-group-size" default:"0" help:"maximum input bytes per group (default: the target file size)"`
 }
 
 type CompactRunCmd struct {
@@ -164,11 +173,14 @@ type CompactRunCmd struct {
 	TargetFileSize              int64  `arg:"--target-file-size" default:"0" help:"target output file size in bytes"`
 	PartialProgress             bool   `arg:"--partial-progress" help:"stage each group as a separate snapshot"`
 	PreserveDeadEqualityDeletes bool   `arg:"--preserve-dead-equality-deletes" help:"keep equality-delete files that are provably dead after the rewrite (default: drop them — recommended for sustained CDC workloads)"`
+	Sort                        bool   `arg:"--sort" help:"sort each group by the table's default sort order instead of bin-packing it"`
+	RewriteAll                  bool   `arg:"--rewrite-all" help:"select every file regardless of size, deletes or minimum group size"`
+	MaxGroupSize                int64  `arg:"--max-group-size" default:"0" help:"maximum input bytes per group (default: the target file size); with --sort, raise it so a group covers a partition, within memory"`
 }
 
 type CompactCmd struct {
 	Analyze *CompactAnalyzeCmd `arg:"subcommand:analyze" help:"analyze compaction plan"`
-	Run     *CompactRunCmd     `arg:"subcommand:run" help:"run bin-pack compaction"`
+	Run     *CompactRunCmd     `arg:"subcommand:run" help:"run bin-pack or sort compaction"`
 }
 
 type RewriteManifestsCmd struct {
@@ -191,7 +203,7 @@ type Args struct {
 	Files            *FilesCmd            `arg:"subcommand:files" help:"list all files of a table"`
 	Rename           *RenameCmd           `arg:"subcommand:rename" help:"rename a table"`
 	Properties       *PropertiesCmd       `arg:"subcommand:properties" help:"manage properties on tables/namespaces"`
-	Compact          *CompactCmd          `arg:"subcommand:compact" help:"analyze or run bin-pack compaction"`
+	Compact          *CompactCmd          `arg:"subcommand:compact" help:"analyze or run bin-pack or sort compaction"`
 	RewriteManifests *RewriteManifestsCmd `arg:"subcommand:rewrite-manifests" help:"rewrite (compact) table manifests"`
 	Info             *InfoCmd             `arg:"subcommand:info" help:"show single-screen table summary"`
 	Snapshots        *SnapshotsCmd        `arg:"subcommand:snapshots" help:"list table snapshots"`
@@ -204,7 +216,7 @@ type Args struct {
 	Upgrade          *UpgradeCmd          `arg:"subcommand:upgrade" help:"upgrade table format version"`
 	Rollback         *RollbackCmd         `arg:"subcommand:rollback" help:"roll back to a previous snapshot"`
 
-	Catalog     string `arg:"--catalog" default:"rest" help:"catalog type (rest, glue, hive, hadoop, sql; dynamodb recognized but not implemented)"`
+	Catalog     string `arg:"--catalog" default:"rest" help:"catalog type (rest, glue, hive, hadoop, sql, dynamodb)"`
 	CatalogName string `arg:"--catalog-name" default:"default" help:"catalog name from config"`
 	URI         string `arg:"--uri" help:"catalog URI"`
 	Output      string `arg:"--output" default:"text" help:"output type (json/text)"`
@@ -213,9 +225,11 @@ type Args struct {
 	Warehouse   string `arg:"--warehouse" help:"warehouse to use"`
 	Scope       string `arg:"--scope" default:"catalog" help:"OAuth scope"`
 	Config      string `arg:"--config" help:"path to configuration file"`
-	AwsProfile  string `arg:"--aws-profile" help:"AWS profile to use (Glue catalog)"`
+	AWSProfile  string `arg:"--aws-profile" help:"AWS profile to use (Glue/DynamoDB catalogs)"`
 	SQLDriver   string `arg:"--sql-driver" help:"database/sql driver name (SQL catalog; default binary includes sqliteshim only)"`
 	SQLDialect  string `arg:"--sql-dialect" help:"SQL dialect (SQL catalog; default binary includes sqlite via sqliteshim; other dialects need a custom build with their drivers)"`
+
+	DynamoDBTableName string `arg:"--dynamodb-table-name" help:"DynamoDB backing table name (default iceberg)"`
 
 	RestOptions *config.RestOptions `arg:"-"`
 }
@@ -236,7 +250,7 @@ func main() {
 
 	if parser.Subcommand() == nil {
 		parser.WriteHelp(os.Stderr)
-		os.Exit(1)
+		osExit(1)
 	}
 
 	// Determine which flags were explicitly supplied on the command line so
@@ -252,29 +266,29 @@ func main() {
 
 	if err := applyConfigFile(&args, explicitFlags); err != nil {
 		log.Printf("configuration error: %v", err)
-		os.Exit(1)
+		osExit(1)
 	}
 
 	// Validate nested subcommands before catalog init.
 	switch {
 	case args.Create != nil && args.Create.Namespace == nil && args.Create.Table == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "create")
-		os.Exit(1)
+		osExit(1)
 	case args.Drop != nil && args.Drop.Namespace == nil && args.Drop.Table == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "drop")
-		os.Exit(1)
+		osExit(1)
 	case args.Properties != nil && args.Properties.Get == nil && args.Properties.Set == nil && args.Properties.Remove == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "properties")
-		os.Exit(1)
+		osExit(1)
 	case args.Compact != nil && args.Compact.Analyze == nil && args.Compact.Run == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "compact")
-		os.Exit(1)
-	case args.Branch != nil && args.Branch.Create == nil && args.Branch.Delete == nil:
+		osExit(1)
+	case args.Branch != nil && args.Branch.Create == nil && args.Branch.Delete == nil && args.Branch.FastForward == nil && args.Branch.Replace == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "branch")
-		os.Exit(1)
+		osExit(1)
 	case args.Tag != nil && args.Tag.Create == nil && args.Tag.Delete == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "tag")
-		os.Exit(1)
+		osExit(1)
 	}
 
 	var output Output
@@ -284,7 +298,7 @@ func main() {
 	case "json":
 		output = jsonOutput{}
 	default:
-		log.Fatal("unimplemented output type")
+		logFatal("unimplemented output type")
 	}
 
 	// Validate the rollback selector before catalog init so invalid flags fail
@@ -292,18 +306,15 @@ func main() {
 	if args.Rollback != nil {
 		if err := validateRollbackSelector(args.Rollback); err != nil {
 			output.Error(err)
-			os.Exit(1)
+			osExit(1)
 		}
 	}
 
-	// Reject known-but-unimplemented catalog types through the same output path
-	// as other user-facing errors (respects --output).
-	if catalog.Type(strings.ToLower(args.Catalog)) == catalog.DynamoDB {
-		output.Error(errors.New("dynamodb catalog is not implemented"))
-		os.Exit(1)
-	}
-
 	cat := initCatalog(ctx, args)
+	// Route command exits through a closer so os.Exit cannot skip cleanup.
+	defer closeCatalogBeforeExit(cat, func(err error) {
+		log.Printf("failed to close catalog: %v", err)
+	})()
 
 	switch {
 	case args.List != nil:
@@ -331,8 +342,7 @@ func main() {
 	case args.Drop != nil:
 		runDrop(ctx, output, cat, args.Drop)
 	case args.Files != nil:
-		tbl := loadTable(ctx, output, cat, args.Files.TableID)
-		output.Files(tbl, args.Files.History)
+		runFiles(ctx, output, cat, args.Files)
 	case args.Rename != nil:
 		runRename(ctx, output, cat, args.Rename)
 	case args.Properties != nil:
@@ -399,24 +409,44 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 		}
 
 		if cat, err = rest.NewCatalog(ctx, "rest", args.URI, opts...); err != nil {
-			log.Fatal(err)
+			logFatal(err)
 		}
 	case catalog.Glue:
 		var awsLoadOpts []func(*awsconfig.LoadOptions) error
-		if args.AwsProfile != "" {
-			awsLoadOpts = append(awsLoadOpts, awsconfig.WithSharedConfigProfile(args.AwsProfile))
+		if args.AWSProfile != "" {
+			awsLoadOpts = append(awsLoadOpts, awsconfig.WithSharedConfigProfile(args.AWSProfile))
 		}
 
 		awscfg, err := awsconfig.LoadDefaultConfig(ctx, awsLoadOpts...)
 		if err != nil {
-			log.Fatal(err)
+			logFatal(err)
 		}
 
 		opts := []glue.Option{
-			glue.WithAwsConfig(awscfg),
+			glue.WithAWSConfig(awscfg),
 		}
 		if cat, err = glue.NewCatalog(opts...); err != nil {
-			log.Fatal(err)
+			logFatal(err)
+		}
+	case catalog.DynamoDB:
+		var loadOptions []func(*awsconfig.LoadOptions) error
+		if args.AWSProfile != "" {
+			loadOptions = append(loadOptions, awsconfig.WithSharedConfigProfile(args.AWSProfile))
+		}
+		cfg, loadErr := awsconfig.LoadDefaultConfig(ctx, loadOptions...)
+		if loadErr != nil {
+			logFatal(loadErr)
+		}
+		props := iceberg.Properties{"warehouse": args.Warehouse}
+		if args.URI != "" {
+			props[dynamocat.EndpointKey] = args.URI
+		}
+		if args.DynamoDBTableName != "" {
+			props[dynamocat.TableNameKey] = args.DynamoDBTableName
+		}
+		cat, err = dynamocat.NewCatalog(ctx, args.CatalogName, cfg, props)
+		if err != nil {
+			logFatal(err)
 		}
 	case catalog.Hive:
 		props := iceberg.Properties{
@@ -426,14 +456,14 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 			props[hive.Warehouse] = args.Warehouse
 		}
 
-		if cat, err = hive.NewCatalog(props); err != nil {
-			log.Fatal(err)
+		if cat, err = hive.NewCatalog(ctx, props); err != nil {
+			logFatal(err)
 		}
 	case catalog.Hadoop:
-		if cat, err = hadoop.NewCatalog("hadoop", args.Warehouse, iceberg.Properties{
+		if cat, err = hadoop.NewCatalog(ctx, "hadoop", args.Warehouse, iceberg.Properties{
 			"warehouse": args.Warehouse,
 		}); err != nil {
-			log.Fatal(err)
+			logFatal(err)
 		}
 	case catalog.SQL:
 		// Always set uri/warehouse/credential keys (even when empty) so
@@ -454,10 +484,10 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 		}
 
 		if cat, err = catalog.Load(ctx, args.CatalogName, props); err != nil {
-			log.Fatal(err)
+			logFatal(err)
 		}
 	default:
-		log.Fatal("unrecognized catalog type")
+		logFatal("unrecognized catalog type")
 	}
 
 	return cat
@@ -476,14 +506,14 @@ func runDescribe(ctx context.Context, output Output, cat catalog.Catalog, cmd *D
 		ident = cmd.Target
 
 		if ident == "" {
-			log.Fatal("missing IDENTIFIER for describe namespace")
+			logFatal("missing IDENTIFIER for describe namespace")
 		}
 	case "table":
 		entityType = "tbl"
 		ident = cmd.Target
 
 		if ident == "" {
-			log.Fatal("missing IDENTIFIER for describe table")
+			logFatal("missing IDENTIFIER for describe table")
 		}
 	}
 
@@ -506,7 +536,7 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		err := cat.CreateNamespace(ctx, catalog.ToIdentifier(ns.Identifier), props)
 		if err != nil {
 			output.Error(err)
-			os.Exit(1)
+			osExit(1)
 		}
 
 		output.Text("Namespace " + ns.Identifier + " created successfully")
@@ -514,7 +544,7 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		tbl := cmd.Table
 		if tbl.Schema != "" && tbl.InferSchema != "" {
 			output.Error(errors.New("--schema and --infer-schema are mutually exclusive"))
-			os.Exit(1)
+			osExit(1)
 		}
 
 		var schema *iceberg.Schema
@@ -523,10 +553,10 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		case tbl.Schema != "":
 			var err error
 
-			schema, err = iceberg.NewSchemaFromJsonFields(0, tbl.Schema)
+			schema, err = iceberg.NewSchemaFromJSONFields(0, tbl.Schema)
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		case tbl.InferSchema != "":
 			var err error
@@ -534,14 +564,14 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 			schema, err = schemaFromFile(tbl.InferSchema)
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 
 			output.Text("Inferred schema from " + tbl.InferSchema + ":")
 			output.Schema(schema)
 		default:
 			output.Error(errors.New("missing --schema or --infer-schema for table creation"))
-			os.Exit(1)
+			osExit(1)
 		}
 
 		var opts []catalog.CreateTableOpt
@@ -553,7 +583,7 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 			props, err := parseProperties(tbl.Properties)
 			if err != nil {
 				output.Error(fmt.Errorf("failed to parse properties: %w", err))
-				os.Exit(1)
+				osExit(1)
 			}
 
 			opts = append(opts, catalog.WithProperties(props))
@@ -563,7 +593,7 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 			spec, err := parsePartitionSpec(tbl.PartitionSpec, schema)
 			if err != nil {
 				output.Error(fmt.Errorf("failed to parse partition spec: %w", err))
-				os.Exit(1)
+				osExit(1)
 			}
 
 			opts = append(opts, catalog.WithPartitionSpec(spec))
@@ -573,7 +603,7 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 			sortOrder, err := parseSortOrder(tbl.SortOrder, schema)
 			if err != nil {
 				output.Error(fmt.Errorf("failed to parse sort order: %w", err))
-				os.Exit(1)
+				osExit(1)
 			}
 
 			opts = append(opts, catalog.WithSortOrder(sortOrder))
@@ -583,7 +613,7 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		_, err := cat.CreateTable(ctx, ident, schema, opts...)
 		if err != nil {
 			output.Error(fmt.Errorf("failed to create table: %w", err))
-			os.Exit(1)
+			osExit(1)
 		}
 
 		output.Text("Table " + tbl.Identifier + " created successfully")
@@ -606,15 +636,7 @@ func runDrop(ctx context.Context, output Output, cat catalog.Catalog, cmd *DropC
 		ident := catalog.ToIdentifier(cmd.Table.Identifier)
 
 		if cmd.Table.Purge {
-			purger, ok := cat.(catalog.PurgeableTable)
-			if !ok {
-				output.Error(fmt.Errorf("catalog %s does not support purge", cat.CatalogType()))
-				osExit(1)
-
-				return
-			}
-
-			if err := purger.PurgeTable(ctx, ident); err != nil {
+			if err := cat.PurgeTable(ctx, ident); err != nil {
 				output.Error(err)
 				osExit(1)
 
@@ -642,7 +664,7 @@ func runRename(ctx context.Context, output Output, cat catalog.Catalog, cmd *Ren
 		catalog.ToIdentifier(cmd.From), catalog.ToIdentifier(cmd.To))
 	if err != nil {
 		output.Error(err)
-		os.Exit(1)
+		osExit(1)
 	}
 
 	output.Text("Renamed table from " + cmd.From + " to " + cmd.To)
@@ -650,7 +672,7 @@ func runRename(ctx context.Context, output Output, cat catalog.Catalog, cmd *Ren
 
 func validateEntityType(t string) {
 	if t != "namespace" && t != "table" {
-		log.Fatalf("expected 'namespace' or 'table', got %q", t)
+		logFatalf("expected 'namespace' or 'table', got %q", t)
 	}
 }
 
@@ -670,7 +692,7 @@ func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd 
 			props, err = cat.LoadNamespaceProperties(ctx, ident)
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		} else {
 			tbl := loadTable(ctx, output, cat, get.Identifier)
@@ -702,7 +724,7 @@ func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd 
 				nil, iceberg.Properties{set.PropName: set.Value})
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		} else {
 			tbl := loadTable(ctx, output, cat, set.Identifier)
@@ -710,7 +732,7 @@ func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd 
 				[]table.Update{table.NewSetPropertiesUpdate(iceberg.Properties{set.PropName: set.Value})})
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		}
 
@@ -728,7 +750,7 @@ func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd 
 				[]string{rm.PropName}, nil)
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		} else {
 			tbl := loadTable(ctx, output, cat, rm.Identifier)
@@ -736,7 +758,7 @@ func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd 
 				[]table.Update{table.NewRemovePropertiesUpdate([]string{rm.PropName})})
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		}
 
@@ -751,6 +773,8 @@ func runCompact(ctx context.Context, output Output, cat catalog.Catalog, cmd *Co
 			tableID:        cmd.Analyze.TableID,
 			targetFileSize: cmd.Analyze.TargetFileSize,
 			analyzeOnly:    true,
+			rewriteAll:     cmd.Analyze.RewriteAll,
+			maxGroupSize:   cmd.Analyze.MaxGroupSize,
 		})
 	case cmd.Run != nil:
 		compact(ctx, output, cat, compactConfig{
@@ -758,6 +782,9 @@ func runCompact(ctx context.Context, output Output, cat catalog.Catalog, cmd *Co
 			targetFileSize:              cmd.Run.TargetFileSize,
 			partialProgress:             cmd.Run.PartialProgress,
 			preserveDeadEqualityDeletes: cmd.Run.PreserveDeadEqualityDeletes,
+			sort:                        cmd.Run.Sort,
+			rewriteAll:                  cmd.Run.RewriteAll,
+			maxGroupSize:                cmd.Run.MaxGroupSize,
 		})
 	}
 }
@@ -767,7 +794,7 @@ func list(ctx context.Context, output Output, cat catalog.Catalog, parent string
 
 	if pageSize < 0 {
 		output.Error(fmt.Errorf("--page-size must be non-negative, got %d", pageSize))
-		os.Exit(1)
+		osExit(1)
 	}
 
 	if pageSize > 0 {
@@ -783,7 +810,7 @@ func list(ctx context.Context, output Output, cat catalog.Catalog, parent string
 		for id, err := range iter {
 			if err != nil {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 
 			ids = append(ids, id)
@@ -794,7 +821,7 @@ func list(ctx context.Context, output Output, cat catalog.Catalog, parent string
 		ns, err := cat.ListNamespaces(ctx, prnt)
 		if err != nil {
 			output.Error(err)
-			os.Exit(1)
+			osExit(1)
 		}
 
 		ids = ns
@@ -813,11 +840,11 @@ func describe(ctx context.Context, output Output, cat catalog.Catalog, id string
 			if errors.Is(err, catalog.ErrNoSuchNamespace) {
 				if entityType != "any" || len(ident) == 1 {
 					output.Error(err)
-					os.Exit(1)
+					osExit(1)
 				}
 			} else {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		} else {
 			isNS = true
@@ -830,7 +857,7 @@ func describe(ctx context.Context, output Output, cat catalog.Catalog, id string
 		if err != nil {
 			if !errors.Is(err, catalog.ErrNoSuchTable) || entityType != "any" {
 				output.Error(err)
-				os.Exit(1)
+				osExit(1)
 			}
 		} else {
 			isTbl = true
@@ -839,17 +866,23 @@ func describe(ctx context.Context, output Output, cat catalog.Catalog, id string
 	}
 
 	if !isNS && !isTbl {
-		output.Error(fmt.Errorf("%w: table or namespace does not exist: %s",
-			catalog.ErrNoSuchNamespace, ident))
-		os.Exit(1)
+		// Only reachable for "any" with a multi-part identifier, so the
+		// table lookup is the last one that failed.
+		output.Error(fmt.Errorf("%w: no table or namespace named %s",
+			catalog.ErrNoSuchTable, strings.Join(ident, ".")))
+		osExit(1)
 	}
 }
 
 func loadTable(ctx context.Context, output Output, cat catalog.Catalog, id string) *table.Table {
-	tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier(id))
+	return loadTableUsing(ctx, output, cat.LoadTable, id)
+}
+
+func loadTableUsing(ctx context.Context, output Output, load func(context.Context, table.Identifier) (*table.Table, error), id string) *table.Table {
+	tbl, err := load(ctx, catalog.ToIdentifier(id))
 	if err != nil {
 		output.Error(err)
-		os.Exit(1)
+		osExit(1)
 	}
 
 	return tbl
@@ -867,7 +900,7 @@ func resolveCatalogName(explicitFlags map[string]bool, flagValue string) string 
 }
 
 func applyConfigFile(args *Args, explicitFlags map[string]bool) error {
-	configData, err := config.LoadConfigFile(args.Config)
+	configData, err := config.LoadConfig(args.Config)
 	if err != nil {
 		return err
 	}
@@ -934,8 +967,8 @@ func mergeConf(fileConf *config.CatalogConfig, args *Args, explicitFlags map[str
 		args.Warehouse = fileConf.Warehouse
 	}
 
-	if !explicitFlags["aws-profile"] && len(fileConf.AwsProfile) > 0 {
-		args.AwsProfile = fileConf.AwsProfile
+	if !explicitFlags["aws-profile"] && len(fileConf.AWSProfile) > 0 {
+		args.AWSProfile = fileConf.AWSProfile
 	}
 
 	if !explicitFlags["sql-driver"] && len(fileConf.SQLDriver) > 0 {

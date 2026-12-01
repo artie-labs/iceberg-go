@@ -22,9 +22,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,9 +51,29 @@ type countingEqualityDeleteOpenFS struct {
 	opens    atomic.Int64
 }
 
-func (f *countingEqualityDeleteOpenFS) Open(name string) (iceio.File, error) {
+type countingEqualityFieldDataFile struct {
+	iceberg.DataFile
+	equalityFieldIDsCalls         int
+	borrowedEqualityFieldIDsCalls int
+}
+
+func (f *countingEqualityFieldDataFile) EqualityFieldIDs() []int {
+	f.equalityFieldIDsCalls++
+
+	return f.DataFile.EqualityFieldIDs()
+}
+
+func (f *countingEqualityFieldDataFile) DataFileCollectionsRef(_ iceinternal.DataFileRef) (
+	map[int]int64, []byte, []int64, []int,
+) {
+	f.borrowedEqualityFieldIDsCalls++
+
+	return iceinternal.BorrowedDataFileCollections(f.DataFile)
+}
+
+func (f *countingEqualityDeleteOpenFS) Open(_ context.Context, name string) (iceio.File, error) {
 	f.attempts.Add(1)
-	file, err := f.MemFS.Open(name)
+	file, err := f.MemFS.Open(context.Background(), name)
 	if err == nil {
 		f.opens.Add(1)
 	}
@@ -126,8 +147,11 @@ func TestMakeArrowFieldEncoderHonorsNullStructParents(t *testing.T) {
 
 	assert.False(t, record.Column(0).(*array.Struct).Field(0).IsNull(0), "child storage must remain valid under the null parent")
 
-	encoder, err := makeArrowFieldEncoder(record, arrowFieldRef{path: []int{0, 0}}, 1, "person.id", "")
+	encoder, release, err := makeArrowFieldEncoderWithTypes(t.Context(), record,
+		arrowFieldRef{path: []int{0, 0}}, 1, "person.id", "",
+		iceberg.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Int64)
 	require.NoError(t, err)
+	assert.Nil(t, release)
 
 	var got bytes.Buffer
 	encoder(&got, 0)
@@ -138,6 +162,114 @@ func TestMakeArrowFieldEncoderHonorsNullStructParents(t *testing.T) {
 	var want bytes.Buffer
 	encodeArrowValue(&want, record.Column(0).(*array.Struct).Field(0), 1)
 	assert.Equal(t, want.Bytes(), got.Bytes())
+}
+
+// buildEqualityDictionaryTestRecord returns id [1..5], a dictionary value
+// column [apple, bob, null index, apple, null dictionary value] and k [7, 7, 7, 8, 7].
+func buildEqualityDictionaryTestRecord(t *testing.T, mem memory.Allocator, indexType, valueType arrow.DataType) arrow.RecordBatch {
+	t.Helper()
+
+	valueBuilder := array.NewBuilder(mem, valueType)
+	defer valueBuilder.Release()
+	appendEqualityBytesTestValue(t, valueBuilder, "apple", true)
+	appendEqualityBytesTestValue(t, valueBuilder, "bob", true)
+	appendEqualityBytesTestValue(t, valueBuilder, "", false)
+	appendEqualityBytesTestValue(t, valueBuilder, "unused", true)
+	dictionary := valueBuilder.NewArray()
+	defer dictionary.Release()
+
+	indices, _, err := array.FromJSON(mem, indexType, strings.NewReader("[0, 1, null, 0, 2]"))
+	require.NoError(t, err)
+	defer indices.Release()
+
+	dictType := &arrow.DictionaryType{IndexType: indexType, ValueType: valueType}
+	values := array.NewDictionaryArray(dictType, indices, dictionary)
+	defer values.Release()
+
+	ids, _, err := array.FromJSON(mem, arrow.PrimitiveTypes.Int64, strings.NewReader("[1, 2, 3, 4, 5]"))
+	require.NoError(t, err)
+	defer ids.Release()
+	ks, _, err := array.FromJSON(mem, arrow.PrimitiveTypes.Int32, strings.NewReader("[7, 7, 7, 8, 7]"))
+	require.NoError(t, err)
+	defer ks.Release()
+
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "value", Type: dictType, Nullable: true},
+		{Name: "k", Type: arrow.PrimitiveTypes.Int32},
+	}, nil)
+
+	return array.NewRecordBatch(schema, []arrow.Array{ids, values, ks}, 5)
+}
+
+func TestProcessEqualityDeletesDictionary(t *testing.T) {
+	shapes := []struct {
+		name      string
+		indexType arrow.DataType
+		valueType arrow.DataType
+		iceType   iceberg.Type
+	}{
+		{"int8/binary", arrow.PrimitiveTypes.Int8, arrow.BinaryTypes.Binary, iceberg.PrimitiveTypes.Binary},
+		{"uint16/large_binary", arrow.PrimitiveTypes.Uint16, arrow.BinaryTypes.LargeBinary, iceberg.PrimitiveTypes.Binary},
+		{"int32/binary", arrow.PrimitiveTypes.Int32, arrow.BinaryTypes.Binary, iceberg.PrimitiveTypes.Binary},
+		{"int64/string", arrow.PrimitiveTypes.Int64, arrow.BinaryTypes.String, iceberg.PrimitiveTypes.String},
+		{"int32/large_string", arrow.PrimitiveTypes.Int32, arrow.BinaryTypes.LargeString, iceberg.PrimitiveTypes.String},
+	}
+	cases := []struct {
+		name     string
+		fieldIDs []int
+		colNames []string
+		keys     set[string]
+		wantIDs  []int64
+	}{
+		{
+			name: "value", fieldIDs: []int{2}, colNames: []string{"value"},
+			keys:    set[string]{"\x01\x00\x00\x00\x05apple": {}},
+			wantIDs: []int64{2, 3, 5},
+		},
+		{
+			name: "null", fieldIDs: []int{2}, colNames: []string{"value"},
+			keys:    set[string]{"\x00": {}},
+			wantIDs: []int64{1, 2, 4},
+		},
+		{
+			name: "multi_column", fieldIDs: []int{2, 3}, colNames: []string{"value", "k"},
+			keys: set[string]{
+				"\x01\x00\x00\x00\x05apple\x01\x00\x00\x00\x07": {},
+				"\x00\x01\x00\x00\x00\x07":                      {},
+			},
+			wantIDs: []int64{2, 4},
+		},
+	}
+	for _, shape := range shapes {
+		fileSchema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 2, Name: "value", Type: shape.iceType},
+			iceberg.NestedField{ID: 3, Name: "k", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		)
+		for _, tc := range cases {
+			t.Run(shape.name+"/"+tc.name, func(t *testing.T) {
+				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+				defer mem.AssertSize(t, 0)
+				ctx := compute.WithAllocator(t.Context(), mem)
+				record := buildEqualityDictionaryTestRecord(t, mem, shape.indexType, shape.valueType)
+				defer record.Release()
+
+				fieldTypes, err := equalityFieldTypes(fileSchema, tc.fieldIDs)
+				require.NoError(t, err)
+				deleteSet := &equalityDeleteSet{keys: tc.keys, fieldIDs: tc.fieldIDs, colNames: tc.colNames, fieldTypes: fieldTypes}
+				process, err := processEqualityDeletesColumnarForFile(ctx,
+					[]*equalityDeleteSet{deleteSet}, fileSchema, "data.parquet")
+				require.NoError(t, err)
+
+				record.Retain()
+				got, err := process(record)
+				require.NoError(t, err)
+				defer got.Release()
+				assert.Equal(t, tc.wantIDs, got.Column(0).(*array.Int64).Int64Values())
+			})
+		}
+	}
 }
 
 type encoderArrayShape int
@@ -264,6 +396,79 @@ func TestReadAllEqualityDeleteFilesRejectsEmptyEqualityFieldIDs(t *testing.T) {
 		[]FileScanTask{{EqualityDeleteFiles: []iceberg.DataFile{deleteFile}}})
 	require.ErrorIs(t, err, ErrEmptyEqualityFieldIDs)
 	require.ErrorContains(t, err, "empty-equality-fields.parquet")
+}
+
+func TestEqualityDeleteMetadataIsReadOncePerPath(t *testing.T) {
+	t.Parallel()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+
+	base := newEqualityDeleteSetAssemblyTestFile(t, "mem://metadata-dedup/delete.parquet", []int{1})
+	deleteFile := &countingEqualityFieldDataFile{DataFile: base}
+	tasks := make([]FileScanTask, 100)
+	for i := range tasks {
+		tasks[i] = FileScanTask{EqualityDeleteFiles: []iceberg.DataFile{deleteFile}}
+	}
+
+	loader, err := newLazyEqualityDeleteLoader(iceio.NewMemFS(), schema, nil, nil, tasks)
+	require.NoError(t, err)
+	assert.Len(t, loader.files, 1)
+	assert.Equal(t, 1, deleteFile.borrowedEqualityFieldIDsCalls)
+	assert.Zero(t, deleteFile.equalityFieldIDsCalls)
+
+	fs := iceio.NewMemFS()
+	path := "mem://metadata-dedup/eager-delete.parquet"
+	writeEqualityDeleteParquetToMemFS(t, fs, path, `[{"id": 1}]`)
+	base = newEqualityDeleteSetAssemblyTestFile(t, path, []int{1})
+	deleteFile = &countingEqualityFieldDataFile{DataFile: base}
+	tasks = make([]FileScanTask, 100)
+	for i := range tasks {
+		tasks[i] = FileScanTask{EqualityDeleteFiles: []iceberg.DataFile{deleteFile}}
+	}
+
+	perTask, err := readAllEqualityDeleteFiles(t.Context(), fs, schema, nil, tasks, 1)
+	require.NoError(t, err)
+	assert.Len(t, perTask, len(tasks))
+	assert.Equal(t, 1, deleteFile.borrowedEqualityFieldIDsCalls)
+	assert.Zero(t, deleteFile.equalityFieldIDsCalls)
+}
+
+func TestLazyEqualityDeleteLoaderNeedsSchemaHistory(t *testing.T) {
+	t.Parallel()
+
+	currentSchema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 2, Name: "current", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	historicalSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	fs := iceio.NewMemFS()
+	deletePath := "mem://schema-history/delete.parquet"
+	writeEqualityDeleteParquetToMemFS(t, fs, deletePath, `[{"id": 1}]`)
+	deleteFile := newEqualityDeleteSetAssemblyTestFile(t, deletePath, []int{1})
+	task := FileScanTask{EqualityDeleteFiles: []iceberg.DataFile{deleteFile}}
+
+	loader, err := newLazyEqualityDeleteLoader(fs, currentSchema, nil, nil, []FileScanTask{task})
+	require.NoError(t, err)
+	require.True(t, loader.needsSchemaHistory())
+
+	loader.tableSchemas = []*iceberg.Schema{historicalSchema, currentSchema}
+	sets, err := loader.load(t.Context(), task)
+	require.NoError(t, err)
+	require.Len(t, sets, 1)
+	assert.Equal(t, []int{1}, sets[0].fieldIDs)
+	assert.Equal(t, []string{"id"}, sets[0].colNames)
+	assert.Len(t, sets[0].keys, 1)
+
+	currentDelete := newEqualityDeleteSetAssemblyTestFile(
+		t, "mem://schema-history/current.parquet", []int{2})
+	loader, err = newLazyEqualityDeleteLoader(fs, currentSchema, nil, nil, []FileScanTask{{
+		EqualityDeleteFiles: []iceberg.DataFile{currentDelete},
+	}})
+	require.NoError(t, err)
+	assert.False(t, loader.needsSchemaHistory())
 }
 
 func TestLazyEqualityDeleteLoaderLoadsFilesOnDemand(t *testing.T) {
@@ -495,7 +700,7 @@ func writeEqualityDeleteParquetToMemFS(t testing.TB, fs *iceio.MemFS, path, cont
 	tbl := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{record})
 	defer tbl.Release()
 
-	file, err := fs.Create(path)
+	file, err := fs.Create(context.Background(), path)
 	require.NoError(t, err)
 	require.NoError(t, pqarrow.WriteTable(tbl, file, record.NumRows(),
 		parquet.NewWriterProperties(parquet.WithStats(true)), pqarrow.DefaultWriterProps()))
@@ -525,7 +730,7 @@ func TestReadEqualityDeleteFileMatchesMaterializedRead(t *testing.T) {
 	tbl := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
 	defer tbl.Release()
 
-	f, err := (iceio.LocalFS{}).Create(path)
+	f, err := (iceio.LocalFS{}).Create(context.Background(), path)
 	require.NoError(t, err)
 	require.NoError(t, pqarrow.WriteTable(tbl, f, 2,
 		parquet.NewWriterProperties(parquet.WithStats(true)), pqarrow.DefaultWriterProps()))
@@ -584,7 +789,7 @@ func TestReadEqualityDeleteFilePreservesEmbeddedFieldIDsWhenNamesAreReused(t *te
 	tbl := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
 	defer tbl.Release()
 
-	f, err := (iceio.LocalFS{}).Create(path)
+	f, err := (iceio.LocalFS{}).Create(context.Background(), path)
 	require.NoError(t, err)
 	require.NoError(t, pqarrow.WriteTable(tbl, f, 1,
 		parquet.NewWriterProperties(parquet.WithStats(true)), pqarrow.DefaultWriterProps()))
@@ -689,10 +894,11 @@ func readEqualityDeleteFileMaterialized(
 		rec := tr.RecordBatch()
 		encoders := make([]colEncoder, len(fieldRefs))
 		for i, ref := range fieldRefs {
-			encoders[i], err = makeArrowFieldEncoder(rec, ref, fieldIDs[i], colNames[i], dataFile.FilePath())
+			column, parents, err := arrowArraysAtField(rec, ref, fieldIDs[i], colNames[i], dataFile.FilePath())
 			if err != nil {
 				return nil, nil, err
 			}
+			encoders[i] = makeArrowFieldEncoderFromArray(column, parents)
 		}
 
 		for row := range int(rec.NumRows()) {
@@ -730,9 +936,10 @@ func TestProcessEqualityDeletesUsesStructuralFieldPaths(t *testing.T) {
 		iceberg.NestedField{ID: 2, Name: "right", Type: iceberg.PrimitiveTypes.Int64},
 	)
 	process, err := processEqualityDeletesColumnarForFile(t.Context(), []*equalityDeleteSet{{
-		keys:     set[string]{key.String(): {}},
-		fieldIDs: []int{1},
-		colNames: []string{"id"},
+		keys:       set[string]{key.String(): {}},
+		fieldIDs:   []int{1},
+		colNames:   []string{"id"},
+		fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 	}}, fileSchema, "data.parquet")
 	require.NoError(t, err)
 
@@ -772,6 +979,249 @@ func TestProcessEqualityDeletesReturnsOriginalBatchWhenNoRowsMatch(t *testing.T)
 	result.Release()
 }
 
+func TestProcessEqualityDeletesSingleInt64MatchesGeneric(t *testing.T) {
+	fileSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+	)
+	schema := arrow.NewSchema([]arrow.Field{{
+		Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true,
+	}}, nil)
+	values := []int64{math.MinInt64, math.MaxInt64, -1, 0, 1, 7, 0, 42}
+	deleteValues := []int64{math.MinInt64, math.MaxInt64, -1, 0}
+	valid := []bool{true, true, true, false, true, true, false, true}
+
+	for _, tt := range []struct {
+		name      string
+		valid     []bool
+		deletes   []int64
+		hasNull   bool
+		wantRows  int64
+		wantNulls int
+	}{
+		{name: "integer extremes", deletes: deleteValues, wantRows: 3},
+		{name: "nulls retained", valid: valid, deletes: deleteValues, wantRows: 5, wantNulls: 2},
+		{name: "nulls deleted", valid: valid, deletes: deleteValues, hasNull: true, wantRows: 3},
+		{name: "no matches", valid: valid, deletes: []int64{99}, wantRows: 8, wantNulls: 2},
+		{name: "empty set", valid: valid, wantRows: 8, wantNulls: 2},
+	} {
+		for _, offset := range []int{0, 3, 9} {
+			t.Run(fmt.Sprintf("%s/offset=%d", tt.name, offset), func(t *testing.T) {
+				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+				defer mem.AssertSize(t, 0)
+				ctx := compute.WithAllocator(t.Context(), mem)
+
+				builder := array.NewInt64Builder(mem)
+				builder.AppendValues(make([]int64, offset), nil)
+				builder.AppendValues(values, tt.valid)
+				full := builder.NewArray()
+				builder.Release()
+				sliced := array.NewSlice(full, int64(offset), int64(offset+len(values)))
+				full.Release()
+				record := array.NewRecordBatch(schema, []arrow.Array{sliced}, int64(len(values)))
+				sliced.Release()
+				defer record.Release()
+
+				deleteSet := int64EqualityDeleteSet(tt.deletes...)
+				if tt.hasNull {
+					deleteSet.keys[string([]byte{0})] = struct{}{}
+				}
+				genericSet := &equalityDeleteSet{
+					keys: deleteSet.keys, fieldIDs: deleteSet.fieldIDs, colNames: deleteSet.colNames, fieldTypes: deleteSet.fieldTypes,
+				}
+				// Disable only the optional index, keeping the same schema and keys.
+				genericSet.singleInt64Once.Do(func() {})
+				generic, err := processEqualityDeletesColumnarForFile(ctx,
+					[]*equalityDeleteSet{genericSet}, fileSchema, "data.parquet")
+				require.NoError(t, err)
+				require.Nil(t, genericSet.singleInt64)
+				record.Retain()
+				want, err := generic(record)
+				require.NoError(t, err)
+				defer want.Release()
+
+				fast, err := processEqualityDeletesColumnarForFile(ctx,
+					[]*equalityDeleteSet{deleteSet}, fileSchema, "data.parquet")
+				require.NoError(t, err)
+				require.NotNil(t, deleteSet.singleInt64, "the typed path must be exercised")
+				record.Retain()
+				got, err := fast(record)
+				require.NoError(t, err)
+				defer got.Release()
+
+				assert.True(t, array.RecordEqual(want, got), "generic: %s; fast: %s", want, got)
+				assert.Equal(t, tt.wantRows, got.NumRows())
+				assert.Equal(t, tt.wantNulls, got.Column(0).NullN())
+				if tt.wantRows == record.NumRows() {
+					assert.Same(t, record, want)
+					assert.Same(t, record, got)
+				}
+			})
+		}
+	}
+}
+
+func TestProcessEqualityDeletesCombinesFastAndGenericSets(t *testing.T) {
+	for _, nullable := range []bool{false, true} {
+		for _, genericFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("nullable=%t/generic_first=%t", nullable, genericFirst), func(t *testing.T) {
+				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+				defer mem.AssertSize(t, 0)
+				ctx := compute.WithAllocator(t.Context(), mem)
+
+				schema := arrow.NewSchema([]arrow.Field{
+					{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+					{Name: "category", Type: arrow.BinaryTypes.String},
+				}, nil)
+				builder := array.NewRecordBuilder(mem, schema)
+				ids := builder.Field(0).(*array.Int64Builder)
+				ids.AppendValues([]int64{1, 2, 3, 4, 5, 6}, nil)
+				if nullable {
+					ids.AppendNull()
+				} else {
+					ids.Append(0)
+				}
+				ids.Append(7)
+				builder.Field(1).(*array.StringBuilder).AppendValues(
+					[]string{"keep", "drop", "drop", "keep", "keep", "drop", "keep", "keep"}, nil)
+				record := builder.NewRecordBatch()
+				builder.Release()
+				defer record.Release()
+
+				fastSet := int64EqualityDeleteSet(1, 2, 5, 0)
+				fastSet.keys[string([]byte{0})] = struct{}{}
+				var key bytes.Buffer
+				encodeArrowValue(&key, record.Column(1), 1)
+				genericSet := &equalityDeleteSet{
+					keys: set[string]{key.String(): {}}, fieldIDs: []int{2}, colNames: []string{"category"}, fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.String},
+				}
+				deleteSets := []*equalityDeleteSet{fastSet, genericSet}
+				if genericFirst {
+					deleteSets[0], deleteSets[1] = deleteSets[1], deleteSets[0]
+				}
+				fileSchema := iceberg.NewSchema(0,
+					iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+					iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String},
+				)
+				process, err := processEqualityDeletesColumnarForFile(ctx, deleteSets, fileSchema, "data.parquet")
+				require.NoError(t, err)
+				require.NotNil(t, fastSet.singleInt64)
+				require.Nil(t, genericSet.singleInt64)
+
+				record.Retain()
+				result, err := process(record)
+				require.NoError(t, err)
+				defer result.Release()
+				require.Equal(t, int64(2), result.NumRows())
+				assert.Equal(t, []int64{4, 7}, result.Column(0).(*array.Int64).Int64Values())
+			})
+		}
+	}
+}
+
+func TestProcessEqualityDeletesSingleInt64FallsBackForUnexpectedKeys(t *testing.T) {
+	for _, key := range []string{"", "\x01\x00", "\x02\x00\x00\x00\x00\x00\x00\x00\x00"} {
+		t.Run(fmt.Sprintf("key=%x", key), func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			ctx := compute.WithAllocator(t.Context(), mem)
+			builder := array.NewInt64Builder(mem)
+			builder.AppendValues([]int64{math.MinInt64, -1, 42}, nil)
+			values := builder.NewArray()
+			builder.Release()
+			schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+			record := array.NewRecordBatch(schema, []arrow.Array{values}, 3)
+			values.Release()
+			defer record.Release()
+
+			deleteSet := int64EqualityDeleteSet(math.MinInt64, -1)
+			deleteSet.keys[key] = struct{}{}
+			fileSchema := iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+			)
+			process, err := processEqualityDeletesColumnarForFile(ctx,
+				[]*equalityDeleteSet{deleteSet}, fileSchema, "data.parquet")
+			require.NoError(t, err)
+			require.Nil(t, deleteSet.singleInt64, "unexpected key formats must use the generic path")
+			record.Retain()
+			result, err := process(record)
+			require.NoError(t, err)
+			defer result.Release()
+			assert.Equal(t, []int64{42}, result.Column(0).(*array.Int64).Int64Values())
+		})
+	}
+}
+
+func TestProcessEqualityDeletesReleasesMaskAfterLaterSetError(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	ctx := compute.WithAllocator(t.Context(), mem)
+	builder := array.NewInt64Builder(mem)
+	builder.AppendValues([]int64{1, 2}, nil)
+	values := builder.NewArray()
+	builder.Release()
+	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	record := array.NewRecordBatch(schema, []arrow.Array{values}, 2)
+	values.Release()
+	defer record.Release()
+
+	fileSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "missing", Type: iceberg.PrimitiveTypes.String},
+	)
+	process, err := processEqualityDeletesColumnarForFile(ctx, []*equalityDeleteSet{
+		int64EqualityDeleteSet(1),
+		{fieldIDs: []int{2}, colNames: []string{"missing"}, fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.String}},
+	}, fileSchema, "data.parquet")
+	require.NoError(t, err)
+
+	record.Retain()
+	result, err := process(record)
+	require.ErrorContains(t, err, "equality field ID 2 (missing) not found in data.parquet")
+	assert.Nil(t, result)
+}
+
+func TestProcessEqualityDeletesNestedInt64DoesNotBuildUnusedIndex(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	ctx := compute.WithAllocator(t.Context(), mem)
+
+	builder := array.NewInt64Builder(mem)
+	builder.AppendValues([]int64{123, 456, 789}, nil)
+	child := builder.NewArray()
+	builder.Release()
+	defer child.Release()
+	validity := memory.NewBufferBytes([]byte{0x06})
+	defer validity.Release()
+	parent, err := array.NewStructArrayWithNulls(
+		[]arrow.Array{child}, []string{"id"}, validity, 1, 0)
+	require.NoError(t, err)
+
+	arrowSchema := arrow.NewSchema([]arrow.Field{{
+		Name: "person", Type: parent.DataType(), Nullable: true,
+	}}, nil)
+	record := array.NewRecordBatch(arrowSchema, []arrow.Array{parent}, 3)
+	parent.Release()
+
+	fileSchema := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 2, Name: "person", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		),
+	})
+	deleteSet := int64EqualityDeleteSet(456)
+	deleteSet.colNames[0] = "person.id"
+	deleteSet.keys[string([]byte{0})] = struct{}{}
+	process, err := processEqualityDeletesColumnarForFile(ctx,
+		[]*equalityDeleteSet{deleteSet}, fileSchema, "nested.parquet")
+	require.NoError(t, err)
+	assert.Nil(t, deleteSet.singleInt64, "nested fields must not allocate an unused typed index")
+
+	result, err := process(record)
+	require.NoError(t, err)
+	defer result.Release()
+	require.Equal(t, int64(1), result.NumRows())
+	assert.Equal(t, int64(789), result.Column(0).(*array.Struct).Field(0).(*array.Int64).Value(0))
+}
+
 func int64EqualityDeleteSet(values ...int64) *equalityDeleteSet {
 	keys := make(set[string], len(values))
 	for _, value := range values {
@@ -782,9 +1232,10 @@ func int64EqualityDeleteSet(values ...int64) *equalityDeleteSet {
 	}
 
 	return &equalityDeleteSet{
-		keys:     keys,
-		fieldIDs: []int{1},
-		colNames: []string{"id"},
+		keys:       keys,
+		fieldIDs:   []int{1},
+		colNames:   []string{"id"},
+		fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 	}
 }
 
@@ -841,9 +1292,10 @@ func TestProcessEqualityDeletesAppliesMultipleDeleteSetsLazily(t *testing.T) {
 
 func TestProcessEqualityDeletesRejectsMismatchedFieldMetadata(t *testing.T) {
 	process, err := processEqualityDeletesColumnarForFile(t.Context(), []*equalityDeleteSet{{
-		keys:     make(set[string]),
-		fieldIDs: []int{1},
-		colNames: []string{"id", "other"},
+		keys:       make(set[string]),
+		fieldIDs:   []int{1},
+		colNames:   []string{"id", "other"},
+		fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 	}}, iceberg.NewSchema(0), "data.parquet")
 
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
@@ -854,9 +1306,9 @@ func TestResolveArrowFieldUsesFieldIDBeforeName(t *testing.T) {
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
 		iceberg.NestedField{ID: 2, Name: "renamed", Type: iceberg.PrimitiveTypes.Int64},
-		iceberg.NestedField{ID: 4, Name: "record", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-			{ID: 3, Name: "value", Type: iceberg.PrimitiveTypes.Int64},
-		}}},
+		iceberg.NestedField{ID: 4, Name: "record", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "value", Type: iceberg.PrimitiveTypes.Int64},
+		)},
 	)
 
 	refs := indexArrowFields(schema)
@@ -873,9 +1325,9 @@ func TestResolveArrowFieldsByIDOnlyIndexesRequestedFields(t *testing.T) {
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "ignored", Type: iceberg.PrimitiveTypes.Int64},
 		iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
-		iceberg.NestedField{ID: 4, Name: "record", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-			{ID: 3, Name: "value", Type: iceberg.PrimitiveTypes.Int64},
-		}}},
+		iceberg.NestedField{ID: 4, Name: "record", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "value", Type: iceberg.PrimitiveTypes.Int64},
+		)},
 	)
 
 	refs := resolveArrowFieldsByID(schema, []int{2, 3})
@@ -930,9 +1382,9 @@ func TestResolveArrowFieldRejectsAmbiguousOrMismatchedIDs(t *testing.T) {
 			name: "literal dotted name is distinct from nested path",
 			schema: iceberg.NewSchema(0,
 				iceberg.NestedField{ID: 1, Name: "user.id", Type: iceberg.PrimitiveTypes.Int64},
-				iceberg.NestedField{ID: 2, Name: "user", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-					{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
-				}}},
+				iceberg.NestedField{ID: 2, Name: "user", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+				)},
 			),
 			fieldID: 1, fieldName: "user.id", wantPath: []int{0},
 		},
@@ -976,19 +1428,22 @@ func TestBuildEqualityDeleteSetsPerTaskSharesIdenticalSets(t *testing.T) {
 
 	perFile := map[string]*equalityDeleteFileSet{
 		deleteA.FilePath(): newEqualityDeleteFileSet(0, &equalityDeleteSet{
-			keys:     set[string]{"a": {}},
-			fieldIDs: []int{1},
-			colNames: []string{"id"},
+			keys:       set[string]{"a": {}},
+			fieldIDs:   []int{1},
+			colNames:   []string{"id"},
+			fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 		}),
 		deleteB.FilePath(): newEqualityDeleteFileSet(1, &equalityDeleteSet{
-			keys:     set[string]{"b": {}},
-			fieldIDs: []int{1},
-			colNames: []string{"id"},
+			keys:       set[string]{"b": {}},
+			fieldIDs:   []int{1},
+			colNames:   []string{"id"},
+			fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 		}),
 		deleteC.FilePath(): newEqualityDeleteFileSet(2, &equalityDeleteSet{
-			keys:     set[string]{"c": {}},
-			fieldIDs: []int{1},
-			colNames: []string{"id"},
+			keys:       set[string]{"c": {}},
+			fieldIDs:   []int{1},
+			colNames:   []string{"id"},
+			fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 		}),
 	}
 
@@ -1013,53 +1468,46 @@ func TestBuildEqualityDeleteSetsPerTaskSharesIdenticalSets(t *testing.T) {
 	assert.Equal(t, set[string]{"a": {}, "c": {}}, allEqualityDeleteKeys(perTask[5][0]))
 }
 
-func TestMergeEqualityDeleteSetsSharesFileKeys(t *testing.T) {
+func TestMergeEqualityDeleteSetsSharesFileSets(t *testing.T) {
 	largest := &equalityDeleteFileSet{equalityDeleteSet: &equalityDeleteSet{
-		keys:     set[string]{"a": {}, "b": {}, "c": {}},
-		fieldIDs: []int{1},
-		colNames: []string{"id"},
+		keys:       set[string]{"a": {}, "b": {}, "c": {}},
+		fieldIDs:   []int{1},
+		colNames:   []string{"id"},
+		fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 	}}
 	smaller := &equalityDeleteFileSet{equalityDeleteSet: &equalityDeleteSet{
-		keys:     set[string]{"d": {}},
-		fieldIDs: []int{1},
-		colNames: []string{"id"},
-	}}
-	emptyFile := &equalityDeleteFileSet{equalityDeleteSet: &equalityDeleteSet{
-		keys:     set[string]{},
-		fieldIDs: []int{1},
-		colNames: []string{"id"},
+		keys:       set[string]{"d": {}},
+		fieldIDs:   []int{1},
+		colNames:   []string{"id"},
+		fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 	}}
 
-	merged := mergeEqualityDeleteSets([]*equalityDeleteFileSet{smaller, emptyFile, largest})
-	assert.Equal(t, set[string]{"a": {}, "b": {}, "c": {}, "d": {}}, allEqualityDeleteKeys(merged))
-	for _, key := range []string{"a", "b", "c", "d"} {
-		assert.True(t, merged.has(key), key)
-	}
-	assert.False(t, merged.has("e"))
+	empty := &equalityDeleteFileSet{equalityDeleteSet: &equalityDeleteSet{
+		keys:       set[string]{},
+		fieldIDs:   []int{1},
+		colNames:   []string{"id"},
+		fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
+	}}
+
+	merged := mergeEqualityDeleteSets([]*equalityDeleteFileSet{smaller, empty, largest})
+	assert.Equal(t, []*equalityDeleteSet{largest.equalityDeleteSet, smaller.equalityDeleteSet}, merged.fileSets)
+	assert.Nil(t, merged.keys)
 	assert.False(t, merged.empty())
-
-	// The largest file's map is checked first, and no file's keys are copied.
-	assert.Equal(t, reflect.ValueOf(largest.keys).Pointer(), reflect.ValueOf(merged.keys).Pointer())
-	require.Len(t, merged.more, 1)
-	assert.Equal(t, reflect.ValueOf(smaller.keys).Pointer(), reflect.ValueOf(merged.more[0]).Pointer())
 }
 
 func TestBuildEqualityDeleteSetsPerTaskDoesNotCopyKeysPerGroup(t *testing.T) {
 	// Each data file sees only the deletes committed after it, so every task has a different group of delete files.
-	// Combined sets must reuse the files' maps; copying them grew with the square of the commits.
 	const commits = 20
 	perFile := map[string]*equalityDeleteFileSet{}
 	deleteFiles := make([]iceberg.DataFile, commits)
-	fileMaps := map[uintptr]bool{}
 	for i := range commits {
 		deleteFiles[i] = newEqualityDeleteSetAssemblyTestFile(t, fmt.Sprintf("delete-%d.parquet", i), []int{1})
-		keys := set[string]{fmt.Sprintf("key-%d", i): {}}
 		perFile[deleteFiles[i].FilePath()] = newEqualityDeleteFileSet(i, &equalityDeleteSet{
-			keys:     keys,
-			fieldIDs: []int{1},
-			colNames: []string{"id"},
+			keys:       set[string]{fmt.Sprintf("key-%d", i): {}},
+			fieldIDs:   []int{1},
+			colNames:   []string{"id"},
+			fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 		})
-		fileMaps[reflect.ValueOf(keys).Pointer()] = true
 	}
 
 	tasks := make([]FileScanTask, commits)
@@ -1067,33 +1515,63 @@ func TestBuildEqualityDeleteSetsPerTaskDoesNotCopyKeysPerGroup(t *testing.T) {
 		tasks[i] = FileScanTask{EqualityDeleteFiles: deleteFiles[i:]}
 	}
 
+	fileSets := make(map[*equalityDeleteSet]bool, commits)
+	for _, fileSet := range perFile {
+		fileSets[fileSet.equalityDeleteSet] = true
+	}
+
 	perTask := buildEqualityDeleteSetsPerTask(tasks, perFile)
 	require.Len(t, perTask, commits)
 	for i := range commits {
 		require.Len(t, perTask[i], 1)
-		deleteSet := perTask[i][0]
-		assert.True(t, fileMaps[reflect.ValueOf(deleteSet.keys).Pointer()], "task %d copied its keys", i)
-		for _, keys := range deleteSet.more {
-			assert.True(t, fileMaps[reflect.ValueOf(keys).Pointer()], "task %d copied its keys", i)
-		}
-		assert.Len(t, allEqualityDeleteKeys(deleteSet), commits-i)
-		assert.True(t, deleteSet.has(fmt.Sprintf("key-%d", i)))
-		if i > 0 {
-			assert.False(t, deleteSet.has(fmt.Sprintf("key-%d", i-1)))
+		expanded := expandEqualityDeleteSets(perTask[i])
+		assert.Len(t, expanded, commits-i)
+		for _, deleteSet := range expanded {
+			assert.True(t, fileSets[deleteSet], "task %d must use the delete files' own sets", i)
 		}
 	}
 }
 
-// allEqualityDeleteKeys returns every key of s, across all of its delete files.
+func TestProcessEqualityDeletesAppliesEveryFileOfCombinedSet(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	ctx := compute.WithAllocator(t.Context(), mem)
+
+	files := []*equalityDeleteFileSet{
+		newEqualityDeleteFileSet(0, int64EqualityDeleteSet(1)),
+		newEqualityDeleteFileSet(1, int64EqualityDeleteSet(2, 3)),
+		newEqualityDeleteFileSet(2, int64EqualityDeleteSet(4)),
+	}
+	combined := mergeEqualityDeleteSets(files)
+
+	values := array.NewInt64Builder(mem)
+	values.AppendValues([]int64{1, 2, 3, 4, 5, 6}, nil)
+	column := values.NewArray()
+	values.Release()
+	record := array.NewRecordBatch(
+		arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil),
+		[]arrow.Array{column}, int64(column.Len()))
+	column.Release()
+
+	fileSchema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	process, err := processEqualityDeletesColumnarForFile(ctx, []*equalityDeleteSet{combined}, fileSchema, "data.parquet")
+	require.NoError(t, err)
+	got, err := process(record)
+	require.NoError(t, err)
+	defer got.Release()
+
+	assert.Equal(t, []int64{5, 6}, got.Column(0).(*array.Int64).Int64Values())
+	for _, file := range files {
+		assert.NotNil(t, file.singleInt64, "each file's own int64 index must be used")
+	}
+	assert.Nil(t, combined.singleInt64)
+}
+
+// allEqualityDeleteKeys returns the keys of every delete file in s.
 func allEqualityDeleteKeys(s *equalityDeleteSet) set[string] {
 	keys := set[string]{}
-	for key := range s.keys {
-		keys[key] = struct{}{}
-	}
-	for _, more := range s.more {
-		for key := range more {
-			keys[key] = struct{}{}
-		}
+	for _, fileSet := range expandEqualityDeleteSets([]*equalityDeleteSet{s}) {
+		maps.Copy(keys, fileSet.keys)
 	}
 
 	return keys
@@ -1106,19 +1584,22 @@ func TestBuildEqualityDeleteSetsPerTaskKeepsFieldGroupsSeparate(t *testing.T) {
 
 	perFile := map[string]*equalityDeleteFileSet{
 		deleteID.FilePath(): newEqualityDeleteFileSet(0, &equalityDeleteSet{
-			keys:     set[string]{"id": {}},
-			fieldIDs: []int{1},
-			colNames: []string{"id"},
+			keys:       set[string]{"id": {}},
+			fieldIDs:   []int{1},
+			colNames:   []string{"id"},
+			fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 		}),
 		deleteIDAgain.FilePath(): newEqualityDeleteFileSet(1, &equalityDeleteSet{
-			keys:     set[string]{"id-again": {}},
-			fieldIDs: []int{1},
-			colNames: []string{"id"},
+			keys:       set[string]{"id-again": {}},
+			fieldIDs:   []int{1},
+			colNames:   []string{"id"},
+			fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
 		}),
 		deleteCategory.FilePath(): newEqualityDeleteFileSet(2, &equalityDeleteSet{
-			keys:     set[string]{"category": {}},
-			fieldIDs: []int{2},
-			colNames: []string{"category"},
+			keys:       set[string]{"category": {}},
+			fieldIDs:   []int{2},
+			colNames:   []string{"category"},
+			fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.String},
 		}),
 	}
 
@@ -1184,9 +1665,7 @@ func TestResolveRequestedArrowFieldsPreservesDeepAndSiblingPaths(t *testing.T) {
 	const depth = 12
 	field := iceberg.NestedField{ID: 100, Name: "leaf", Type: iceberg.PrimitiveTypes.Int64}
 	for id := depth; id > 0; id-- {
-		field = iceberg.NestedField{ID: id, Name: "nested", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{field},
-		}}
+		field = iceberg.NestedField{ID: id, Name: "nested", Type: iceberg.NewStructType(field)}
 	}
 	schema := iceberg.NewSchema(0, field,
 		iceberg.NestedField{ID: 101, Name: "sibling", Type: iceberg.PrimitiveTypes.Int64})
@@ -1202,4 +1681,150 @@ func TestResolveRequestedArrowFieldsPreservesDeepAndSiblingPaths(t *testing.T) {
 	assert.Empty(t, resolveArrowFieldsByMetadata(nil, []int{100}))
 	assert.Empty(t, resolveArrowFieldsByID(schema, nil))
 	assert.Empty(t, resolveArrowFieldsByMetadata(arrowSchema, nil))
+}
+
+func TestEqualityDeleteEncodersRequireTypeMetadata(t *testing.T) {
+	refs := []arrowFieldRef{{path: []int{0}}}
+	ids := []int{1}
+	names := []string{"id"}
+	_, release, err := makeArrowFieldEncodersWithTypes(t.Context(), nil, refs, ids, names,
+		[]iceberg.Type{iceberg.PrimitiveTypes.Int32}, nil, "data.parquet")
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	assert.Nil(t, release)
+
+	_, release, err = makeArrowFieldEncodersWithTypes(t.Context(), nil, refs, ids, names,
+		nil, []iceberg.Type{iceberg.PrimitiveTypes.Int64}, "data.parquet")
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	assert.Nil(t, release)
+}
+
+func TestEqualityRowsMatchedAfterIntToLongPromotion(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	ctx := compute.WithAllocator(t.Context(), mem)
+
+	dataBuilder := array.NewInt32Builder(mem)
+	dataBuilder.AppendValues([]int32{42, 7, math.MinInt32}, nil)
+	data := dataBuilder.NewArray()
+	dataBuilder.Release()
+	record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int32}}, nil),
+		[]arrow.Array{data}, 3)
+	data.Release()
+	defer record.Release()
+
+	deleteBuilder := array.NewInt64Builder(mem)
+	deleteBuilder.AppendValues([]int64{42, math.MinInt32}, nil)
+	deletes := deleteBuilder.NewArray()
+	deleteBuilder.Release()
+	defer deletes.Release()
+
+	keys := make(set[string])
+	var key bytes.Buffer
+	encode := makeColEncoder(deletes)
+	for row := range deletes.Len() {
+		key.Reset()
+		encode(&key, row)
+		keys[key.String()] = struct{}{}
+	}
+
+	deleteSet := &equalityDeleteSet{
+		keys:       keys,
+		fieldIDs:   []int{1},
+		colNames:   []string{"id"},
+		fieldTypes: []iceberg.Type{iceberg.PrimitiveTypes.Int64},
+	}
+	fileSchema := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32,
+	})
+	got, err := equalityRowsMatched(ctx, record, []*equalityDeleteSet{deleteSet}, fileSchema, "data.parquet")
+	require.NoError(t, err)
+	assert.Equal(t, []bool{true, false, true}, got)
+}
+
+func TestEqualityDeletePromotedKeyEncoding(t *testing.T) {
+	tests := []struct {
+		name       string
+		sourceType iceberg.Type
+		targetType iceberg.Type
+		source     func(memory.Allocator, encoderArrayShape) arrow.Array
+		target     func(memory.Allocator, encoderArrayShape) arrow.Array
+	}{
+		{
+			name:       "int-to-long",
+			sourceType: iceberg.PrimitiveTypes.Int32,
+			targetType: iceberg.PrimitiveTypes.Int64,
+			source:     buildInt32Array,
+			target:     buildInt64Array,
+		},
+		{
+			name:       "float-to-double",
+			sourceType: iceberg.PrimitiveTypes.Float32,
+			targetType: iceberg.PrimitiveTypes.Float64,
+			source:     buildFloat32Array,
+			target:     buildFloat64Array,
+		},
+		{
+			name:       "date-to-timestamp",
+			sourceType: iceberg.PrimitiveTypes.Date,
+			targetType: iceberg.PrimitiveTypes.Timestamp,
+			source:     buildDate32Array,
+			target: func(mem memory.Allocator, shape encoderArrayShape) arrow.Array {
+				return buildFastPathArray(
+					array.NewTimestampBuilder(mem, arrow.FixedWidthTypes.Timestamp_us.(*arrow.TimestampType)),
+					shape,
+					arrow.Timestamp(7*86_400_000_000), arrow.Timestamp(-3*86_400_000_000),
+					arrow.Timestamp(0), arrow.Timestamp(4*86_400_000_000))
+			},
+		},
+		{
+			name:       "date-to-timestamp-ns",
+			sourceType: iceberg.PrimitiveTypes.Date,
+			targetType: iceberg.PrimitiveTypes.TimestampNs,
+			source:     buildDate32Array,
+			target: func(mem memory.Allocator, shape encoderArrayShape) arrow.Array {
+				return buildFastPathArray(
+					array.NewTimestampBuilder(mem, arrow.FixedWidthTypes.Timestamp_ns.(*arrow.TimestampType)),
+					shape,
+					arrow.Timestamp(7*86_400_000_000_000), arrow.Timestamp(-3*86_400_000_000_000),
+					arrow.Timestamp(0), arrow.Timestamp(4*86_400_000_000_000))
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		for _, shape := range encoderArrayShapes {
+			t.Run(tc.name+"/"+shape.name, func(t *testing.T) {
+				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+				defer mem.AssertSize(t, 0)
+				ctx := compute.WithAllocator(t.Context(), mem)
+
+				source := tc.source(mem, shape.shape)
+				rec := array.NewRecordBatch(
+					arrow.NewSchema([]arrow.Field{{Name: "key", Type: source.DataType(), Nullable: true}}, nil),
+					[]arrow.Array{source}, int64(source.Len()))
+				source.Release()
+				defer rec.Release()
+
+				target := tc.target(mem, shape.shape)
+				defer target.Release()
+				encoder, release, err := makeArrowFieldEncoderWithTypes(
+					ctx, rec, arrowFieldRef{path: []int{0}}, 1, "key", "data.parquet",
+					tc.sourceType, tc.targetType)
+				require.NoError(t, err)
+				if release != nil {
+					defer release()
+				}
+
+				wantEncoder := makeColEncoder(target)
+				var got, want bytes.Buffer
+				for row := range target.Len() {
+					got.Reset()
+					want.Reset()
+					encoder(&got, row)
+					wantEncoder(&want, row)
+					assert.Equal(t, want.Bytes(), got.Bytes(), "row %d", row)
+				}
+			})
+		}
+	}
 }

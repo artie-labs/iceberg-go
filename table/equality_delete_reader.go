@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"sync"
 	"unsafe"
@@ -43,47 +44,34 @@ import (
 
 var ErrAmbiguousEqualityColumn = errors.New("equality delete column is ambiguous")
 
+// ErrConflictingEqualityDeleteMetadata indicates incompatible metadata for one delete-file path.
+var ErrConflictingEqualityDeleteMetadata = errors.New("conflicting equality delete metadata")
+
 // equalityDeleteSet holds the set of delete keys and the column names
 // used to look them up in data records. Each set corresponds to one
 // group of equality field IDs — delete files with different field IDs
-// produce separate sets. The set is immutable after construction so it
-// can be shared by tasks with the same delete files.
+// produce separate sets. Key material and metadata are immutable after
+// construction; derived typed indexes are built once and shared safely.
+// Typed indexes retain additional map storage alongside keys for the lifetime
+// of the set. Do not copy the set after the first use of an index.
+//
+// A set that combines several delete files holds their sets in fileSets and
+// has no keys of its own. Each data file sees a different group of delete
+// files (only deletes with a higher sequence number apply), so copying the
+// keys into each group grew with the square of the number of delete files.
 type equalityDeleteSet struct {
-	keys set[string]
-	// more are the keys of the other delete files combined into this set. They're checked after keys rather than
-	// copied into it: a scan's data files each see a different group of delete files (only deletes with a higher
-	// sequence number apply), so copying built one map per group and grew with the square of the commits.
-	more     []set[string]
-	fieldIDs []int
-	colNames []string
-}
+	keys       set[string]
+	fileSets   []*equalityDeleteSet
+	fieldIDs   []int
+	colNames   []string
+	fieldTypes []iceberg.Type // Logical types used to encode keys across schema promotions.
 
-// has reports whether key is deleted by any of the set's delete files.
-func (s *equalityDeleteSet) has(key string) bool {
-	if _, ok := s.keys[key]; ok {
-		return true
-	}
-	for _, keys := range s.more {
-		if _, ok := keys[key]; ok {
-			return true
-		}
-	}
-
-	return false
-}
-
-// empty reports whether no delete file in the set has a key.
-func (s *equalityDeleteSet) empty() bool {
-	if len(s.keys) > 0 {
-		return false
-	}
-	for _, keys := range s.more {
-		if len(keys) > 0 {
-			return false
-		}
-	}
-
-	return true
+	singleInt64Once sync.Once
+	singleInt64     *singleInt64EqualityDeleteSet
+	singleInt32Once sync.Once
+	singleInt32     *singleInt32EqualityDeleteSet
+	singleBytesOnce sync.Once
+	singleBytes     *singleBytesEqualityDeleteSet
 }
 
 type arrowFieldRef struct {
@@ -99,6 +87,45 @@ func equalityFieldLocation(filePath string) string {
 	}
 
 	return location
+}
+
+func equalityFieldTypes(schema *iceberg.Schema, fieldIDs []int) ([]iceberg.Type, error) {
+	fieldTypes := make([]iceberg.Type, len(fieldIDs))
+	for i, fieldID := range fieldIDs {
+		field, ok := schema.FindFieldByID(fieldID)
+		if !ok {
+			return nil, fmt.Errorf("equality field ID %d not found in schema", fieldID)
+		}
+		fieldTypes[i] = field.Type
+	}
+
+	return fieldTypes, nil
+}
+
+func equalityArrowFieldTypes(schema *arrow.Schema, refs []arrowFieldRef, fieldIDs []int) ([]iceberg.Type, error) {
+	fieldTypes := make([]iceberg.Type, len(refs))
+	for i, ref := range refs {
+		if len(ref.path) == 0 {
+			return nil, fmt.Errorf("equality field ID %d has an empty Arrow path", fieldIDs[i])
+		}
+
+		field := schema.Field(ref.path[0])
+		for _, index := range ref.path[1:] {
+			structType, ok := field.Type.(*arrow.StructType)
+			if !ok {
+				return nil, fmt.Errorf("equality field ID %d has a non-struct parent in its Arrow path", fieldIDs[i])
+			}
+			field = structType.Field(index)
+		}
+
+		typ, err := ArrowTypeToIceberg(field.Type, false)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Arrow type for equality field ID %d: %w", fieldIDs[i], err)
+		}
+		fieldTypes[i] = typ
+	}
+
+	return fieldTypes, nil
 }
 
 // indexArrowFields derives Arrow child paths from the structurally aligned,
@@ -143,7 +170,7 @@ func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
 		}
 
 		if nested, ok := field.Type.(*iceberg.StructType); ok {
-			r.visit(nested.FieldList)
+			r.visit(nested.Fields())
 		}
 
 		r.path = r.path[:parentLen]
@@ -265,12 +292,6 @@ func resolveArrowField(refs arrowFieldRefsByID, fieldID int, fieldName, filePath
 	return arrowFieldRef{}, fmt.Errorf("equality field ID %d (%s) not found in %s", fieldID, fieldName, location)
 }
 
-func arrowArrayAtField(record arrow.RecordBatch, ref arrowFieldRef, fieldID int, fieldName, filePath string) (arrow.Array, error) {
-	result, _, err := arrowArraysAtField(record, ref, fieldID, fieldName, filePath)
-
-	return result, err
-}
-
 func arrowArraysAtField(record arrow.RecordBatch, ref arrowFieldRef, fieldID int, fieldName, filePath string) (arrow.Array, []arrow.Array, error) {
 	location := filePath
 	if location == "" {
@@ -294,15 +315,12 @@ func arrowArraysAtField(record arrow.RecordBatch, ref arrowFieldRef, fieldID int
 	return result, parents, nil
 }
 
-func makeArrowFieldEncoder(record arrow.RecordBatch, ref arrowFieldRef, fieldID int, fieldName, filePath string) (colEncoder, error) {
-	column, parents, err := arrowArraysAtField(record, ref, fieldID, fieldName, filePath)
-	if err != nil {
-		return nil, err
-	}
-
+// makeArrowFieldEncoderFromArray preserves nulls in struct parents before
+// encoding the logical leaf value.
+func makeArrowFieldEncoderFromArray(column arrow.Array, parents []arrow.Array) colEncoder {
 	encoder := makeColEncoder(column)
 	if len(parents) == 0 {
-		return encoder, nil
+		return encoder
 	}
 
 	return func(buf *bytes.Buffer, row int) {
@@ -315,7 +333,99 @@ func makeArrowFieldEncoder(record arrow.RecordBatch, ref arrowFieldRef, fieldID 
 		}
 
 		encoder(buf, row)
-	}, nil
+	}
+}
+
+func makeArrowFieldEncoderWithTypes(
+	ctx context.Context,
+	record arrow.RecordBatch,
+	ref arrowFieldRef,
+	fieldID int,
+	fieldName, filePath string,
+	sourceType, targetType iceberg.Type,
+) (colEncoder, func(), error) {
+	if sourceType == nil || targetType == nil {
+		return nil, nil, fmt.Errorf("%w: missing equality delete type for field %d (%s)",
+			iceberg.ErrInvalidArgument, fieldID, fieldName)
+	}
+	column, parents, err := arrowArraysAtField(record, ref, fieldID, fieldName, filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var release func()
+	if !sourceType.Equals(targetType) {
+		// Iceberg v3 permits date-to-timestamp promotions, which PromoteType
+		// does not handle; use the same exception as schema projection.
+		if !canPromoteDateToTimestamp(sourceType, targetType) {
+			if _, err := iceberg.PromoteType(sourceType, targetType); err != nil {
+				return nil, nil, fmt.Errorf("cannot promote equality delete field %d (%s) from %s to %s: %w",
+					fieldID, fieldName, sourceType, targetType, err)
+			}
+		}
+
+		targetArrowType, err := TypeToArrowType(targetType, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !arrow.TypeEqual(column.DataType(), targetArrowType) {
+			promoted, err := compute.CastArray(ctx, column, compute.SafeCastOptions(targetArrowType))
+			if err != nil {
+				return nil, nil, fmt.Errorf("cast equality delete field %d (%s) from %s to %s: %w",
+					fieldID, fieldName, column.DataType(), targetArrowType, err)
+			}
+			column = promoted
+			release = promoted.Release
+		}
+	}
+
+	return makeArrowFieldEncoderFromArray(column, parents), release, nil
+}
+
+func makeArrowFieldEncodersWithTypes(
+	ctx context.Context,
+	record arrow.RecordBatch,
+	fieldRefs []arrowFieldRef,
+	fieldIDs []int,
+	colNames []string,
+	sourceTypes []iceberg.Type,
+	fieldTypes []iceberg.Type,
+	filePath string,
+) ([]colEncoder, func(), error) {
+	if len(fieldRefs) != len(fieldIDs) || len(fieldIDs) != len(colNames) {
+		return nil, nil, fmt.Errorf("%w: mismatched equality delete field metadata", iceberg.ErrInvalidArgument)
+	}
+	if len(fieldTypes) != len(fieldIDs) {
+		return nil, nil, fmt.Errorf("%w: equality delete set has %d field IDs and %d field types",
+			iceberg.ErrInvalidArgument, len(fieldIDs), len(fieldTypes))
+	}
+	if len(sourceTypes) != len(fieldIDs) {
+		return nil, nil, fmt.Errorf("%w: equality delete set has %d field IDs and %d source types",
+			iceberg.ErrInvalidArgument, len(fieldIDs), len(sourceTypes))
+	}
+
+	encoders := make([]colEncoder, len(fieldIDs))
+	var releases []func()
+	release := func() {
+		for _, cleanup := range releases {
+			cleanup()
+		}
+	}
+	for i, fieldID := range fieldIDs {
+		encoder, cleanup, err := makeArrowFieldEncoderWithTypes(
+			ctx, record, fieldRefs[i], fieldID, colNames[i], filePath, sourceTypes[i], fieldTypes[i])
+		if err != nil {
+			release()
+
+			return nil, nil, err
+		}
+		encoders[i] = encoder
+		if cleanup != nil {
+			releases = append(releases, cleanup)
+		}
+	}
+
+	return encoders, release, nil
 }
 
 type equalityDeleteFileSet struct {
@@ -334,6 +444,59 @@ func newEqualityDeleteFileSet(id int, deleteSet *equalityDeleteSet) *equalityDel
 	}
 }
 
+func sameEqualityFieldIDSet(left, right []int) bool {
+	if len(left) != len(right) {
+		return false
+	}
+
+	for _, id := range left {
+		if !slices.Contains(right, id) {
+			return false
+		}
+	}
+	for _, id := range right {
+		if !slices.Contains(left, id) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func dataFileHasPointerIdentity(dataFile iceberg.DataFile) bool {
+	return reflect.TypeOf(dataFile).Kind() == reflect.Pointer
+}
+
+func validateEqualityDeleteMetadata(
+	dataFile iceberg.DataFile,
+	existingFile iceberg.DataFile,
+	existingFieldIDs []int,
+	existingHasPointerIdentity bool,
+) error {
+	// Callers have already inspected ContentType, so both files must be non-nil.
+	// A pointer-backed retained file makes interface identity comparison safe,
+	// even when a later custom DataFile value itself is not comparable.
+	if existingHasPointerIdentity && dataFile == existingFile {
+		return nil
+	}
+
+	fieldIDs := dataFileEqualityFieldIDsRef(dataFile)
+	if len(fieldIDs) == 0 {
+		return fmt.Errorf("%w: equality delete file %s", ErrEmptyEqualityFieldIDs, dataFile.FilePath())
+	}
+	// Equality delete field IDs are a set predicate. The first file keeps its
+	// encoding order; later entries for the same path may list the same IDs in
+	// a different order.
+	if dataFile.FileFormat() == existingFile.FileFormat() && sameEqualityFieldIDSet(fieldIDs, existingFieldIDs) {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"%w for file %s: first format=%s equality field IDs=%v, later format=%s equality field IDs=%v",
+		ErrConflictingEqualityDeleteMetadata, dataFile.FilePath(),
+		existingFile.FileFormat(), existingFieldIDs, dataFile.FileFormat(), fieldIDs)
+}
+
 func schemaForEqualityFields(current *iceberg.Schema, schemas []*iceberg.Schema, fieldIDs []int) *iceberg.Schema {
 	hasAllFields := func(schema *iceberg.Schema) bool {
 		for _, fieldID := range fieldIDs {
@@ -350,13 +513,97 @@ func schemaForEqualityFields(current *iceberg.Schema, schemas []*iceberg.Schema,
 	}
 	// Scan tasks do not retain the equality delete's sequence number, so use
 	// the newest schema that can resolve the file's complete equality key.
-	for i := len(schemas) - 1; i >= 0; i-- {
-		if hasAllFields(schemas[i]) {
-			return schemas[i]
+	for _, v := range slices.Backward(schemas) {
+		if hasAllFields(v) {
+			return v
 		}
 	}
 
 	return current
+}
+
+// missingEqualityProjectionFields resolves fields absent from the file schema
+// once for both the physical read projection and the logical equality schema.
+func missingEqualityProjectionFields(
+	fileSchema, currentSchema *iceberg.Schema,
+	schemas []*iceberg.Schema,
+	deleteSets []*equalityDeleteSet,
+) ([]iceberg.NestedField, error) {
+	var missing []iceberg.NestedField
+
+	for _, deleteSet := range deleteSets {
+		for _, fieldID := range deleteSet.fieldIDs {
+			if _, ok := fileSchema.FindFieldByID(fieldID); ok {
+				continue
+			}
+
+			fieldSchema := schemaForEqualityFields(currentSchema, schemas, []int{fieldID})
+			if _, ok := fieldSchema.FindFieldByID(fieldID); !ok {
+				return nil, fmt.Errorf("equality field ID %d not found in current or historical schema", fieldID)
+			}
+
+			projected, err := iceberg.PruneColumns(fieldSchema, map[int]iceberg.Void{fieldID: {}}, true)
+			if err != nil {
+				return nil, err
+			}
+
+			missing = mergeEqualityProjectionFields(missing, projected.Fields())
+		}
+	}
+
+	return missing, nil
+}
+
+// equalityDeleteReadSchema adds missing equality fields to the schema used to
+// project data rows. Older files may not physically contain a field that was
+// added later, but Iceberg still requires that field to be read using its
+// initial default or null value when applying equality deletes.
+func equalityDeleteReadSchema(
+	fileSchema, currentSchema *iceberg.Schema,
+	schemas []*iceberg.Schema,
+	deleteSets []*equalityDeleteSet,
+) (*iceberg.Schema, error) {
+	missing, err := missingEqualityProjectionFields(fileSchema, currentSchema, schemas, deleteSets)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) == 0 {
+		return fileSchema, nil
+	}
+
+	fields := mergeEqualityProjectionFields(fileSchema.Fields(), missing)
+
+	return iceberg.NewSchemaWithIdentifiers(fileSchema.ID, fileSchema.IdentifierFieldIDs, fields...), nil
+}
+
+func mergeEqualityProjectionFields(
+	existing, projected []iceberg.NestedField,
+) []iceberg.NestedField {
+	fields := append([]iceberg.NestedField(nil), existing...)
+	for _, projectedField := range projected {
+		merged := false
+		for i := range fields {
+			if fields[i].ID != projectedField.ID {
+				continue
+			}
+
+			existingStruct, existingIsStruct := fields[i].Type.(*iceberg.StructType)
+			projectedStruct, projectedIsStruct := projectedField.Type.(*iceberg.StructType)
+			if existingIsStruct && projectedIsStruct {
+				fields[i].Type = iceberg.NewStructType(mergeEqualityProjectionFields(existingStruct.Fields(), projectedStruct.Fields())...)
+			}
+
+			merged = true
+
+			break
+		}
+
+		if !merged {
+			fields = append(fields, projectedField)
+		}
+	}
+
+	return fields
 }
 
 type lazyEqualityDeleteLoader struct {
@@ -365,13 +612,15 @@ type lazyEqualityDeleteLoader struct {
 	tableSchemas []*iceberg.Schema
 	nameMapping  iceberg.NameMapping
 	files        map[string]*lazyEqualityDeleteFile
+	singleFile   *lazyEqualityDeleteFile
 	combinations sync.Map
 }
 
 type lazyEqualityDeleteFile struct {
-	id       int
-	dataFile iceberg.DataFile
-	fieldIDs []int
+	id                 int
+	dataFile           iceberg.DataFile
+	fieldIDs           []int
+	hasPointerIdentity bool
 
 	once sync.Once
 	set  *equalityDeleteFileSet
@@ -395,38 +644,99 @@ func newLazyEqualityDeleteLoader(
 		tableSchema:  tableSchema,
 		tableSchemas: tableSchemas,
 		nameMapping:  nameMapping,
-		files:        make(map[string]*lazyEqualityDeleteFile),
 	}
 
+	var firstPath string
+	var firstFile *lazyEqualityDeleteFile
 	for _, task := range tasks {
 		for _, dataFile := range task.EqualityDeleteFiles {
+			if loader.files == nil && firstFile != nil &&
+				firstFile.hasPointerIdentity && dataFile == firstFile.dataFile {
+				continue
+			}
 			if dataFile.ContentType() != iceberg.EntryContentEqDeletes {
 				continue
 			}
 
-			fieldIDs := dataFile.EqualityFieldIDs()
-			if len(fieldIDs) == 0 {
-				return nil, fmt.Errorf("%w: equality delete file %s", ErrEmptyEqualityFieldIDs, dataFile.FilePath())
-			}
-
 			path := dataFile.FilePath()
-			if _, ok := loader.files[path]; ok {
+			if loader.files == nil {
+				if firstFile == nil {
+					fieldIDs := dataFileEqualityFieldIDs(dataFile)
+					if len(fieldIDs) == 0 {
+						return nil, fmt.Errorf("%w: equality delete file %s", ErrEmptyEqualityFieldIDs, path)
+					}
+
+					firstPath = path
+					firstFile = &lazyEqualityDeleteFile{
+						dataFile:           dataFile,
+						fieldIDs:           fieldIDs,
+						hasPointerIdentity: dataFileHasPointerIdentity(dataFile),
+					}
+
+					continue
+				}
+				if path == firstPath {
+					if err := validateEqualityDeleteMetadata(
+						dataFile, firstFile.dataFile, firstFile.fieldIDs, firstFile.hasPointerIdentity,
+					); err != nil {
+						return nil, err
+					}
+
+					continue
+				}
+
+				loader.files = make(map[string]*lazyEqualityDeleteFile, 2)
+				loader.files[firstPath] = firstFile
+			}
+			if file, ok := loader.files[path]; ok {
+				if err := validateEqualityDeleteMetadata(
+					dataFile, file.dataFile, file.fieldIDs, file.hasPointerIdentity,
+				); err != nil {
+					return nil, err
+				}
+
 				continue
 			}
 
+			fieldIDs := dataFileEqualityFieldIDs(dataFile)
+			if len(fieldIDs) == 0 {
+				return nil, fmt.Errorf("%w: equality delete file %s", ErrEmptyEqualityFieldIDs, path)
+			}
+
 			loader.files[path] = &lazyEqualityDeleteFile{
-				id:       len(loader.files),
-				dataFile: dataFile,
-				fieldIDs: fieldIDs,
+				id:                 len(loader.files),
+				dataFile:           dataFile,
+				fieldIDs:           fieldIDs,
+				hasPointerIdentity: dataFileHasPointerIdentity(dataFile),
 			}
 		}
 	}
 
-	if len(loader.files) == 0 {
+	if firstFile == nil {
 		return nil, nil
+	}
+	if loader.files == nil {
+		loader.files = map[string]*lazyEqualityDeleteFile{firstPath: firstFile}
+		loader.singleFile = firstFile
 	}
 
 	return loader, nil
+}
+
+func (l *lazyEqualityDeleteLoader) needsSchemaHistory() bool {
+	if l == nil {
+		return false
+	}
+
+	for _, file := range l.files {
+		for _, fieldID := range file.fieldIDs {
+			if _, found := l.tableSchema.FindFieldByID(fieldID); !found {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func (l *lazyEqualityDeleteLoader) addFieldIDs(idset set[int]) {
@@ -443,7 +753,10 @@ func (l *lazyEqualityDeleteLoader) addFieldIDs(idset set[int]) {
 
 func (l *lazyEqualityDeleteLoader) loadFile(ctx context.Context, file *lazyEqualityDeleteFile) (*equalityDeleteFileSet, error) {
 	file.once.Do(func() {
-		deleteSchema := schemaForEqualityFields(l.tableSchema, l.tableSchemas, file.fieldIDs)
+		deleteSchema := l.tableSchema
+		if len(l.tableSchemas) > 0 {
+			deleteSchema = schemaForEqualityFields(l.tableSchema, l.tableSchemas, file.fieldIDs)
+		}
 		keys, colNames, err := readEqualityDeleteFile(
 			ctx, l.fs, deleteSchema, l.nameMapping, file.dataFile, file.fieldIDs)
 		if err != nil {
@@ -451,11 +764,18 @@ func (l *lazyEqualityDeleteLoader) loadFile(ctx context.Context, file *lazyEqual
 
 			return
 		}
+		fieldTypes, err := equalityFieldTypes(deleteSchema, file.fieldIDs)
+		if err != nil {
+			file.err = err
+
+			return
+		}
 
 		file.set = newEqualityDeleteFileSet(file.id, &equalityDeleteSet{
-			fieldIDs: file.fieldIDs,
-			colNames: colNames,
-			keys:     keys,
+			fieldIDs:   file.fieldIDs,
+			colNames:   colNames,
+			fieldTypes: fieldTypes,
+			keys:       keys,
 		})
 	})
 
@@ -468,8 +788,18 @@ func (l *lazyEqualityDeleteLoader) combine(files []*equalityDeleteFileSet) *equa
 		return files[0].equalityDeleteSet
 	}
 
-	key := equalityDeleteSetCombinationKey(files)
-	entryValue, _ := l.combinations.LoadOrStore(key, &lazyEqualityDeleteCombination{})
+	// A comparable pair avoids building a string key for the common two-file case.
+	// Keep the existing string key for larger combinations.
+	var key any
+	if len(files) == 2 {
+		key = equalityDeletePairKey(files)
+	} else {
+		key = equalityDeleteSetCombinationKey(files)
+	}
+	entryValue, ok := l.combinations.Load(key)
+	if !ok {
+		entryValue, _ = l.combinations.LoadOrStore(key, &lazyEqualityDeleteCombination{})
+	}
 	entry := entryValue.(*lazyEqualityDeleteCombination)
 	entry.once.Do(func() {
 		entry.set = mergeEqualityDeleteSets(files)
@@ -484,13 +814,17 @@ func (l *lazyEqualityDeleteLoader) load(ctx context.Context, task FileScanTask) 
 	}
 	if len(task.EqualityDeleteFiles) == 1 {
 		dataFile := task.EqualityDeleteFiles[0]
-		if dataFile.ContentType() != iceberg.EntryContentEqDeletes {
-			return nil, nil
-		}
+		file := l.singleFile
+		if file == nil || !file.hasPointerIdentity || dataFile != file.dataFile {
+			if dataFile.ContentType() != iceberg.EntryContentEqDeletes {
+				return nil, nil
+			}
 
-		file, ok := l.files[dataFile.FilePath()]
-		if !ok {
-			return nil, nil
+			var ok bool
+			file, ok = l.files[dataFile.FilePath()]
+			if !ok {
+				return nil, nil
+			}
 		}
 
 		fileSet, err := l.loadFile(ctx, file)
@@ -504,18 +838,13 @@ func (l *lazyEqualityDeleteLoader) load(ctx context.Context, task FileScanTask) 
 		return []*equalityDeleteSet{fileSet.equalityDeleteSet}, nil
 	}
 
-	perFile := make(map[string]*equalityDeleteFileSet, len(task.EqualityDeleteFiles))
+	files := make([]*equalityDeleteFileSet, 0, len(task.EqualityDeleteFiles))
 	for _, dataFile := range task.EqualityDeleteFiles {
 		if dataFile.ContentType() != iceberg.EntryContentEqDeletes {
 			continue
 		}
 
-		path := dataFile.FilePath()
-		if _, seen := perFile[path]; seen {
-			continue
-		}
-
-		file, ok := l.files[path]
+		file, ok := l.files[dataFile.FilePath()]
 		if !ok {
 			continue
 		}
@@ -524,14 +853,10 @@ func (l *lazyEqualityDeleteLoader) load(ctx context.Context, task FileScanTask) 
 		if err != nil {
 			return nil, err
 		}
-		perFile[path] = fileSet
+		files = append(files, fileSet)
 	}
 
-	if len(perFile) == 0 {
-		return nil, nil
-	}
-
-	return buildEqualityDeleteSetsForTask(task, perFile, l.combine), nil
+	return buildEqualityDeleteSetsForFiles(files, l.combine), nil
 }
 
 // readAllEqualityDeleteFiles reads all unique equality delete files from
@@ -540,13 +865,13 @@ func (l *lazyEqualityDeleteLoader) load(ctx context.Context, task FileScanTask) 
 // kept as separate sets (not merged).
 func readAllEqualityDeleteFiles(ctx context.Context, fs iceio.IO, schema *iceberg.Schema, nameMapping iceberg.NameMapping, tasks []FileScanTask, concurrency int) (map[int][]*equalityDeleteSet, error) {
 	type deleteFileInfo struct {
-		id       int
-		file     iceberg.DataFile
-		fieldIDs []int
+		id                 int
+		file               iceberg.DataFile
+		fieldIDs           []int
+		hasPointerIdentity bool
 	}
 
 	uniqueDeletes := make(map[string]deleteFileInfo)
-	hasAny := false
 
 	for _, t := range tasks {
 		for _, d := range t.EqualityDeleteFiles {
@@ -554,31 +879,42 @@ func readAllEqualityDeleteFiles(ctx context.Context, fs iceio.IO, schema *iceber
 				continue
 			}
 
-			if len(d.EqualityFieldIDs()) == 0 {
-				return nil, fmt.Errorf("%w: equality delete file %s", ErrEmptyEqualityFieldIDs, d.FilePath())
+			path := d.FilePath()
+			if info, ok := uniqueDeletes[path]; ok {
+				if err := validateEqualityDeleteMetadata(
+					d, info.file, info.fieldIDs, info.hasPointerIdentity,
+				); err != nil {
+					return nil, err
+				}
+
+				continue
 			}
 
-			hasAny = true
-			if _, ok := uniqueDeletes[d.FilePath()]; !ok {
-				uniqueDeletes[d.FilePath()] = deleteFileInfo{
-					id:       len(uniqueDeletes),
-					file:     d,
-					fieldIDs: d.EqualityFieldIDs(),
-				}
+			fieldIDs := dataFileEqualityFieldIDs(d)
+			if len(fieldIDs) == 0 {
+				return nil, fmt.Errorf("%w: equality delete file %s", ErrEmptyEqualityFieldIDs, path)
+			}
+
+			uniqueDeletes[path] = deleteFileInfo{
+				id:                 len(uniqueDeletes),
+				file:               d,
+				fieldIDs:           fieldIDs,
+				hasPointerIdentity: dataFileHasPointerIdentity(d),
 			}
 		}
 	}
 
-	if !hasAny {
+	if len(uniqueDeletes) == 0 {
 		return nil, nil
 	}
 
 	type deleteFileResult struct {
-		id       int
-		path     string
-		fieldIDs []int
-		colNames []string
-		keys     set[string]
+		id         int
+		path       string
+		fieldIDs   []int
+		colNames   []string
+		fieldTypes []iceberg.Type
+		keys       set[string]
 	}
 
 	g, ctx := errgroup.WithContext(ctx)
@@ -595,13 +931,18 @@ func readAllEqualityDeleteFiles(ctx context.Context, fs iceio.IO, schema *iceber
 				if err != nil {
 					return err
 				}
+				fieldTypes, err := equalityFieldTypes(schema, info.fieldIDs)
+				if err != nil {
+					return err
+				}
 
 				resultCh <- deleteFileResult{
-					id:       info.id,
-					path:     info.file.FilePath(),
-					fieldIDs: info.fieldIDs,
-					colNames: colNames,
-					keys:     keys,
+					id:         info.id,
+					path:       info.file.FilePath(),
+					fieldIDs:   info.fieldIDs,
+					colNames:   colNames,
+					fieldTypes: fieldTypes,
+					keys:       keys,
 				}
 
 				return nil
@@ -614,9 +955,10 @@ func readAllEqualityDeleteFiles(ctx context.Context, fs iceio.IO, schema *iceber
 	perFile := make(map[string]*equalityDeleteFileSet)
 	for result := range resultCh {
 		perFile[result.path] = newEqualityDeleteFileSet(result.id, &equalityDeleteSet{
-			fieldIDs: result.fieldIDs,
-			colNames: result.colNames,
-			keys:     result.keys,
+			fieldIDs:   result.fieldIDs,
+			colNames:   result.colNames,
+			fieldTypes: result.fieldTypes,
+			keys:       result.keys,
 		})
 	}
 
@@ -637,8 +979,9 @@ func buildEqualityDeleteSetsPerTask(
 	// File IDs are sufficient as the cache key because each ID identifies one
 	// immutable delete set with a fixed equality-field group for this call.
 	sharedSets := make(map[string]*equalityDeleteSet)
+	pairSets := make(map[equalityDeleteFilePair]*equalityDeleteSet)
 	combine := func(files []*equalityDeleteFileSet) *equalityDeleteSet {
-		return equalityDeleteSetForFiles(files, sharedSets)
+		return equalityDeleteSetForFiles(files, sharedSets, pairSets)
 	}
 
 	for i, t := range tasks {
@@ -668,39 +1011,42 @@ func buildEqualityDeleteSetsForTask(
 		return []*equalityDeleteSet{fileSet.equalityDeleteSet}
 	}
 
-	var (
-		groupKey string
-		groups   map[string][]*equalityDeleteFileSet
-	)
-	groupFiles := make([]*equalityDeleteFileSet, 0, len(task.EqualityDeleteFiles))
-
+	files := make([]*equalityDeleteFileSet, 0, len(task.EqualityDeleteFiles))
 	for _, dataFile := range task.EqualityDeleteFiles {
-		fileSet, ok := perFile[dataFile.FilePath()]
-		if !ok {
-			continue
-		}
-
-		if groups != nil {
-			groups[fileSet.groupKey] = append(groups[fileSet.groupKey], fileSet)
-		} else if len(groupFiles) == 0 {
-			groupKey = fileSet.groupKey
-			groupFiles = append(groupFiles, fileSet)
-		} else if fileSet.groupKey != groupKey {
-			groups = make(map[string][]*equalityDeleteFileSet, 2)
-			groups[groupKey] = groupFiles
-			groupFiles = nil
-			groups[fileSet.groupKey] = append(groups[fileSet.groupKey], fileSet)
-		} else {
-			groupFiles = append(groupFiles, fileSet)
+		if fileSet, ok := perFile[dataFile.FilePath()]; ok {
+			files = append(files, fileSet)
 		}
 	}
 
-	if groups == nil {
-		if len(groupFiles) == 0 {
+	return buildEqualityDeleteSetsForFiles(files, combine)
+}
+
+func buildEqualityDeleteSetsForFiles(
+	files []*equalityDeleteFileSet,
+	combine func([]*equalityDeleteFileSet) *equalityDeleteSet,
+) []*equalityDeleteSet {
+	if len(files) == 0 {
+		return nil
+	}
+	if len(files) == 1 {
+		if len(files[0].keys) == 0 {
 			return nil
 		}
 
-		deleteSet := combine(groupFiles)
+		return []*equalityDeleteSet{files[0].equalityDeleteSet}
+	}
+
+	groupKey := files[0].groupKey
+	oneGroup := true
+	for _, file := range files[1:] {
+		if file.groupKey != groupKey {
+			oneGroup = false
+
+			break
+		}
+	}
+	if oneGroup {
+		deleteSet := combine(files)
 		if deleteSet.empty() {
 			return nil
 		}
@@ -708,9 +1054,14 @@ func buildEqualityDeleteSetsForTask(
 		return []*equalityDeleteSet{deleteSet}
 	}
 
+	groups := make(map[string][]*equalityDeleteFileSet, 2)
+	for _, file := range files {
+		groups[file.groupKey] = append(groups[file.groupKey], file)
+	}
+
 	sets := make([]*equalityDeleteSet, 0, len(groups))
-	for _, files := range groups {
-		deleteSet := combine(files)
+	for _, groupFiles := range groups {
+		deleteSet := combine(groupFiles)
 		if !deleteSet.empty() {
 			sets = append(sets, deleteSet)
 		}
@@ -722,10 +1073,21 @@ func buildEqualityDeleteSetsForTask(
 func equalityDeleteSetForFiles(
 	files []*equalityDeleteFileSet,
 	sharedSets map[string]*equalityDeleteSet,
+	pairSets map[equalityDeleteFilePair]*equalityDeleteSet,
 ) *equalityDeleteSet {
 	files = normalizeEqualityDeleteFiles(files)
 	if len(files) == 1 {
 		return files[0].equalityDeleteSet
+	}
+	if len(files) == 2 {
+		key := equalityDeletePairKey(files)
+		if deleteSet, ok := pairSets[key]; ok {
+			return deleteSet
+		}
+		deleteSet := mergeEqualityDeleteSets(files)
+		pairSets[key] = deleteSet
+
+		return deleteSet
 	}
 
 	key := equalityDeleteSetCombinationKey(files)
@@ -763,6 +1125,17 @@ func normalizeEqualityDeleteFiles(files []*equalityDeleteFileSet) []*equalityDel
 	})
 }
 
+// equalityDeleteFilePair is a comparable cache key for two delete files.
+// normalizeEqualityDeleteFiles ensures the IDs are distinct and sorted.
+type equalityDeleteFilePair struct {
+	firstID  int
+	secondID int
+}
+
+func equalityDeletePairKey(files []*equalityDeleteFileSet) equalityDeleteFilePair {
+	return equalityDeleteFilePair{firstID: files[0].id, secondID: files[1].id}
+}
+
 func equalityDeleteSetCombinationKey(files []*equalityDeleteFileSet) string {
 	combinationKey := make([]byte, 0, len(files)*8)
 	for _, file := range files {
@@ -772,28 +1145,48 @@ func equalityDeleteSetCombinationKey(files []*equalityDeleteFileSet) string {
 	return string(combinationKey)
 }
 
+// mergeEqualityDeleteSets combines the files' sets without copying their keys.
+// The largest file goes first, since most deleted rows are found there.
 func mergeEqualityDeleteSets(files []*equalityDeleteFileSet) *equalityDeleteSet {
-	// The largest file goes first, since most deleted keys are found there.
-	largest := 0
-	for i := 1; i < len(files); i++ {
-		if len(files[i].keys) > len(files[largest].keys) {
-			largest = i
-		}
-	}
-
 	deleteSet := &equalityDeleteSet{
-		keys:     files[largest].keys,
-		fieldIDs: files[0].fieldIDs,
-		colNames: files[0].colNames,
+		fieldIDs:   files[0].fieldIDs,
+		colNames:   files[0].colNames,
+		fieldTypes: slices.Clone(files[0].fieldTypes),
 	}
-	for i, file := range files {
-		if i == largest || len(file.keys) == 0 {
-			continue
+	for _, file := range files {
+		if len(file.keys) > 0 {
+			deleteSet.fileSets = append(deleteSet.fileSets, file.equalityDeleteSet)
 		}
-		deleteSet.more = append(deleteSet.more, file.keys)
 	}
+	slices.SortStableFunc(deleteSet.fileSets, func(a, b *equalityDeleteSet) int {
+		return cmp.Compare(len(b.keys), len(a.keys))
+	})
 
 	return deleteSet
+}
+
+// empty reports whether no delete file in the set has a key.
+func (e *equalityDeleteSet) empty() bool {
+	return len(e.keys) == 0 && len(e.fileSets) == 0
+}
+
+// expandEqualityDeleteSets replaces each combined set with the sets of its
+// delete files, so every file's keys and typed indexes are used in place.
+func expandEqualityDeleteSets(sets []*equalityDeleteSet) []*equalityDeleteSet {
+	if !slices.ContainsFunc(sets, func(s *equalityDeleteSet) bool { return s.fileSets != nil }) {
+		return sets
+	}
+
+	expanded := make([]*equalityDeleteSet, 0, len(sets))
+	for _, s := range sets {
+		if s.fileSets == nil {
+			expanded = append(expanded, s)
+		} else {
+			expanded = append(expanded, s.fileSets...)
+		}
+	}
+
+	return expanded
 }
 
 // readEqualityDeleteFile reads a single equality delete file and returns
@@ -830,7 +1223,10 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 	}
 
 	var fileSchema *iceberg.Schema
-	if !hasFieldIDs {
+	var fieldRefsByID arrowFieldRefsByID
+	if hasFieldIDs {
+		fieldRefsByID = resolveArrowFieldsByMetadata(projectedSchema, fieldIDs)
+	} else {
 		fileSchema, err = ArrowSchemaToIcebergWithOptions(projectedSchema, ArrowToIcebergOptions{
 			NameMapping: nameMapping,
 			TableSchema: tableSchema,
@@ -838,12 +1234,6 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 		if err != nil {
 			return nil, nil, err
 		}
-	}
-
-	var fieldRefsByID arrowFieldRefsByID
-	if hasFieldIDs {
-		fieldRefsByID = resolveArrowFieldsByMetadata(projectedSchema, fieldIDs)
-	} else {
 		fieldRefsByID = resolveArrowFieldsByID(fileSchema, fieldIDs)
 	}
 
@@ -865,6 +1255,19 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 		colNames[i] = name
 		fieldRefs[i] = ref
 	}
+	fieldTypes, err := equalityFieldTypes(tableSchema, fieldIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sourceTypes []iceberg.Type
+	if hasFieldIDs {
+		sourceTypes, err = equalityArrowFieldTypes(projectedSchema, fieldRefs, fieldIDs)
+	} else {
+		sourceTypes, err = equalityFieldTypes(fileSchema, fieldIDs)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Stream projected batches directly into the encoded key set. The reader
 	// owns the current record and releases it before producing the next one.
@@ -883,28 +1286,34 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 		}
 
 		rec := recRdr.RecordBatch()
-		encoders := make([]colEncoder, len(fieldRefs))
-		for i, ref := range fieldRefs {
-			encoders[i], err = makeArrowFieldEncoder(rec, ref, fieldIDs[i], colNames[i], dataFile.FilePath())
+		processErr := func() error {
+			encoders, release, err := makeArrowFieldEncodersWithTypes(
+				ctx, rec, fieldRefs, fieldIDs, colNames, sourceTypes, fieldTypes, dataFile.FilePath())
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
-		}
+			defer release()
 
-		numRows := int(rec.NumRows())
-		for row := range numRows {
-			if row&1023 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, nil, err
+			numRows := int(rec.NumRows())
+			for row := range numRows {
+				if row&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
+
+				keyBuf.Reset()
+				for _, enc := range encoders {
+					enc(&keyBuf, row)
+				}
+
+				keys[keyBuf.String()] = struct{}{}
 			}
 
-			keyBuf.Reset()
-			for _, enc := range encoders {
-				enc(&keyBuf, row)
-			}
-
-			keys[keyBuf.String()] = struct{}{}
+			return nil
+		}()
+		if processErr != nil {
+			return nil, nil, processErr
 		}
 	}
 	if err := recRdr.Err(); err != nil {
@@ -1121,42 +1530,45 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 		})
 	case *array.String:
 		offsets := a.ValueOffsets()
-
 		rawBytes := a.ValueBytes()
+		baseOffset := offsets[0]
 
 		return withNullGuard(a, func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			start, end := offsets[row], offsets[row+1]
+			start, end := offsets[row]-baseOffset, offsets[row+1]-baseOffset
 			bufPutUint32(buf, uint32(end-start))
 			buf.Write(rawBytes[start:end])
 		})
 	case *array.LargeString:
 		offsets := a.ValueOffsets()
 		rawBytes := a.ValueBytes()
+		baseOffset := offsets[0]
 
 		return withNullGuard(a, func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			start, end := offsets[row], offsets[row+1]
+			start, end := offsets[row]-baseOffset, offsets[row+1]-baseOffset
 			bufPutUint32(buf, uint32(end-start))
 			buf.Write(rawBytes[start:end])
 		})
 	case *array.Binary:
 		offsets := a.ValueOffsets()
 		rawBytes := a.ValueBytes()
+		baseOffset := offsets[0]
 
 		return withNullGuard(a, func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			start, end := offsets[row], offsets[row+1]
+			start, end := offsets[row]-baseOffset, offsets[row+1]-baseOffset
 			bufPutUint32(buf, uint32(end-start))
 			buf.Write(rawBytes[start:end])
 		})
 	case *array.LargeBinary:
 		offsets := a.ValueOffsets()
 		rawBytes := a.ValueBytes()
+		baseOffset := offsets[0]
 
 		return withNullGuard(a, func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			start, end := offsets[row], offsets[row+1]
+			start, end := offsets[row]-baseOffset, offsets[row+1]-baseOffset
 			bufPutUint32(buf, uint32(end-start))
 			buf.Write(rawBytes[start:end])
 		})
@@ -1174,6 +1586,12 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 			buf.WriteByte(1)
 			buf.Write(a.Value(row))
 		})
+	case *array.Dictionary:
+		valueEncoder := makeColEncoder(a.Dictionary())
+
+		return withNullGuard(a, func(buf *bytes.Buffer, row int) {
+			valueEncoder(buf, a.GetValueIndex(row))
+		})
 	default:
 		return withNullGuard(arr, func(buf *bytes.Buffer, row int) {
 			encodeArrowValue(buf, arr, row)
@@ -1181,17 +1599,439 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 	}
 }
 
+type singleInt64EqualityDeleteSet struct {
+	keys    set[uint64]
+	hasNull bool
+}
+
+func (e *equalityDeleteSet) singleInt64Set(fileSchema *iceberg.Schema) *singleInt64EqualityDeleteSet {
+	if fileSchema == nil || len(e.fieldIDs) != 1 {
+		return nil
+	}
+
+	field, ok := fileSchema.FindFieldByID(e.fieldIDs[0])
+	if !ok {
+		return nil
+	}
+	switch field.Type.(type) {
+	case iceberg.Int64Type:
+	case iceberg.Int32Type:
+		// Widen older int data with the long delete-key index, without a cast.
+		if len(e.fieldTypes) != 1 || !e.fieldTypes[0].Equals(iceberg.PrimitiveTypes.Int64) {
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	e.singleInt64Once.Do(func() {
+		result := &singleInt64EqualityDeleteSet{
+			keys: make(set[uint64], len(e.keys)),
+		}
+		for key := range e.keys {
+			if len(key) == 1 && key[0] == 0 {
+				result.hasNull = true
+
+				continue
+			}
+			if len(key) != 9 || key[0] != 1 {
+				// Unexpected key formats must keep using the generic path.
+				return
+			}
+
+			value := uint64(key[1])<<56 |
+				uint64(key[2])<<48 |
+				uint64(key[3])<<40 |
+				uint64(key[4])<<32 |
+				uint64(key[5])<<24 |
+				uint64(key[6])<<16 |
+				uint64(key[7])<<8 |
+				uint64(key[8])
+			result.keys[value] = struct{}{}
+		}
+
+		e.singleInt64 = result
+	})
+
+	return e.singleInt64
+}
+
+// singleInt32EqualityDeleteSet avoids encoding one key buffer per data row.
+// The 4-byte value is stored as its raw bit pattern, preserving negative values.
+type singleInt32EqualityDeleteSet struct {
+	keys    set[uint32]
+	hasNull bool
+}
+
+func (e *equalityDeleteSet) singleInt32Set(fileSchema *iceberg.Schema) *singleInt32EqualityDeleteSet {
+	if fileSchema == nil || len(e.fieldIDs) != 1 {
+		return nil
+	}
+
+	field, ok := fileSchema.FindFieldByID(e.fieldIDs[0])
+	if !ok {
+		return nil
+	}
+	if _, ok := field.Type.(iceberg.Int32Type); !ok {
+		return nil
+	}
+	if len(e.fieldTypes) != 1 || !e.fieldTypes[0].Equals(iceberg.PrimitiveTypes.Int32) {
+		return nil
+	}
+
+	e.singleInt32Once.Do(func() {
+		result := &singleInt32EqualityDeleteSet{
+			keys: make(set[uint32], len(e.keys)),
+		}
+		for key := range e.keys {
+			if len(key) == 1 && key[0] == 0 {
+				result.hasNull = true
+
+				continue
+			}
+			if len(key) != 5 || key[0] != 1 {
+				// An unexpected encoding must use the generic path.
+				return
+			}
+			result.keys[binary.BigEndian.Uint32([]byte(key[1:]))] = struct{}{}
+		}
+		e.singleInt32 = result
+	})
+
+	return e.singleInt32
+}
+
+type singleBytesEqualityDeleteSet struct {
+	keys    set[string]
+	hasNull bool
+}
+
+// singleBytesSet indexes one string or binary equality field by its raw
+// value. The encoded representation has a null tag and, for non-null values,
+// a four-byte length prefix. Unexpected keys must use the generic encoder.
+func (e *equalityDeleteSet) singleBytesSet(fileSchema *iceberg.Schema) *singleBytesEqualityDeleteSet {
+	if fileSchema == nil || len(e.fieldIDs) != 1 {
+		return nil
+	}
+
+	field, ok := fileSchema.FindFieldByID(e.fieldIDs[0])
+	if !ok {
+		return nil
+	}
+	switch field.Type.(type) {
+	case iceberg.StringType, iceberg.BinaryType:
+	default:
+		return nil
+	}
+
+	e.singleBytesOnce.Do(func() {
+		result := &singleBytesEqualityDeleteSet{
+			keys: make(set[string], len(e.keys)),
+		}
+		for key := range e.keys {
+			if len(key) == 1 && key[0] == 0 {
+				result.hasNull = true
+
+				continue
+			}
+			if len(key) < 5 || key[0] != 1 ||
+				int(binary.BigEndian.Uint32([]byte(key[1:5]))) != len(key)-5 {
+				return
+			}
+			// A substring retains the immutable encoded key's backing bytes.
+			result.keys[key[5:]] = struct{}{}
+		}
+		e.singleBytes = result
+	})
+
+	return e.singleBytes
+}
+
+type equalityDeleteMask struct {
+	buffer *memory.Buffer
+	bits   []byte
+}
+
+func (m *equalityDeleteMask) ensure(mem memory.Allocator, numRows int) {
+	if m.buffer != nil {
+		return
+	}
+
+	m.buffer = memory.NewResizableBuffer(mem)
+	m.buffer.Resize(int(bitutil.BytesForBits(int64(numRows))))
+	m.bits = m.buffer.Bytes()
+	for i := range m.bits {
+		m.bits[i] = 0xFF
+	}
+}
+
+func (m *equalityDeleteMask) release() {
+	if m.buffer != nil {
+		m.buffer.Release()
+	}
+}
+
+// applySingleInt64 returns false for unexpected Arrow column types, allowing
+// the caller to fall back to the generic field encoder.
+func (m *equalityDeleteMask) applySingleInt64(
+	column arrow.Array,
+	deleteSet *singleInt64EqualityDeleteSet,
+	mem memory.Allocator,
+) bool {
+	values, ok := column.(*array.Int64)
+	if !ok {
+		return false
+	}
+
+	rawValues := values.Int64Values()
+	numRows := values.Len()
+	if values.NullN() == 0 {
+		for row := range numRows {
+			if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+				continue
+			}
+			if _, deleted := deleteSet.keys[uint64(rawValues[row])]; deleted {
+				m.ensure(mem, numRows)
+				bitutil.ClearBit(m.bits, row)
+			}
+		}
+	} else {
+		for row := range numRows {
+			if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+				continue
+			}
+
+			if values.IsNull(row) {
+				if !deleteSet.hasNull {
+					continue
+				}
+			} else if _, deleted := deleteSet.keys[uint64(rawValues[row])]; !deleted {
+				continue
+			}
+			m.ensure(mem, numRows)
+			bitutil.ClearBit(m.bits, row)
+		}
+	}
+
+	return true
+}
+
+// applyWidenedInt32 compares int32 data files with normalized int64 delete keys.
+// Convert through int64 before uint64 so negative values are sign-extended.
+func (m *equalityDeleteMask) applyWidenedInt32(
+	column arrow.Array,
+	deleteSet *singleInt64EqualityDeleteSet,
+	mem memory.Allocator,
+) bool {
+	values, ok := column.(*array.Int32)
+	if !ok {
+		return false
+	}
+
+	rawValues := values.Int32Values()
+	numRows := values.Len()
+	if values.NullN() == 0 {
+		for row := range numRows {
+			if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+				continue
+			}
+			if _, deleted := deleteSet.keys[uint64(int64(rawValues[row]))]; deleted {
+				m.ensure(mem, numRows)
+				bitutil.ClearBit(m.bits, row)
+			}
+		}
+	} else {
+		for row := range numRows {
+			if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+				continue
+			}
+			if values.IsNull(row) {
+				if !deleteSet.hasNull {
+					continue
+				}
+			} else if _, deleted := deleteSet.keys[uint64(int64(rawValues[row]))]; !deleted {
+				continue
+			}
+			m.ensure(mem, numRows)
+			bitutil.ClearBit(m.bits, row)
+		}
+	}
+
+	return true
+}
+
+func applySingleBytesValues[Offset ~int32 | ~int64](
+	m *equalityDeleteMask,
+	column arrow.Array,
+	offsets []Offset,
+	data []byte,
+	deleteSet *singleBytesEqualityDeleteSet,
+	mem memory.Allocator,
+) {
+	numRows := column.Len()
+	baseOffset := offsets[0]
+	if column.NullN() == 0 {
+		for row := range numRows {
+			if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+				continue
+			}
+			start, end := offsets[row]-baseOffset, offsets[row+1]-baseOffset
+			if _, deleted := deleteSet.keys[string(data[start:end])]; !deleted {
+				continue
+			}
+			m.ensure(mem, numRows)
+			bitutil.ClearBit(m.bits, row)
+		}
+
+		return
+	}
+
+	for row := range numRows {
+		if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+			continue
+		}
+		if column.IsNull(row) {
+			if !deleteSet.hasNull {
+				continue
+			}
+		} else {
+			start, end := offsets[row]-baseOffset, offsets[row+1]-baseOffset
+			if _, deleted := deleteSet.keys[string(data[start:end])]; !deleted {
+				continue
+			}
+		}
+		m.ensure(mem, numRows)
+		bitutil.ClearBit(m.bits, row)
+	}
+}
+
+// applySingleBytes avoids length-prefix serialization for string/binary
+// columns, including their large-offset and dictionary Arrow variants.
+func (m *equalityDeleteMask) applySingleBytes(
+	column arrow.Array,
+	deleteSet *singleBytesEqualityDeleteSet,
+	mem memory.Allocator,
+) bool {
+	switch values := column.(type) {
+	case *array.String:
+		applySingleBytesValues(m, column, values.ValueOffsets(), values.ValueBytes(), deleteSet, mem)
+	case *array.LargeString:
+		applySingleBytesValues(m, column, values.ValueOffsets(), values.ValueBytes(), deleteSet, mem)
+	case *array.Binary:
+		applySingleBytesValues(m, column, values.ValueOffsets(), values.ValueBytes(), deleteSet, mem)
+	case *array.LargeBinary:
+		applySingleBytesValues(m, column, values.ValueOffsets(), values.ValueBytes(), deleteSet, mem)
+	case *array.Dictionary:
+		return m.applySingleBytesDictionary(values, deleteSet, mem)
+	default:
+		return false
+	}
+
+	return true
+}
+
+// applySingleBytesDictionary returns false when the dictionary is larger than
+// the batch to avoid checking more dictionary entries than rows.
+func (m *equalityDeleteMask) applySingleBytesDictionary(
+	column *array.Dictionary,
+	deleteSet *singleBytesEqualityDeleteSet,
+	mem memory.Allocator,
+) bool {
+	dict := column.Dictionary()
+	numRows := column.Len()
+	if dict.Len() > numRows {
+		return false
+	}
+
+	var entryMask equalityDeleteMask
+	defer entryMask.release()
+	if !entryMask.applySingleBytes(dict, deleteSet, mem) {
+		return false
+	}
+	if entryMask.bits == nil && (!deleteSet.hasNull || column.NullN() == 0) {
+		return true
+	}
+
+	for row := range numRows {
+		if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+			continue
+		}
+		if column.IsNull(row) {
+			if !deleteSet.hasNull {
+				continue
+			}
+		} else if entryMask.bits == nil || bitutil.BitIsSet(entryMask.bits, column.GetValueIndex(row)) {
+			continue
+		}
+		m.ensure(mem, numRows)
+		bitutil.ClearBit(m.bits, row)
+	}
+
+	return true
+}
+
+// applySingleInt32 returns false for other physical Arrow types, so callers
+// can preserve the generic key encoder for schema evolution.
+func (m *equalityDeleteMask) applySingleInt32(
+	column arrow.Array,
+	deleteSet *singleInt32EqualityDeleteSet,
+	mem memory.Allocator,
+) bool {
+	values, ok := column.(*array.Int32)
+	if !ok {
+		return false
+	}
+
+	rawValues := values.Int32Values()
+	numRows := values.Len()
+	if values.NullN() == 0 {
+		for row := range numRows {
+			if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+				continue
+			}
+			if _, deleted := deleteSet.keys[uint32(rawValues[row])]; deleted {
+				m.ensure(mem, numRows)
+				bitutil.ClearBit(m.bits, row)
+			}
+		}
+	} else {
+		for row := range numRows {
+			if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+				continue
+			}
+			if values.IsNull(row) {
+				if !deleteSet.hasNull {
+					continue
+				}
+			} else if _, deleted := deleteSet.keys[uint32(rawValues[row])]; !deleted {
+				continue
+			}
+			m.ensure(mem, numRows)
+			bitutil.ClearBit(m.bits, row)
+		}
+	}
+
+	return true
+}
+
 // processEqualityDeletesColumnarForFile resolves field paths once per file and
 // typed column encoders once per batch, then iterates rows without per-row type
 // switches. Each delete set is applied independently because sets may have
 // different field IDs.
 func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*equalityDeleteSet, fileSchema *iceberg.Schema, dataFilePath string) (recProcessFn, error) {
+	eqDeleteSets = expandEqualityDeleteSets(eqDeleteSets)
 	requestedFieldIDs := make([]int, 0)
 	requestedFieldIDSet := make(map[int]struct{})
-	for _, eqDel := range eqDeleteSets {
+	sourceFieldTypes := make([][]iceberg.Type, len(eqDeleteSets))
+	for i, eqDel := range eqDeleteSets {
 		if len(eqDel.fieldIDs) != len(eqDel.colNames) {
 			return nil, fmt.Errorf("%w: equality delete set has %d field IDs and %d column names",
 				iceberg.ErrInvalidArgument, len(eqDel.fieldIDs), len(eqDel.colNames))
+		}
+		var err error
+		sourceFieldTypes[i], err = equalityFieldTypes(fileSchema, eqDel.fieldIDs)
+		if err != nil {
+			return nil, err
 		}
 
 		for _, fieldID := range eqDel.fieldIDs {
@@ -1216,29 +2056,61 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 		}
 	}
 
+	singleInt64Sets := make([]*singleInt64EqualityDeleteSet, len(eqDeleteSets))
+	singleInt32Sets := make([]*singleInt32EqualityDeleteSet, len(eqDeleteSets))
+	singleBytesSets := make([]*singleBytesEqualityDeleteSet, len(eqDeleteSets))
+	for i, eqDel := range eqDeleteSets {
+		// Nested fields need parent validity checks and use the generic path.
+		// Do not duplicate their encoded keys in an index that cannot be used.
+		if len(fieldRefs[i]) == 1 && len(fieldRefs[i][0].path) == 1 {
+			singleInt64Sets[i] = eqDel.singleInt64Set(fileSchema)
+			singleInt32Sets[i] = eqDel.singleInt32Set(fileSchema)
+			singleBytesSets[i] = eqDel.singleBytesSet(fileSchema)
+		}
+	}
+
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
 		mem := compute.GetAllocator(ctx)
 		numRows := int(r.NumRows())
 
-		var maskBuf *memory.Buffer
-		var maskBytes []byte
+		var mask equalityDeleteMask
+		defer mask.release()
 
 		var keyBuf bytes.Buffer
 
 		for setIdx, eqDel := range eqDeleteSets {
-			encoders := make([]colEncoder, len(eqDel.colNames))
-			for i, name := range eqDel.colNames {
-				var err error
-				encoders[i], err = makeArrowFieldEncoder(r, fieldRefs[setIdx][i], eqDel.fieldIDs[i], name, dataFilePath)
+			int32Set, int64Set, bytesSet := singleInt32Sets[setIdx], singleInt64Sets[setIdx], singleBytesSets[setIdx]
+			if int32Set != nil || int64Set != nil || bytesSet != nil {
+				column, _, err := arrowArraysAtField(
+					r, fieldRefs[setIdx][0], eqDel.fieldIDs[0], eqDel.colNames[0], dataFilePath)
 				if err != nil {
 					return nil, err
 				}
+				if int32Set != nil && mask.applySingleInt32(column, int32Set, mem) {
+					continue
+				}
+				if int64Set != nil && mask.applySingleInt64(column, int64Set, mem) {
+					continue
+				}
+				if int64Set != nil && mask.applyWidenedInt32(column, int64Set, mem) {
+					continue
+				}
+				if bytesSet != nil && mask.applySingleBytes(column, bytesSet, mem) {
+					continue
+				}
+			}
+
+			encoders, release, err := makeArrowFieldEncodersWithTypes(
+				ctx, r, fieldRefs[setIdx], eqDel.fieldIDs, eqDel.colNames,
+				sourceFieldTypes[setIdx], eqDel.fieldTypes, dataFilePath)
+			if err != nil {
+				return nil, err
 			}
 
 			for row := range numRows {
-				if maskBytes != nil && !bitutil.BitIsSet(maskBytes, row) {
+				if mask.bits != nil && !bitutil.BitIsSet(mask.bits, row) {
 					continue
 				}
 
@@ -1248,26 +2120,17 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 					enc(&keyBuf, row)
 				}
 
-				if !eqDel.has(bufString(&keyBuf)) {
+				if _, deleted := eqDel.keys[bufString(&keyBuf)]; !deleted {
 					continue
 				}
 
-				if maskBuf == nil {
-					maskBuf = memory.NewResizableBuffer(mem)
-					defer maskBuf.Release()
-					maskBuf.Resize(int(bitutil.BytesForBits(int64(numRows))))
-					maskBytes = maskBuf.Bytes()
-
-					for i := range maskBytes {
-						maskBytes[i] = 0xFF
-					}
-				}
-
-				bitutil.ClearBit(maskBytes, row)
+				mask.ensure(mem, numRows)
+				bitutil.ClearBit(mask.bits, row)
 			}
+			release()
 		}
 
-		if maskBuf == nil {
+		if mask.buffer == nil {
 			r.Retain()
 
 			return r, nil
@@ -1275,14 +2138,14 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 
 		maskData := array.NewData(
 			arrow.FixedWidthTypes.Boolean, numRows,
-			[]*memory.Buffer{nil, maskBuf}, nil, 0, 0)
-		mask := array.NewBooleanData(maskData)
+			[]*memory.Buffer{nil, mask.buffer}, nil, 0, 0)
+		filterMask := array.NewBooleanData(maskData)
 		maskData.Release()
-		defer mask.Release()
+		defer filterMask.Release()
 
 		filtered, err := compute.Filter(ctx,
 			compute.NewDatumWithoutOwning(r),
-			compute.NewDatumWithoutOwning(mask),
+			compute.NewDatumWithoutOwning(filterMask),
 			*compute.DefaultFilterOptions())
 		if err != nil {
 			return nil, err

@@ -18,6 +18,7 @@
 package io
 
 import (
+	"context"
 	"io/fs"
 	"net/url"
 	"os"
@@ -42,7 +43,7 @@ func TestLocalFSWalkDir(t *testing.T) {
 	lfs := LocalFS{}
 
 	var files []string
-	err := lfs.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err := lfs.WalkDir(context.Background(), dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -73,7 +74,7 @@ func TestLocalFSWalkDirWithFileScheme(t *testing.T) {
 	lfs := LocalFS{}
 
 	var files []string
-	err := lfs.WalkDir(fileURI(dir), func(path string, d fs.DirEntry, err error) error {
+	err := lfs.WalkDir(context.Background(), fileURI(dir), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -86,6 +87,47 @@ func TestLocalFSWalkDirWithFileScheme(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{filepath.Join(dir, "test.txt")}, files)
+}
+
+func TestLocalFSWalkDirReturnsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var called bool
+	err := (LocalFS{}).WalkDir(ctx, t.TempDir(), func(string, fs.DirEntry, error) error {
+		called = true
+
+		return nil
+	})
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, called)
+}
+
+func TestLocalFSMkdirAllReturnsCanceledContext(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nested", "dir")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := (LocalFS{}).MkdirAll(ctx, dir)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = os.Stat(dir)
+	require.ErrorIs(t, err, fs.ErrNotExist)
+}
+
+func TestLocalFSRemoveAllReturnsCanceledContext(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	file := filepath.Join(dir, "file.parquet")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(file, []byte("keep"), 0o644))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := (LocalFS{}).RemoveAll(ctx, dir)
+	require.ErrorIs(t, err, context.Canceled)
+	content, err := os.ReadFile(file)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("keep"), content)
 }
 
 func TestLocalFSWriteFileCreatesParentDirectories(t *testing.T) {
@@ -114,7 +156,7 @@ func TestLocalFSWriteFileCreatesParentDirectories(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			require.NoError(t, LocalFS{}.WriteFile(tt.path, content))
+			require.NoError(t, LocalFS{}.WriteFile(context.Background(), tt.path, content))
 
 			got, err := os.ReadFile(tt.readPath)
 			require.NoError(t, err)
@@ -137,10 +179,23 @@ func TestLocalFSParsesFileURIs(t *testing.T) {
 		"file:" + filepath.ToSlash(path),
 		localhostFileURI(path),
 	} {
-		content, err := (LocalFS{}).ReadFile(name)
+		content, err := (LocalFS{}).ReadFile(context.Background(), name)
 		require.NoError(t, err, name)
 		assert.Equal(t, []byte("metadata"), content)
 	}
+}
+
+func TestLocalFSStatIgnoresContext(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "metadata.json")
+	require.NoError(t, os.WriteFile(path, []byte("metadata"), 0o600))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	info, err := (LocalFS{}).Stat(ctx, path)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("metadata")), info.Size())
 }
 
 func TestLocalFSParsesEscapedFileURIsConsistently(t *testing.T) {
@@ -154,7 +209,7 @@ func TestLocalFSParsesEscapedFileURIsConsistently(t *testing.T) {
 		fileURI(path),
 		singleSlashFileURI(path),
 	} {
-		content, err := (LocalFS{}).ReadFile(name)
+		content, err := (LocalFS{}).ReadFile(context.Background(), name)
 		require.NoError(t, err, name)
 		assert.Equal(t, []byte("metadata"), content)
 	}
@@ -163,7 +218,7 @@ func TestLocalFSParsesEscapedFileURIsConsistently(t *testing.T) {
 func TestLocalFSRejectsUnsupportedFileURIAuthority(t *testing.T) {
 	t.Parallel()
 
-	_, err := (LocalFS{}).Open("file://remotehost/tmp/metadata.json")
+	_, err := (LocalFS{}).Open(context.Background(), "file://remotehost/tmp/metadata.json")
 	require.ErrorContains(t, err, `unsupported file URI authority "remotehost"`)
 }
 
@@ -173,9 +228,22 @@ func TestLocalFSPreservesPlainPathsWithRawPercent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "discount:100%off.txt")
 	require.NoError(t, os.WriteFile(path, []byte("content"), 0o600))
 
-	content, err := (LocalFS{}).ReadFile(path)
+	content, err := (LocalFS{}).ReadFile(context.Background(), path)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("content"), content)
+}
+
+func TestLocalFSReadFileIgnoresContext(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "metadata.json")
+	require.NoError(t, os.WriteFile(path, []byte("metadata"), 0o600))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	content, err := (LocalFS{}).ReadFile(ctx, path)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("metadata"), content)
 }
 
 func TestLocalFSPreservesRelativePathsWithColon(t *testing.T) {
@@ -229,7 +297,7 @@ func TestLocalFSRenameNoReplaceDoesNotOverwrite(t *testing.T) {
 	require.NoError(t, os.WriteFile(src, []byte("new"), 0o644))
 	require.NoError(t, os.WriteFile(dst, []byte("old"), 0o644))
 
-	err := LocalFS{}.RenameNoReplace(src, dst)
+	err := LocalFS{}.RenameNoReplace(context.Background(), src, dst)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, fs.ErrExist)
 

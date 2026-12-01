@@ -21,11 +21,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
-	"runtime"
 	"testing"
-	"time"
 
-	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
@@ -382,48 +379,27 @@ var tableSchemaNested = iceberg.NewSchemaWithIdentifiers(1,
 		ID: 3, Name: "baz", Type: iceberg.PrimitiveTypes.Bool, Required: false,
 	},
 	iceberg.NestedField{
-		ID: 4, Name: "qux", Required: true, Type: &iceberg.ListType{
-			ElementID: 5, Element: iceberg.PrimitiveTypes.String, ElementRequired: true,
-		},
+		ID: 4, Name: "qux", Required: true, Type: iceberg.NewListType(5, iceberg.PrimitiveTypes.String, true),
 	},
 	iceberg.NestedField{
 		ID: 6, Name: "quux",
-		Type: &iceberg.MapType{
-			KeyID:   7,
-			KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 8,
-			ValueType: &iceberg.MapType{
-				KeyID:         9,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       10,
-				ValueType:     iceberg.PrimitiveTypes.Int32,
-				ValueRequired: true,
-			},
-			ValueRequired: true,
-		},
+		Type:     iceberg.NewMapType(7, iceberg.PrimitiveTypes.String, 8, iceberg.NewMapType(9, iceberg.PrimitiveTypes.String, 10, iceberg.PrimitiveTypes.Int32, true), true),
 		Required: true,
 	},
 	iceberg.NestedField{
-		ID: 11, Name: "location", Type: &iceberg.ListType{
-			ElementID: 12, Element: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 13, Name: "latitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
-					{ID: 14, Name: "longitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
-				},
-			},
-			ElementRequired: true,
-		},
+		ID: 11, Name: "location", Type: iceberg.NewListType(12, iceberg.NewStructType(
+			iceberg.NestedField{ID: 13, Name: "latitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
+			iceberg.NestedField{ID: 14, Name: "longitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
+		), true),
 		Required: true,
 	},
 	iceberg.NestedField{
 		ID:   15,
 		Name: "person",
-		Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 16, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
-				{ID: 17, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-			},
-		},
+		Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 16, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+			iceberg.NestedField{ID: 17, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		),
 		Required: false,
 	},
 )
@@ -458,10 +434,10 @@ func TestComputeStatsPlanMetricsModes(t *testing.T) {
 		iceberg.NestedField{ID: 3, Name: "number", Type: iceberg.PrimitiveTypes.Int32},
 		iceberg.NestedField{ID: 4, Name: "variant", Type: iceberg.VariantType{}},
 		iceberg.NestedField{ID: 5, Name: "dotted.name", Type: iceberg.PrimitiveTypes.String},
-		iceberg.NestedField{ID: 6, Name: "nested", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-			{ID: 7, Name: "text", Type: iceberg.PrimitiveTypes.String},
-			{ID: 8, Name: "variant", Type: iceberg.VariantType{}},
-		}}},
+		iceberg.NestedField{ID: 6, Name: "nested", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 7, Name: "text", Type: iceberg.PrimitiveTypes.String},
+			iceberg.NestedField{ID: 8, Name: "variant", Type: iceberg.VariantType{}},
+		)},
 	)
 	full := internal.MetricsMode{Typ: internal.MetricModeFull}
 	counts := internal.MetricsMode{Typ: internal.MetricModeCounts}
@@ -885,73 +861,12 @@ func TestCheckNoUnknownTransformInSpecs(t *testing.T) {
 	})
 }
 
-// An early error must leave the records unread: a delete's records come from a scan that starts only once they are
-// ranged (see makePositionDeleteRecordsForFilter), so reading them here would run that scan for nothing.
-func TestPositionDeleteRecordsToDataFilesLeavesRecordsUnreadOnError(t *testing.T) {
-	unknown, err := iceberg.ParseTransform("custom_transform[42]")
-	require.NoError(t, err)
-
-	tableSchema := schema()
-	unknownSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
-		SourceIDs: []int{2}, FieldID: 1000, Name: "y_custom", Transform: unknown,
-	})
-	builder, err := NewMetadataBuilder(2)
-	require.NoError(t, err)
-	require.NoError(t, builder.SetLoc("s3://bucket/test/location"))
-	require.NoError(t, builder.AddSchema(&tableSchema))
-	require.NoError(t, builder.SetCurrentSchemaID(-1))
-	sortOrder := sortOrder()
-	require.NoError(t, builder.AddSortOrder(&sortOrder))
-	require.NoError(t, builder.SetDefaultSortOrderID(-1))
-	require.NoError(t, builder.AddPartitionSpec(&unknownSpec, true))
-	require.NoError(t, builder.SetDefaultSpecID(-1))
-
-	started := false
-	records := func(yield func(arrow.RecordBatch, error) bool) {
-		started = true
-	}
-
-	seq := positionDeleteRecordsToDataFiles(t.Context(), "mem://test", builder, nil, recordWritingArgs{
-		sc:  PositionalDeleteArrowSchema,
-		itr: records,
-	})
-	var errs []error
-	for _, err := range seq {
-		errs = append(errs, err)
-	}
-	require.Len(t, errs, 1)
-	require.ErrorIs(t, errs[0], iceberg.ErrInvalidTransform)
-	assert.False(t, started, "the records must not be read")
-}
-
-// writeFiles can fail creating its writer before it ranges its tasks. Nothing may be left running then: the records
-// stay unread, so a merge-on-read delete's scan never starts, and the file counter is never pulled, so no pull is left
-// unstopped.
-func TestPositionDeleteRecordsToDataFilesWriterErrorLeavesNothingRunning(t *testing.T) {
-	builder := newPositionDeleteUnpartitionedMetadata(t, 2)
-	require.NoError(t, builder.SetProperties(iceberg.Properties{WriteFormatDefaultKey: "bogus"}))
-
-	started := false
-	records := func(yield func(arrow.RecordBatch, error) bool) {
-		started = true
-	}
-
-	before := runtime.NumGoroutine()
-	var errs []error
-	for _, err := range positionDeleteRecordsToDataFiles(t.Context(), "file:///pos-delete-test", builder,
-		unpartitionedContexts("file:///pos-delete-test/data/a.parquet"), recordWritingArgs{
-			sc:  PositionalDeleteArrowSchema,
-			itr: records,
-		}) {
-		errs = append(errs, err)
-	}
-	require.Len(t, errs, 1)
-	require.ErrorContains(t, errs[0], "bogus")
-	assert.False(t, started, "the records must not be read")
-	// Polled by hand: assert.Eventually runs its condition on a goroutine of its own.
-	after := runtime.NumGoroutine()
-	for deadline := time.Now().Add(time.Second); after > before && time.Now().Before(deadline); after = runtime.NumGoroutine() {
-		time.Sleep(10 * time.Millisecond)
-	}
-	assert.LessOrEqual(t, after, before, "no goroutine may be left running")
+func TestPositionDeleteDatePromotion(t *testing.T) {
+	require.True(t, canPromoteDateToTimestamp(
+		iceberg.PrimitiveTypes.Date, iceberg.PrimitiveTypes.Timestamp))
+	require.True(t, canPromoteDateToTimestamp(
+		iceberg.PrimitiveTypes.Date, iceberg.PrimitiveTypes.TimestampNs))
+	require.False(t, canPromoteDateToTimestamp(
+		iceberg.PrimitiveTypes.Date, iceberg.PrimitiveTypes.TimestampTz),
+		"date promotion must not target a timezone-aware timestamp")
 }

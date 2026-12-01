@@ -187,9 +187,9 @@ func TestParseSortOrder(t *testing.T) {
 		iceberg.NestedField{ID: 42, Name: "field1", Type: iceberg.PrimitiveTypes.String},
 		iceberg.NestedField{ID: 10, Name: "field2", Type: iceberg.PrimitiveTypes.Int64},
 		iceberg.NestedField{ID: 27, Name: "field3", Type: iceberg.PrimitiveTypes.Timestamp},
-		iceberg.NestedField{ID: 50, Name: "nested", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-			{ID: 51, Name: "value", Type: iceberg.PrimitiveTypes.String},
-		}}},
+		iceberg.NestedField{ID: 50, Name: "nested", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 51, Name: "value", Type: iceberg.PrimitiveTypes.String},
+		)},
 	)
 
 	tests := []struct {
@@ -344,8 +344,8 @@ func TestParseSortOrder(t *testing.T) {
 				// Validate sort directions and null orders
 				i := 0
 				for _, field := range got.Fields() {
-					if i < len(tt.expectedSourceIDs) && field.SourceID() != tt.expectedSourceIDs[i] {
-						t.Errorf("parseSortOrder() field %d source ID = %v, expected %v", i, field.SourceID(), tt.expectedSourceIDs[i])
+					if i < len(tt.expectedSourceIDs) && field.FirstSourceID() != tt.expectedSourceIDs[i] {
+						t.Errorf("parseSortOrder() field %d source ID = %v, expected %v", i, field.FirstSourceID(), tt.expectedSourceIDs[i])
 					}
 					if i < len(tt.expectedDirections) && field.Direction != tt.expectedDirections[i] {
 						t.Errorf("parseSortOrder() field %d direction = %v, expected %v", i, field.Direction, tt.expectedDirections[i])

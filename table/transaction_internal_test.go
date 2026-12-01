@@ -20,6 +20,8 @@ package table
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -30,6 +32,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPrepareBatchFilterRejectsTransformedTerms(t *testing.T) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "category", Type: iceberg.PrimitiveTypes.String},
+	)
+	term := iceberg.NewUnboundTransform(
+		iceberg.TruncateTransform{Width: 3},
+		iceberg.Reference("category"),
+	)
+
+	_, err := prepareBatchFilter(iceberg.EqualTo(term, "boo"), schema, true)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	assert.Contains(t, err.Error(), "transformed terms")
+}
 
 func TestTransactionApplyKeepsDistinctRequirementsOfSameType(t *testing.T) {
 	txn := newTransactionWithSnapshotRefs(t)
@@ -142,7 +159,7 @@ func TestBranchWriteCommitsThroughCatalogPath(t *testing.T) {
 			// CommitTable where the branch requirement is validated.
 			cat := &headTrackingCatalog{metadata: divergedMeta}
 			tbl := New(ident, divergedMeta, "metadata.json", func(context.Context) (iceio.IO, error) { return memIO, nil }, cat)
-			txnFeat, err := tbl.NewTransactionOnBranchWithError("feature")
+			txnFeat, err := tbl.NewTransactionOnBranch("feature")
 			require.NoError(t, err)
 
 			spFeat := tc.newProd(tc.op, txnFeat, memIO, nil, nil)
@@ -174,7 +191,7 @@ func liveDataFilePathsForSnapshot(t *testing.T, snap *Snapshot, fs iceio.IO) []s
 	t.Helper()
 	require.NotNil(t, snap)
 	var paths []string
-	for e, err := range snap.entries(fs, iceberg.ManifestContentData, true) {
+	for e, err := range snap.entries(t.Context(), fs, iceberg.ManifestContentData, true) {
 		require.NoError(t, err)
 		if e.DataFile().ContentType() == iceberg.EntryContentData {
 			paths = append(paths, e.DataFile().FilePath())
@@ -203,7 +220,7 @@ func TestBranchCreateForksFromMainHead(t *testing.T) {
 	// First write to the new "feature" branch.
 	cat := &headTrackingCatalog{metadata: mainMeta}
 	tbl := New(ident, mainMeta, "metadata.json", func(context.Context) (iceio.IO, error) { return memIO, nil }, cat)
-	txnFeat, err := tbl.NewTransactionOnBranchWithError("feature")
+	txnFeat, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
 	spFeat := newFastAppendFilesProducer(OpAppend, txnFeat, memIO, nil, nil)
 	spFeat.appendDataFile(newTestDataFile(t, spec, "file://feature.parquet", nil))
@@ -249,11 +266,10 @@ func TestBranchCreateForksFromMainHeadAcrossRetry(t *testing.T) {
 	require.NoError(t, err)
 	mainHead := mainMeta.CurrentSnapshot().SnapshotID
 
-	// Fail attempt 0 (forcing a retry through rebuildSnapshotUpdates), apply on 1.
 	cat := &flakyCatalog{metadata: mainMeta, failUntilAttempt: 1, failWith: fmt.Errorf("REST: %w", ErrCommitFailed)}
 	tbl := New(ident, mainMeta, "metadata.json", func(context.Context) (iceio.IO, error) { return memIO, nil }, cat)
 
-	txnFeat, err := tbl.NewTransactionOnBranchWithError("feature")
+	txnFeat, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
 	spFeat := newFastAppendFilesProducer(OpAppend, txnFeat, memIO, nil, nil)
 	spFeat.appendDataFile(newTestDataFile(t, spec, "file://feature.parquet", nil))
@@ -275,12 +291,8 @@ func TestBranchCreateForksFromMainHeadAcrossRetry(t *testing.T) {
 		"a new branch must inherit main's data even when the commit retries and rebuilds")
 }
 
-// TestBranchRetryParentsOnPeerAdvancedBranchHead covers the retry path that
-// TestBranchCreateForksFromMainHeadAcrossRetry does not: the target branch
-// already exists and a concurrent peer advances THAT branch (not main)
-// between attempts. On retry latestSnapshotForBranch must resolve the branch's
-// own fresh head via SnapshotByName and reparent the staged snapshot onto it,
-// rather than falling back to main's head.
+// If a peer advances the target branch, replay must use that branch's fresh
+// head rather than main.
 func TestBranchRetryParentsOnPeerAdvancedBranchHead(t *testing.T) {
 	ctx := context.Background()
 	spec := iceberg.NewPartitionSpec()
@@ -318,7 +330,7 @@ func TestBranchRetryParentsOnPeerAdvancedBranchHead(t *testing.T) {
 	tbl := New(ident, baseMeta, "metadata.json",
 		func(context.Context) (iceio.IO, error) { return wfs, nil }, cat)
 
-	txnFeat, err := tbl.NewTransactionOnBranchWithError("feature")
+	txnFeat, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
 	spFeat := newFastAppendFilesProducer(OpAppend, txnFeat, wfs, nil, nil)
 	spFeat.appendDataFile(newTestDataFile(t, spec, "mem://default/table-location/data/feature.parquet", nil))
@@ -344,7 +356,7 @@ func TestBranchRetryParentsOnPeerAdvancedBranchHead(t *testing.T) {
 
 // TestBranchCommitRejectsNameThatBecomesATagOnRetry covers the absent-branch to
 // tag race. "feature" does not exist when the transaction is constructed, so
-// the ref-type guard in NewTransactionOnBranchWithError has nothing to reject
+// the ref-type guard in NewTransactionOnBranch has nothing to reject
 // and the commit carries an "assert this ref is absent" requirement
 // (baseRefSnapshotID returns nil for a branch absent from the base). If a peer
 // creates that name as a TAG before the retry, the replay must fail: without
@@ -384,7 +396,7 @@ func TestBranchCommitRejectsNameThatBecomesATagOnRetry(t *testing.T) {
 	tbl := New(ident, mainMeta, "metadata.json",
 		func(context.Context) (iceio.IO, error) { return memIO, nil }, cat)
 
-	txnFeat, err := tbl.NewTransactionOnBranchWithError("feature")
+	txnFeat, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err, "the name is still absent here, so construction cannot reject it")
 	spFeat := newFastAppendFilesProducer(OpAppend, txnFeat, memIO, nil, nil)
 	spFeat.appendDataFile(newTestDataFile(t, spec, "file://feature.parquet", nil))
@@ -404,7 +416,7 @@ func TestBranchCommitRejectsNameThatBecomesATagOnRetry(t *testing.T) {
 			featureRef = ref
 		}
 	}
-	require.Equal(t, TagRef, featureRef.SnapshotRefType, "the tag must not be converted into a branch")
+	require.Equal(t, TagRef, featureRef.Type, "the tag must not be converted into a branch")
 	require.Equal(t, mainHead, featureRef.SnapshotID, "the tag must not advance")
 }
 
@@ -435,7 +447,7 @@ func TestOverwriteOnBranchOnlyTableKeepsOverwriteSemantics(t *testing.T) {
 	t.Run("branch with a head overwrites", func(t *testing.T) {
 		tbl := New(ident, branchOnlyMeta, "metadata.json",
 			func(context.Context) (iceio.IO, error) { return memIO, nil }, nil)
-		txnFeat, err := tbl.NewTransactionOnBranchWithError("feature")
+		txnFeat, err := tbl.NewTransactionOnBranch("feature")
 		require.NoError(t, err)
 
 		prod := txnFeat.updateSnapshot(memIO, nil, OpOverwrite).mergeOverwrite(nil, nil)
@@ -510,7 +522,7 @@ func TestBranchMultipleStagedSnapshotsChainOnRetry(t *testing.T) {
 	tbl := New(ident, mainMeta, "metadata.json",
 		func(context.Context) (iceio.IO, error) { return memIO, nil }, cat)
 
-	txnFeat, err := tbl.NewTransactionOnBranchWithError("feature")
+	txnFeat, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
 
 	// A1 forks from main's head; A2 is staged on top of A1.
@@ -565,6 +577,264 @@ func TestExpireSnapshotsWithOlderThanDoesNotExpireSnapshotRefs(t *testing.T) {
 	_, tagExists := txn.meta.refs["old-tag"]
 	require.True(t, branchExists, "WithOlderThan must not expire a branch without max-ref-age-ms")
 	require.True(t, tagExists, "WithOlderThan must not expire a tag without max-ref-age-ms")
+}
+
+func TestExpireSnapshotsRejectsRefsOnlySnapshotHistory(t *testing.T) {
+	txn := newTransactionWithSnapshotRefs(t)
+	txn.tbl.snapshotHistoryRefsOnly = true
+
+	err := txn.ExpireSnapshots(
+		WithOlderThan(0),
+		WithRetainLast(1),
+		WithPostCommit(false),
+	)
+	require.ErrorIs(t, err, ErrInvalidOperation)
+	require.ErrorIs(t, err, errSnapshotHistoryIncompleteForExpiration)
+	require.ErrorContains(t, err, "snapshot-loading-mode=refs")
+	require.ErrorContains(t, err, "snapshot-loading-mode=all")
+}
+
+func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
+	const historicalID = int64(3051729675574597004)
+
+	meta, err := ParseMetadataBytesDeferredSnapshots(metadataWithUnreferencedSnapshot(t))
+	require.NoError(t, err)
+	state := commonMetadataOf(meta).deferredSnapshots
+	require.NotNil(t, state)
+	builder, err := MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+	txn := &Transaction{
+		tbl:  &Table{metadata: meta},
+		meta: builder,
+		reqs: []Requirement{},
+	}
+
+	require.NoError(t, txn.ExpireSnapshots(
+		WithOlderThan(0),
+		WithRetainLast(1),
+		WithPostCommit(false),
+	))
+	assert.True(t, state.isMaterialized(), "expiration must inspect complete deferred history")
+
+	var removal *removeSnapshotsUpdate
+	for _, update := range txn.meta.updates {
+		if candidate, ok := update.(*removeSnapshotsUpdate); ok {
+			removal = candidate
+		}
+	}
+	require.NotNil(t, removal)
+	assert.Contains(t, removal.SnapshotIDs, historicalID)
+}
+
+func TestExpireSnapshotsCleansUpSnapshotStagedInSameTransaction(t *testing.T) {
+	ctx := context.Background()
+	spec := iceberg.NewPartitionSpec()
+	wfs, meta := newMemIOWithRetryMeta(t, spec)
+	cat := &sequentialCatalog{metadata: meta}
+	txn := newOCCTable(t, meta, wfs, cat).NewTransaction()
+
+	// Snapshots are dated before the table's last update, so WithOlderThan(0)
+	// selects s1 however quickly the test runs.
+	stageAppend := func(path string, timestampMs int64) *Snapshot {
+		sp := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+		sp.appendDataFile(newTestDataFile(t, spec, path, nil))
+		updates, reqs, err := sp.commit(ctx)
+		require.NoError(t, err)
+		snap := updates[0].(*addSnapshotUpdate).Snapshot
+		snap.TimestampMs = timestampMs
+		require.NoError(t, txn.apply(updates, reqs))
+
+		return snap
+	}
+	s1 := stageAppend("mem://default/table-location/data/s1.parquet", meta.LastUpdatedMillis()-30_000)
+	s2 := stageAppend("mem://default/table-location/data/s2.parquet", meta.LastUpdatedMillis()-20_000)
+
+	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+
+	before := slices.Collect(maps.Keys(wfs.files))
+	committed, err := txn.Commit(ctx)
+	require.NoError(t, err)
+
+	assert.Nil(t, committed.Metadata().SnapshotByID(s1.SnapshotID))
+	require.NotNil(t, committed.Metadata().SnapshotByID(s2.SnapshotID))
+
+	var removed []string
+	for _, path := range before {
+		if _, ok := wfs.files[path]; !ok {
+			removed = append(removed, path)
+		}
+	}
+	// s2 still references s1's manifest.
+	assert.Equal(t, []string{s1.ManifestList}, removed)
+}
+
+func TestExpireSnapshotsTwiceInTransactionDeletesSharedFilesOnce(t *testing.T) {
+	const (
+		list1     = "s3://bucket/meta/snap-1.avro"
+		list2     = "s3://bucket/meta/snap-2.avro"
+		list3     = "s3://bucket/meta/snap-3.avro"
+		manifest1 = "s3://bucket/meta/manifest-1.avro"
+		manifest2 = "s3://bucket/meta/manifest-2.avro"
+		manifest3 = "s3://bucket/meta/manifest-3.avro"
+		data1     = "s3://bucket/data/file-1.parquet"
+		data2     = "s3://bucket/data/file-2.parquet"
+		data3     = "s3://bucket/data/file-3.parquet"
+	)
+
+	// Snapshot 3 uses separate manifests to model an overwrite.
+	tio := newTrackingCallsIO()
+	m1 := writeManifest(t, tio.trackingIO, 1, 1, manifest1, data1)
+	m2 := writeManifest(t, tio.trackingIO, 2, 2, manifest2, data2)
+	m3 := writeManifest(t, tio.trackingIO, 3, 3, manifest3, data3)
+	writeManifestList(t, tio.trackingIO, 1, list1, []iceberg.ManifestFile{m1})
+	writeManifestList(t, tio.trackingIO, 2, list2, []iceberg.ManifestFile{m1, m2})
+	writeManifestList(t, tio.trackingIO, 3, list3, []iceberg.ManifestFile{m3})
+	for _, path := range []string{data1, data2, data3} {
+		tio.files[path] = []byte("data")
+	}
+
+	txn := stageTwoExpirations(t, tio, list1, list2, list3)
+	committed, err := txn.Commit(context.Background())
+	require.NoError(t, err)
+	require.Len(t, committed.Metadata().Snapshots(), 1)
+
+	for _, path := range []string{list1, list2, manifest1, manifest2, data1, data2} {
+		assert.NotContains(t, tio.files, path)
+		assert.Equal(t, 1, tio.removeCount[path], "%s must be deleted exactly once", path)
+	}
+	for _, path := range []string{list3, manifest3, data3} {
+		assert.Contains(t, tio.files, path)
+	}
+}
+
+func TestExpireSnapshotsTwiceInTransactionDeletesNothingWhenCleanupFails(t *testing.T) {
+	const (
+		list1     = "s3://bucket/meta/snap-1.avro"
+		list2     = "s3://bucket/meta/snap-2.avro"
+		list3     = "s3://bucket/meta/snap-3.avro"
+		manifest1 = "s3://bucket/meta/manifest-1.avro"
+		manifest3 = "s3://bucket/meta/manifest-3.avro"
+		data1     = "s3://bucket/data/file-1.parquet"
+		data3     = "s3://bucket/data/file-3.parquet"
+	)
+
+	// Snapshot 2's manifest list is never written, so the second removal
+	// cannot read it.
+	tio := newTrackingCallsIO()
+	m1 := writeManifest(t, tio.trackingIO, 1, 1, manifest1, data1)
+	m3 := writeManifest(t, tio.trackingIO, 3, 3, manifest3, data3)
+	writeManifestList(t, tio.trackingIO, 1, list1, []iceberg.ManifestFile{m1})
+	writeManifestList(t, tio.trackingIO, 3, list3, []iceberg.ManifestFile{m3})
+	for _, path := range []string{data1, data3} {
+		tio.files[path] = []byte("data")
+	}
+
+	txn := stageTwoExpirations(t, tio, list1, list2, list3)
+	committed, err := txn.Commit(context.Background())
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.NotNil(t, committed, "the catalog commit landed before cleanup failed")
+	require.Len(t, committed.Metadata().Snapshots(), 1)
+
+	assert.Empty(t, tio.removeCount)
+}
+
+func TestExpireSnapshotsWithAndWithoutCleanupInTransaction(t *testing.T) {
+	const (
+		list1     = "s3://bucket/meta/snap-1.avro"
+		list2     = "s3://bucket/meta/snap-2.avro"
+		list3     = "s3://bucket/meta/snap-3.avro"
+		manifest1 = "s3://bucket/meta/manifest-1.avro"
+		manifest2 = "s3://bucket/meta/manifest-2.avro"
+		manifest3 = "s3://bucket/meta/manifest-3.avro"
+		data1     = "s3://bucket/data/file-1.parquet"
+		data2     = "s3://bucket/data/file-2.parquet"
+		data3     = "s3://bucket/data/file-3.parquet"
+	)
+
+	tio := newTrackingIO()
+	m1 := writeManifest(t, tio, 1, 1, manifest1, data1)
+	m2 := writeManifest(t, tio, 2, 2, manifest2, data2)
+	m3 := writeManifest(t, tio, 3, 3, manifest3, data3)
+	writeManifestList(t, tio, 1, list1, []iceberg.ManifestFile{m1})
+	writeManifestList(t, tio, 2, list2, []iceberg.ManifestFile{m1, m2})
+	writeManifestList(t, tio, 3, list3, []iceberg.ManifestFile{m3})
+	for _, path := range []string{data1, data2, data3} {
+		tio.files[path] = []byte("data")
+	}
+
+	txn := newThreeSnapshotTxn(t, tio, list1, list2, list3)
+	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1), WithPostCommit(false)))
+	committed, err := txn.Commit(context.Background())
+	require.NoError(t, err)
+	require.Len(t, committed.Metadata().Snapshots(), 1)
+
+	// Snapshot 2 shares manifest 1 with snapshot 1, whose expiry cleans up.
+	assert.ElementsMatch(t,
+		[]string{list2, manifest2, data2, list3, manifest3, data3},
+		slices.Collect(maps.Keys(tio.files)))
+}
+
+func TestExpireSnapshotsCleansUpStatisticsStagedInSameTransaction(t *testing.T) {
+	const (
+		list1         = "s3://bucket/meta/snap-1.avro"
+		list2         = "s3://bucket/meta/snap-2.avro"
+		list3         = "s3://bucket/meta/snap-3.avro"
+		statsPath     = "s3://bucket/stats/snap1.puffin"
+		partStatsPath = "s3://bucket/stats/snap1-part.puffin"
+	)
+
+	tio := newTrackingIO()
+	for i, list := range []string{list1, list2, list3} {
+		writeManifestList(t, tio, int64(i+1), list, nil)
+	}
+	tio.files[statsPath] = []byte("puffin")
+	tio.files[partStatsPath] = []byte("puffin")
+
+	// The base table has no statistics, so only the transaction lists them.
+	txn := newThreeSnapshotTxn(t, tio, list1, list2, list3)
+	require.NoError(t, txn.apply([]Update{
+		NewSetStatisticsUpdate(StatisticsFile{SnapshotID: 1, StatisticsPath: statsPath}),
+		NewSetPartitionStatisticsUpdate(PartitionStatisticsFile{SnapshotID: 1, StatisticsPath: partStatsPath}),
+	}, nil))
+	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+	committed, err := txn.Commit(context.Background())
+	require.NoError(t, err)
+	require.Nil(t, committed.Metadata().SnapshotByID(1))
+
+	assert.ElementsMatch(t, []string{list2, list3}, slices.Collect(maps.Keys(tio.files)))
+}
+
+func stageTwoExpirations(t *testing.T, fio iceio.IO, list1, list2, list3 string) *Transaction {
+	t.Helper()
+
+	txn := newThreeSnapshotTxn(t, fio, list1, list2, list3)
+	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+
+	return txn
+}
+
+func newThreeSnapshotTxn(t *testing.T, fio iceio.IO, list1, list2, list3 string) *Transaction {
+	t.Helper()
+
+	base, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{
+		snapshots: fmt.Sprintf(
+			`{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":%q},`+
+				`{"snapshot-id":2,"parent-snapshot-id":1,"timestamp-ms":2000,"manifest-list":%q},`+
+				`{"snapshot-id":3,"parent-snapshot-id":2,"timestamp-ms":3000,"manifest-list":%q}`,
+			list1, list2, list3),
+	}))
+	require.NoError(t, err)
+	builder, err := MetadataBuilderFromBase(base, "")
+	require.NoError(t, err)
+	require.NoError(t, builder.SetSnapshotRef(MainBranch, 3, BranchRef))
+	meta, err := builder.Build()
+	require.NoError(t, err)
+
+	cat := &sequentialCatalog{metadata: meta}
+
+	return New(Identifier{"ns", "tbl"}, meta, "metadata.json", testFSF(fio), cat).NewTransaction()
 }
 
 func TestExpireSnapshotsUsesStandardRetentionPropertyNames(t *testing.T) {
@@ -709,7 +979,7 @@ func TestExpireSnapshotsRetainsYoungUnreferencedSnapshots(t *testing.T) {
 			now := time.Now().UnixMilli()
 			require.NoError(t, txn.meta.AddSnapshot(&Snapshot{
 				SnapshotID:       30,
-				ParentSnapshotID: transactionTestPtr(int64(10)),
+				ParentSnapshotID: new(int64(10)),
 				SequenceNumber:   3,
 				ManifestList:     "mem://default/table-location/metadata/manifest-30.avro",
 				Summary:          &Summary{Operation: OpAppend},
@@ -770,7 +1040,7 @@ func TestExpireSnapshotsRetainsRefHeads(t *testing.T) {
 			ref, refExists := txn.meta.refs[tt.refName]
 			require.True(t, refExists, "ref %q must survive expiry", tt.refName)
 			require.Equal(t, int64(20), ref.SnapshotID, "ref %q must still point at its head", tt.refName)
-			require.Equal(t, tt.refType, ref.SnapshotRefType, "ref %q must keep its type", tt.refName)
+			require.Equal(t, tt.refType, ref.Type, "ref %q must keep its type", tt.refName)
 
 			_, err := txn.meta.SnapshotByID(20)
 			require.NoError(t, err, "head snapshot of ref %q must not be expired", tt.refName)
@@ -787,7 +1057,7 @@ func TestExpireSnapshotsRetainsOnlyRefHeadsWhenMinSnapshotsToKeepIsZero(t *testi
 	// interior ancestor held by no ref head.
 	require.NoError(t, txn.meta.AddSnapshot(&Snapshot{
 		SnapshotID:       30,
-		ParentSnapshotID: transactionTestPtr(int64(20)),
+		ParentSnapshotID: new(int64(20)),
 		SequenceNumber:   3,
 		ManifestList:     "mem://default/table-location/metadata/manifest-30.avro",
 		Summary:          &Summary{Operation: OpAppend},
@@ -817,7 +1087,7 @@ func TestExpireSnapshotsRetainsOnlyRefHeadsWhenMinSnapshotsToKeepIsZero(t *testi
 // the retention walk, leaving AncestorsOf's cycle guard as the only exit.
 func TestExpireSnapshotsTerminatesOnParentCycle(t *testing.T) {
 	txn := newTransactionWithSnapshotRefs(t)
-	expireSnapshotsSnapshot(t, txn, 10).ParentSnapshotID = transactionTestPtr(int64(20))
+	expireSnapshotsSnapshot(t, txn, 10).ParentSnapshotID = new(int64(20))
 
 	done := make(chan error, 1)
 	go func() { done <- txn.ExpireSnapshots() }()
@@ -897,7 +1167,7 @@ func TestIsGCEnabled(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, isGCEnabled(tt.props))
+			require.Equal(t, tt.want, IsGCEnabled(tt.props))
 		})
 	}
 }
@@ -914,13 +1184,15 @@ func TestTransactionApplyDedupesEquivalentRequirementsWithinAndAcrossCalls(t *te
 	require.Len(t, txn.reqs, 1)
 	requireContainsRefSnapshotRequirement(t, txn.reqs, MainBranch, &mainSnapshotID)
 
+	meta := txn.meta
 	err = txn.apply(nil, []Requirement{AssertRefSnapshotID(MainBranch, &mainSnapshotID)})
 	require.NoError(t, err)
+	require.Same(t, meta, txn.meta)
 	require.Len(t, txn.reqs, 1)
 	requireContainsRefSnapshotRequirement(t, txn.reqs, MainBranch, &mainSnapshotID)
 }
 
-func TestNewTransactionOnBranchWithErrorReturnsTransactionInitError(t *testing.T) {
+func TestNewTransactionOnBranchReportsInitializationError(t *testing.T) {
 	baseMeta, err := NewMetadata(simpleSchema(), iceberg.UnpartitionedSpec, UnsortedSortOrder, "table-location", nil)
 	require.NoError(t, err, "new metadata")
 
@@ -928,7 +1200,7 @@ func TestNewTransactionOnBranchWithErrorReturnsTransactionInitError(t *testing.T
 		Metadata: baseMeta,
 	}, "metadata.json", func(context.Context) (iceio.IO, error) {
 		return nil, nil
-	}, nil).NewTransactionOnBranchWithError(MainBranch)
+	}, nil).NewTransactionOnBranch(MainBranch)
 	require.Error(t, err, "expected metadata builder initialization to fail")
 	require.ErrorContains(t, err, "current schema is missing")
 	require.ErrorIs(t, err, ErrInvalidMetadata)
@@ -944,14 +1216,10 @@ func TestNewTransactionOnBranchRejectsTags(t *testing.T) {
 	tbl := New(Identifier{"db", "table"}, meta, "metadata.json", nil, nil)
 
 	before := tbl.Metadata()
-	transaction, err := tbl.NewTransactionOnBranchWithError("release")
+	transaction, err := tbl.NewTransactionOnBranch("release")
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.Nil(t, transaction)
 	require.True(t, before.Equals(tbl.Metadata()))
-
-	legacyTransaction := tbl.NewTransactionOnBranch("release")
-	require.ErrorIs(t, legacyTransaction.initErr, iceberg.ErrInvalidArgument)
-	require.ErrorContains(t, legacyTransaction.SetProperties(iceberg.Properties{"k": "v"}), "tags cannot be transaction targets")
 }
 
 func TestTransactionCommitRejectsSameIDTagRace(t *testing.T) {
@@ -963,9 +1231,14 @@ func TestTransactionCommitRejectsSameIDTagRace(t *testing.T) {
 	require.NotNil(t, head)
 	tagBuilder, err := MetadataBuilderFromBase(baseMeta, "")
 	require.NoError(t, err)
-	require.NoError(t, tagBuilder.SetSnapshotRef(MainBranch, head.SnapshotID, TagRef))
-	tagMeta, err := tagBuilder.Build()
+	tagCommon, err := tagBuilder.buildCommonMetadata()
 	require.NoError(t, err)
+	tagCommon.SnapshotRefs = cloneSnapshotRefs(tagCommon.SnapshotRefs)
+	tagCommon.SnapshotRefs[MainBranch] = SnapshotRef{SnapshotID: head.SnapshotID, Type: TagRef}
+	tagMeta := &metadataV2{
+		LastSeqNum:     baseMeta.LastSequenceNumber(),
+		commonMetadata: *tagCommon,
+	}
 
 	cat := &headTrackingCatalog{metadata: tagMeta}
 	tbl := New(Identifier{"db", "tag-race"}, baseMeta, "metadata.json",
@@ -986,13 +1259,13 @@ func TestNewTransactionOnBranchAllowsBranchesAndNewRefs(t *testing.T) {
 	tbl := New(Identifier{"db", "table"}, meta, "metadata.json", nil, nil)
 
 	for _, branch := range []string{MainBranch, "feature", "new-branch"} {
-		transaction, err := tbl.NewTransactionOnBranchWithError(branch)
+		transaction, err := tbl.NewTransactionOnBranch(branch)
 		require.NoError(t, err, branch)
 		require.NotNil(t, transaction, branch)
 	}
 }
 
-func TestNewTransactionOnBranchKeepsLegacySignatureAndFailsOnUse(t *testing.T) {
+func TestNewTransactionStillDefersInitializationErrors(t *testing.T) {
 	baseMeta, err := NewMetadata(simpleSchema(), iceberg.UnpartitionedSpec, UnsortedSortOrder, "table-location", nil)
 	require.NoError(t, err, "new metadata")
 
@@ -1124,10 +1397,14 @@ func TestTransactionEntryPointsRejectNilAndBrokenTransaction(t *testing.T) {
 		{"AppendTable", func(txn *Transaction) error { return txn.AppendTable(ctx, nil, 0, nil) }},
 		{"Append", func(txn *Transaction) error { return txn.Append(ctx, nil, nil) }},
 		{"AddDataFiles", func(txn *Transaction) error { return txn.AddDataFiles(ctx, []iceberg.DataFile{dataFile}, nil) }},
-		{"AddFiles", func(txn *Transaction) error { return txn.AddFiles(ctx, []string{"file://a.parquet"}, nil, false) }},
-		{"ReplaceDataFiles", func(txn *Transaction) error { return txn.ReplaceDataFiles(ctx, []string{"a"}, []string{"b"}, nil) }},
-		{"ReplaceDataFilesWithDataFiles", func(txn *Transaction) error {
-			return txn.ReplaceDataFilesWithDataFiles(ctx, []iceberg.DataFile{dataFile}, nil, nil)
+		{"AddDataFilesByPath", func(txn *Transaction) error {
+			return txn.AddDataFilesByPath(ctx, []string{"file://a.parquet"}, nil, false)
+		}},
+		{"ReplaceDataFilesByPath", func(txn *Transaction) error {
+			return txn.ReplaceDataFilesByPath(ctx, []string{"a"}, []string{"b"}, nil)
+		}},
+		{"ReplaceDataFiles", func(txn *Transaction) error {
+			return txn.ReplaceDataFiles(ctx, []iceberg.DataFile{dataFile}, nil, nil)
 		}},
 		{"ReplaceFiles", func(txn *Transaction) error {
 			return txn.ReplaceFiles(ctx, []iceberg.DataFile{dataFile}, nil, []iceberg.DataFile{dataFile}, nil)
@@ -1219,7 +1496,7 @@ func TestTransactionApplyKeepsMetadataUnchangedOnUpdateFailure(t *testing.T) {
 	require.NoError(t, err)
 
 	updates := []Update{
-		NewUpgradeFormatVersionUpdate(baseMeta.Version() + 1),
+		NewUpgradeFormatVersionUpdate(baseMeta.FormatVersion() + 1),
 		NewSetCurrentSchemaUpdate(9999),
 	}
 
@@ -1254,7 +1531,7 @@ func TestTransactionApplyKeepsRequirementsUnchangedOnUpdateFailure(t *testing.T)
 	// the requirement list at their pre-call state — not the one extra req this
 	// call would add, and not an empty list.
 	updates := []Update{
-		NewUpgradeFormatVersionUpdate(baseMeta.Version() + 1),
+		NewUpgradeFormatVersionUpdate(baseMeta.FormatVersion() + 1),
 		NewSetCurrentSchemaUpdate(9999),
 	}
 	err = txn.apply(updates, []Requirement{AssertCurrentSchemaID(0)})
@@ -1282,7 +1559,9 @@ func TestTransactionApplyDefersMetadataBuildForNoopRequirements(t *testing.T) {
 		// A duplicate requirement only needs its conflict check. Make Build fail
 		// after the first apply so this path cannot accidentally rebuild metadata.
 		txn.meta.defaultSpecID = 999
+		meta := txn.meta
 		require.NoError(t, txn.apply(nil, []Requirement{requirement}))
+		require.Same(t, meta, txn.meta)
 		_, err := txn.meta.Build()
 		require.ErrorIs(t, err, ErrInvalidMetadata)
 	})
@@ -1465,12 +1744,12 @@ func TestTransactionApplyKeepsRefAssertionsForDistinctRefs(t *testing.T) {
 	base := int64(10)
 	err := txn.apply(nil, []Requirement{
 		AssertRefSnapshotID(MainBranch, &base),
-		AssertRefSnapshotID("feature", transactionTestPtr(int64(20))),
+		AssertRefSnapshotID("feature", new(int64(20))),
 	})
 	require.NoError(t, err)
 	require.Len(t, txn.reqs, 2)
 	requireContainsRefSnapshotRequirement(t, txn.reqs, MainBranch, &base)
-	requireContainsRefSnapshotRequirement(t, txn.reqs, "feature", transactionTestPtr(int64(20)))
+	requireContainsRefSnapshotRequirement(t, txn.reqs, "feature", new(int64(20)))
 }
 
 // TestTransactionApplyDedupesIdenticalNonRefRequirements confirms that non-ref
@@ -1526,7 +1805,7 @@ func TestRollbackToSnapshotPreservesRetention(t *testing.T) {
 
 	require.NoError(t, txn.meta.AddSnapshot(&Snapshot{
 		SnapshotID:       20,
-		ParentSnapshotID: transactionTestPtr(int64(10)),
+		ParentSnapshotID: new(int64(10)),
 		SequenceNumber:   2,
 		ManifestList:     "mem://default/table-location/metadata/manifest-20.avro",
 		Summary:          &Summary{Operation: OpAppend},
@@ -1567,7 +1846,7 @@ func newTransactionWithSnapshotRefs(t *testing.T) *Transaction {
 
 	require.NoError(t, txn.meta.AddSnapshot(&Snapshot{
 		SnapshotID:       20,
-		ParentSnapshotID: transactionTestPtr(int64(10)),
+		ParentSnapshotID: new(int64(10)),
 		SequenceNumber:   2,
 		ManifestList:     "mem://default/table-location/metadata/manifest-20.avro",
 		Summary:          &Summary{Operation: OpAppend},
@@ -1591,10 +1870,6 @@ func requireContainsRefSnapshotRequirement(t *testing.T, requirements []Requirem
 	}
 
 	t.Fatalf("expected assertRefSnapshotID requirement for ref %q and snapshot id %v not found", ref, snapshotID)
-}
-
-func transactionTestPtr[T any](v T) *T {
-	return &v
 }
 
 func transactionTestInt64PtrEqual(left, right *int64) bool {
@@ -1629,7 +1904,7 @@ func newRollbackBranchTable(t *testing.T) *Table {
 	}))
 	require.NoError(t, txn.meta.AddSnapshot(&Snapshot{
 		SnapshotID:       20,
-		ParentSnapshotID: transactionTestPtr(int64(10)),
+		ParentSnapshotID: new(int64(10)),
 		SequenceNumber:   2,
 		ManifestList:     "mem://default/table-location/metadata/manifest-20.avro",
 		Summary:          &Summary{Operation: OpAppend},
@@ -1637,7 +1912,7 @@ func newRollbackBranchTable(t *testing.T) *Table {
 	}))
 	require.NoError(t, txn.meta.AddSnapshot(&Snapshot{
 		SnapshotID:       30,
-		ParentSnapshotID: transactionTestPtr(int64(20)),
+		ParentSnapshotID: new(int64(20)),
 		SequenceNumber:   3,
 		ManifestList:     "mem://default/table-location/metadata/manifest-30.avro",
 		Summary:          &Summary{Operation: OpAppend},
@@ -1645,7 +1920,7 @@ func newRollbackBranchTable(t *testing.T) *Table {
 	}))
 	require.NoError(t, txn.meta.AddSnapshot(&Snapshot{
 		SnapshotID:       40,
-		ParentSnapshotID: transactionTestPtr(int64(10)),
+		ParentSnapshotID: new(int64(10)),
 		SequenceNumber:   4,
 		ManifestList:     "mem://default/table-location/metadata/manifest-40.avro",
 		Summary:          &Summary{Operation: OpAppend},
@@ -1670,10 +1945,10 @@ func requireUntouchedRollbackRefs(t *testing.T, txn *Transaction, except string)
 	t.Helper()
 
 	want := map[string]SnapshotRef{
-		MainBranch: {SnapshotID: 20, SnapshotRefType: BranchRef},
-		"feature":  {SnapshotID: 30, SnapshotRefType: BranchRef},
-		"diverged": {SnapshotID: 40, SnapshotRefType: BranchRef},
-		"v1":       {SnapshotID: 10, SnapshotRefType: TagRef},
+		MainBranch: {SnapshotID: 20, Type: BranchRef},
+		"feature":  {SnapshotID: 30, Type: BranchRef},
+		"diverged": {SnapshotID: 40, Type: BranchRef},
+		"v1":       {SnapshotID: 10, Type: TagRef},
 	}
 	for name, expected := range want {
 		if name == except {
@@ -1683,7 +1958,7 @@ func requireUntouchedRollbackRefs(t *testing.T, txn *Transaction, except string)
 		require.True(t, ok, "ref %q must still exist after a rollback of %q", name, except)
 		require.Equal(t, expected.SnapshotID, actual.SnapshotID,
 			"rollback of %q must not move ref %q", except, name)
-		require.Equal(t, expected.SnapshotRefType, actual.SnapshotRefType,
+		require.Equal(t, expected.Type, actual.Type,
 			"rollback of %q must not change the type of ref %q", except, name)
 	}
 
@@ -1700,17 +1975,17 @@ func requireUntouchedRollbackRefs(t *testing.T, txn *Transaction, except string)
 func TestRollbackToSnapshotOnBranchDoesNotCorruptMain(t *testing.T) {
 	tbl := newRollbackBranchTable(t)
 
-	branchTxn, err := tbl.NewTransactionOnBranchWithError("feature")
+	branchTxn, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
 
 	require.NoError(t, branchTxn.RollbackToSnapshot(10))
 
 	featureRef := branchTxn.meta.refs["feature"]
 	require.Equal(t, int64(10), featureRef.SnapshotID, "rollback must move the targeted branch")
-	require.Equal(t, BranchRef, featureRef.SnapshotRefType, "the rolled-back ref must stay a branch")
+	require.Equal(t, BranchRef, featureRef.Type, "the rolled-back ref must stay a branch")
 	requireUntouchedRollbackRefs(t, branchTxn, "feature")
 
-	requireContainsRefSnapshotRequirement(t, branchTxn.reqs, "feature", transactionTestPtr(int64(30)))
+	requireContainsRefSnapshotRequirement(t, branchTxn.reqs, "feature", new(int64(30)))
 }
 
 // TestRollbackToSnapshotValidatesAncestryAgainstTargetBranch rejects snapshot 20:
@@ -1718,7 +1993,7 @@ func TestRollbackToSnapshotOnBranchDoesNotCorruptMain(t *testing.T) {
 func TestRollbackToSnapshotValidatesAncestryAgainstTargetBranch(t *testing.T) {
 	tbl := newRollbackBranchTable(t)
 
-	branchTxn, err := tbl.NewTransactionOnBranchWithError("diverged")
+	branchTxn, err := tbl.NewTransactionOnBranch("diverged")
 	require.NoError(t, err)
 
 	err = branchTxn.RollbackToSnapshot(20)
@@ -1740,7 +2015,7 @@ func TestRollbackToSnapshotValidatesAncestryAgainstTargetBranch(t *testing.T) {
 func TestRollbackToSnapshotRejectsUnknownBranch(t *testing.T) {
 	tbl := newRollbackBranchTable(t)
 
-	branchTxn, err := tbl.NewTransactionOnBranchWithError("ghost")
+	branchTxn, err := tbl.NewTransactionOnBranch("ghost")
 	require.NoError(t, err)
 
 	err = branchTxn.RollbackToSnapshot(10)
@@ -1759,9 +2034,9 @@ func TestRollbackToSnapshotRejectsUnknownBranch(t *testing.T) {
 func TestRollbackToSnapshotRejectsDanglingBranchRef(t *testing.T) {
 	tbl := newRollbackBranchTable(t)
 
-	branchTxn, err := tbl.NewTransactionOnBranchWithError("feature")
+	branchTxn, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
-	branchTxn.meta.refs["feature"] = SnapshotRef{SnapshotID: 9999, SnapshotRefType: BranchRef}
+	branchTxn.meta.refs["feature"] = SnapshotRef{SnapshotID: 9999, Type: BranchRef}
 
 	err = branchTxn.RollbackToSnapshot(10)
 	require.Error(t, err)
@@ -1778,16 +2053,16 @@ func TestRollbackToSnapshotRejectsDanglingBranchRef(t *testing.T) {
 func TestRollbackToSnapshotRejectsTagRef(t *testing.T) {
 	tbl := newRollbackBranchTable(t)
 
-	branchTxn, err := tbl.NewTransactionOnBranchWithError("feature")
+	branchTxn, err := tbl.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
-	branchTxn.meta.refs["feature"] = SnapshotRef{SnapshotID: 30, SnapshotRefType: TagRef}
+	branchTxn.meta.refs["feature"] = SnapshotRef{SnapshotID: 30, Type: TagRef}
 
 	err = branchTxn.RollbackToSnapshot(10)
 	require.Error(t, err, "a ref that is a tag must not be rolled back as a branch")
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.ErrorContains(t, err, `ref "feature" is a tag, not a branch`)
 
-	require.Equal(t, TagRef, branchTxn.meta.refs["feature"].SnapshotRefType,
+	require.Equal(t, TagRef, branchTxn.meta.refs["feature"].Type,
 		"the rejected ref must keep its tag type")
 	require.Equal(t, int64(30), branchTxn.meta.refs["feature"].SnapshotID)
 	require.Empty(t, refAssertions(branchTxn), "a rejected rollback must stage no requirement")
@@ -1802,12 +2077,12 @@ func TestRollbackToSnapshotOnMainIsUnchanged(t *testing.T) {
 
 		require.NoError(t, txn.RollbackToSnapshot(10))
 		require.Equal(t, int64(10), txn.meta.refs[MainBranch].SnapshotID)
-		require.Equal(t, BranchRef, txn.meta.refs[MainBranch].SnapshotRefType)
+		require.Equal(t, BranchRef, txn.meta.refs[MainBranch].Type)
 		require.NotNil(t, txn.meta.currentSnapshotID)
 		require.Equal(t, int64(10), *txn.meta.currentSnapshotID,
 			"rolling main back must also move the current-snapshot pointer")
 		requireUntouchedRollbackRefs(t, txn, MainBranch)
-		requireContainsRefSnapshotRequirement(t, txn.reqs, MainBranch, transactionTestPtr(int64(20)))
+		requireContainsRefSnapshotRequirement(t, txn.reqs, MainBranch, new(int64(20)))
 	})
 
 	t.Run("refuses when only a branch has a head", func(t *testing.T) {
@@ -1833,7 +2108,7 @@ func TestRollbackToSnapshotOnMainIsUnchanged(t *testing.T) {
 func TestRollbackToSnapshotSharesOneBaseAssertionWithProducer(t *testing.T) {
 	producerAssertion := func(txn *Transaction) error {
 		return txn.apply(nil, []Requirement{
-			AssertRefSnapshotID("feature", transactionTestPtr(int64(30))),
+			AssertRefSnapshotID("feature", new(int64(30))),
 		})
 	}
 
@@ -1850,7 +2125,7 @@ func TestRollbackToSnapshotSharesOneBaseAssertionWithProducer(t *testing.T) {
 
 	t.Run("producer then rollback", func(t *testing.T) {
 		tbl := newRollbackBranchTable(t)
-		txn, err := tbl.NewTransactionOnBranchWithError("feature")
+		txn, err := tbl.NewTransactionOnBranch("feature")
 		require.NoError(t, err)
 
 		require.NoError(t, producerAssertion(txn))
@@ -1862,7 +2137,7 @@ func TestRollbackToSnapshotSharesOneBaseAssertionWithProducer(t *testing.T) {
 
 	t.Run("rollback then producer", func(t *testing.T) {
 		tbl := newRollbackBranchTable(t)
-		txn, err := tbl.NewTransactionOnBranchWithError("feature")
+		txn, err := tbl.NewTransactionOnBranch("feature")
 		require.NoError(t, err)
 
 		require.NoError(t, txn.RollbackToSnapshot(10))
@@ -1890,7 +2165,7 @@ func TestRollbackToSnapshotCommitRejectsBranchTurnedTag(t *testing.T) {
 	raced := New(tbl.Identifier(), baseMeta, "metadata.json",
 		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
 
-	txn, err := raced.NewTransactionOnBranchWithError("feature")
+	txn, err := raced.NewTransactionOnBranch("feature")
 	require.NoError(t, err)
 	require.NoError(t, txn.RollbackToSnapshot(10))
 
@@ -2011,7 +2286,8 @@ func TestTableCommitFencesTargetBranch(t *testing.T) {
 
 	t.Run("branch transaction pins only that branch", func(t *testing.T) {
 		base := metadataWithRef(t, newConflictTestMetadata(t, &head), "audit", BranchRef)
-		tx := multiTableTestTable(t, base).NewTransactionOnBranch("audit")
+		tx, err := multiTableTestTable(t, base).NewTransactionOnBranch("audit")
+		require.NoError(t, err)
 		require.NoError(t, tx.SetProperties(iceberg.Properties{"offsets": "42"}))
 
 		tc, err := tx.TableCommit()
@@ -2026,7 +2302,8 @@ func TestTableCommitFencesTargetBranch(t *testing.T) {
 
 	t.Run("absent target branch requires absence", func(t *testing.T) {
 		base := newConflictTestMetadata(t, &head)
-		tx := multiTableTestTable(t, base).NewTransactionOnBranch("audit")
+		tx, err := multiTableTestTable(t, base).NewTransactionOnBranch("audit")
+		require.NoError(t, err)
 		require.NoError(t, tx.SetProperties(iceberg.Properties{"offsets": "42"}))
 
 		tc, err := tx.TableCommit()
@@ -2045,7 +2322,8 @@ func TestTableCommitFencesTargetBranch(t *testing.T) {
 	// enforces snapshot-id equality alone.
 	t.Run("target name created as a tag is rejected locally", func(t *testing.T) {
 		base := newConflictTestMetadata(t, &head)
-		tx := multiTableTestTable(t, base).NewTransactionOnBranch("audit")
+		tx, err := multiTableTestTable(t, base).NewTransactionOnBranch("audit")
+		require.NoError(t, err)
 		require.NoError(t, tx.SetProperties(iceberg.Properties{"offsets": "42"}))
 
 		tc, err := tx.TableCommit()
@@ -2098,13 +2376,15 @@ func TestTableCommitRequirementsMatchCommit(t *testing.T) {
 			require.Equal(t, base, committed.Metadata())
 			require.Equal(t, base, payload.Metadata())
 
-			txCommit := committed.NewTransactionOnBranch(branch)
+			txCommit, err := committed.NewTransactionOnBranch(branch)
+			require.NoError(t, err)
 			require.NoError(t, txCommit.SetProperties(iceberg.Properties{"offsets": "42"}))
-			_, err := txCommit.Commit(t.Context())
+			_, err = txCommit.Commit(t.Context())
 			require.NoError(t, err)
 			require.Len(t, cat.reqs, 1)
 
-			txPayload := payload.NewTransactionOnBranch(branch)
+			txPayload, err := payload.NewTransactionOnBranch(branch)
+			require.NoError(t, err)
 			require.NoError(t, txPayload.SetProperties(iceberg.Properties{"offsets": "42"}))
 			tc, err := txPayload.TableCommit()
 			require.NoError(t, err)
@@ -2120,7 +2400,7 @@ func TestTableCommitWithSnapshotProducerPinsBaseHead(t *testing.T) {
 	tbl, _, _ := newProducerAssertRefTable(t)
 
 	seed := tbl.NewTransaction()
-	require.NoError(t, seed.AddFiles(t.Context(), nil, nil, false))
+	require.NoError(t, seed.AddDataFilesByPath(t.Context(), nil, nil, false))
 	tbl, err := seed.Commit(t.Context())
 	require.NoError(t, err)
 
@@ -2128,7 +2408,7 @@ func TestTableCommitWithSnapshotProducerPinsBaseHead(t *testing.T) {
 	require.NotNil(t, baseHead)
 
 	tx := tbl.NewTransaction()
-	require.NoError(t, tx.AddFiles(t.Context(), nil, nil, false))
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), nil, nil, false))
 
 	tc, err := tx.TableCommit()
 	require.NoError(t, err)
@@ -2159,4 +2439,36 @@ func TestTableCommitWithoutUpdatesStaysEmpty(t *testing.T) {
 
 	assert.Equal(t, []Requirement{}, tc.Requirements, "an empty payload must serialize as [], not null")
 	assert.Equal(t, []Update{}, tc.Updates, "an empty payload must serialize as [], not null")
+}
+
+func TestTransactionApplyDuplicateRequirementWithUpdates(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+			requirement := AssertCurrentSchemaID(0)
+			require.NoError(t, txn.apply(nil, []Requirement{requirement}))
+			before, err := txn.meta.Build()
+			require.NoError(t, err)
+			original := txn.meta
+			updates := []Update{NewSetPropertiesUpdate(iceberg.Properties{"test-key": "test-value"})}
+			if fail {
+				updates = append(updates, NewSetCurrentSchemaUpdate(9999))
+			}
+			err = txn.apply(updates, []Requirement{requirement})
+			require.Equal(t, []Requirement{requirement}, txn.reqs)
+			after, buildErr := txn.meta.Build()
+			require.NoError(t, buildErr)
+			if fail {
+				require.Error(t, err)
+				require.Same(t, original, txn.meta)
+				require.True(t, before.Equals(after))
+
+				return
+			}
+			require.NoError(t, err)
+			require.NotSame(t, original, txn.meta)
+			require.Equal(t, "test-value", after.Properties()["test-key"])
+			require.Empty(t, before.Properties()["test-key"])
+		})
+	}
 }

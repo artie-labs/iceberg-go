@@ -19,6 +19,7 @@ package table
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -54,7 +55,7 @@ func writeTestDeleteManifest(
 	t.Helper()
 
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, delFile).
-		SequenceNum(1).
+		DataSequenceNumber(1).
 		Build()
 
 	manifestPath := filepath.ToSlash(filepath.Join(dir, fmt.Sprintf("delete-manifest-%d.avro", snapshotID)))
@@ -71,7 +72,7 @@ func writeTestDeleteManifest(
 	require.NoError(t, err)
 
 	fs := iceio.LocalFS{}
-	f, err := fs.Create(manifestPath)
+	f, err := fs.Create(context.Background(), manifestPath)
 	require.NoError(t, err)
 	_, err = f.Write(buf.Bytes())
 	require.NoError(t, err)
@@ -209,20 +210,23 @@ func TestRetryableConflictErrors_WrapCommitFailed(t *testing.T) {
 	retryable := []error{
 		ErrConflictingDataFiles,
 		ErrConflictingDeleteFiles,
-		ErrDataFilesMissing,
 	}
 	for _, s := range retryable {
 		assert.ErrorIsf(t, s, ErrCommitFailed, "%v should wrap ErrCommitFailed", s)
 	}
 }
 
-func TestErrCommitDiverged_IsTerminal(t *testing.T) {
-	// Divergence is terminal for the current attempt — retrying the
-	// same updates will produce the same divergence. It therefore
-	// MUST NOT wrap ErrCommitFailed, which is the retry machinery's
+func TestTerminalErrors_DoNotWrapCommitFailed(t *testing.T) {
+	// Retrying the same commit fails identically for these sentinels, so
+	// they MUST NOT wrap ErrCommitFailed, which is the retry machinery's
 	// trigger.
-	assert.False(t, errors.Is(ErrCommitDiverged, ErrCommitFailed),
-		"ErrCommitDiverged must not wrap ErrCommitFailed — it is a terminal error")
+	terminal := []error{
+		ErrCommitDiverged,
+		ErrDataFilesMissing,
+	}
+	for _, s := range terminal {
+		assert.NotErrorIsf(t, s, ErrCommitFailed, "%v must not wrap ErrCommitFailed", s)
+	}
 }
 
 func newConflictTestMetadata(t *testing.T, branchHead *int64) Metadata {
@@ -310,7 +314,7 @@ func TestNewConflictContext_NoConcurrentCommits(t *testing.T) {
 	head := int64(42)
 	meta := newConflictTestMetadata(t, &head)
 
-	ctx, err := newConflictContext(meta, meta, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 	assert.Empty(t, ctx.concurrent)
 }
@@ -325,7 +329,7 @@ func TestNewConflictContext_WriterHasNoBranchView(t *testing.T) {
 	head := int64(7)
 	current := newConflictTestMetadata(t, &head)
 
-	ctx, err := newConflictContext(base, current, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), base, current, MainBranch, nil, true)
 	require.NoError(t, err)
 	require.Len(t, ctx.concurrent, 1)
 	assert.Equal(t, int64(7), ctx.concurrent[0].SnapshotID)
@@ -339,7 +343,7 @@ func TestNewConflictContext_EmptyBaseEnumeratesFullAncestry(t *testing.T) {
 	base := newConflictTestMetadata(t, nil)
 	current := newConflictTestMetadataWithChain(t, []int64{10, 11, 12})
 
-	ctx, err := newConflictContext(base, current, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), base, current, MainBranch, nil, true)
 	require.NoError(t, err)
 	require.Len(t, ctx.concurrent, 3)
 	assert.Equal(t, int64(12), ctx.concurrent[0].SnapshotID)
@@ -354,7 +358,7 @@ func TestNewConflictContext_MissingCurrentBranch(t *testing.T) {
 	base := newConflictTestMetadata(t, &head)
 	current := newConflictTestMetadata(t, nil)
 
-	_, err := newConflictContext(base, current, MainBranch, nil, true)
+	_, err := newConflictContext(t.Context(), base, current, MainBranch, nil, true)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrCommitDiverged)
 	assert.False(t, errors.Is(err, ErrCommitFailed),
@@ -370,7 +374,7 @@ func TestNewConflictContext_BaseNotInCurrentAncestry(t *testing.T) {
 	base := newConflictTestMetadata(t, &baseHead)
 	current := newConflictTestMetadata(t, &currentHead)
 
-	_, err := newConflictContext(base, current, MainBranch, nil, true)
+	_, err := newConflictContext(t.Context(), base, current, MainBranch, nil, true)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrCommitDiverged)
 	assert.False(t, errors.Is(err, ErrCommitFailed),
@@ -383,7 +387,7 @@ func TestValidateDataFilesExist_EmptyInput(t *testing.T) {
 	// touching metadata or the filesystem.
 	head := int64(1)
 	meta := newConflictTestMetadata(t, &head)
-	ctx, err := newConflictContext(meta, meta, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
 	require.NoError(t, validateDataFilesExist(ctx, nil))
@@ -395,7 +399,7 @@ func TestValidateNoNewDeletesForRewrittenFiles_EmptyInputs(t *testing.T) {
 	// short-circuit to nil.
 	head := int64(1)
 	meta := newConflictTestMetadata(t, &head)
-	ctx, err := newConflictContext(meta, meta, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
 	// Empty rewrittenFiles.
@@ -714,6 +718,25 @@ func TestValidateNoNewDeletesForRewrittenFiles_EqDeleteAlwaysConflicts(t *testin
 	assert.ErrorIs(t, err, ErrConflictingDeleteFiles)
 }
 
+func TestValidateNoNewDeletesForRewrittenFiles_EqDeleteOtherSpecConflicts(t *testing.T) {
+	oldSpec := iceberg.NewPartitionSpecID(0, iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "id", Transform: iceberg.IdentityTransform{},
+	})
+	newSpec := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "id", Transform: iceberg.IdentityTransform{},
+	})
+	rewritten := newTestDataFile(t, oldSpec, "data.parquet", map[int]any{1000: int32(7)})
+	builder, err := iceberg.NewDataFileBuilder(newSpec, iceberg.EntryContentEqDeletes,
+		"eq.parquet", iceberg.ParquetFile, map[int]any{1000: int32(7)}, nil, nil, 1, 1)
+	require.NoError(t, err)
+
+	// A rewrite can move the rows to the delete's spec with an older data
+	// sequence number. The delete could then apply to the rewritten file.
+	err = runPosDeleteConflictCheck(t, []iceberg.DataFile{rewritten},
+		builder.EqualityFieldIDs([]int{1}).Build())
+	require.ErrorIs(t, err, ErrConflictingDeleteFiles)
+}
+
 // TestValidateNoNewDeletesForRewrittenFiles_UnsupportedPartitionType
 // pins the fail-closed contract: a rewritten file whose partition
 // carries a value type outside canonicalPartitionKey's closed set must
@@ -743,11 +766,11 @@ func TestValidateAddedDataFilesMatchingFilter_NoConcurrent(t *testing.T) {
 	// regardless of filter.
 	head := int64(1)
 	meta := newConflictTestMetadata(t, &head)
-	ctx, err := newConflictContext(meta, meta, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
-	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{}))
-	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, nil))
+	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{}, ctx.caseSensitive))
+	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, nil, ctx.caseSensitive))
 }
 
 func TestValidateAddedDataFilesMatchingFilterUsesFileMetrics(t *testing.T) {
@@ -772,7 +795,7 @@ func TestValidateAddedDataFilesMatchingFilterUsesFileMetrics(t *testing.T) {
 			ctx := buildPartitionedContext(t, base, listPath, baseID, concID)
 
 			err := validateAddedDataFilesMatchingFilter(ctx,
-				iceberg.EqualTo(iceberg.Reference("id"), int64(5)))
+				iceberg.EqualTo(iceberg.Reference("id"), int64(5)), ctx.caseSensitive)
 			if tt.wantConflict {
 				require.ErrorIs(t, err, ErrConflictingDataFiles)
 			} else {
@@ -792,7 +815,7 @@ func TestValidateAddedDataFilesMatchingFilterWithMissingBounds(t *testing.T) {
 	ctx := buildPartitionedContext(t, base, listPath, baseID, concID)
 
 	err := validateAddedDataFilesMatchingFilter(ctx,
-		iceberg.EqualTo(iceberg.Reference("id"), int64(5)))
+		iceberg.EqualTo(iceberg.Reference("id"), int64(5)), ctx.caseSensitive)
 	require.ErrorIs(t, err, ErrConflictingDataFiles,
 		"missing bounds must not make a data file look non-conflicting")
 }
@@ -837,7 +860,7 @@ func writeTestMetricsManifestWithValues(
 	}
 	df := builder.Build()
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df).
-		SequenceNum(1).
+		DataSequenceNumber(1).
 		Build()
 
 	manifestPath := filepath.Join(dir, "metrics-manifest.avro")
@@ -845,7 +868,7 @@ func writeTestMetricsManifestWithValues(
 	mf, err := iceberg.WriteManifest(manifestPath, &buf, 2, spec, schema, snapshotID, []iceberg.ManifestEntry{entry})
 	require.NoError(t, err)
 	fs := iceio.LocalFS{}
-	out, err := fs.Create(manifestPath)
+	out, err := fs.Create(context.Background(), manifestPath)
 	require.NoError(t, err)
 	_, err = out.Write(buf.Bytes())
 	require.NoError(t, err)
@@ -859,7 +882,7 @@ func TestValidateNoConflictingDataFiles_SnapshotIsolationIsNoOp(t *testing.T) {
 	// even attempt to enumerate concurrent snapshots.
 	head := int64(1)
 	meta := newConflictTestMetadata(t, &head)
-	ctx, err := newConflictContext(meta, meta, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
 	require.NoError(t, validateNoConflictingDataFiles(ctx, iceberg.AlwaysTrue{}, IsolationSnapshot))
@@ -867,15 +890,31 @@ func TestValidateNoConflictingDataFiles_SnapshotIsolationIsNoOp(t *testing.T) {
 
 type conflictValidationStatIO struct {
 	*trackingCallsIO
+	statCtx context.Context
 }
 
-func (c *conflictValidationStatIO) Stat(name string) (fs.FileInfo, error) {
+func (c *conflictValidationStatIO) Stat(ctx context.Context, name string) (fs.FileInfo, error) {
+	c.statCtx = ctx
 	data, ok := c.files[name]
 	if !ok {
 		return nil, fs.ErrNotExist
 	}
 
 	return conflictManifestFileInfo{name: name, size: int64(len(data))}, nil
+}
+
+func TestConflictManifestIOStatPassesContext(t *testing.T) {
+	type key struct{}
+	ctx := context.WithValue(t.Context(), key{}, "caller")
+	tio := newTrackingCallsIO()
+	tio.files["manifest.avro"] = []byte("manifest")
+	base := &conflictValidationStatIO{trackingCallsIO: tio}
+	cache := newConflictManifestIO(base)
+
+	_, err := cache.Stat(ctx, "manifest.avro")
+	require.NoError(t, err)
+	require.NotNil(t, base.statCtx)
+	assert.Equal(t, "caller", base.statCtx.Value(key{}))
 }
 
 func TestConflictValidationReusesSharedManifestReads(t *testing.T) {
@@ -969,7 +1008,7 @@ func TestConflictValidationSharesManifestAfterDataFileEarlyExit(t *testing.T) {
 	current, err := builder.Build()
 	require.NoError(t, err)
 
-	ctx, err := newConflictContext(
+	ctx, err := newConflictContext(t.Context(),
 		base,
 		current,
 		MainBranch,
@@ -979,7 +1018,7 @@ func TestConflictValidationSharesManifestAfterDataFileEarlyExit(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, validateDataFilesExist(ctx, []string{dataPath}))
-	err = validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{})
+	err = validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{}, ctx.caseSensitive)
 	require.ErrorIs(t, err, ErrConflictingDataFiles)
 
 	assert.Equal(t, 1, tio.openCount[manifestListPath])
@@ -992,7 +1031,7 @@ func TestConflictManifestIODoesNotCachePartialRead(t *testing.T) {
 	tio.files[manifestPath] = []byte("abc")
 	cache := newConflictManifestIO(&conflictValidationStatIO{trackingCallsIO: tio})
 
-	f, err := cache.Open(manifestPath)
+	f, err := cache.Open(context.Background(), manifestPath)
 	require.NoError(t, err)
 	buf := make([]byte, 1)
 	_, err = f.Read(buf)
@@ -1006,7 +1045,7 @@ func TestConflictManifestIOIsReadOnly(t *testing.T) {
 	tio := newTrackingCallsIO()
 	cache := newConflictManifestIO(tio)
 
-	err := cache.Remove("manifest.avro")
+	err := cache.Remove(context.Background(), "manifest.avro")
 	require.Error(t, err)
 	assert.Zero(t, tio.removeCount["manifest.avro"])
 }
@@ -1021,7 +1060,7 @@ func TestConflictManifestIOStopsCachingAtByteLimit(t *testing.T) {
 		cachedBytes: maxConflictManifestCacheBytes - 1,
 	}
 
-	f, err := cache.Open(manifestPath)
+	f, err := cache.Open(context.Background(), manifestPath)
 	require.NoError(t, err)
 	buf := make([]byte, 2)
 	_, err = f.Read(buf)

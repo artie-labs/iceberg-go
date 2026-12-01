@@ -20,6 +20,7 @@ package dv
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"sync"
 
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
@@ -199,16 +201,24 @@ func SerializeDV(bitmap *RoaringPositionBitmap) ([]byte, error) {
 // against the manifest record_count and accepted with a slog warning rather
 // than rejected — the Go writer always emits the property, but third-party
 // writers may not, and the per-byte CRC check in DeserializeDV still applies.
-func ReadDV(fs iceio.IO, dvFile iceberg.DataFile) (*RoaringPositionBitmap, error) {
+func ReadDV(ctx context.Context, fs iceio.IO, dvFile iceberg.DataFile) (*RoaringPositionBitmap, error) {
 	if err := validateDVFile(dvFile); err != nil {
 		return nil, err
 	}
 
-	reader, f, err := openDVReader(fs, dvFile.FilePath())
+	reader, f, err := openDVReader(ctx, fs, dvFile.FilePath())
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if reader == nil { // not a Puffin container: read the blob directly at content_offset
+		bitmaps, err := readBareDVs(f, []iceberg.DataFile{dvFile})
+		if err != nil {
+			return nil, err
+		}
+
+		return bitmaps[0], nil
+	}
 
 	_, _, manifestReferencedDataFile, contentOffset, contentSize := iceberginternal.BorrowedDataFilePointers(dvFile)
 	offset, size := *contentOffset, *contentSize
@@ -223,12 +233,12 @@ func ReadDV(fs iceio.IO, dvFile iceberg.DataFile) (*RoaringPositionBitmap, error
 // ReadDVs reads multiple deletion vectors stored in the same Puffin file.
 // The returned bitmaps have the same order as dvFiles. The Puffin file is
 // opened and its footer is decoded once for the complete batch.
-func ReadDVs(fs iceio.IO, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
+func ReadDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
 	if len(dvFiles) == 0 {
 		return nil, nil
 	}
 	if len(dvFiles) == 1 {
-		bitmap, err := ReadDV(fs, dvFiles[0])
+		bitmap, err := ReadDV(ctx, fs, dvFiles[0])
 		if err != nil {
 			return nil, err
 		}
@@ -247,11 +257,14 @@ func ReadDVs(fs iceio.IO, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap,
 		}
 	}
 
-	reader, f, err := openDVReader(fs, filePath)
+	reader, f, err := openDVReader(ctx, fs, filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if reader == nil { // not a Puffin container: read the blobs directly at content_offset
+		return readBareDVs(f, dvFiles)
+	}
 
 	blobsByOffset := indexBlobMetadataByOffset(reader.Blobs())
 	type dvBlobRead struct {
@@ -327,6 +340,68 @@ func ReadDVs(fs iceio.IO, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap,
 	return bitmaps, nil
 }
 
+// bareDVWarned records the bare (non-Puffin) DV files already reported, so a
+// snapshot with thousands of such files logs each path once.
+var bareDVWarned sync.Map
+
+// readBareDVs reads deletion vectors from an open file that is not a Puffin
+// container: the deletion-vector-v1 blobs are addressed directly by the
+// manifest's content_offset / content_size_in_bytes, exactly as the Java
+// reference reader (BaseDeleteLoader.readDV) does, which never consults the
+// Puffin footer. Databricks writes DVs for IcebergCompatV3 (UniForm) tables
+// this way: a Delta deletion_vector_*.bin file with a one-byte version
+// prefix and no Puffin header or footer.
+//
+// Without footer metadata the blob's type, referenced data file and
+// cardinality property cannot be cross-checked; the blob's own length,
+// magic and CRC-32 are still verified by DeserializeDV, and the decoded
+// cardinality is validated against the manifest record_count.
+//
+// dvFiles must already have passed validateDVFile (both callers validate
+// before dispatching here) and must all point at f. Blobs are read in
+// content_offset order to avoid backward seeks; results keep dvFiles order.
+func readBareDVs(f iceio.File, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
+	filePath := dvFiles[0].FilePath()
+
+	order := make([]int, len(dvFiles))
+	for i := range order {
+		order[i] = i
+	}
+	offsetOf := func(i int) int64 {
+		_, _, _, contentOffset, _ := iceberginternal.BorrowedDataFilePointers(dvFiles[i])
+
+		return *contentOffset
+	}
+	slices.SortFunc(order, func(a, b int) int { return cmp.Compare(offsetOf(a), offsetOf(b)) })
+
+	bitmaps := make([]*RoaringPositionBitmap, len(dvFiles))
+	for _, i := range order {
+		dvFile := dvFiles[i]
+		_, _, _, contentOffset, contentSize := iceberginternal.BorrowedDataFilePointers(dvFile)
+		offset, size := *contentOffset, *contentSize
+
+		data := make([]byte, size)
+		if _, err := f.ReadAt(data, offset); err != nil {
+			return nil, fmt.Errorf("%w: DV file %s is not a Puffin container; direct read of %d bytes at offset %d: %w",
+				ErrInvalidDeletionVector, filePath, size, offset, err)
+		}
+
+		bitmap, err := DeserializeDV(data, dvFile.Count())
+		if err != nil {
+			return nil, fmt.Errorf("%w: DV file %s is not a Puffin container; blob at offset %d: %w",
+				ErrInvalidDeletionVector, filePath, offset, err)
+		}
+		bitmaps[i] = bitmap
+
+		if _, seen := bareDVWarned.LoadOrStore(filePath, struct{}{}); !seen {
+			slog.Warn("DV file is not a Puffin container; reading deletion-vector-v1 blobs directly at content_offset, footer metadata validation skipped",
+				"dv_file", filePath)
+		}
+	}
+
+	return bitmaps, nil
+}
+
 func validateDVFile(dvFile iceberg.DataFile) error {
 	if dvFile.FileFormat() != iceberg.PuffinFile {
 		return fmt.Errorf("expected PUFFIN format for deletion vector, got %s", dvFile.FileFormat())
@@ -348,13 +423,20 @@ func validateDVFile(dvFile iceberg.DataFile) error {
 	return nil
 }
 
-func openDVReader(fs iceio.IO, filePath string) (*puffin.Reader, iceio.File, error) {
-	f, err := fs.Open(filePath)
+// openDVReader opens the DV file and its Puffin footer. When the file is not
+// a Puffin container (puffin.ErrNotPuffinFile) it returns a nil reader and
+// the still-open file, so the caller can read bare blobs without a second
+// Open round-trip; the caller owns closing f whenever err is nil.
+func openDVReader(ctx context.Context, fs iceio.IO, filePath string) (*puffin.Reader, iceio.File, error) {
+	f, err := fs.Open(ctx, filePath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open DV file %s: %w", filePath, err)
 	}
 
 	reader, err := puffin.NewReader(f)
+	if errors.Is(err, puffin.ErrNotPuffinFile) {
+		return nil, f, nil
+	}
 	if err != nil {
 		_ = f.Close()
 

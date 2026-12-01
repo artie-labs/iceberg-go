@@ -18,6 +18,8 @@
 package table
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -29,24 +31,12 @@ var originalSchema = iceberg.NewSchema(1,
 	iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 	iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 	iceberg.NestedField{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-	iceberg.NestedField{ID: 4, Name: "address", Type: &iceberg.StructType{
-		FieldList: []iceberg.NestedField{
-			{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-			{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-		},
-	}, Required: false, Doc: ""},
-	iceberg.NestedField{ID: 7, Name: "tags", Type: &iceberg.ListType{
-		ElementID:       8,
-		Element:         iceberg.PrimitiveTypes.String,
-		ElementRequired: false,
-	}, Required: false, Doc: ""},
-	iceberg.NestedField{ID: 9, Name: "properties", Type: &iceberg.MapType{
-		KeyID:         10,
-		KeyType:       iceberg.PrimitiveTypes.String,
-		ValueID:       11,
-		ValueType:     iceberg.PrimitiveTypes.String,
-		ValueRequired: false,
-	}, Required: false, Doc: ""},
+	iceberg.NestedField{ID: 4, Name: "address", Type: iceberg.NewStructType(
+		iceberg.NestedField{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+		iceberg.NestedField{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+	), Required: false, Doc: ""},
+	iceberg.NestedField{ID: 7, Name: "tags", Type: iceberg.NewListType(8, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+	iceberg.NestedField{ID: 9, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 )
 
 var testMetadata, _ = NewMetadata(originalSchema, nil, UnsortedSortOrder, "", nil)
@@ -55,6 +45,62 @@ func TestNewUpdateSchemaWithNilTransactionReturnsError(t *testing.T) {
 	err := NewUpdateSchema(nil, true, false).Commit()
 	require.ErrorIs(t, err, ErrInvalidMetadata)
 	assert.ErrorContains(t, err, "transaction is nil")
+}
+
+func TestUpdateSchemaStaleLastColumnIDAssignsFreshID(t *testing.T) {
+	// Field "z" has ID 3, but the stale counter says 2. The new column
+	// must get an ID above every existing one (4), not reuse ID 3.
+	data := strings.Replace(ExampleTableMetadataV2,
+		`"last-column-id": 3`, `"last-column-id": 2`, 1)
+	meta, err := ParseMetadataString(data)
+	require.NoError(t, err)
+	require.Equal(t, 2, meta.LastColumnID())
+
+	tbl := New([]string{"id"}, meta, "", nil, nil)
+	txn := tbl.NewTransaction()
+
+	newSchema, err := txn.UpdateSchema(true, false).
+		AddColumn([]string{"w"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
+		Apply()
+	require.NoError(t, err)
+
+	w, ok := newSchema.FindFieldByName("w")
+	require.True(t, ok)
+	assert.Equal(t, 4, w.ID)
+}
+
+func TestUpdateSchemaAssignsIDAboveHistoricalSchemas(t *testing.T) {
+	// Field "old" (ID 5) exists only in the older schema 0, as if it was
+	// dropped, and last-column-id is still 3. The new column must not reuse
+	// the dropped column's ID.
+	data := strings.Replace(ExampleTableMetadataV2,
+		`"schema-id": 0, "fields": [{"id": 1, "name": "x", "required": true, "type": "long"}]`,
+		`"schema-id": 0, "fields": [{"id": 1, "name": "x", "required": true, "type": "long"}, {"id": 5, "name": "old", "required": false, "type": "long"}]`,
+		1)
+	require.NotEqual(t, ExampleTableMetadataV2, data)
+	meta, err := ParseMetadataString(data)
+	require.NoError(t, err)
+	require.Equal(t, 3, meta.LastColumnID())
+
+	tbl := New([]string{"id"}, meta, "", nil, nil)
+	txn := tbl.NewTransaction()
+
+	newSchema, err := txn.UpdateSchema(true, false).
+		AddColumn([]string{"w"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
+		Apply()
+	require.NoError(t, err)
+
+	w, ok := newSchema.FindFieldByName("w")
+	require.True(t, ok)
+	assert.Equal(t, 6, w.ID)
+
+	// Even a rename should fix the stored counter (3 -> 5).
+	require.NoError(t, txn.UpdateSchema(true, false).
+		RenameColumn([]string{"y"}, "y2").
+		Commit())
+	written, err := txn.txnMeta()
+	require.NoError(t, err)
+	assert.Equal(t, 5, written.LastColumnID())
 }
 
 func TestAddColumn(t *testing.T) {
@@ -70,24 +116,12 @@ func TestAddColumn(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 8, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			), Required: false, Doc: ""},
+			{ID: 5, Name: "tags", Type: iceberg.NewListType(9, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 6, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 			{
 				ID:             12,
 				Name:           "gender",
@@ -104,10 +138,7 @@ func TestAddColumn(t *testing.T) {
 		table := New([]string{"id"}, testMetadata, "", nil, nil)
 		txn := table.NewTransaction()
 
-		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"files"}, &iceberg.ListType{
-			Element:         iceberg.PrimitiveTypes.String,
-			ElementRequired: false,
-		}, "", false, nil).Apply()
+		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"files"}, iceberg.NewListType(0, iceberg.PrimitiveTypes.String, false), "", false, nil).Apply()
 		assert.NoError(t, err)
 		assert.NotNil(t, newSchema)
 
@@ -115,29 +146,13 @@ func TestAddColumn(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 12, Name: "files", Type: &iceberg.ListType{
-				ElementID:       13,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 8, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			), Required: false, Doc: ""},
+			{ID: 5, Name: "tags", Type: iceberg.NewListType(9, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 6, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 12, Name: "files", Type: iceberg.NewListType(13, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 		}, newSchema.Fields())
 	})
 
@@ -145,11 +160,7 @@ func TestAddColumn(t *testing.T) {
 		table := New([]string{"id"}, testMetadata, "", nil, nil)
 		txn := table.NewTransaction()
 
-		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"files"}, &iceberg.MapType{
-			KeyType:       iceberg.PrimitiveTypes.String,
-			ValueType:     iceberg.PrimitiveTypes.String,
-			ValueRequired: false,
-		}, "", false, nil).Apply()
+		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"files"}, iceberg.NewMapType(0, iceberg.PrimitiveTypes.String, 0, iceberg.PrimitiveTypes.String, false), "", false, nil).Apply()
 		assert.NoError(t, err)
 		assert.NotNil(t, newSchema)
 
@@ -157,31 +168,13 @@ func TestAddColumn(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 12, Name: "files", Type: &iceberg.MapType{
-				KeyID:         13,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       14,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 8, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			), Required: false, Doc: ""},
+			{ID: 5, Name: "tags", Type: iceberg.NewListType(9, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 6, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 12, Name: "files", Type: iceberg.NewMapType(13, iceberg.PrimitiveTypes.String, 14, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 		}, newSchema.Fields())
 	})
 
@@ -189,12 +182,10 @@ func TestAddColumn(t *testing.T) {
 		table := New([]string{"id"}, testMetadata, "", nil, nil)
 		txn := table.NewTransaction()
 
-		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"files"}, &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 5, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				{ID: 6, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-			},
-		}, "", false, nil).Apply()
+		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"files"}, iceberg.NewStructType(
+			iceberg.NestedField{ID: 7, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			iceberg.NestedField{ID: 8, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+		), "", false, nil).Apply()
 		assert.NoError(t, err)
 		assert.NotNil(t, newSchema)
 
@@ -202,30 +193,16 @@ func TestAddColumn(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 12, Name: "files", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 13, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 14, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 8, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			), Required: false, Doc: ""},
+			{ID: 5, Name: "tags", Type: iceberg.NewListType(9, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 6, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 12, Name: "files", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 13, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 14, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			), Required: false, Doc: ""},
 		}, newSchema.Fields())
 	})
 
@@ -241,25 +218,13 @@ func TestAddColumn(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 12, Name: "code", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 8, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 12, Name: "code", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			), Required: false, Doc: ""},
+			{ID: 5, Name: "tags", Type: iceberg.NewListType(9, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 6, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 		}, newSchema.Fields())
 	})
 
@@ -267,12 +232,10 @@ func TestAddColumn(t *testing.T) {
 		table := New([]string{"id"}, testMetadata, "", nil, nil)
 		txn := table.NewTransaction()
 
-		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"address", "code"}, &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 5, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				{ID: 6, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-			},
-		}, "", false, nil).Apply()
+		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"address", "code"}, iceberg.NewStructType(
+			iceberg.NestedField{ID: 7, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			iceberg.NestedField{ID: 8, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+		), "", false, nil).Apply()
 		assert.NoError(t, err)
 		assert.NotNil(t, newSchema)
 
@@ -280,30 +243,16 @@ func TestAddColumn(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 12, Name: "code", Type: &iceberg.StructType{
-						FieldList: []iceberg.NestedField{
-							{ID: 13, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-							{ID: 14, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-						},
-					}, Required: false, Doc: ""},
-				},
-			}},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 8, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 12, Name: "code", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 13, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+					iceberg.NestedField{ID: 14, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				), Required: false, Doc: ""},
+			)},
+			{ID: 5, Name: "tags", Type: iceberg.NewListType(9, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 6, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 		}, newSchema.Fields())
 	})
 
@@ -311,15 +260,10 @@ func TestAddColumn(t *testing.T) {
 		table := New([]string{"id"}, testMetadata, "", nil, nil)
 		txn := table.NewTransaction()
 
-		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"address", "code"}, &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 5, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				{ID: 6, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-			},
-		}, "", false, nil).AddColumn([]string{"gender"}, iceberg.PrimitiveTypes.String, "", false, nil).AddColumn([]string{"files"}, &iceberg.ListType{
-			Element:         iceberg.PrimitiveTypes.String,
-			ElementRequired: false,
-		}, "", false, nil).Apply()
+		newSchema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"address", "code"}, iceberg.NewStructType(
+			iceberg.NestedField{ID: 7, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			iceberg.NestedField{ID: 8, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+		), "", false, nil).AddColumn([]string{"gender"}, iceberg.PrimitiveTypes.String, "", false, nil).AddColumn([]string{"files"}, iceberg.NewListType(0, iceberg.PrimitiveTypes.String, false), "", false, nil).Apply()
 		assert.NoError(t, err)
 		assert.NotNil(t, newSchema)
 
@@ -327,36 +271,18 @@ func TestAddColumn(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 12, Name: "code", Type: &iceberg.StructType{
-						FieldList: []iceberg.NestedField{
-							{ID: 13, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-							{ID: 14, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-						},
-					}, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 8, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 12, Name: "code", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 13, Name: "code-1", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+					iceberg.NestedField{ID: 14, Name: "code-2", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				), Required: false, Doc: ""},
+			), Required: false, Doc: ""},
+			{ID: 5, Name: "tags", Type: iceberg.NewListType(9, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 6, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 			{ID: 15, Name: "gender", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-			{ID: 16, Name: "files", Type: &iceberg.ListType{
-				ElementID:       17,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}},
+			{ID: 16, Name: "files", Type: iceberg.NewListType(17, iceberg.PrimitiveTypes.String, false)},
 		}, newSchema.Fields())
 	})
 
@@ -407,6 +333,188 @@ func TestAddColumn(t *testing.T) {
 		assert.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 		assert.Contains(t, err.Error(), "is not supported until v3")
 	})
+
+	t.Run("test update schema with add variant column in v3", func(t *testing.T) {
+		metaV3, err := NewMetadata(originalSchema, nil, UnsortedSortOrder, "", iceberg.Properties{
+			PropertyFormatVersion: "3",
+		})
+		assert.NoError(t, err)
+
+		tbl := New([]string{"id"}, metaV3, "", nil, nil)
+		txn := tbl.NewTransaction()
+
+		err = NewUpdateSchema(txn, true, true).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "semi-structured", false, nil).
+			Commit()
+		assert.NoError(t, err)
+
+		newSchema := txn.meta.CurrentSchema()
+		assert.NotNil(t, newSchema)
+
+		payloadField, ok := newSchema.FindFieldByName("payload")
+		assert.True(t, ok)
+		assert.Equal(t, 12, payloadField.ID)
+		assert.Equal(t, iceberg.VariantType{}, payloadField.Type)
+		assert.Equal(t, "semi-structured", payloadField.Doc)
+	})
+
+	t.Run("test update schema with add variant column rejects default value", func(t *testing.T) {
+		metaV3, err := NewMetadata(originalSchema, nil, UnsortedSortOrder, "", iceberg.Properties{
+			PropertyFormatVersion: "3",
+		})
+		assert.NoError(t, err)
+
+		tbl := New([]string{"id"}, metaV3, "", nil, nil)
+		txn := tbl.NewTransaction()
+
+		_, err = NewUpdateSchema(txn, true, true).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "", false, iceberg.StringLiteral("{}")).
+			Apply()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "default values are not supported for variant")
+	})
+
+	t.Run("test update schema with add variant column errors in v2", func(t *testing.T) {
+		tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+		txn := tbl.NewTransaction()
+
+		err := NewUpdateSchema(txn, true, true).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "", false, nil).
+			Commit()
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+		assert.Contains(t, err.Error(), "is not supported until v3")
+	})
+}
+
+func TestAddColumnNameAlreadyExists(t *testing.T) {
+	str := iceberg.PrimitiveTypes.String
+
+	rejected := []struct {
+		name          string
+		caseSensitive bool
+		build         func(*UpdateSchema) *UpdateSchema
+		wantErr       string
+	}{
+		{
+			name:          "top-level column",
+			caseSensitive: true,
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.AddColumn([]string{"name"}, str, "", false, nil)
+			},
+			wantErr: "cannot add column, name already exists: name",
+		},
+		{
+			name:          "nested column",
+			caseSensitive: true,
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.AddColumn([]string{"address", "city"}, str, "", false, nil)
+			},
+			wantErr: "cannot add column, name already exists: address.city",
+		},
+		{
+			name:          "column with different case in case-insensitive mode",
+			caseSensitive: false,
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.AddColumn([]string{"NAME"}, str, "", false, nil)
+			},
+			wantErr: "cannot add column, name already exists: NAME",
+		},
+		{
+			name:          "column with only a doc update",
+			caseSensitive: true,
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.UpdateColumn([]string{"name"}, ColumnUpdate{Doc: iceberg.Optional[string]{Valid: true, Val: "doc"}}).
+					AddColumn([]string{"name"}, str, "", false, nil)
+			},
+			wantErr: "cannot add column, name already exists: name",
+		},
+		{
+			name:          "name another column is renamed to",
+			caseSensitive: true,
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.RenameColumn([]string{"age"}, "years").
+					AddColumn([]string{"years"}, str, "", false, nil)
+			},
+			wantErr: "field already exists: years",
+		},
+		{
+			name:          "name another column is renamed to, by union",
+			caseSensitive: true,
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.RenameColumn([]string{"age"}, "years").
+					UnionByNameWith(iceberg.NewSchema(0,
+						iceberg.NestedField{ID: 1, Name: "years", Type: str},
+					))
+			},
+			wantErr: "field already exists: years",
+		},
+		{
+			name:          "column added with different case in case-insensitive mode",
+			caseSensitive: false,
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.AddColumn([]string{"x"}, str, "", false, nil).
+					AddColumn([]string{"X"}, str, "", false, nil)
+			},
+			wantErr: "field already exists in adds: X",
+		},
+	}
+
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			txn := New([]string{"id"}, testMetadata, "", nil, nil).NewTransaction()
+
+			_, err := tt.build(NewUpdateSchema(txn, tt.caseSensitive, false)).Apply()
+			require.ErrorContains(t, err, tt.wantErr)
+
+			err = tt.build(NewUpdateSchema(txn, tt.caseSensitive, false)).Commit()
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+
+	allowed := []struct {
+		name    string
+		build   func(*UpdateSchema) *UpdateSchema
+		checkID func(t *testing.T, s *iceberg.Schema)
+	}{
+		{
+			name: "name of a deleted column",
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.DeleteColumn([]string{"name"}).
+					AddColumn([]string{"name"}, str, "", false, nil)
+			},
+			checkID: func(t *testing.T, s *iceberg.Schema) {
+				f, ok := s.FindFieldByName("name")
+				require.True(t, ok)
+				assert.Equal(t, 12, f.ID)
+			},
+		},
+		{
+			name: "name of a column renamed away",
+			build: func(u *UpdateSchema) *UpdateSchema {
+				return u.RenameColumn([]string{"name"}, "full_name").
+					AddColumn([]string{"name"}, str, "", false, nil)
+			},
+			checkID: func(t *testing.T, s *iceberg.Schema) {
+				f, ok := s.FindFieldByName("name")
+				require.True(t, ok)
+				assert.Equal(t, 12, f.ID)
+				f, ok = s.FindFieldByName("full_name")
+				require.True(t, ok)
+				assert.Equal(t, 2, f.ID)
+			},
+		},
+	}
+
+	for _, tt := range allowed {
+		t.Run(tt.name, func(t *testing.T) {
+			txn := New([]string{"id"}, testMetadata, "", nil, nil).NewTransaction()
+
+			s, err := tt.build(NewUpdateSchema(txn, true, false)).Apply()
+			require.NoError(t, err)
+			tt.checkID(t, s)
+		})
+	}
 }
 
 func TestApplyChanges(t *testing.T) {
@@ -440,24 +548,12 @@ func TestApplyChanges(t *testing.T) {
 		assert.Equal(t, []iceberg.NestedField{
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int64, Required: true, Doc: ""},
-			{ID: 4, Name: "address", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-					{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-				},
-			}, Required: false, Doc: ""},
-			{ID: 7, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       8,
-				Element:         iceberg.PrimitiveTypes.String,
-				ElementRequired: false,
-			}, Required: false, Doc: ""},
-			{ID: 9, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         10,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       11,
-				ValueType:     iceberg.PrimitiveTypes.String,
-				ValueRequired: false,
-			}, Required: false, Doc: ""},
+			{ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+				iceberg.NestedField{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
+			), Required: false, Doc: ""},
+			{ID: 7, Name: "tags", Type: iceberg.NewListType(8, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
+			{ID: 9, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 			{ID: 12, Name: "gender", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
 		}, st.(*iceberg.StructType).Fields())
 	})
@@ -1199,7 +1295,87 @@ func TestSetIdentifierField(t *testing.T) {
 			SetIdentifierField([][]string{{"name"}}).
 			Apply()
 		require.Error(t, err)
-		require.ErrorContains(t, err, "identifier field not found: name")
+		require.ErrorContains(t, err, "cannot delete identifier field name")
+	})
+}
+
+func TestDeleteIdentifierColumn(t *testing.T) {
+	schemaWithIdentifiers := iceberg.NewSchemaWithIdentifiers(1, []int{1},
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: true},
+		iceberg.NestedField{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32},
+	)
+	metadata, err := NewMetadata(schemaWithIdentifiers, nil, UnsortedSortOrder, "", nil)
+	require.NoError(t, err)
+	newTxn := func() *Transaction {
+		return New([]string{"id"}, metadata, "", nil, nil).NewTransaction()
+	}
+
+	t.Run("deleting an identifier column fails", func(t *testing.T) {
+		_, err := NewUpdateSchema(newTxn(), true, true).
+			DeleteColumn([]string{"id"}).
+			Apply()
+		require.ErrorContains(t, err, "cannot delete identifier field id")
+	})
+
+	t.Run("deleting an identifier column with different case fails", func(t *testing.T) {
+		_, err := NewUpdateSchema(newTxn(), false, true).
+			DeleteColumn([]string{"ID"}).
+			Apply()
+		require.ErrorContains(t, err, "cannot delete identifier field id")
+	})
+
+	t.Run("delete then add a column with the same name fails", func(t *testing.T) {
+		_, err := NewUpdateSchema(newTxn(), true, true).
+			DeleteColumn([]string{"id"}).
+			AddColumn([]string{"id"}, iceberg.PrimitiveTypes.Int64, "", false, nil).
+			Apply()
+		require.ErrorContains(t, err, "cannot delete identifier field id")
+	})
+
+	t.Run("delete then rename the identifier onto the deleted name fails", func(t *testing.T) {
+		_, err := NewUpdateSchema(newTxn(), true, true).
+			DeleteColumn([]string{"name"}).
+			RenameColumn([]string{"id"}, "name").
+			Apply()
+		require.ErrorContains(t, err, "cannot delete identifier field name")
+	})
+
+	t.Run("deleting a struct with a nested identifier field fails", func(t *testing.T) {
+		nested := iceberg.NewSchemaWithIdentifiers(1, []int{3},
+			iceberg.NestedField{ID: 1, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: true},
+			iceberg.NestedField{ID: 2, Name: "key", Required: true, Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+			)},
+		)
+		nestedMeta, err := NewMetadata(nested, nil, UnsortedSortOrder, "", nil)
+		require.NoError(t, err)
+		txn := New([]string{"id"}, nestedMeta, "", nil, nil).NewTransaction()
+
+		_, err = NewUpdateSchema(txn, true, true).
+			DeleteColumn([]string{"key"}).
+			Apply()
+		require.ErrorContains(t, err, "cannot delete field key as it will delete nested identifier field key.id")
+	})
+
+	t.Run("delete then clear identifier fields", func(t *testing.T) {
+		newSchema, err := NewUpdateSchema(newTxn(), true, true).
+			DeleteColumn([]string{"id"}).
+			SetIdentifierField([][]string{}).
+			Apply()
+		require.NoError(t, err)
+		assert.Empty(t, newSchema.IdentifierFieldIDs)
+		_, found := newSchema.FindFieldByName("id")
+		assert.False(t, found)
+	})
+
+	t.Run("replace identifier fields then delete", func(t *testing.T) {
+		newSchema, err := NewUpdateSchema(newTxn(), true, true).
+			SetIdentifierField([][]string{{"name"}}).
+			DeleteColumn([]string{"id"}).
+			Apply()
+		require.NoError(t, err)
+		assert.Equal(t, []int{2}, newSchema.IdentifierFieldIDs)
 	})
 }
 
@@ -1320,6 +1496,96 @@ func TestBuildUpdates(t *testing.T) {
 		assert.IsType(t, &setCurrentSchemaUpdate{}, updates[0])
 		assert.Equal(t, 0, updates[0].(*setCurrentSchemaUpdate).SchemaID)
 	})
+
+	t.Run("test BuildUpdates asserts last-assigned-field-id when adding a schema", func(t *testing.T) {
+		table := New([]string{"table"}, testMetadata, "", nil, nil)
+		txn := table.NewTransaction()
+		updateSchema := txn.UpdateSchema(true, false).
+			AddColumn([]string{"new_col"}, iceberg.PrimitiveTypes.String, "", false, nil)
+
+		updates, requirements, err := updateSchema.BuildUpdates()
+		require.NoError(t, err)
+		require.Len(t, requirements, 2)
+		assert.IsType(t, &assertCurrentSchemaId{}, requirements[0])
+		require.IsType(t, &assertLastAssignedFieldId{}, requirements[1])
+		assert.Equal(t, testMetadata.LastColumnID(),
+			requirements[1].(*assertLastAssignedFieldId).LastAssignedFieldID)
+		require.Len(t, updates, 2)
+		assert.IsType(t, &addSchemaUpdate{}, updates[0])
+		assert.IsType(t, &setCurrentSchemaUpdate{}, updates[1])
+	})
+
+	t.Run("test chained schema updates assert last-assigned-field-id once", func(t *testing.T) {
+		table := New([]string{"table"}, testMetadata, "", nil, nil)
+		txn := table.NewTransaction()
+		for _, name := range []string{"first", "second"} {
+			require.NoError(t, txn.UpdateSchema(true, false).
+				AddColumn([]string{name}, iceberg.PrimitiveTypes.String, "", false, nil).
+				Commit())
+		}
+
+		var fieldIDReqs []*assertLastAssignedFieldId
+		for _, r := range txn.reqs {
+			if req, ok := r.(*assertLastAssignedFieldId); ok {
+				fieldIDReqs = append(fieldIDReqs, req)
+			}
+		}
+		require.Len(t, fieldIDReqs, 1)
+		assert.Equal(t, testMetadata.LastColumnID(), fieldIDReqs[0].LastAssignedFieldID)
+	})
+}
+
+func TestBuildUpdatesSelectsAddedSchemaAfterConcurrentRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		otherFields []string
+	}{
+		{name: "different schema", otherFields: []string{"a", "b"}},
+		// Passes only on catalogs that keep the reused schema as last added, like MetadataBuilder.
+		// Java catalogs reject SetCurrentSchema(-1) here.
+		{name: "equivalent schema", otherFields: []string{"a", "c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int32}
+			b := iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.Int32}
+			c := iceberg.NestedField{ID: 3, Name: "c", Type: iceberg.PrimitiveTypes.Int32}
+			base, err := NewMetadata(iceberg.NewSchema(0, a, b, c), iceberg.UnpartitionedSpec, UnsortedSortOrder, "", nil)
+			require.NoError(t, err)
+
+			tbl := New([]string{"table"}, base, "", nil, nil)
+			updates, requirements, err := tbl.NewTransaction().UpdateSchema(true, false).
+				DeleteColumn([]string{"b"}).BuildUpdates()
+			require.NoError(t, err)
+			require.Len(t, updates, 2)
+			require.Equal(t, -1, updates[1].(*setCurrentSchemaUpdate).SchemaID)
+
+			otherFields := make([]iceberg.NestedField, 0, len(tc.otherFields))
+			for _, name := range tc.otherFields {
+				field, ok := base.CurrentSchema().FindFieldByName(name)
+				require.True(t, ok)
+				otherFields = append(otherFields, field)
+			}
+			builder, err := MetadataBuilderFromBase(base, "")
+			require.NoError(t, err)
+			require.NoError(t, builder.AddSchema(iceberg.NewSchema(1, otherFields...)))
+			concurrent, err := builder.Build()
+			require.NoError(t, err)
+			require.Equal(t, base.CurrentSchema().ID, concurrent.CurrentSchema().ID)
+			require.NoError(t, AssertLastAssignedFieldID(base.LastColumnID()).Validate(concurrent))
+			for _, requirement := range requirements {
+				require.NoError(t, requirement.Validate(concurrent))
+			}
+
+			builder, err = MetadataBuilderFromBase(concurrent, "")
+			require.NoError(t, err)
+			for _, update := range updates {
+				require.NoError(t, update.Apply(builder))
+			}
+			committed, err := builder.Build()
+			require.NoError(t, err)
+			require.Equal(t, []iceberg.NestedField{a, c}, committed.CurrentSchema().Fields())
+		})
+	}
 }
 
 // TestAddColumnMonotonicFieldIDs exercises the case where the table's
@@ -1374,11 +1640,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 	newListSchema := func(elementRequired bool, elementType iceberg.Type) *iceberg.Schema {
 		return iceberg.NewSchema(1,
 			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-			iceberg.NestedField{ID: 2, Name: "tags", Type: &iceberg.ListType{
-				ElementID:       3,
-				Element:         elementType,
-				ElementRequired: elementRequired,
-			}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "tags", Type: iceberg.NewListType(3, elementType, elementRequired), Required: false},
 		)
 	}
 
@@ -1498,13 +1760,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 	newMapSchema := func(valueRequired bool, valueType iceberg.Type) *iceberg.Schema {
 		return iceberg.NewSchema(1,
 			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-			iceberg.NestedField{ID: 2, Name: "properties", Type: &iceberg.MapType{
-				KeyID:         3,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       4,
-				ValueType:     valueType,
-				ValueRequired: valueRequired,
-			}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "properties", Type: iceberg.NewMapType(3, iceberg.PrimitiveTypes.String, 4, valueType, valueRequired), Required: false},
 		)
 	}
 
@@ -1772,20 +2028,16 @@ func TestUnionByNameAddedColumnsAreOptional(t *testing.T) {
 func TestUnionByNameAddNestedStructField(t *testing.T) {
 	current := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-		iceberg.NestedField{ID: 2, Name: "address", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 2, Name: "address", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), Required: false},
 	)
 	incoming := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-		iceberg.NestedField{ID: 2, Name: "address", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
-				{ID: 4, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 2, Name: "address", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
+			iceberg.NestedField{ID: 4, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), Required: false},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -1833,10 +2085,10 @@ func TestUnionByNamePromoteFloatToDouble(t *testing.T) {
 
 func TestUnionByNamePromoteDecimalPrecision(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.DecimalTypeOf(9, 2), Required: true},
+		iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.MustDecimalTypeOf(9, 2), Required: true},
 	)
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.DecimalTypeOf(18, 2), Required: true},
+		iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.MustDecimalTypeOf(18, 2), Required: true},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -1844,7 +2096,7 @@ func TestUnionByNamePromoteDecimalPrecision(t *testing.T) {
 
 	amount, ok := applied.FindFieldByName("amount")
 	require.True(t, ok)
-	assert.Equal(t, iceberg.DecimalTypeOf(18, 2), amount.Type)
+	assert.Equal(t, iceberg.MustDecimalTypeOf(18, 2), amount.Type)
 }
 
 func TestUnionByNameIgnoreNarrowingType(t *testing.T) {
@@ -1866,16 +2118,10 @@ func TestUnionByNameIgnoreNarrowingType(t *testing.T) {
 // An invalid (non-promotable) map value type change must error.
 func TestUnionByNameInvalidMapValueTypeChange(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.String, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.PrimitiveTypes.String, false), Required: false},
 	)
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.Int64, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.PrimitiveTypes.Int64, false), Required: false},
 	)
 
 	_, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -1884,14 +2130,10 @@ func TestUnionByNameInvalidMapValueTypeChange(t *testing.T) {
 
 func TestUnionByNamePromoteListElement(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "vals", Type: &iceberg.ListType{
-			ElementID: 2, Element: iceberg.PrimitiveTypes.Int32, ElementRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "vals", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.Int32, false), Required: false},
 	)
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "vals", Type: &iceberg.ListType{
-			ElementID: 2, Element: iceberg.PrimitiveTypes.Int64, ElementRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "vals", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.Int64, false), Required: false},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2022,17 +2264,11 @@ func TestUnionByNameNilSchema(t *testing.T) {
 
 func TestUnionByNameRejectsMapKeyChange(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.Int32,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.String, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.Int32, 3, iceberg.PrimitiveTypes.String, false), Required: false},
 	)
 
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.Int64,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.String, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.Int64, 3, iceberg.PrimitiveTypes.String, false), Required: false},
 	)
 
 	_, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2041,17 +2277,11 @@ func TestUnionByNameRejectsMapKeyChange(t *testing.T) {
 
 func TestUnionByNameIgnoresNarrowingMapKey(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.Int64,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.String, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.Int64, 3, iceberg.PrimitiveTypes.String, false), Required: false},
 	)
 
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.Int32,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.String, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.Int32, 3, iceberg.PrimitiveTypes.String, false), Required: false},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2064,16 +2294,10 @@ func TestUnionByNameIgnoresNarrowingMapKey(t *testing.T) {
 
 func TestUnionByNamePromoteMapValue(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.Int32, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.PrimitiveTypes.Int32, false), Required: false},
 	)
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 3, ValueType: iceberg.PrimitiveTypes.Int64, ValueRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.PrimitiveTypes.Int64, false), Required: false},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2090,12 +2314,10 @@ func TestUnionByNameAddNewNestedStructWithChildren(t *testing.T) {
 	)
 	incoming := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-		iceberg.NestedField{ID: 2, Name: "address", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
-				{ID: 4, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 2, Name: "address", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
+			iceberg.NestedField{ID: 4, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), Required: false},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2116,25 +2338,15 @@ func TestUnionByNameAddNewNestedStructWithChildren(t *testing.T) {
 
 func TestUnionByNameAddFieldToListOfStruct(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "events", Type: &iceberg.ListType{
-			ElementID: 2, ElementRequired: false,
-			Element: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-				},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "events", Type: iceberg.NewListType(2, iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+		), false), Required: false},
 	)
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "events", Type: &iceberg.ListType{
-			ElementID: 2, ElementRequired: false,
-			Element: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-					{ID: 4, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
-				},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "events", Type: iceberg.NewListType(2, iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+			iceberg.NestedField{ID: 4, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), false), Required: false},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2150,27 +2362,15 @@ func TestUnionByNameAddFieldToListOfStruct(t *testing.T) {
 
 func TestUnionByNameAddFieldToMapValueStruct(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 3, ValueRequired: false,
-			ValueType: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 4, Name: "a", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-				},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.NewStructType(
+			iceberg.NestedField{ID: 4, Name: "a", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+		), false), Required: false},
 	)
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-			KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 3, ValueRequired: false,
-			ValueType: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 4, Name: "a", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-					{ID: 5, Name: "b", Type: iceberg.PrimitiveTypes.String, Required: false},
-				},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.NewStructType(
+			iceberg.NestedField{ID: 4, Name: "a", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+			iceberg.NestedField{ID: 5, Name: "b", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), false), Required: false},
 	)
 
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2221,6 +2421,49 @@ func TestUnionByNameAddedColumnPreservesInitialDefault(t *testing.T) {
 	assert.Equal(t, int32(42), count.WriteDefault)
 }
 
+func TestAddColumnStoresBinaryDefaultAsHex(t *testing.T) {
+	current := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+	)
+
+	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).
+		AddColumn([]string{"payload"}, iceberg.PrimitiveTypes.Binary, "", false, iceberg.NewLiteral([]byte{0x0a, 0xff})).
+		Apply()
+	require.NoError(t, err)
+
+	payload, ok := applied.FindFieldByName("payload")
+	require.True(t, ok)
+	assert.Equal(t, "0aff", payload.InitialDefault)
+	assert.Equal(t, "0aff", payload.WriteDefault)
+
+	data, err := json.Marshal(applied)
+	require.NoError(t, err)
+	var decoded iceberg.Schema
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	assert.True(t, applied.Equals(&decoded))
+}
+
+// A binary write default read from metadata and the same default built in
+// process must compare equal, so union-by-name does not rewrite it.
+func TestUnionByNameKeepsUnchangedBinaryWriteDefault(t *testing.T) {
+	var current iceberg.Schema
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":1,"fields":[`+
+		`{"id":1,"name":"payload","type":"binary","required":false,"initial-default":"0aff","write-default":"0aff"}]}`), &current))
+	incoming := iceberg.NewSchema(1, iceberg.NestedField{
+		ID: 1, Name: "payload", Type: iceberg.PrimitiveTypes.Binary,
+		InitialDefault: []byte{0x0a, 0xff}, WriteDefault: []byte{0x0a, 0xff},
+	})
+
+	meta, err := NewMetadata(&current, iceberg.UnpartitionedSpec, UnsortedSortOrder, "",
+		iceberg.Properties{PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	txn := New([]string{"tbl"}, meta, "", nil, nil).NewTransaction()
+
+	applied, err := NewUpdateSchema(txn, true, false).UnionByNameWith(incoming).Apply()
+	require.NoError(t, err)
+	assert.Equal(t, current.AsStruct(), applied.AsStruct())
+}
+
 func TestUnionByNameRejectsInvalidAddedColumnDefault(t *testing.T) {
 	current := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
@@ -2269,48 +2512,36 @@ func TestUnionByNameRejectsInvalidNestedAddedColumnDefault(t *testing.T) {
 
 	incomingStruct := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-		iceberg.NestedField{ID: 2, Name: "addr", Required: false, Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{
-					ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.Int32,
-					Required: false, InitialDefault: "not-an-int",
-				},
+		iceberg.NestedField{ID: 2, Name: "addr", Required: false, Type: iceberg.NewStructType(
+			iceberg.NestedField{
+				ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.Int32,
+				Required: false, InitialDefault: "not-an-int",
 			},
-		}},
+		)},
 	)
 	_, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incomingStruct).Apply()
 	require.ErrorContains(t, err, "invalid initial-default for zip")
 
 	incomingMap := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-		iceberg.NestedField{ID: 2, Name: "events", Required: false, Type: &iceberg.MapType{
-			KeyID: 3, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 4, ValueRequired: false, ValueType: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{
-						ID: 5, Name: "when", Type: iceberg.PrimitiveTypes.Date,
-						Required: false, WriteDefault: "not-a-date",
-					},
-				},
+		iceberg.NestedField{ID: 2, Name: "events", Required: false, Type: iceberg.NewMapType(3, iceberg.PrimitiveTypes.String, 4, iceberg.NewStructType(
+			iceberg.NestedField{
+				ID: 5, Name: "when", Type: iceberg.PrimitiveTypes.Date,
+				Required: false, WriteDefault: "not-a-date",
 			},
-		}},
+		), false)},
 	)
 	_, err = NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incomingMap).Apply()
 	require.ErrorContains(t, err, "invalid write-default for when")
 
 	incomingMapKey := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-		iceberg.NestedField{ID: 2, Name: "lookup", Required: false, Type: &iceberg.MapType{
-			KeyID: 3, KeyType: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{
-						ID: 4, Name: "code", Type: iceberg.PrimitiveTypes.Int32,
-						Required: false, InitialDefault: "not-an-int",
-					},
-				},
+		iceberg.NestedField{ID: 2, Name: "lookup", Required: false, Type: iceberg.NewMapType(3, iceberg.NewStructType(
+			iceberg.NestedField{
+				ID: 4, Name: "code", Type: iceberg.PrimitiveTypes.Int32,
+				Required: false, InitialDefault: "not-an-int",
 			},
-			ValueID: 5, ValueRequired: false, ValueType: iceberg.PrimitiveTypes.String,
-		}},
+		), 5, iceberg.PrimitiveTypes.String, false)},
 	)
 	_, err = NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incomingMapKey).Apply()
 	require.ErrorContains(t, err, "invalid initial-default for code")
@@ -2334,11 +2565,11 @@ func TestUnionByNameRejectsMistypedNativeDefault(t *testing.T) {
 
 func TestUnionByNamePromoteDecimalKeepsWiderWriteDefault(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.DecimalTypeOf(9, 2), Required: true},
+		iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.MustDecimalTypeOf(9, 2), Required: true},
 	)
 	incoming := iceberg.NewSchema(1,
 		iceberg.NestedField{
-			ID: 1, Name: "amount", Type: iceberg.DecimalTypeOf(18, 2), Required: true,
+			ID: 1, Name: "amount", Type: iceberg.MustDecimalTypeOf(18, 2), Required: true,
 			WriteDefault: "123456789.12",
 		},
 	)
@@ -2348,7 +2579,7 @@ func TestUnionByNamePromoteDecimalKeepsWiderWriteDefault(t *testing.T) {
 
 	amount, ok := applied.FindFieldByName("amount")
 	require.True(t, ok)
-	assert.Equal(t, iceberg.DecimalTypeOf(18, 2), amount.Type)
+	assert.Equal(t, iceberg.MustDecimalTypeOf(18, 2), amount.Type)
 	assert.Equal(t, "123456789.12", amount.WriteDefault)
 }
 
@@ -2358,25 +2589,26 @@ func TestUnionByNameAddedComplexColumnDefault(t *testing.T) {
 	)
 
 	structType := func() *iceberg.StructType {
-		return &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}
+		return iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, InitialDefault: "00000"},
+		)
 	}
 
 	valid := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 		iceberg.NestedField{
 			ID: 2, Name: "addr", Required: false, Type: structType(),
-			InitialDefault: map[string]any{"zip": "00000"},
+			InitialDefault: map[string]any{},
 		},
 	)
 	applied, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(valid).Apply()
 	require.NoError(t, err)
 	addr, ok := applied.FindFieldByName("addr")
 	require.True(t, ok)
-	assert.Equal(t, map[string]any{"zip": "00000"}, addr.InitialDefault)
+	assert.Equal(t, map[string]any{}, addr.InitialDefault)
+	zip, ok := applied.FindFieldByName("addr.zip")
+	require.True(t, ok)
+	assert.Equal(t, "00000", zip.InitialDefault)
 
 	invalid := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
@@ -2386,7 +2618,17 @@ func TestUnionByNameAddedComplexColumnDefault(t *testing.T) {
 		},
 	)
 	_, err = NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(invalid).Apply()
-	require.ErrorContains(t, err, "must have null or JSON object initial-default")
+	require.ErrorContains(t, err, "must have null or empty JSON object initial-default")
+
+	populated := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		iceberg.NestedField{
+			ID: 2, Name: "addr", Required: false, Type: structType(),
+			InitialDefault: map[string]any{"zip": "00000"},
+		},
+	)
+	_, err = NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(populated).Apply()
+	require.ErrorContains(t, err, "must have null or empty JSON object initial-default")
 }
 
 func TestUnionByNameCannotExtendStructAddedByPriorOp(t *testing.T) {
@@ -2396,19 +2638,15 @@ func TestUnionByNameCannotExtendStructAddedByPriorOp(t *testing.T) {
 
 	extend := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-		iceberg.NestedField{ID: 2, Name: "addr", Required: false, Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}},
+		iceberg.NestedField{ID: 2, Name: "addr", Required: false, Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false},
+		)},
 	)
 
 	_, err := NewUpdateSchema(unionTxn(t, current), true, true).
-		AddColumn([]string{"addr"}, &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}, "", false, nil).
+		AddColumn([]string{"addr"}, iceberg.NewStructType(
+			iceberg.NestedField{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), "", false, nil).
 		UnionByNameWith(extend).
 		Apply()
 	require.ErrorContains(t, err, "field already exists in adds: addr")
@@ -2416,20 +2654,16 @@ func TestUnionByNameCannotExtendStructAddedByPriorOp(t *testing.T) {
 
 func TestUnionByNameMirroredSchemas(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 9, Name: "s", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 8, Name: "inner", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 9, Name: "s", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 8, Name: "inner", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), Required: false},
 		iceberg.NestedField{ID: 5, Name: "a", Type: iceberg.PrimitiveTypes.String, Required: false},
 		iceberg.NestedField{ID: 4, Name: "b", Type: iceberg.PrimitiveTypes.String, Required: false},
 	)
 	mirrored := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "s", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 2, Name: "inner", Type: iceberg.PrimitiveTypes.String, Required: false},
-			},
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 2, Name: "inner", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), Required: false},
 		iceberg.NestedField{ID: 3, Name: "a", Type: iceberg.PrimitiveTypes.String, Required: false},
 		iceberg.NestedField{ID: 4, Name: "b", Type: iceberg.PrimitiveTypes.String, Required: false},
 	)
@@ -2445,14 +2679,10 @@ func TestUnionByNameMirroredSchemas(t *testing.T) {
 
 func TestUnionByNameInvalidListElementTypeChange(t *testing.T) {
 	current := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "vals", Type: &iceberg.ListType{
-			ElementID: 2, Element: iceberg.PrimitiveTypes.String, ElementRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "vals", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.String, false), Required: false},
 	)
 	incoming := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "vals", Type: &iceberg.ListType{
-			ElementID: 2, Element: iceberg.PrimitiveTypes.Int64, ElementRequired: false,
-		}, Required: false},
+		iceberg.NestedField{ID: 1, Name: "vals", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.Int64, false), Required: false},
 	)
 
 	_, err := NewUpdateSchema(unionTxn(t, current), true, false).UnionByNameWith(incoming).Apply()
@@ -2468,66 +2698,46 @@ func TestUnionByNameRejectsCrossKindChanges(t *testing.T) {
 		errContains string
 	}{
 		{
-			name: "list -> map",
-			existing: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.ListType{
-				ElementID: 2, Element: iceberg.PrimitiveTypes.Int32, ElementRequired: false,
-			}, Required: false},
-			incoming: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.MapType{
-				KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-				ValueID: 3, ValueType: iceberg.PrimitiveTypes.Int32, ValueRequired: false,
-			}, Required: false},
+			name:        "list -> map",
+			existing:    iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.Int32, false), Required: false},
+			incoming:    iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.PrimitiveTypes.Int32, false), Required: false},
 			errContains: "cannot change column type",
 		},
 		{
 			name: "struct -> list",
-			existing: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-				},
-			}, Required: false},
-			incoming: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.ListType{
-				ElementID: 2, Element: iceberg.PrimitiveTypes.Int32, ElementRequired: false,
-			}, Required: false},
+			existing: iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+			), Required: false},
+			incoming:    iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.Int32, false), Required: false},
 			errContains: "cannot change column type",
 		},
 		{
-			name: "map -> struct",
-			existing: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.MapType{
-				KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-				ValueID: 3, ValueType: iceberg.PrimitiveTypes.Int32, ValueRequired: false,
-			}, Required: false},
-			incoming: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-				},
-			}, Required: false},
+			name:     "map -> struct",
+			existing: iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.PrimitiveTypes.Int32, false), Required: false},
+			incoming: iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+			), Required: false},
 			errContains: "cannot change column type",
 		},
 		{
 			name:     "primitive -> struct",
 			existing: iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-			incoming: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-				},
-			}, Required: false},
+			incoming: iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+			), Required: false},
 			errContains: "cannot change column type",
 		},
 		{
 			name: "struct -> primitive",
-			existing: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
-				},
-			}, Required: false},
+			existing: iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+			), Required: false},
 			incoming:    iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.PrimitiveTypes.Int32, Required: false},
 			errContains: "cannot change column type",
 		},
 		{
-			name: "list -> primitive",
-			existing: iceberg.NestedField{ID: 1, Name: "c", Type: &iceberg.ListType{
-				ElementID: 2, Element: iceberg.PrimitiveTypes.String, ElementRequired: false,
-			}, Required: false},
+			name:        "list -> primitive",
+			existing:    iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.String, false), Required: false},
 			incoming:    iceberg.NestedField{ID: 1, Name: "c", Type: iceberg.PrimitiveTypes.String, Required: false},
 			errContains: "cannot change column type",
 		},
@@ -2553,8 +2763,8 @@ func TestUnionByNameRejectsInvalidPromotions(t *testing.T) {
 	}{
 		{"string -> binary", iceberg.PrimitiveTypes.String, iceberg.PrimitiveTypes.Binary},
 		{"binary -> string", iceberg.PrimitiveTypes.Binary, iceberg.PrimitiveTypes.String},
-		{"fixed[16] -> uuid", iceberg.FixedTypeOf(16), iceberg.PrimitiveTypes.UUID},
-		{"decimal scale widening", iceberg.DecimalTypeOf(10, 1), iceberg.DecimalTypeOf(10, 2)},
+		{"fixed[16] -> uuid", iceberg.MustFixedTypeOf(16), iceberg.PrimitiveTypes.UUID},
+		{"decimal scale widening", iceberg.MustDecimalTypeOf(10, 1), iceberg.MustDecimalTypeOf(10, 2)},
 		{"string -> int", iceberg.PrimitiveTypes.String, iceberg.PrimitiveTypes.Int32},
 	}
 
@@ -2620,4 +2830,20 @@ func TestUnionByNameRejectsOverlappingAdds(t *testing.T) {
 		Apply()
 	require.Error(t, err, "re-adding a field already pending must be rejected")
 	assert.Contains(t, err.Error(), "name")
+}
+
+func TestRenameColumnDoesNotMutatePath(t *testing.T) {
+	tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+
+	path := []string{"address", "city"}
+	sc, err := NewUpdateSchema(tbl.NewTransaction(), true, false).
+		RenameColumn(path, "town").
+		UpdateColumn(path, ColumnUpdate{Doc: iceberg.Optional[string]{Valid: true, Val: "the town"}}).
+		Apply()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"address", "city"}, path)
+
+	f, ok := sc.FindFieldByName("address.town")
+	require.True(t, ok)
+	assert.Equal(t, "the town", f.Doc)
 }

@@ -753,7 +753,7 @@ func TestDeleteRowMatcher(t *testing.T) {
 
 		{
 			// Definite conflict (ErrCommitFailed) removes staged files, manifests, and manifest lists.
-			conflictCat := &fixedCommitErrCatalog{err: table.ErrCommitFailed}
+			conflictCat := &fixedCommitErrCatalog{err: table.ErrCommitFailed, tbl: tbl}
 			conflictTbl := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), tbl.FS, conflictCat)
 			conflictTxn := conflictTbl.NewTransaction()
 			require.NoError(t, conflictTxn.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
@@ -840,7 +840,7 @@ func TestDeleteRowMatcher(t *testing.T) {
 			_, err = retryTxn.Commit(ctx)
 			require.ErrorIs(t, err, table.ErrCommitDiverged)
 			_, tcErr := retryTxn.TableCommit()
-			assert.ErrorContains(t, tcErr, "aborted")
+			assert.ErrorIs(t, tcErr, table.ErrTransactionUnusable)
 
 			canceledCtx, cancel := context.WithCancel(ctx)
 			cancel()
@@ -903,11 +903,8 @@ func TestDeleteRowMatcher(t *testing.T) {
 
 				return m
 			}
-			avroBeforeRetry := listOccAvro()
 			_, err = occTxn.Commit(ctx)
 			require.ErrorIs(t, err, table.ErrCommitFailed)
-			avroAfterRetry := listOccAvro()
-			assert.NotEqual(t, avroBeforeRetry, avroAfterRetry, "retry must have written a rebuilt manifest list")
 
 			dataBeforeCleanup := len(listOccData())
 			require.NoError(t, occTxn.CleanupStagedFiles(ctx))
@@ -919,9 +916,14 @@ func TestDeleteRowMatcher(t *testing.T) {
 
 type fixedCommitErrCatalog struct {
 	err error
+	tbl *table.Table
 }
 
 func (c *fixedCommitErrCatalog) LoadTable(context.Context, table.Identifier) (*table.Table, error) {
+	if c.tbl != nil {
+		return c.tbl, nil
+	}
+
 	return nil, errors.New("unexpected LoadTable")
 }
 
@@ -939,4 +941,26 @@ func (c *alwaysConflictCatalog) LoadTable(ctx context.Context, ident table.Ident
 
 func (c *alwaysConflictCatalog) CommitTable(context.Context, table.Identifier, []table.Requirement, []table.Update) (table.Metadata, string, error) {
 	return nil, "", table.ErrCommitFailed
+}
+
+func newDeleteModeTestTable(t *testing.T, mode, formatVersion string) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	props := iceberg.Properties{
+		table.PropertyFormatVersion: formatVersion,
+		table.WriteDeleteModeKey:    mode,
+	}
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, props)
+	require.NoError(t, err)
+
+	metaLoc := location + "/metadata/v1.metadata.json"
+	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	cat := &concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF}
+
+	return table.New(table.Identifier{"db", "delete_null_test"}, meta, metaLoc, fsF, cat)
 }

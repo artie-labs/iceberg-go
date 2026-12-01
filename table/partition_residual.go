@@ -92,7 +92,7 @@ func newPartitionResidualEvaluator(
 	partitionType := spec.PartitionType(schema)
 	builder := &partitionResidualBuilder{
 		spec:            *spec,
-		partitionSchema: iceberg.NewSchema(0, partitionType.FieldList...),
+		partitionSchema: iceberg.NewSchema(0, partitionType.Fields()...),
 		caseSensitive:   caseSensitive,
 	}
 	root, err := iceberg.VisitExpr(filter, builder)
@@ -162,6 +162,12 @@ func (b *partitionResidualBuilder) VisitBound(pred iceberg.BoundPredicate) *part
 
 	projections := make([]partitionResidualProjection, 0, len(parts))
 	for _, part := range parts {
+		if part.HasMultipleSourcesForBuiltInTransform() {
+			// Do not simplify a row predicate from a historical field whose
+			// built-in transform has an unsupported number of sources.
+			continue
+		}
+
 		projection, err := newPartitionResidualProjection(
 			b.partitionSchema, part, pred, b.caseSensitive)
 		if err != nil {
@@ -301,7 +307,11 @@ func (n *partitionResidualNode) residual(
 			return nil, false, err
 		}
 
-		return iceberg.NewNot(child), changed, nil
+		if !changed {
+			return n.expr, false, nil
+		}
+
+		return iceberg.NewNot(child), true, nil
 	case partitionResidualAnd:
 		left, leftChanged, err := n.left.residual(partition)
 		if err != nil {
@@ -316,7 +326,11 @@ func (n *partitionResidualNode) residual(
 			return nil, false, err
 		}
 
-		return iceberg.NewAnd(left, right), leftChanged || rightChanged, nil
+		if !leftChanged && !rightChanged {
+			return n.expr, false, nil
+		}
+
+		return iceberg.NewAnd(left, right), true, nil
 	case partitionResidualOr:
 		left, leftChanged, err := n.left.residual(partition)
 		if err != nil {
@@ -331,7 +345,11 @@ func (n *partitionResidualNode) residual(
 			return nil, false, err
 		}
 
-		return iceberg.NewOr(left, right), leftChanged || rightChanged, nil
+		if !leftChanged && !rightChanged {
+			return n.expr, false, nil
+		}
+
+		return iceberg.NewOr(left, right), true, nil
 	}
 
 	return n.expr, false, nil

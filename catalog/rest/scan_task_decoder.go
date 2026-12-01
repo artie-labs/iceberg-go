@@ -26,6 +26,8 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/table"
@@ -122,6 +124,52 @@ func DecodeScanTasks(
 	return decodeScanTasks(wire, metadata, schema, fallbackResidual, newPartitionDecodePlanCache())
 }
 
+// deriveDeletionVectorOwners identifies a unique data-file path for unowned
+// Puffin deletion vectors. A conflicting owner stays unresolved so the normal
+// task validation can report the conflict in its original order.
+func deriveDeletionVectorOwners(wire ScanTasks) []string {
+	hasDerivedDV := false
+	for _, del := range wire.DeleteFiles {
+		if del.ReferencedDataFile == nil &&
+			strings.EqualFold(del.FileFormat, string(iceberg.PuffinFile)) {
+			hasDerivedDV = true
+
+			break
+		}
+	}
+	if !hasDerivedDV {
+		return nil
+	}
+
+	owners := make([]string, len(wire.DeleteFiles))
+	conflicts := make([]bool, len(wire.DeleteFiles))
+	for _, task := range wire.FileScanTasks {
+		if task.DataFile == nil || task.DataFile.FilePath == "" {
+			continue
+		}
+		path := task.DataFile.FilePath
+		for _, ref := range task.DeleteFileReferences {
+			// Leave malformed references for the regular validation pass.
+			if ref < 0 || ref >= len(wire.DeleteFiles) || conflicts[ref] {
+				continue
+			}
+			del := &wire.DeleteFiles[ref]
+			if del.ReferencedDataFile != nil ||
+				!strings.EqualFold(del.FileFormat, string(iceberg.PuffinFile)) {
+				continue
+			}
+			if owners[ref] == "" {
+				owners[ref] = path
+			} else if owners[ref] != path {
+				owners[ref] = ""
+				conflicts[ref] = true
+			}
+		}
+	}
+
+	return owners
+}
+
 func decodeScanTasks(
 	wire ScanTasks,
 	metadata table.ScanPlanningMetadata,
@@ -146,11 +194,19 @@ func decodeScanTasks(
 		return nil, nil
 	}
 
+	// Resolve unique owners first so unowned deletion vectors are built once,
+	// even when multiple scan tasks reference the same vector.
+	derivedDVOwners := deriveDeletionVectorOwners(wire)
+
 	// Decode every delete before resolving references. This validates all wire
 	// entries, including an unreferenced entry that will be rejected below.
 	deletes := make([]iceberg.DataFile, len(wire.DeleteFiles))
 	for i := range wire.DeleteFiles {
-		decoded, err := decodeRESTDeleteFile(wire.DeleteFiles[i], metadata, "", plans)
+		owner := ""
+		if derivedDVOwners != nil {
+			owner = derivedDVOwners[i]
+		}
+		decoded, err := decodeRESTDeleteFile(wire.DeleteFiles[i], metadata, owner, plans)
 		if err != nil {
 			return nil, fmt.Errorf("%w: decoding scan tasks: delete-files[%d]: %w", ErrRESTError, i, err)
 		}
@@ -159,7 +215,8 @@ func decodeScanTasks(
 
 	out := make([]table.FileScanTask, 0, len(wire.FileScanTasks))
 	dvOwners := make(map[int]string)
-	referencedDeletes := make([]bool, len(deletes))
+	deleteRefTaskIDs := make([]int, len(deletes))
+	var residuals taskResidualDecoder
 	for i := range wire.FileScanTasks {
 		wireTask := wire.FileScanTasks[i]
 		if wireTask.DataFile == nil {
@@ -171,7 +228,7 @@ func decodeScanTasks(
 			return nil, fmt.Errorf("%w: decoding scan tasks: file-scan-tasks[%d].data-file: %w", ErrRESTError, i, err)
 		}
 
-		residual, err := decodeTaskResidual(wireTask.ResidualFilter, schema, fallbackResidual)
+		residual, err := residuals.decode(wireTask.ResidualFilter, schema, fallbackResidual)
 		if err != nil {
 			return nil, fmt.Errorf("%w: decoding scan tasks: file-scan-tasks[%d].residual-filter: %w", ErrRESTError, i, err)
 		}
@@ -186,20 +243,20 @@ func decodeScanTasks(
 		// The REST FileScanTask schema does not carry manifest data sequence
 		// numbers, so DataSequenceNumber intentionally remains nil.
 
-		seenRefs := make(map[int]struct{}, len(wireTask.DeleteFileReferences))
+		// Use one-based task IDs so zero remains the unreferenced marker.
+		taskID := i + 1
 		for j, ref := range wireTask.DeleteFileReferences {
 			if ref < 0 || ref >= len(deletes) {
 				return nil, fmt.Errorf(
 					"%w: decoding scan tasks: file-scan-tasks[%d].delete-file-references[%d] is %d, want 0 <= index < %d",
 					ErrRESTError, i, j, ref, len(deletes))
 			}
-			if _, ok := seenRefs[ref]; ok {
+			if deleteRefTaskIDs[ref] == taskID {
 				return nil, fmt.Errorf(
 					"%w: decoding scan tasks: file-scan-tasks[%d] repeats delete-file reference %d",
 					ErrRESTError, i, ref)
 			}
-			seenRefs[ref] = struct{}{}
-			referencedDeletes[ref] = true
+			deleteRefTaskIDs[ref] = taskID
 
 			wireDelete := wire.DeleteFiles[ref]
 			if wireDelete.ReferencedDataFile != nil && *wireDelete.ReferencedDataFile != dataFile.FilePath() {
@@ -218,7 +275,10 @@ func decodeScanTasks(
 				dvOwners[ref] = dataFile.FilePath()
 				// Derive referenced-data-file from the FileScanTask association
 				// when the server omits Java's optional extension field.
-				if wireDelete.ReferencedDataFile == nil {
+				if wireDelete.ReferencedDataFile == nil &&
+					(derivedDVOwners == nil || derivedDVOwners[ref] != dataFile.FilePath()) {
+					// Conflicting or missing owners fall back to the original
+					// per-reference decoder, preserving the validation path.
 					deleteFile, err = decodeRESTDeleteFile(wireDelete, metadata, dataFile.FilePath(), plans)
 					if err != nil {
 						return nil, fmt.Errorf("%w: decoding scan tasks: delete-files[%d]: %w", ErrRESTError, ref, err)
@@ -243,8 +303,8 @@ func decodeScanTasks(
 		out = append(out, task)
 	}
 
-	for i, referenced := range referencedDeletes {
-		if !referenced {
+	for i, taskID := range deleteRefTaskIDs {
+		if taskID == 0 {
 			return nil, fmt.Errorf(
 				"%w: decoding scan tasks: delete-files[%d] is not referenced by any file scan task",
 				ErrRESTError, i)
@@ -421,7 +481,7 @@ func contentFileBuilder(
 	if err != nil {
 		return nil, "", err
 	}
-	partition, logicalTypes, fixedSizes, err := decodePartition(wire.Partition, plan)
+	partition, logicalTypes, err := decodePartition(wire.Partition, plan)
 	if err != nil {
 		return nil, "", err
 	}
@@ -437,7 +497,7 @@ func contentFileBuilder(
 		format,
 		partition,
 		logicalTypes,
-		fixedSizes,
+		nil,
 		wire.RecordCount,
 		wire.FileSizeInBytes,
 	)
@@ -505,8 +565,6 @@ type partitionDecodeField struct {
 	sourceTypeFound bool
 	resultType      iceberg.Type
 	logicalType     string
-	fixedSize       int
-	hasFixedSize    bool
 }
 
 func newPartitionDecodePlanCache() *partitionDecodePlanCache {
@@ -540,6 +598,7 @@ func newPartitionDecodePlan(spec *iceberg.PartitionSpec, metadata table.ScanPlan
 		spec:   spec,
 		fields: make([]partitionDecodeField, spec.NumFields()),
 	}
+	var sourceTypes partitionSourceTypeLookup
 	for i, field := range spec.Fields() {
 		transform := reflect.ValueOf(field.Transform)
 		if !transform.IsValid() || (transform.Kind() == reflect.Pointer && transform.IsNil()) {
@@ -550,13 +609,13 @@ func newPartitionDecodePlan(spec *iceberg.PartitionSpec, metadata table.ScanPlan
 		fieldPlan := partitionDecodeField{
 			fieldID:   field.FieldID,
 			fieldName: field.Name,
-			sourceID:  field.SourceID(),
+			sourceID:  field.FirstSourceID(),
 		}
-		sourceType, ok := findFieldType(fieldPlan.sourceID, metadata)
+		sourceType, ok := sourceTypes.find(fieldPlan.sourceID, metadata)
 		fieldPlan.sourceTypeFound = ok
 		if ok {
 			fieldPlan.resultType = field.Transform.ResultType(sourceType)
-			fieldPlan.logicalType, fieldPlan.fixedSize, fieldPlan.hasFixedSize = partitionLogicalType(fieldPlan.resultType)
+			fieldPlan.logicalType = partitionLogicalType(fieldPlan.resultType)
 		}
 		plan.fields[i] = fieldPlan
 	}
@@ -567,15 +626,14 @@ func newPartitionDecodePlan(spec *iceberg.PartitionSpec, metadata table.ScanPlan
 func decodePartition(
 	values []json.RawMessage,
 	plan *partitionDecodePlan,
-) (map[int]any, map[int]string, map[int]int, error) {
+) (map[int]any, map[int]string, error) {
 	if len(values) != len(plan.fields) {
-		return nil, nil, nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"partition for spec ID %d has %d values, want %d", plan.spec.ID(), len(values), len(plan.fields))
 	}
 
 	partition := make(map[int]any, len(values))
-	logicalTypes := make(map[int]string)
-	fixedSizes := make(map[int]int)
+	var logicalTypes map[int]string
 	for i, field := range plan.fields {
 		raw := values[i]
 		if isJSONNull(raw) {
@@ -585,33 +643,51 @@ func decodePartition(
 		}
 
 		if !field.sourceTypeFound {
-			return nil, nil, nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"partition field %q (ID %d) has unknown source field ID %d",
 				field.fieldName, field.fieldID, field.sourceID)
 		}
 		literal, err := decodePartitionLiteral(raw, field.resultType)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("partition[%d] for field %q: %w", i, field.fieldName, err)
+			return nil, nil, fmt.Errorf("partition[%d] for field %q: %w", i, field.fieldName, err)
 		}
 		partition[field.fieldID] = literal.Any()
 		if field.logicalType != "" {
+			if logicalTypes == nil {
+				logicalTypes = make(map[int]string)
+			}
 			logicalTypes[field.fieldID] = field.logicalType
-		}
-		if field.hasFixedSize {
-			fixedSizes[field.fieldID] = field.fixedSize
 		}
 	}
 
-	return partition, logicalTypes, fixedSizes, nil
+	return partition, logicalTypes, nil
 }
 
-func findFieldType(fieldID int, metadata table.ScanPlanningMetadata) (iceberg.Type, bool) {
-	if current := metadata.CurrentSchema(); current != nil {
-		if typ, ok := current.FindTypeByID(fieldID); ok {
+// partitionSourceTypeLookup keeps the defensive copies of table schemas for
+// one decode plan. Metadata.Schemas clones the entire schema history, so
+// calling it for every historical partition field multiplies the cost.
+type partitionSourceTypeLookup struct {
+	current       *iceberg.Schema
+	history       []*iceberg.Schema
+	currentLoaded bool
+	historyLoaded bool
+}
+
+func (l *partitionSourceTypeLookup) find(fieldID int, metadata table.ScanPlanningMetadata) (iceberg.Type, bool) {
+	if !l.currentLoaded {
+		l.current = metadata.CurrentSchema()
+		l.currentLoaded = true
+	}
+	if l.current != nil {
+		if typ, ok := l.current.FindTypeByID(fieldID); ok {
 			return typ, true
 		}
 	}
-	for _, schema := range metadata.Schemas() {
+	if !l.historyLoaded {
+		l.history = metadata.Schemas()
+		l.historyLoaded = true
+	}
+	for _, schema := range l.history {
 		if schema == nil {
 			continue
 		}
@@ -623,23 +699,23 @@ func findFieldType(fieldID int, metadata table.ScanPlanningMetadata) (iceberg.Ty
 	return nil, false
 }
 
-func partitionLogicalType(typ iceberg.Type) (string, int, bool) {
-	switch typ := typ.(type) {
+func partitionLogicalType(typ iceberg.Type) string {
+	switch typ.(type) {
 	case iceberg.DateType:
-		return atype.Date, 0, false
+		return atype.Date
 	case iceberg.TimeType:
-		return atype.TimeMicros, 0, false
+		return atype.TimeMicros
 	case iceberg.TimestampType, iceberg.TimestampTzType:
-		return atype.TimestampMicros, 0, false
+		return atype.TimestampMicros
 	case iceberg.TimestampNsType, iceberg.TimestampTzNsType:
-		return atype.TimestampNanos, 0, false
+		return atype.TimestampNanos
 	case iceberg.DecimalType:
-		return atype.Decimal, typ.Scale(), true
+		return atype.Decimal
 	case iceberg.UUIDType:
-		return atype.UUID, 0, false
+		return atype.UUID
 	}
 
-	return "", 0, false
+	return ""
 }
 
 func decodeCountMap(name string, wire *RESTCountMap) (map[int]int64, error) {
@@ -763,13 +839,18 @@ func decodePartitionLiteral(raw json.RawMessage, typ iceberg.Type) (iceberg.Lite
 }
 
 func decodeJSONInteger(raw json.RawMessage, bitSize int) (int64, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var value json.Number
-	if err := dec.Decode(&value); err != nil {
-		return 0, fmt.Errorf("invalid integer value: %w", err)
+	value := bytes.Trim(raw, " \t\r\n")
+	if !json.Valid(value) {
+		return 0, fmt.Errorf("invalid integer value: invalid JSON number %q", raw)
 	}
-	parsed, err := value.Int64()
+	if len(value) > 0 && value[0] == '"' {
+		var number json.Number
+		if err := json.Unmarshal(value, &number); err != nil {
+			return 0, fmt.Errorf("invalid integer value: %w", err)
+		}
+		value = []byte(number)
+	}
+	parsed, err := strconv.ParseInt(string(value), 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid integer value %q: %w", value, err)
 	}
@@ -781,13 +862,18 @@ func decodeJSONInteger(raw json.RawMessage, bitSize int) (int64, error) {
 }
 
 func decodeJSONFloat(raw json.RawMessage, bitSize int) (float64, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var value json.Number
-	if err := dec.Decode(&value); err != nil {
-		return 0, fmt.Errorf("invalid floating-point value: %w", err)
+	value := bytes.Trim(raw, " \t\r\n")
+	if !json.Valid(value) {
+		return 0, fmt.Errorf("invalid floating-point value: invalid JSON number %q", raw)
 	}
-	parsed, err := value.Float64()
+	if len(value) > 0 && value[0] == '"' {
+		var number json.Number
+		if err := json.Unmarshal(value, &number); err != nil {
+			return 0, fmt.Errorf("invalid floating-point value: %w", err)
+		}
+		value = []byte(number)
+	}
+	parsed, err := strconv.ParseFloat(string(value), 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid floating-point value %q: %w", value, err)
 	}
@@ -799,6 +885,38 @@ func decodeJSONFloat(raw json.RawMessage, bitSize int) (float64, error) {
 	}
 
 	return parsed, nil
+}
+
+// taskResidualDecoder avoids reparsing an identical residual for adjacent scan
+// tasks. It is local to one envelope: no global cache or retained task JSON.
+type taskResidualDecoder struct {
+	lastRaw   json.RawMessage
+	lastValue iceberg.BooleanExpression
+}
+
+func (d *taskResidualDecoder) decode(
+	raw json.RawMessage,
+	schema *iceberg.Schema,
+	fallback iceberg.BooleanExpression,
+) (iceberg.BooleanExpression, error) {
+	// Most scans omit per-task residuals. Preserve that zero-allocation
+	// fallback and do not retain a cached expression across missing filters.
+	if len(raw) == 0 {
+		d.lastRaw, d.lastValue = nil, nil
+
+		return fallback, nil
+	}
+	if len(d.lastRaw) > 0 && bytes.Equal(raw, d.lastRaw) {
+		return d.lastValue, nil
+	}
+
+	value, err := decodeTaskResidual(raw, schema, fallback)
+	if err != nil {
+		return nil, err
+	}
+	d.lastRaw, d.lastValue = raw, value
+
+	return value, nil
 }
 
 func decodeTaskResidual(

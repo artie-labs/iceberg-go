@@ -76,8 +76,9 @@ type SortField struct {
 	NullOrder NullOrder `json:"null-order"`
 }
 
-// SourceID returns the first source column id.
-func (s SortField) SourceID() int {
+// FirstSourceID returns the first source column id, or 0 when SourceIDs is
+// empty. For multi-argument transforms the other ids are only in SourceIDs.
+func (s SortField) FirstSourceID() int {
 	if len(s.SourceIDs) == 0 {
 		return 0
 	}
@@ -98,14 +99,14 @@ func (s *SortField) String() string {
 			return fmt.Sprintf("%v %s %s", s.SourceIDs, s.Direction, s.NullOrder)
 		}
 
-		return fmt.Sprintf("%d %s %s", s.SourceID(), s.Direction, s.NullOrder)
+		return fmt.Sprintf("%d %s %s", s.FirstSourceID(), s.Direction, s.NullOrder)
 	}
 
 	if len(s.SourceIDs) > 1 {
 		return fmt.Sprintf("%s(%v) %s %s", s.Transform, s.SourceIDs, s.Direction, s.NullOrder)
 	}
 
-	return fmt.Sprintf("%s(%d) %s %s", s.Transform, s.SourceID(), s.Direction, s.NullOrder)
+	return fmt.Sprintf("%s(%d) %s %s", s.Transform, s.FirstSourceID(), s.Direction, s.NullOrder)
 }
 
 func (s SortField) MarshalJSON() ([]byte, error) {
@@ -137,7 +138,7 @@ func (s SortField) MarshalJSON() ([]byte, error) {
 		Transform iceberg.Transform `json:"transform"`
 		Direction SortDirection     `json:"direction"`
 		NullOrder NullOrder         `json:"null-order"`
-	}{s.SourceID(), s.Transform, direction, nullOrder})
+	}{s.FirstSourceID(), s.Transform, direction, nullOrder})
 }
 
 func (s *SortField) UnmarshalJSON(b []byte) error {
@@ -245,8 +246,7 @@ func validateSortSourceID(id int, binding orderBinding) error {
 
 func unmarshalJSONField(data json.RawMessage, field string, value any) error {
 	if err := json.Unmarshal(data, value); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
+		if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 			typeErr.Struct = ""
 			typeErr.Field = field
 		}
@@ -483,7 +483,7 @@ func (s *SortOrder) CheckCompatibility(schema *iceberg.Schema) error {
 
 	for _, field := range s.fields {
 		if field.Transform == nil {
-			return fmt.Errorf("%w: sort field with source id %d has no transform", ErrInvalidTransform, field.SourceID())
+			return fmt.Errorf("%w: sort field with source id %d has no transform", ErrInvalidTransform, field.FirstSourceID())
 		}
 
 		if err := validateSortSourceIDs(field.SourceIDs, boundOrder); err != nil {
@@ -494,7 +494,7 @@ func (s *SortOrder) CheckCompatibility(schema *iceberg.Schema) error {
 		for idx, sourceID := range field.SourceIDs {
 			f, ok := schema.FindFieldByID(sourceID)
 			if !ok {
-				return fmt.Errorf("sort field with source id %d not found in schema", sourceID)
+				return fmt.Errorf("sort field with source id %d not found in schema: %w", sourceID, iceberg.ErrInvalidSchema)
 			}
 
 			if _, ok := f.Type.(iceberg.PrimitiveType); !ok {
@@ -553,17 +553,27 @@ func AssignFreshSortOrderIDsWithID(sortOrder SortOrder, old, fresh *iceberg.Sche
 
 	fields := make([]SortField, 0, len(sortOrder.fields))
 	for _, field := range sortOrder.fields {
-		originalField, ok := old.FindColumnName(field.SourceID())
-		if !ok {
-			return SortOrder{}, fmt.Errorf("cannot find source column id %s in old schema", field.String())
+		if len(field.SourceIDs) == 0 {
+			return SortOrder{}, fmt.Errorf("%w: sort field has no source IDs", ErrInvalidSortSourceID)
 		}
-		freshField, ok := fresh.FindFieldByName(originalField)
-		if !ok {
-			return SortOrder{}, fmt.Errorf("cannot find field %s in fresh schema", originalField)
+
+		sourceIDs := make([]int, len(field.SourceIDs))
+		for i, sourceID := range field.SourceIDs {
+			originalName, ok := old.FindColumnName(sourceID)
+			if !ok {
+				return SortOrder{}, fmt.Errorf("%w: cannot find source column id %d in old schema",
+					iceberg.ErrInvalidSchema, sourceID)
+			}
+			freshField, ok := fresh.FindFieldByName(originalName)
+			if !ok {
+				return SortOrder{}, fmt.Errorf("%w: cannot find field %s in fresh schema",
+					iceberg.ErrInvalidSchema, originalName)
+			}
+			sourceIDs[i] = freshField.ID
 		}
 
 		fields = append(fields, SortField{
-			SourceIDs: []int{freshField.ID},
+			SourceIDs: sourceIDs,
 			Transform: field.Transform,
 			Direction: field.Direction,
 			NullOrder: field.NullOrder,

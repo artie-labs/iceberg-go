@@ -26,7 +26,7 @@ attempts, duration, and the added/removed/total file, record, and delete counts)
 These metrics are otherwise invisible from outside the client; a reporter gives
 operators a standard way to collect them.
 
-A pluggable [`metrics.Reporter`](https://pkg.go.dev/github.com/apache/iceberg-go/metrics#Reporter)
+A pluggable [`metrics.Reporter`](https://pkg.go.dev/github.com/artie-labs/iceberg-go/metrics#Reporter)
 is the sink that receives those reports.
 
 ## Opt-in by default
@@ -86,7 +86,7 @@ for _, report := range inmem.Reports() {
 
 ## Writing a custom reporter
 
-Implement the two-method [`Reporter`](https://pkg.go.dev/github.com/apache/iceberg-go/metrics#Reporter)
+Implement the two-method [`Reporter`](https://pkg.go.dev/github.com/artie-labs/iceberg-go/metrics#Reporter)
 interface and type-switch on the concrete report:
 
 ```go
@@ -145,7 +145,7 @@ owns the OpenTelemetry SDK; the reporter only looks up a meter (the global
 `MeterProvider` by default, or one you pass with `WithMeter`).
 
 ```go
-import "github.com/apache/iceberg-go/metrics/otel"
+import "github.com/artie-labs/iceberg-go/metrics/otel"
 
 rep, err := otel.NewReporter(
     otel.WithMeter(meter),
@@ -157,6 +157,17 @@ It exports a curated subset of the report fields under `iceberg.scan.*` /
 `iceberg.commit.*` instrument names (e.g. `iceberg.scan.planning.duration`,
 `iceberg.scan.result.data_files`, `iceberg.commit.duration`,
 `iceberg.commit.data_files.added`).
+
+Instrument types follow the meaning of each field. Durations are histograms (in
+milliseconds). The commit `*.total` fields (`iceberg.commit.records.total`,
+`iceberg.commit.data_files.total`, `iceberg.commit.delete_files.total`,
+`iceberg.commit.file_size.total_bytes`, `iceberg.commit.positional_deletes.total`
+and `iceberg.commit.equality_deletes.total`) describe the table after the commit,
+so they are gauges that hold the last reported value; do not sum them over time.
+Everything else (added/removed deltas, attempts, manifest stats and all scan
+fields) is a monotonic counter. Gauges are last-write-wins per attribute set, so
+dropping the table name from `WithAttributes` makes different tables overwrite
+each other's totals.
 
 `WithAttributes` bounds label cardinality by allowlist. The default set is table
 name + operation; schema id (`otel.AttrSchemaID`) is opt-in. The snapshot id is

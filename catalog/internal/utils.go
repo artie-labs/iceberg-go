@@ -33,14 +33,14 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
-	"github.com/artie-labs/iceberg-go/internal"
+	iceinternal "github.com/artie-labs/iceberg-go/internal"
 	icebergio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 )
 
-func WriteTableMetadata(metadata table.Metadata, fs icebergio.WriteFileIO, loc string, compression string) (err error) {
+func WriteTableMetadata(ctx context.Context, metadata table.Metadata, fs icebergio.WriteFileIO, loc string, compression string) (err error) {
 	switch compression {
 	case table.MetadataCompressionCodecNone, table.MetadataCompressionCodecGzip, table.MetadataCompressionCodecZstd:
 		// supported codecs
@@ -48,25 +48,25 @@ func WriteTableMetadata(metadata table.Metadata, fs icebergio.WriteFileIO, loc s
 		return fmt.Errorf("unsupported write metadata compression codec: %s", compression)
 	}
 
-	out, err := fs.Create(loc)
+	out, err := fs.Create(ctx, loc)
 	if err != nil {
 		return err
 	}
-	defer internal.CheckedClose(out, &err)
+	defer iceinternal.CheckedClose(out, &err)
 
 	var writer io.Writer = out
 	switch compression {
 	case table.MetadataCompressionCodecGzip:
 		gzw := gzip.NewWriter(out)
 		writer = gzw
-		defer internal.CheckedClose(gzw, &err)
+		defer iceinternal.CheckedClose(gzw, &err)
 	case table.MetadataCompressionCodecZstd:
 		enc, zErr := zstd.NewWriter(out)
 		if zErr != nil {
 			return zErr
 		}
 		writer = enc
-		defer internal.CheckedClose(enc, &err)
+		defer iceinternal.CheckedClose(enc, &err)
 	}
 
 	err = json.NewEncoder(writer).Encode(metadata)
@@ -87,15 +87,21 @@ func WriteMetadata(ctx context.Context, tbl *table.Table) error {
 
 	compression := tbl.Properties().Get(table.MetadataCompressionKey, table.MetadataCompressionDefault)
 
-	return WriteTableMetadata(tbl.Metadata(), wfs, tbl.MetadataLocation(), compression)
+	return WriteTableMetadata(ctx, tbl.Metadata(), wfs, tbl.MetadataLocation(), compression)
 }
 
 func UpdateTableMetadata(base table.Metadata, updates []table.Update, metadataLoc string) (table.Metadata, error) {
 	return table.UpdateTableMetadata(base, updates, metadataLoc)
 }
 
-func CreateStagedTable(ctx context.Context, catprops iceberg.Properties, nspropsFn GetNamespacePropsFn, ident table.Identifier, sc *iceberg.Schema, opts ...catalog.CreateTableOpt) (table.StagedTable, error) {
-	return createStagedTable(ctx, catprops, nspropsFn, ident, "", sc, opts...)
+// CreateStagedTable stages table metadata using a catalog-scoped FileIO registry.
+// A nil registry selects the process-wide default.
+func CreateStagedTable(
+	ctx context.Context, catprops iceberg.Properties, nspropsFn GetNamespacePropsFn,
+	ident table.Identifier, sc *iceberg.Schema, registry *icebergio.Registry,
+	opts ...catalog.CreateTableOpt,
+) (table.StagedTable, error) {
+	return createStagedTable(ctx, catprops, nspropsFn, ident, "", sc, registry, opts...)
 }
 
 // CreateStagedTableWithNamespaceKey creates a staged table using namespaceKey
@@ -108,9 +114,10 @@ func CreateStagedTableWithNamespaceKey(
 	ident table.Identifier,
 	namespaceKey string,
 	sc *iceberg.Schema,
+	registry *icebergio.Registry,
 	opts ...catalog.CreateTableOpt,
 ) (table.StagedTable, error) {
-	return createStagedTable(ctx, catprops, nspropsFn, ident, namespaceKey, sc, opts...)
+	return createStagedTable(ctx, catprops, nspropsFn, ident, namespaceKey, sc, registry, opts...)
 }
 
 func createStagedTable(
@@ -120,6 +127,7 @@ func createStagedTable(
 	ident table.Identifier,
 	namespaceKey string,
 	sc *iceberg.Schema,
+	registry *icebergio.Registry,
 	opts ...catalog.CreateTableOpt,
 ) (table.StagedTable, error) {
 	if len(ident) < 2 {
@@ -135,7 +143,7 @@ func createStagedTable(
 	}
 
 	dbIdent := catalog.NamespaceFromIdent(ident)
-	tblname := catalog.TableNameFromIdent(ident)
+	tblname := catalog.ObjectNameFromIdent(ident)
 	if namespaceKey == "" {
 		namespaceKey = strings.Join(dbIdent, ".")
 	}
@@ -172,7 +180,7 @@ func createStagedTable(
 			ident,
 			metadata,
 			metadataLoc,
-			icebergio.LoadFSFunc(ioProps, metadataLoc),
+			LoadFSFuncWithRegistry(registry, ioProps, metadataLoc),
 			nil,
 		),
 	}, nil
@@ -261,7 +269,42 @@ func ParseMetadataVersion(location string) int {
 	return v
 }
 
-func UpdateAndStageTable(ctx context.Context, catprops iceberg.Properties, current *table.Table, ident table.Identifier, reqs []table.Requirement, updates []table.Update, cat table.CatalogIO) (*table.StagedTable, error) {
+// ValidateRequirements checks commit requirements against the table's current
+// metadata, which is nil when the table does not exist. A failed requirement
+// on a missing table is reported as catalog.ErrNoSuchTable. Any other failure
+// is returned as the requirement reported it, which matches
+// table.ErrCommitFailed when a concurrent writer changed the table, so the
+// commit retry loop can refresh and replay, as it does for a REST 409.
+func ValidateRequirements(ident table.Identifier, current table.Metadata, reqs []table.Requirement) error {
+	for _, r := range reqs {
+		if err := r.Validate(current); err != nil {
+			if current == nil {
+				return fmt.Errorf("%w: %s: %w", catalog.ErrNoSuchTable, strings.Join(ident, "."), err)
+			}
+
+			return err
+		}
+	}
+
+	return nil
+}
+
+// RejectUnlessConflict wraps non-conflict errors with table.ErrCommitRejected.
+// Use it only before the catalog has written anything.
+func RejectUnlessConflict(err error) error {
+	if err == nil || errors.Is(err, table.ErrCommitFailed) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", table.ErrCommitRejected, err)
+}
+
+// UpdateAndStageTable applies updates to the current table without writing
+// anything. Every error it returns matches table.ErrCommitRejected unless it
+// matches table.ErrCommitFailed. A nil registry uses the default FileIO registry.
+func UpdateAndStageTable(ctx context.Context, catprops iceberg.Properties, current *table.Table, ident table.Identifier, reqs []table.Requirement, updates []table.Update, cat table.CatalogIO, registry *icebergio.Registry) (_ *table.StagedTable, err error) {
+	defer func() { err = RejectUnlessConflict(err) }()
+
 	var (
 		baseMeta        table.Metadata
 		currentMetadata table.Metadata
@@ -273,7 +316,6 @@ func UpdateAndStageTable(ctx context.Context, catprops iceberg.Properties, curre
 		baseMeta = currentMetadata
 		metadataLoc = current.MetadataLocation()
 	} else {
-		var err error
 		baseMeta, err = table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, "", nil)
 		if err != nil {
 			return nil, err
@@ -287,12 +329,8 @@ func UpdateAndStageTable(ctx context.Context, catprops iceberg.Properties, curre
 		}
 		newVersion = metadataVersion + 1
 	}
-	// A failed requirement means another writer changed the table first: a retryable conflict, as the REST
-	// catalog reports it, so callers can reload and retry and clean up the files the losing commit staged.
-	for _, r := range reqs {
-		if err := r.Validate(currentMetadata); err != nil {
-			return nil, fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
-		}
+	if err := ValidateRequirements(ident, currentMetadata, reqs); err != nil {
+		return nil, err
 	}
 
 	updated, err := UpdateTableMetadata(baseMeta, updates, metadataLoc)
@@ -321,8 +359,58 @@ func UpdateAndStageTable(ctx context.Context, catprops iceberg.Properties, curre
 			ident,
 			updated,
 			newLocation,
-			icebergio.LoadFSFunc(ioProps, newLocation),
+			LoadFSFuncWithRegistry(registry, ioProps, newLocation),
 			cat,
 		),
 	}, nil
+}
+
+func checkForOverlap(removals []string, updates iceberg.Properties) error {
+	overlap := []string{}
+	for _, key := range removals {
+		if _, ok := updates[key]; ok {
+			overlap = append(overlap, key)
+		}
+	}
+	if len(overlap) > 0 {
+		return fmt.Errorf("conflict between removals and updates for keys: %v", overlap)
+	}
+
+	return nil
+}
+
+// GetUpdatedPropsAndUpdateSummary applies removals and updates to currentProps
+// and returns the updated properties alongside a summary of the changes. It is
+// shared by the catalog backend implementations.
+func GetUpdatedPropsAndUpdateSummary(currentProps iceberg.Properties, removals []string, updates iceberg.Properties) (iceberg.Properties, catalog.PropertiesUpdateSummary, error) {
+	if err := checkForOverlap(removals, updates); err != nil {
+		return nil, catalog.PropertiesUpdateSummary{}, err
+	}
+	var (
+		updatedProps = maps.Clone(currentProps)
+		removed      = make([]string, 0, len(removals))
+		updated      = make([]string, 0, len(updates))
+	)
+
+	for _, key := range removals {
+		if _, exists := updatedProps[key]; exists {
+			delete(updatedProps, key)
+			removed = append(removed, key)
+		}
+	}
+
+	for key, value := range updates {
+		if updatedProps[key] != value {
+			updated = append(updated, key)
+			updatedProps[key] = value
+		}
+	}
+
+	summary := catalog.PropertiesUpdateSummary{
+		Removed: removed,
+		Updated: updated,
+		Missing: iceinternal.Difference(removals, removed),
+	}
+
+	return updatedProps, summary, nil
 }

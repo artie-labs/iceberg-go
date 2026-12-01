@@ -43,8 +43,14 @@ const (
 // manifest file has rows that might or might not match a given partition filter by using
 // the stats provided in the partitions (UpperBound/LowerBound/ContainsNull/ContainsNaN).
 func newManifestEvaluator(spec iceberg.PartitionSpec, schema *iceberg.Schema, partitionFilter iceberg.BooleanExpression, caseSensitive bool) (func(iceberg.ManifestFile) (bool, error), error) {
+	if partitionFilter.Equals(iceberg.AlwaysTrue{}) {
+		return func(iceberg.ManifestFile) (bool, error) {
+			return rowsMightMatch, nil
+		}, nil
+	}
+
 	partType := spec.PartitionType(schema)
-	partSchema := iceberg.NewSchema(0, partType.FieldList...)
+	partSchema := iceberg.NewSchema(0, partType.Fields()...)
 	filter, err := iceberg.RewriteNotExpr(partitionFilter)
 	if err != nil {
 		return nil, err
@@ -56,21 +62,34 @@ func newManifestEvaluator(spec iceberg.PartitionSpec, schema *iceberg.Schema, pa
 	}
 
 	return (&manifestEvalVisitor{
-		partitionFilter: boundFilter,
-		sortedInSets:    collectSortedInSets(boundFilter),
+		partitionFilter:     boundFilter,
+		partitionFieldCount: spec.NumFields(),
+		sortedInSets:        collectSortedInSets(boundFilter),
 	}).Eval, nil
 }
 
 type manifestEvalVisitor struct {
-	partitionFields []iceberg.FieldSummary
-	partitionFilter iceberg.BooleanExpression
-	sortedInSets    map[iceberg.BoundPredicate][]iceberg.Literal
+	partitionFields     []iceberg.FieldSummary
+	partitionFilter     iceberg.BooleanExpression
+	partitionFieldCount int
+	sortedInSets        map[iceberg.BoundPredicate][]iceberg.Literal
 }
 
 func (m *manifestEvalVisitor) Eval(manifest iceberg.ManifestFile) (bool, error) {
 	parts := manifestFilePartitions(manifest)
-	if len(parts) == 0 {
+	if len(parts) == 0 || len(parts) != m.partitionFieldCount {
+		// Summaries are positional. An incomplete or oversized list cannot
+		// safely exclude a data or delete manifest.
 		return rowsMightMatch, nil
+	}
+	for _, part := range parts {
+		missingNonNullBounds := part.LowerBound == nil && !part.ContainsNull &&
+			(part.ContainsNaN == nil || !*part.ContainsNaN)
+		if missingNonNullBounds || (part.LowerBound == nil) != (part.UpperBound == nil) {
+			// Legacy empty-string partitions can have missing bounds (#2407).
+			// Keep both data and delete manifests when the summary is inconclusive.
+			return rowsMightMatch, nil
+		}
 	}
 
 	// Use a per-call visitor so concurrent callers of the same cached Eval
@@ -93,10 +112,10 @@ func (m *manifestEvalVisitor) Eval(manifest iceberg.ManifestFile) (bool, error) 
 
 func removeBoundCmp[T iceberg.LiteralType](bound iceberg.Literal, vals []iceberg.Literal, cmpToDelete int) []iceberg.Literal {
 	val := bound.(iceberg.TypedLiteral[T])
-	cmp := val.Comparator()
+	cmp := getPredicateCmpLiteral(val)
 
 	return slices.DeleteFunc(vals, func(v iceberg.Literal) bool {
-		return cmp(val.Value(), v.(iceberg.TypedLiteral[T]).Value()) == cmpToDelete
+		return cmp(val, v) == cmpToDelete
 	})
 }
 
@@ -134,10 +153,10 @@ func removeBoundCheck(bound iceberg.Literal, vals []iceberg.Literal, toDelete in
 
 func allBoundCmp[T iceberg.LiteralType](bound iceberg.Literal, set iceberg.Set[iceberg.Literal], want int) bool {
 	val := bound.(iceberg.TypedLiteral[T])
-	cmp := val.Comparator()
+	cmp := getPredicateCmpLiteral(val)
 
 	return set.All(func(e iceberg.Literal) bool {
-		return cmp(val.Value(), e.(iceberg.TypedLiteral[T]).Value()) == want
+		return cmp(val, e) == want
 	})
 }
 
@@ -177,6 +196,9 @@ func (m *manifestEvalVisitor) VisitIn(term iceberg.BoundTerm, literals iceberg.S
 	return m.visitIn(term, literals, nil, nil)
 }
 
+// VisitInWithExtrema expects minLit and maxLit to either both be the actual
+// extrema of literals or both be nil. A partial pair is treated as unavailable
+// and follows the same path as VisitIn.
 func (m *manifestEvalVisitor) VisitInWithExtrema(term iceberg.BoundTerm, literals iceberg.Set[iceberg.Literal], minLit, maxLit iceberg.Literal) bool {
 	return m.visitIn(term, literals, minLit, maxLit)
 }
@@ -184,6 +206,7 @@ func (m *manifestEvalVisitor) VisitInWithExtrema(term iceberg.BoundTerm, literal
 func (m *manifestEvalVisitor) visitIn(term iceberg.BoundTerm, literals iceberg.Set[iceberg.Literal], minLit, maxLit iceberg.Literal) bool {
 	pos := term.Ref().Pos()
 	field := m.partitionFields[pos]
+	hasExtrema := minLit != nil && maxLit != nil
 
 	if field.LowerBound == nil {
 		return rowsCannotMatch
@@ -194,8 +217,10 @@ func (m *manifestEvalVisitor) visitIn(term iceberg.BoundTerm, literals iceberg.S
 		panic(err)
 	}
 
-	if maxLit != nil {
-		if getCmpLiteral(lower)(lower, maxLit) > 0 {
+	if hasExtrema {
+		// Like data-file metrics pruning, extrema can reject oversized IN
+		// sets before we apply the per-member scan limit.
+		if compareBoundLiterals(lower, maxLit) > 0 {
 			return rowsCannotMatch
 		}
 	} else {
@@ -213,8 +238,8 @@ func (m *manifestEvalVisitor) visitIn(term iceberg.BoundTerm, literals iceberg.S
 			panic(err)
 		}
 
-		if minLit != nil {
-			if getCmpLiteral(upper)(upper, minLit) < 0 {
+		if hasExtrema {
+			if compareBoundLiterals(upper, minLit) < 0 {
 				return rowsCannotMatch
 			}
 		} else if allBoundCheck(upper, literals, -1) {
@@ -225,9 +250,53 @@ func (m *manifestEvalVisitor) visitIn(term iceberg.BoundTerm, literals iceberg.S
 	return rowsMightMatch
 }
 
+// uniqueValue returns a partition value only when the manifest summary proves
+// that every partition has that value. Unknown NaN information is not sufficient
+// for floating-point fields because NaNs are excluded from the bounds.
+func (m *manifestEvalVisitor) uniqueValue(term iceberg.BoundTerm) iceberg.Literal {
+	field := m.partitionFields[term.Ref().Pos()]
+	if field.ContainsNull || field.LowerBound == nil || field.UpperBound == nil {
+		return nil
+	}
+	// Different encodings may still compare equal, so keep those manifests.
+	if !slices.Equal(*field.LowerBound, *field.UpperBound) {
+		return nil
+	}
+
+	switch term.Ref().Type().(type) {
+	case iceberg.Float32Type, iceberg.Float64Type:
+		if field.ContainsNaN == nil || *field.ContainsNaN {
+			return nil
+		}
+	}
+
+	// Bounds are only an optimization here. If decoding fails, do not prune.
+	lower, err := iceberg.LiteralFromBytes(term.Ref().Type(), *field.LowerBound)
+	if err != nil {
+		return nil
+	}
+	// Go's literal set treats signed zeros as equal, but Arrow's is_in row
+	// filter can distinguish them. Keep zero-valued float partitions for the
+	// row filter to evaluate.
+	switch value := lower.(type) {
+	case iceberg.Float32Literal:
+		if value == 0 {
+			return nil
+		}
+	case iceberg.Float64Literal:
+		if value == 0 {
+			return nil
+		}
+	}
+
+	return lower
+}
+
 func (m *manifestEvalVisitor) VisitNotIn(term iceberg.BoundTerm, literals iceberg.Set[iceberg.Literal]) bool {
-	// because the bounds are not necessarily a min or max value, this cannot be answered using them
-	// notIn(col, {X, ...}) with (X, Y) doesn't guarantee that X is a value in col
+	if value := m.uniqueValue(term); value != nil && literals.Contains(value) {
+		return rowsCannotMatch
+	}
+
 	return rowsMightMatch
 }
 
@@ -292,6 +361,32 @@ func getCmp[T iceberg.LiteralType](b iceberg.TypedLiteral[T]) func(iceberg.Liter
 	}
 }
 
+// Predicate comparisons follow Arrow's IEEE equality for signed zeros. Bounds
+// and sorting still use the literal's total-order comparator.
+func getFloatPredicateCmp[T float32 | float64](boundary iceberg.TypedLiteral[T]) func(iceberg.Literal, iceberg.Literal) int {
+	compare := boundary.Comparator()
+
+	return func(left, right iceberg.Literal) int {
+		a, b := left.(iceberg.TypedLiteral[T]).Value(), right.(iceberg.TypedLiteral[T]).Value()
+		if a == 0 && b == 0 {
+			return 0
+		}
+
+		return compare(a, b)
+	}
+}
+
+func getPredicateCmpLiteral(boundary iceberg.Literal) func(iceberg.Literal, iceberg.Literal) int {
+	switch value := boundary.(type) {
+	case iceberg.TypedLiteral[float32]:
+		return getFloatPredicateCmp(value)
+	case iceberg.TypedLiteral[float64]:
+		return getFloatPredicateCmp(value)
+	default:
+		return getCmpLiteral(boundary)
+	}
+}
+
 func getCmpLiteral(boundary iceberg.Literal) func(iceberg.Literal, iceberg.Literal) int {
 	switch l := boundary.(type) {
 	case iceberg.TypedLiteral[bool]:
@@ -331,6 +426,53 @@ func getCmpLiteral(boundary iceberg.Literal) func(iceberg.Literal, iceberg.Liter
 	panic(iceberg.ErrType)
 }
 
+// compareLiteralValues requires the same concrete literal type on both sides,
+// as guaranteed for bound predicates. A mismatched type assertion will panic.
+func compareLiteralValues[T iceberg.LiteralType](left, right iceberg.Literal) int {
+	leftValue := left.(iceberg.TypedLiteral[T])
+	rightValue := right.(iceberg.TypedLiteral[T])
+
+	return leftValue.Comparator()(leftValue.Value(), rightValue.Value())
+}
+
+// compareBoundLiterals compares a file or manifest bound with an IN predicate
+// extremum. Treating opposite signed zeros as equal keeps pruning conservative.
+// Keep this dispatch aligned with getCmpLiteral when adding a literal type.
+func compareBoundLiterals(left, right iceberg.Literal) int {
+	switch left.(type) {
+	case iceberg.TypedLiteral[bool]:
+		return compareLiteralValues[bool](left, right)
+	case iceberg.TypedLiteral[int32]:
+		return compareLiteralValues[int32](left, right)
+	case iceberg.TypedLiteral[int64]:
+		return compareLiteralValues[int64](left, right)
+	case iceberg.TypedLiteral[float32], iceberg.TypedLiteral[float64]:
+		return getPredicateCmpLiteral(left)(left, right)
+	case iceberg.TypedLiteral[iceberg.Date]:
+		return compareLiteralValues[iceberg.Date](left, right)
+	case iceberg.TypedLiteral[iceberg.Time]:
+		return compareLiteralValues[iceberg.Time](left, right)
+	case iceberg.TypedLiteral[iceberg.Timestamp]:
+		return compareLiteralValues[iceberg.Timestamp](left, right)
+	case iceberg.TypedLiteral[iceberg.TimestampNano]:
+		return compareLiteralValues[iceberg.TimestampNano](left, right)
+	case iceberg.TypedLiteral[[]byte]:
+		return compareLiteralValues[[]byte](left, right)
+	case iceberg.TypedLiteral[string]:
+		return compareLiteralValues[string](left, right)
+	case iceberg.TypedLiteral[uuid.UUID]:
+		return compareLiteralValues[uuid.UUID](left, right)
+	case iceberg.TypedLiteral[iceberg.Decimal]:
+		return compareLiteralValues[iceberg.Decimal](left, right)
+	case iceberg.GeoLiteral:
+		// Bound IN dispatch never supplies geo extrema because geo has no
+		// ordering. Keep this guard for direct or incorrectly routed calls.
+		panic(fmt.Errorf("%w: geometry/geography has no ordering, cannot compare %s bounds",
+			iceberg.ErrType, left.Type()))
+	}
+	panic(iceberg.ErrType)
+}
+
 func (m *manifestEvalVisitor) VisitEqual(term iceberg.BoundTerm, lit iceberg.Literal) bool {
 	pos := term.Ref().Pos()
 	field := m.partitionFields[pos]
@@ -345,7 +487,7 @@ func (m *manifestEvalVisitor) VisitEqual(term iceberg.BoundTerm, lit iceberg.Lit
 		panic(err)
 	}
 
-	cmp := getCmpLiteral(lower)
+	cmp := getPredicateCmpLiteral(lower)
 	if cmp(lower, lit) == 1 {
 		return rowsCannotMatch
 	}
@@ -363,8 +505,10 @@ func (m *manifestEvalVisitor) VisitEqual(term iceberg.BoundTerm, lit iceberg.Lit
 }
 
 func (m *manifestEvalVisitor) VisitNotEqual(term iceberg.BoundTerm, lit iceberg.Literal) bool {
-	// because bounds are not necessarily a min or max, this cannot be answered
-	// using them. notEq(col, X) with (X, Y) doesn't guarantee X is a value in col
+	if value := m.uniqueValue(term); value != nil && getCmpLiteral(value)(value, lit) == 0 {
+		return rowsCannotMatch
+	}
+
 	return rowsMightMatch
 }
 
@@ -381,7 +525,7 @@ func (m *manifestEvalVisitor) VisitGreaterEqual(term iceberg.BoundTerm, lit iceb
 		panic(err)
 	}
 
-	if getCmpLiteral(upper)(lit, upper) == 1 {
+	if getPredicateCmpLiteral(upper)(lit, upper) == 1 {
 		return rowsCannotMatch
 	}
 
@@ -401,7 +545,7 @@ func (m *manifestEvalVisitor) VisitGreater(term iceberg.BoundTerm, lit iceberg.L
 		panic(err)
 	}
 
-	if getCmpLiteral(upper)(lit, upper) >= 0 {
+	if getPredicateCmpLiteral(upper)(lit, upper) >= 0 {
 		return rowsCannotMatch
 	}
 
@@ -421,7 +565,7 @@ func (m *manifestEvalVisitor) VisitLessEqual(term iceberg.BoundTerm, lit iceberg
 		panic(err)
 	}
 
-	if getCmpLiteral(lower)(lit, lower) == -1 {
+	if getPredicateCmpLiteral(lower)(lit, lower) == -1 {
 		return rowsCannotMatch
 	}
 
@@ -441,7 +585,7 @@ func (m *manifestEvalVisitor) VisitLess(term iceberg.BoundTerm, lit iceberg.Lite
 		panic(err)
 	}
 
-	if getCmpLiteral(lower)(lit, lower) <= 0 {
+	if getPredicateCmpLiteral(lower)(lit, lower) <= 0 {
 		return rowsCannotMatch
 	}
 
@@ -612,7 +756,7 @@ func (m *manifestEvalVisitor) VisitBound(pred iceberg.BoundPredicate) bool {
 		return m.visitInSorted(pred.Term(), sorted)
 	}
 
-	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, m)
 }
 
 func (m *manifestEvalVisitor) visitInSorted(term iceberg.BoundTerm, sorted []iceberg.Literal) bool {
@@ -701,6 +845,13 @@ func (p *inclusiveProjection) VisitBound(pred iceberg.BoundPredicate) iceberg.Bo
 
 	var result iceberg.BooleanExpression = iceberg.AlwaysTrue{}
 	for _, part := range parts {
+		if part.HasMultipleSourcesForBuiltInTransform() {
+			// Historical malformed fields remain readable, but their unary
+			// transform semantics are unknown. Do not let them prune manifests or
+			// files based on a projection that assumes only the first source.
+			continue
+		}
+
 		// consider (d = 2019-01-01) with bucket(7, d) and bucket(5, d)
 		// projections: b1 = bucket(7, '2019-01-01') = 5, b2 = bucket(5, '2019-01-01') = 0
 		// any value where b1 != 5 or any value where b2 != 0 cannot be the '2019-01-01'
@@ -794,6 +945,18 @@ func (m *metricsEvaluator) isNan(v iceberg.Literal) bool {
 func newInclusiveMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpression,
 	caseSensitive bool, includeEmptyFiles bool,
 ) (func(iceberg.DataFile) (bool, error), error) {
+	if expr.Equals(iceberg.AlwaysTrue{}) {
+		if includeEmptyFiles {
+			return func(iceberg.DataFile) (bool, error) {
+				return rowsMightMatch, nil
+			}, nil
+		}
+
+		return func(file iceberg.DataFile) (bool, error) {
+			return file.Count() != 0, nil
+		}, nil
+	}
+
 	rewritten, err := iceberg.RewriteNotExpr(expr)
 	if err != nil {
 		return nil, err
@@ -893,12 +1056,6 @@ func collectSortedInSets(expr iceberg.BooleanExpression) map[iceberg.BoundPredic
 	return collector.sets
 }
 
-// compareBoundLiterals compares two bound literals of the same type using the
-// existing comparator dispatch.
-func compareBoundLiterals(left, right iceberg.Literal) int {
-	return getCmpLiteral(left)(left, right)
-}
-
 // sortedSetOverlapsBounds reports whether any literal in the non-empty,
 // ascending-sorted slice falls within [lowerBound, upperBound].
 func sortedSetOverlapsBounds(sorted []iceberg.Literal, lowerBound, upperBound iceberg.Literal) bool {
@@ -988,8 +1145,6 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 		}
 
 		fieldID := int(stats.Descr().SchemaNode().FieldID())
-		// Iceberg value counts include nulls. stats.NumValues() counts only non-null values, so a row group with as
-		// many nulls as values would look all-null and be skipped.
 		m.valueCounts[fieldID] = colMeta.NumValues()
 		if stats.HasNullCount() {
 			m.nullCounts[fieldID] = stats.NullCount()
@@ -1042,9 +1197,9 @@ func (m *inclusiveMetricsEval) mayContainNull(fieldID int) bool {
 		return true
 	}
 
-	_, ok := m.nullCounts[fieldID]
+	count, ok := m.nullCounts[fieldID]
 
-	return ok
+	return !ok || count != 0
 }
 
 func (m *inclusiveMetricsEval) VisitUnbound(iceberg.UnboundPredicate) bool {
@@ -1059,7 +1214,7 @@ func (m *inclusiveMetricsEval) VisitBound(pred iceberg.BoundPredicate) bool {
 		return m.visitInSorted(pred.Term(), sorted)
 	}
 
-	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, m)
 }
 
 func (m *inclusiveMetricsEval) visitInSorted(t iceberg.BoundTerm, sorted []iceberg.Literal) bool {
@@ -1207,7 +1362,7 @@ func (m *inclusiveMetricsEval) VisitLess(t iceberg.BoundTerm, lit iceberg.Litera
 			return rowsMightMatch
 		}
 
-		if getCmpLiteral(lowerBound)(lowerBound, lit) >= 0 {
+		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) >= 0 {
 			return rowsCannotMatch
 		}
 	}
@@ -1228,7 +1383,7 @@ func (m *inclusiveMetricsEval) VisitLessEqual(t iceberg.BoundTerm, lit iceberg.L
 			return rowsMightMatch
 		}
 
-		if getCmpLiteral(lowerBound)(lowerBound, lit) > 0 {
+		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) > 0 {
 			return rowsCannotMatch
 		}
 	}
@@ -1244,7 +1399,7 @@ func (m *inclusiveMetricsEval) VisitGreater(t iceberg.BoundTerm, lit iceberg.Lit
 	}
 
 	if upperBound, ok := m.boundFor(t, m.upperBounds[fieldID]); ok {
-		if getCmpLiteral(upperBound)(upperBound, lit) <= 0 {
+		if getPredicateCmpLiteral(upperBound)(upperBound, lit) <= 0 {
 			if m.isNan(upperBound) {
 				return rowsMightMatch
 			}
@@ -1264,7 +1419,7 @@ func (m *inclusiveMetricsEval) VisitGreaterEqual(t iceberg.BoundTerm, lit iceber
 	}
 
 	if upperBound, ok := m.boundFor(t, m.upperBounds[fieldID]); ok {
-		if getCmpLiteral(upperBound)(upperBound, lit) < 0 {
+		if getPredicateCmpLiteral(upperBound)(upperBound, lit) < 0 {
 			if m.isNan(upperBound) {
 				return rowsMightMatch
 			}
@@ -1288,7 +1443,7 @@ func (m *inclusiveMetricsEval) VisitEqual(t iceberg.BoundTerm, lit iceberg.Liter
 			return rowsMightMatch
 		}
 
-		if getCmpLiteral(lowerBound)(lowerBound, lit) == 1 {
+		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) == 1 {
 			return rowsCannotMatch
 		}
 	}
@@ -1298,7 +1453,7 @@ func (m *inclusiveMetricsEval) VisitEqual(t iceberg.BoundTerm, lit iceberg.Liter
 			return rowsMightMatch
 		}
 
-		if getCmpLiteral(upperBound)(upperBound, lit) == -1 {
+		if getPredicateCmpLiteral(upperBound)(upperBound, lit) == -1 {
 			return rowsCannotMatch
 		}
 	}
@@ -1311,34 +1466,81 @@ func (m *inclusiveMetricsEval) VisitNotEqual(iceberg.BoundTerm, iceberg.Literal)
 }
 
 func (m *inclusiveMetricsEval) VisitIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal]) bool {
+	return m.visitIn(t, s, nil, nil)
+}
+
+// VisitInWithExtrema expects minLit and maxLit to either both be the actual
+// extrema of s or both be nil. A partial pair is treated as unavailable and
+// follows the same path as VisitIn.
+func (m *inclusiveMetricsEval) VisitInWithExtrema(
+	t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal], minLit, maxLit iceberg.Literal,
+) bool {
+	return m.visitIn(t, s, minLit, maxLit)
+}
+
+func (m *inclusiveMetricsEval) visitIn(
+	t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal], minLit, maxLit iceberg.Literal,
+) bool {
 	fieldID := t.Ref().Field().ID
 
 	if m.containsNullsOnly(fieldID) || m.containsNansOnly(fieldID) {
 		return rowsCannotMatch
 	}
 
-	if s.Len() > inPredicateLimit {
-		// skip evaluating the predicate if the number of values is too big
+	hasExtrema := minLit != nil && maxLit != nil
+	oversized := s.Len() > inPredicateLimit
+	if oversized && !hasExtrema {
+		// Skip evaluating the predicate if the number of values is too big.
 		return rowsMightMatch
 	}
 
-	values := s.Members()
-	if lowerBound, ok := m.boundFor(t, m.lowerBounds[fieldID]); ok {
+	var values []iceberg.Literal
+	lowerBound, hasLowerBound := m.boundFor(t, m.lowerBounds[fieldID])
+	if hasLowerBound {
 		if m.isNan(lowerBound) {
 			return rowsMightMatch
 		}
+		if hasExtrema && compareBoundLiterals(lowerBound, maxLit) > 0 {
+			// Short-circuit before decoding an unnecessary (possibly invalid) upper bound.
+			return rowsCannotMatch
+		}
+		if !hasExtrema {
+			// The slow path must finish the lower scan before reading the upper bound.
+			values = removeBoundCheck(lowerBound, s.Members(), 1)
+			if len(values) == 0 {
+				return rowsCannotMatch
+			}
+		}
+	}
 
+	upperBound, hasUpperBound := m.boundFor(t, m.upperBounds[fieldID])
+	if hasUpperBound {
+		if m.isNan(upperBound) {
+			return rowsMightMatch
+		}
+		if hasExtrema && compareBoundLiterals(upperBound, minLit) < 0 {
+			return rowsCannotMatch
+		}
+	}
+
+	if oversized {
+		// Both metrics evaluators prune disjoint oversized IN sets with O(1)
+		// extrema comparisons before limiting the member scan. Unlike Java's
+		// inclusive evaluator, this can reject files past the IN size limit.
+		return rowsMightMatch
+	}
+
+	if hasExtrema || !hasLowerBound {
+		values = s.Members()
+	}
+	if hasExtrema && hasLowerBound {
 		values = removeBoundCheck(lowerBound, values, 1)
 		if len(values) == 0 {
 			return rowsCannotMatch
 		}
 	}
 
-	if upperBound, ok := m.boundFor(t, m.upperBounds[fieldID]); ok {
-		if m.isNan(upperBound) {
-			return rowsMightMatch
-		}
-
+	if hasUpperBound {
 		values = removeBoundCheck(upperBound, values, -1)
 		if len(values) == 0 {
 			return rowsCannotMatch
@@ -1563,9 +1765,17 @@ func (m *strictMetricsEval) VisitBound(pred iceberg.BoundPredicate) bool {
 	if isTransformedTerm(pred.Term()) {
 		return rowsMightNotMatch
 	}
+	// A nested field's metrics count values in present parents, not table
+	// rows. They cannot prove that every row matches a predicate.
+	if len(pred.Term().Ref().PosPath()) > 1 {
+		return rowsMightNotMatch
+	}
 
-	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, m)
 }
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*strictMetricsEval) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
 func (m *strictMetricsEval) VisitIsNull(t iceberg.BoundTerm) bool {
 	fieldID := t.Ref().Field().ID
@@ -1623,7 +1833,7 @@ func (m *strictMetricsEval) VisitLess(t iceberg.BoundTerm, lit iceberg.Literal) 
 			panic(err)
 		}
 
-		if getCmpLiteral(upperBound)(upperBound, lit) < 0 {
+		if getPredicateCmpLiteral(upperBound)(upperBound, lit) < 0 {
 			return rowsMustMatch
 		}
 	}
@@ -1645,7 +1855,7 @@ func (m *strictMetricsEval) VisitLessEqual(t iceberg.BoundTerm, lit iceberg.Lite
 			panic(err)
 		}
 
-		if getCmpLiteral(upperBound)(upperBound, lit) <= 0 {
+		if getPredicateCmpLiteral(upperBound)(upperBound, lit) <= 0 {
 			return rowsMustMatch
 		}
 	}
@@ -1672,7 +1882,7 @@ func (m *strictMetricsEval) VisitGreater(t iceberg.BoundTerm, lit iceberg.Litera
 			return rowsMightNotMatch
 		}
 
-		if getCmpLiteral(lowerBound)(lowerBound, lit) > 0 {
+		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) > 0 {
 			return rowsMustMatch
 		}
 	}
@@ -1699,7 +1909,7 @@ func (m *strictMetricsEval) VisitGreaterEqual(t iceberg.BoundTerm, lit iceberg.L
 			return rowsMightNotMatch
 		}
 
-		if getCmpLiteral(lowerBound)(lowerBound, lit) >= 0 {
+		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) >= 0 {
 			return rowsMustMatch
 		}
 	}
@@ -1727,7 +1937,7 @@ func (m *strictMetricsEval) VisitEqual(t iceberg.BoundTerm, lit iceberg.Literal)
 		if err != nil {
 			panic(err)
 		}
-		if getCmpLiteral(lowerBound)(lowerBound, lit) != 0 || getCmpLiteral(upperBound)(upperBound, lit) != 0 {
+		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) != 0 || getPredicateCmpLiteral(upperBound)(upperBound, lit) != 0 {
 			return rowsMightNotMatch
 		} else {
 			return rowsMustMatch
@@ -1756,7 +1966,7 @@ func (m *strictMetricsEval) VisitNotEqual(t iceberg.BoundTerm, lit iceberg.Liter
 			return rowsMightNotMatch
 		}
 
-		cmp = getCmpLiteral(lowerBound)
+		cmp = getPredicateCmpLiteral(lowerBound)
 		if cmp(lowerBound, lit) == 1 {
 			return rowsMustMatch
 		}
@@ -1772,7 +1982,7 @@ func (m *strictMetricsEval) VisitNotEqual(t iceberg.BoundTerm, lit iceberg.Liter
 			return rowsMightNotMatch
 		}
 
-		cmp = getCmpLiteral(upperBound)
+		cmp = getPredicateCmpLiteral(upperBound)
 		if cmp(upperBound, lit) == -1 {
 			return rowsMustMatch
 		}
@@ -1797,6 +2007,11 @@ func (m *strictMetricsEval) VisitIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.L
 		if err != nil {
 			panic(err)
 		}
+		if isFloatZero(lowerBound) {
+			// Literal sets use Go equality, but Arrow's IN kernel distinguishes
+			// signed zeros. Do not use set membership to prove every row matches.
+			return rowsMightNotMatch
+		}
 		if !s.Contains(lowerBound) {
 			return rowsMightNotMatch
 		}
@@ -1804,6 +2019,9 @@ func (m *strictMetricsEval) VisitIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.L
 		upperBound, err := iceberg.LiteralFromBytes(field.Type, upperBytes)
 		if err != nil {
 			panic(err)
+		}
+		if isFloatZero(upperBound) {
+			return rowsMightNotMatch
 		}
 		if !s.Contains(upperBound) {
 			return rowsMightNotMatch
@@ -1817,6 +2035,17 @@ func (m *strictMetricsEval) VisitIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.L
 	}
 
 	return rowsMightNotMatch
+}
+
+func isFloatZero(lit iceberg.Literal) bool {
+	switch v := lit.(type) {
+	case iceberg.TypedLiteral[float32]:
+		return v.Value() == 0
+	case iceberg.TypedLiteral[float64]:
+		return v.Value() == 0
+	default:
+		return false
+	}
 }
 
 func (m *strictMetricsEval) VisitNotIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal]) bool {
@@ -1961,6 +2190,45 @@ func literalToPhysBytes(lit iceberg.Literal) ([]byte, bool) {
 	return b, true
 }
 
+// literalToPruningPhysBytes returns all physical byte representations that
+// could satisfy an Iceberg equality predicate. Parquet Bloom filters hash raw
+// physical bytes, so +0 and -0 need both encodings even though they compare
+// equal. Non-canonical NaNs cannot be covered by one hash: leave those to
+// row filtering rather than risking a false-negative pruning decision.
+func literalToPruningPhysBytes(lit iceberg.Literal) ([][]byte, bool) {
+	switch v := lit.(type) {
+	case iceberg.Float32Literal:
+		value := float32(v)
+		if math.IsNaN(float64(value)) {
+			return nil, false
+		}
+		if value == 0 {
+			positive, _ := iceberg.Float32Literal(0).MarshalBinary()
+			negative, _ := iceberg.Float32Literal(math.Float32frombits(1 << 31)).MarshalBinary()
+
+			return [][]byte{positive, negative}, true
+		}
+	case iceberg.Float64Literal:
+		value := float64(v)
+		if math.IsNaN(value) {
+			return nil, false
+		}
+		if value == 0 {
+			positive, _ := iceberg.Float64Literal(0).MarshalBinary()
+			negative, _ := iceberg.Float64Literal(math.Float64frombits(uint64(1) << 63)).MarshalBinary()
+
+			return [][]byte{positive, negative}, true
+		}
+	}
+
+	b, ok := literalToPhysBytes(lit)
+	if !ok {
+		return nil, false
+	}
+
+	return [][]byte{b}, true
+}
+
 // bloomPredicateCollector walks a bound expression and collects EqualTo/In
 // predicates as RowGroupBloomPred values. Only conjuncts (And chains) are
 // collected; Or suppresses collection because a row group can only be skipped
@@ -1990,8 +2258,11 @@ func (c *bloomPredicateCollector) VisitBound(pred iceberg.BoundPredicate) []inte
 		return nil
 	}
 
-	return iceberg.VisitBoundPredicateRef(pred, c, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, c)
 }
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*bloomPredicateCollector) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
 func (c *bloomPredicateCollector) VisitEqual(t iceberg.BoundTerm, lit iceberg.Literal) []internal.RowGroupBloomPred {
 	field := t.Ref().Field()
@@ -1999,12 +2270,12 @@ func (c *bloomPredicateCollector) VisitEqual(t iceberg.BoundTerm, lit iceberg.Li
 		return nil
 	}
 
-	b, ok := literalToPhysBytes(lit)
+	physBytes, ok := literalToPruningPhysBytes(lit)
 	if !ok {
 		return nil
 	}
 
-	return []internal.RowGroupBloomPred{{FieldID: field.ID, PhysBytes: [][]byte{b}}}
+	return []internal.RowGroupBloomPred{{FieldID: field.ID, PhysBytes: physBytes}}
 }
 
 func (c *bloomPredicateCollector) VisitIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal]) []internal.RowGroupBloomPred {
@@ -2019,12 +2290,12 @@ func (c *bloomPredicateCollector) VisitIn(t iceberg.BoundTerm, s iceberg.Set[ice
 
 	physBytes := make([][]byte, 0, s.Len())
 	for _, lit := range s.Members() {
-		b, ok := literalToPhysBytes(lit)
+		candidates, ok := literalToPruningPhysBytes(lit)
 		if !ok {
 			return nil
 		}
 
-		physBytes = append(physBytes, b)
+		physBytes = append(physBytes, candidates...)
 	}
 
 	return []internal.RowGroupBloomPred{{FieldID: field.ID, PhysBytes: physBytes}}

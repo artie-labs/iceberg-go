@@ -19,8 +19,7 @@ package table
 
 import (
 	"fmt"
-	"net/url"
-	"path"
+	"strings"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/google/uuid"
@@ -38,20 +37,55 @@ const (
 )
 
 type LocationProvider interface {
-	NewDataLocation(dataFileName string) string
+	// NewDataLocation returns the location for a data file. partitionPath is the
+	// file's partition path, such as "a=1/b=2", or empty for an unpartitioned file.
+	NewDataLocation(dataFileName, partitionPath string) string
 	NewTableMetadataFileLocation(newVersion int) (string, error)
 	NewMetadataLocation(metadataFileName string) string
 }
 
 type simpleLocationProvider struct {
-	tableLoc     *url.URL
 	tableProps   iceberg.Properties
-	dataPath     *url.URL
-	metadataPath *url.URL
+	dataPath     string
+	metadataPath string
 }
 
-func (slp *simpleLocationProvider) NewDataLocation(dataFileName string) string {
-	return slp.dataPath.JoinPath(dataFileName).String()
+// joinLocationPath appends components using forward slashes.
+// It trims trailing slashes from the base but does not otherwise clean,
+// encode, or decode the local path or URI.
+func joinLocationPath(location string, elem ...string) string {
+	base := strings.TrimRight(location, "/")
+	// The common zero- and one-component cases already need just one
+	// allocation. Keep their direct concatenation path.
+	if len(elem) < 2 {
+		return base + "/" + strings.Join(elem, "/")
+	}
+
+	size := len(base) + len(elem)
+	for _, component := range elem {
+		size += len(component)
+	}
+
+	var b strings.Builder
+	b.Grow(size)
+	b.WriteString(base)
+	b.WriteByte('/')
+	for i, component := range elem {
+		if i > 0 {
+			b.WriteByte('/')
+		}
+		b.WriteString(component)
+	}
+
+	return b.String()
+}
+
+func (slp *simpleLocationProvider) NewDataLocation(dataFileName, partitionPath string) string {
+	if partitionPath == "" {
+		return joinLocationPath(slp.dataPath, dataFileName)
+	}
+
+	return joinLocationPath(slp.dataPath, partitionPath, dataFileName)
 }
 
 func (slp *simpleLocationProvider) NewTableMetadataFileLocation(newVersion int) (string, error) {
@@ -84,41 +118,22 @@ func (slp *simpleLocationProvider) NewTableMetadataFileLocation(newVersion int) 
 }
 
 func (slp *simpleLocationProvider) NewMetadataLocation(metadataFileName string) string {
-	return slp.metadataPath.JoinPath(metadataFileName).String()
+	return joinLocationPath(slp.metadataPath, metadataFileName)
 }
 
-func newSimpleLocationProvider(tableLoc *url.URL, tableProps iceberg.Properties) (*simpleLocationProvider, error) {
-	out := &simpleLocationProvider{
-		tableLoc:   tableLoc,
-		tableProps: tableProps,
+func newSimpleLocationProvider(tableLoc string, tableProps iceberg.Properties) *simpleLocationProvider {
+	return &simpleLocationProvider{
+		tableProps:   tableProps,
+		dataPath:     tableProps.Get(WriteDataPathKey, joinLocationPath(tableLoc, "data")),
+		metadataPath: tableProps.Get(WriteMetadataPathKey, joinLocationPath(tableLoc, "metadata")),
 	}
-
-	var err error
-	if propPath, ok := tableProps[WriteDataPathKey]; ok {
-		out.dataPath, err = url.Parse(propPath)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		out.dataPath = out.tableLoc.JoinPath("data")
-	}
-
-	if propPath, ok := tableProps[WriteMetadataPathKey]; ok {
-		out.metadataPath, err = url.Parse(propPath)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		out.metadataPath = out.tableLoc.JoinPath("metadata")
-	}
-
-	return out, nil
 }
 
 type objectStoreLocationProvider struct {
 	*simpleLocationProvider
 
 	includePartitionPaths bool
+	context               string
 }
 
 func computeHash(dataFileName string) string {
@@ -142,41 +157,81 @@ func computeHash(dataFileName string) string {
 	return string(hashPath[:])
 }
 
-func (p *objectStoreLocationProvider) NewDataLocation(dataFileName string) string {
-	if path.Dir(dataFileName) != "." {
-		return p.simpleLocationProvider.NewDataLocation(dataFileName)
+// NewDataLocation places the entropy hash right under the data path, like the
+// Java implementation. External data paths also include the database/table
+// context, so two tables sharing a storage prefix do not share file locations.
+func (p *objectStoreLocationProvider) NewDataLocation(dataFileName, partitionPath string) string {
+	if !p.includePartitionPaths {
+		hash := computeHash(dataFileName)
+		if p.context != "" {
+			return joinLocationPath(p.dataPath, hash, p.context, dataFileName)
+		}
+
+		return joinLocationPath(p.dataPath, hash+"-"+dataFileName)
 	}
 
-	hashedPath := computeHash(dataFileName)
-	if p.includePartitionPaths {
-		return p.simpleLocationProvider.dataPath.JoinPath(hashedPath, dataFileName).String()
-	} else {
-		return p.simpleLocationProvider.dataPath.JoinPath(hashedPath + "-" + dataFileName).String()
+	if partitionPath != "" {
+		dataFileName = partitionPath + "/" + dataFileName
 	}
+
+	if p.context != "" {
+		return joinLocationPath(p.dataPath, computeHash(dataFileName), p.context, dataFileName)
+	}
+
+	return joinLocationPath(p.dataPath, computeHash(dataFileName), dataFileName)
 }
 
-func newObjectStoreLocationProvider(tableLoc *url.URL, tableProps iceberg.Properties) (*objectStoreLocationProvider, error) {
-	slp, err := newSimpleLocationProvider(tableLoc, tableProps)
-	if err != nil {
-		return nil, err
+// objectStorePathContext matches the database/table suffix Java adds when
+// write.data.path is outside the table location. Skip URI scheme and authority
+// without interpreting percent escapes, queries, or fragments in path names.
+func objectStorePathContext(tableLoc string) string {
+	location := strings.TrimRight(tableLoc, "/")
+	if scheme := strings.Index(location, "://"); scheme >= 0 {
+		_, path, ok := strings.Cut(location[scheme+3:], "/")
+		if !ok {
+			return ""
+		}
+		location = path
+	}
+
+	location = strings.Trim(location, "/")
+	lastSlash := strings.LastIndexByte(location, '/')
+	if lastSlash < 0 {
+		return location
+	}
+
+	parent := location[:lastSlash]
+	parentSlash := strings.LastIndexByte(parent, '/')
+
+	return parent[parentSlash+1:] + "/" + location[lastSlash+1:]
+}
+
+func locationIsWithinTable(location, tableLoc string) bool {
+	location = strings.TrimRight(location, "/")
+	tableLoc = strings.TrimRight(tableLoc, "/")
+
+	return location == tableLoc || strings.HasPrefix(location, tableLoc+"/")
+}
+
+func newObjectStoreLocationProvider(tableLoc string, tableProps iceberg.Properties) *objectStoreLocationProvider {
+	simple := newSimpleLocationProvider(tableLoc, tableProps)
+	var context string
+	if !locationIsWithinTable(simple.dataPath, tableLoc) {
+		context = objectStorePathContext(tableLoc)
 	}
 
 	return &objectStoreLocationProvider{
-		simpleLocationProvider: slp,
+		simpleLocationProvider: simple,
+		context:                context,
 		includePartitionPaths: tableProps.GetBool(WriteObjectStorePartitionedPathsKey,
 			WriteObjectStorePartitionedPathsDefault),
-	}, nil
+	}
 }
 
 func LoadLocationProvider(tableLocation string, tableProps iceberg.Properties) (LocationProvider, error) {
-	u, err := url.Parse(tableLocation)
-	if err != nil {
-		return nil, err
-	}
-
 	if tableProps.GetBool(ObjectStoreEnabledKey, ObjectStoreEnabledDefault) {
-		return newObjectStoreLocationProvider(u, tableProps)
+		return newObjectStoreLocationProvider(tableLocation, tableProps), nil
 	}
 
-	return newSimpleLocationProvider(u, tableProps)
+	return newSimpleLocationProvider(tableLocation, tableProps), nil
 }

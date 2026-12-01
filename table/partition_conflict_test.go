@@ -19,10 +19,13 @@ package table
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"math"
 	"path/filepath"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/google/uuid"
@@ -98,7 +101,7 @@ func writeTestManifest(
 	require.NoError(t, err)
 
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df.Build()).
-		SequenceNum(1).
+		DataSequenceNumber(1).
 		Build()
 
 	manifestPath := filepath.ToSlash(filepath.Join(dir, fmt.Sprintf("manifest-%d.avro", snapshotID)))
@@ -107,7 +110,7 @@ func writeTestManifest(
 	require.NoError(t, err)
 
 	fs := iceio.LocalFS{}
-	f, err := fs.Create(manifestPath)
+	f, err := fs.Create(context.Background(), manifestPath)
 	require.NoError(t, err)
 	_, err = f.Write(buf.Bytes())
 	require.NoError(t, err)
@@ -126,7 +129,7 @@ func writeTestManifestList(
 
 	listPath := filepath.ToSlash(filepath.Join(dir, fmt.Sprintf("snap-%d-manifests.avro", snapshotID)))
 	fs := iceio.LocalFS{}
-	f, err := fs.Create(listPath)
+	f, err := fs.Create(context.Background(), listPath)
 	require.NoError(t, err)
 
 	seqNum := int64(1)
@@ -168,7 +171,7 @@ func buildPartitionedContext(
 	current, err := builder.Build()
 	require.NoError(t, err)
 
-	ctx, err := newConflictContext(writerBaseMeta, current, MainBranch, iceio.LocalFS{}, true)
+	ctx, err := newConflictContext(t.Context(), writerBaseMeta, current, MainBranch, iceio.LocalFS{}, true)
 	require.NoError(t, err)
 
 	return ctx
@@ -240,10 +243,10 @@ func TestEqDeletePartitionsToFilterDeduplicatesPartitions(t *testing.T) {
 	filter, err := eqDeletePartitionsToFilter(files, countingMeta)
 	require.NoError(t, err)
 
-	expected := iceberg.NewOr(
-		iceberg.EqualTo(iceberg.Reference("region"), "us-east-1"),
-		iceberg.EqualTo(iceberg.Reference("region"), "eu-west-1"),
-	)
+	expected := iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference("region"), []iceberg.Literal{
+		iceberg.StringLiteral("us-east-1"),
+		iceberg.StringLiteral("eu-west-1"),
+	})
 	assert.True(t, filter.Equals(expected), "duplicate equality-delete partitions should produce one filter term")
 	assert.Equal(t, 1, countingMeta.currentSchemaCalls,
 		"the current schema should be cloned once per filter")
@@ -292,7 +295,7 @@ func TestValidateNoConflictingDataFilesInPartitions_SnapshotIsolationIsNoOp(t *t
 	)
 	head := int64(1)
 	meta := partitionedConflictMeta(t, schema, 1, &head)
-	ctx, err := newConflictContext(meta, meta, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
 	spec := meta.PartitionSpec()
@@ -316,7 +319,7 @@ func TestValidateNoConflictingDataFilesInPartitions_EmptyInputsNoOp(t *testing.T
 	)
 	head := int64(1)
 	meta := partitionedConflictMeta(t, schema, 1, &head)
-	ctx, err := newConflictContext(meta, meta, MainBranch, nil, true)
+	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
 	require.NoError(t, validateNoConflictingDataFilesInPartitions(ctx, nil, IsolationSerializable))
@@ -406,6 +409,165 @@ func TestRowDeltaValidate_SamePartitionRejected(t *testing.T) {
 	assert.ErrorIs(t, err, ErrConflictingDataFiles)
 }
 
+func TestRowDeltaValidate_NestedPartitionSources(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "device", Type: iceberg.NewStructType(iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{FieldID: 1000, SourceIDs: []int{1}, Name: "root_id", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{FieldID: 1001, SourceIDs: []int{3}, Name: "device_id", Transform: iceberg.IdentityTransform{}},
+	)
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, "file:///tmp/nested-conflict",
+		iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+	baseID := int64(199)
+	builder, err := MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+	require.NoError(t, builder.AddSnapshot(&Snapshot{
+		SnapshotID: baseID, SequenceNumber: 1, TimestampMs: meta.LastUpdatedMillis() + 1,
+		Summary: &Summary{Operation: OpAppend},
+	}))
+	require.NoError(t, builder.SetSnapshotRef(MainBranch, baseID, BranchRef))
+	meta, err = builder.Build()
+	require.NoError(t, err)
+	spec = meta.PartitionSpec()
+	rootID, nestedID := spec.Field(0).FieldID, spec.Field(1).FieldID
+
+	for _, tc := range []struct {
+		name          string
+		deleteValue   any
+		appendedValue any
+		wantConflict  bool
+	}{
+		{name: "matching nested value", deleteValue: int64(7), appendedValue: int64(7), wantConflict: true},
+		{name: "different nested value", deleteValue: int64(7), appendedValue: int64(8)},
+		{name: "matching null", wantConflict: true},
+		{name: "null and non-null", appendedValue: int64(7)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.ToSlash(t.TempDir())
+			concurrentID := int64(200)
+			dataPartition := map[int]any{rootID: int64(9), nestedID: tc.appendedValue}
+			manifest := writeTestManifest(t, dir, spec, meta.CurrentSchema(), concurrentID, dataPartition, dir+"/data.parquet")
+			list := writeTestManifestList(t, dir, concurrentID, []iceberg.ManifestFile{manifest})
+			cc := buildPartitionedContext(t, meta, list, baseID, concurrentID)
+			deleteFile := equalityDeleteTestFile(t, spec, dir+"/delete.parquet",
+				map[int]any{rootID: int64(9), nestedID: tc.deleteValue})
+
+			err := validateNoConflictingDataFilesInPartitions(cc, []iceberg.DataFile{deleteFile}, IsolationSerializable)
+			if tc.wantConflict {
+				require.ErrorIs(t, err, ErrConflictingDataFiles)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestEqDeleteConflictGroupsNestedSourceValues(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "device", Type: iceberg.NewStructType(iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		FieldID: 1000, SourceIDs: []int{3}, Name: "device_id", Transform: iceberg.IdentityTransform{},
+	})
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, "file:///tmp/nested-conflict",
+		iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+	spec = meta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+	files := []iceberg.DataFile{
+		equalityDeleteTestFile(t, spec, "first.parquet", map[int]any{fieldID: int64(7)}),
+		equalityDeleteTestFile(t, spec, "second.parquet", map[int]any{fieldID: int64(8)}),
+		equalityDeleteTestFile(t, spec, "null.parquet", map[int]any{fieldID: nil}),
+	}
+	filter, err := eqDeletePartitionsToFilter(files, meta)
+	require.NoError(t, err)
+	want := iceberg.NewOr(
+		iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference("device.id"),
+			[]iceberg.Literal{iceberg.Int64Literal(7), iceberg.Int64Literal(8)}),
+		iceberg.IsNull(iceberg.Reference("device.id")),
+	)
+	require.True(t, filter.Equals(want), "got %s", filter)
+	_, err = iceberg.BindExpr(meta.CurrentSchema(), filter, true)
+	require.NoError(t, err)
+	_, err = iceberg.BindExpr(meta.CurrentSchema(), filter, false)
+	require.NoError(t, err)
+}
+
+type conflictSchemaOverride struct {
+	Metadata
+	schema *iceberg.Schema
+}
+
+func (m conflictSchemaOverride) CurrentSchema() *iceberg.Schema { return m.schema }
+
+func TestEqDeleteConflictAmbiguousSourceNameFallsBack(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "other", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "device", Type: iceberg.NewStructType(iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+	)
+	meta := partitionedConflictMeta(t, schema, 3, nil)
+	spec := meta.PartitionSpec()
+	deleteFile := equalityDeleteTestFile(t, spec, "delete.parquet", map[int]any{spec.Field(0).FieldID: int64(7)})
+
+	// These two field IDs have the same dotted path, so a name predicate
+	// cannot safely distinguish the nested source from the top-level field.
+	ambiguous := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "device.id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "device", Type: iceberg.NewStructType(iceberg.NestedField{ID: 3, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+	)
+	filter, err := eqDeletePartitionsToFilter([]iceberg.DataFile{deleteFile}, conflictSchemaOverride{Metadata: meta, schema: ambiguous})
+	require.NoError(t, err)
+	require.True(t, filter.Equals(iceberg.AlwaysTrue{}), "got %s", filter)
+}
+
+func TestEqDeleteConflictUsesCurrentNestedName(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "device", Type: iceberg.NewStructType(iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+	)
+	meta := partitionedConflictMeta(t, schema, 2, nil)
+	spec := meta.PartitionSpec()
+	deleteFile := equalityDeleteTestFile(t, spec, "delete.parquet", map[int]any{spec.Field(0).FieldID: int64(7)})
+
+	renamed := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "sensor", Type: iceberg.NewStructType(iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+	)
+	builder, err := MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+	require.NoError(t, builder.AddSchema(renamed))
+	require.NoError(t, builder.SetCurrentSchemaID(1))
+	meta, err = builder.Build()
+	require.NoError(t, err)
+
+	filter, err := eqDeletePartitionsToFilter([]iceberg.DataFile{deleteFile}, meta)
+	require.NoError(t, err)
+	want := iceberg.EqualTo(iceberg.Reference("sensor.id"), int64(7))
+	require.True(t, filter.Equals(want), "got %s", filter)
+}
+
+func TestEqDeleteConflictCaseInsensitiveAmbiguityFailsClosed(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "device", Type: iceberg.NewStructType(iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+		iceberg.NestedField{ID: 3, Name: "DEVICE", Type: iceberg.NewStructType(iceberg.NestedField{ID: 4, Name: "id", Type: iceberg.PrimitiveTypes.Int64})},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		FieldID: 1000, SourceIDs: []int{2}, Name: "device_id", Transform: iceberg.IdentityTransform{},
+	})
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, "file:///tmp/nested-conflict",
+		iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+	spec = meta.PartitionSpec()
+	deleteFile := equalityDeleteTestFile(t, spec, "delete.parquet", map[int]any{spec.Field(0).FieldID: int64(7)})
+	filter, err := eqDeletePartitionsToFilter([]iceberg.DataFile{deleteFile}, meta)
+	require.NoError(t, err)
+
+	_, err = iceberg.BindExpr(meta.CurrentSchema(), filter, false)
+	require.Error(t, err, "case-insensitive ambiguity must not bind to the wrong field")
+}
+
 func TestRowDeltaValidate_NullIdentityPartitionRejected(t *testing.T) {
 	dir := filepath.ToSlash(t.TempDir())
 
@@ -440,6 +602,73 @@ func TestRowDeltaValidate_NullIdentityPartitionRejected(t *testing.T) {
 	err = validateNoConflictingDataFilesInPartitions(ctx, []iceberg.DataFile{eqDf.Build()}, IsolationSerializable)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrConflictingDataFiles)
+}
+
+// ---------------------------------------------------------------------------
+// NaN identity partition: Bind rejects x = NaN, so the filter uses IsNaN
+// ---------------------------------------------------------------------------
+
+func TestEqDeletePartitionsToFilterUsesIsNaNForNaNPartition(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "score", Type: iceberg.PrimitiveTypes.Float64},
+	)
+	meta := partitionedConflictMeta(t, schema, 2, nil)
+	spec := meta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+
+	filter, err := eqDeletePartitionsToFilter([]iceberg.DataFile{
+		equalityDeleteTestFile(t, spec, "eq-nan.parquet", map[int]any{fieldID: math.NaN()}),
+	}, meta)
+	require.NoError(t, err)
+
+	expected := iceberg.IsNaN(iceberg.Reference("score"))
+	assert.True(t, filter.Equals(expected), "got %s, want %s", filter, expected)
+	_, err = iceberg.BindExpr(schema, filter, true)
+	require.NoError(t, err)
+}
+
+func checkNaNPartitionEqDeleteConflict(t *testing.T, concurrentValue float64) error {
+	t.Helper()
+	dir := filepath.ToSlash(t.TempDir())
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "score", Type: iceberg.PrimitiveTypes.Float64},
+	)
+
+	writerBaseID := int64(259)
+	baseMeta := partitionedConflictMeta(t, schema, 2, &writerBaseID)
+	concSnapshotID := int64(260)
+
+	spec := baseMeta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+
+	mf := writeTestManifest(t, dir, spec, schema, concSnapshotID,
+		map[int]any{fieldID: concurrentValue}, dir+"/score-data.parquet")
+	listPath := writeTestManifestList(t, dir, concSnapshotID, []iceberg.ManifestFile{mf})
+
+	ctx := buildPartitionedContext(t, baseMeta, listPath, writerBaseID, concSnapshotID)
+	require.Len(t, ctx.concurrent, 1)
+
+	eqDf, err := iceberg.NewDataFileBuilder(
+		spec, iceberg.EntryContentEqDeletes,
+		dir+"/nan-score-eq-del.parquet", iceberg.ParquetFile,
+		map[int]any{fieldID: math.NaN()}, nil, nil, 1, 1024,
+	)
+	require.NoError(t, err)
+
+	return validateNoConflictingDataFilesInPartitions(ctx, []iceberg.DataFile{eqDf.Build()}, IsolationSerializable)
+}
+
+func TestRowDeltaValidate_NaNIdentityPartitionRejected(t *testing.T) {
+	err := checkNaNPartitionEqDeleteConflict(t, math.NaN())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrConflictingDataFiles)
+}
+
+func TestRowDeltaValidate_NaNIdentityPartitionDifferentAllowed(t *testing.T) {
+	require.NoError(t, checkNaNPartitionEqDeleteConflict(t, 1.5))
 }
 
 // ---------------------------------------------------------------------------
@@ -801,4 +1030,182 @@ func TestRowDeltaValidate_DayTransformFallsBackToAlwaysTrue(t *testing.T) {
 	err = validateNoConflictingDataFilesInPartitions(ctx, []iceberg.DataFile{eqDf.Build()}, IsolationSerializable)
 	require.Error(t, err, "day-partitioned eq-delete must trigger conservative AlwaysTrue fallback even for a different day")
 	assert.ErrorIs(t, err, ErrConflictingDataFiles)
+}
+
+func TestEqDeleteConflictSingleFieldWithNullAndSeparatedValues(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "region", Type: iceberg.PrimitiveTypes.String},
+	)
+	meta := partitionedConflictMeta(t, schema, 1, nil)
+	spec := meta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+
+	var files []iceberg.DataFile
+	values := []any{"west", "east", nil, "central"}
+	for i := range 32 {
+		value := values[i%len(values)]
+		files = append(files, equalityDeleteTestFile(t, spec,
+			fmt.Sprintf("delete-%d.parquet", i), map[int]any{fieldID: value}))
+	}
+	filter, err := eqDeletePartitionsToFilter(files, meta)
+	require.NoError(t, err)
+
+	want := iceberg.NewOr(
+		iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference("region"),
+			[]iceberg.Literal{
+				iceberg.StringLiteral("west"),
+				iceberg.StringLiteral("east"),
+				iceberg.StringLiteral("central"),
+			}),
+		iceberg.IsNull(iceberg.Reference("region")),
+	)
+	require.True(t, filter.Equals(want), "single-field values must be grouped without dropping nulls")
+	_, err = iceberg.BindExpr(meta.CurrentSchema(), filter, true)
+	require.NoError(t, err)
+}
+
+func TestEqDeleteConflictLargeMultiFieldPredicateBinds(t *testing.T) {
+	const fieldCount = 3
+	fields := make([]iceberg.NestedField, fieldCount)
+	partFields := make([]iceberg.PartitionField, fieldCount)
+	for i := range fields {
+		fields[i] = iceberg.NestedField{
+			ID: i + 1, Name: fmt.Sprintf("field_%d", i), Type: iceberg.PrimitiveTypes.String,
+		}
+		partFields[i] = iceberg.PartitionField{
+			FieldID: 1000 + i, SourceIDs: []int{i + 1},
+			Name: fmt.Sprintf("field_%d", i), Transform: iceberg.IdentityTransform{},
+		}
+	}
+	schema := iceberg.NewSchema(0, fields...)
+	spec := iceberg.NewPartitionSpec(partFields...)
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, "file:///tmp/conflict-balanced",
+		iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	files := make([]iceberg.DataFile, 256)
+	for i := range files {
+		p := make(map[int]any, fieldCount)
+		for field := range fieldCount {
+			p[1000+field] = fmt.Sprintf("v-%d-%d", i, field)
+		}
+		files[i] = equalityDeleteTestFile(t, spec, fmt.Sprintf("del-%d.parquet", i), p)
+	}
+
+	filter, err := eqDeletePartitionsToFilter(files, meta)
+	require.NoError(t, err)
+	require.Equal(t, iceberg.OpOr, filter.Op())
+	_, err = iceberg.BindExpr(meta.CurrentSchema(), filter, true)
+	require.NoError(t, err)
+}
+
+func TestEqDeleteConflictLargeSparseSetPreservesMetricsPruning(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "value", Type: iceberg.PrimitiveTypes.Int32})
+	meta := partitionedConflictMeta(t, schema, 1, nil)
+	spec := meta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+	files := make([]iceberg.DataFile, 401)
+	for i := range files {
+		files[i] = equalityDeleteTestFile(t, spec, fmt.Sprintf("delete-%d.parquet", i), map[int]any{fieldID: int32(i * 2)})
+	}
+	filter, err := eqDeletePartitionsToFilter(files, meta)
+	require.NoError(t, err)
+	evaluate, err := newInclusiveMetricsEvaluator(schema, filter, true, true)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		value int32
+		want  bool
+	}{{0, true}, {1, false}, {199, false}, {200, true}, {399, false}, {400, true}, {799, false}, {800, true}, {801, false}} {
+		raw, err := iceberg.NewLiteral(tc.value).MarshalBinary()
+		require.NoError(t, err)
+		got, err := evaluate(inclusiveMetricsInTestFile(t, raw, raw))
+		require.NoError(t, err)
+		require.Equalf(t, tc.want, got, "value=%d", tc.value)
+	}
+}
+
+// A NaN partition must stay out of the IN set, because Go map lookup cannot
+// find a NaN key, and match through IsNaN, because Bind rejects x = NaN.
+func TestEqDeleteConflictNaNPartition(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "value", Type: iceberg.PrimitiveTypes.Float64})
+	meta := partitionedConflictMeta(t, schema, 1, nil)
+	spec := meta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+	values := []float64{1, 2, 3, 4, 5, 6, 7, math.NaN()}
+	files := make([]iceberg.DataFile, 32)
+	for i := range files {
+		value := values[i%len(values)]
+		files[i] = equalityDeleteTestFile(t, spec, fmt.Sprintf("delete-%d.parquet", i), map[int]any{fieldID: value})
+	}
+	filter, err := eqDeletePartitionsToFilter(files, meta)
+	require.NoError(t, err)
+	filters := newKeyDefaultMapWrapErr(func(id int) (iceberg.BooleanExpression, error) {
+		return buildPartitionProjection(id, meta, schema, filter, true)
+	})
+	evaluate, err := buildPartitionEvaluator(spec.ID(), meta, schema, filters, true)
+	require.NoError(t, err)
+	for _, i := range []int{0, 6, 7} {
+		got, err := evaluate(files[i])
+		require.NoError(t, err)
+		require.True(t, got, "partition %d must match", i)
+	}
+}
+
+func TestEqDeleteConflictDecimalPrecisionPreservesGrouping(t *testing.T) {
+	// DecimalLiteral.Type reports decimal(9, scale), even when the source
+	// column has higher precision. Grouping must use the actual source scale.
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.MustDecimalTypeOf(18, 2)},
+	)
+	meta := partitionedConflictMeta(t, schema, 1, nil)
+	spec := meta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+
+	values := []iceberg.Decimal{
+		{Val: decimal128.FromI64(123), Scale: 2},
+		{Val: decimal128.FromI64(456), Scale: 2},
+		{Val: decimal128.FromI64(789), Scale: 2},
+	}
+	files := make([]iceberg.DataFile, len(values))
+	literals := make([]iceberg.Literal, len(values))
+	for i, value := range values {
+		files[i] = equalityDeleteTestFile(t, spec, fmt.Sprintf("decimal-%d.parquet", i),
+			map[int]any{fieldID: value})
+		literals[i] = iceberg.NewLiteral(value)
+	}
+
+	filter, err := eqDeletePartitionsToFilter(files, meta)
+	require.NoError(t, err)
+	want := iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference("amount"), literals)
+	require.True(t, filter.Equals(want), "decimal precision must not disable safe IN grouping")
+
+	_, err = iceberg.BindExpr(meta.CurrentSchema(), filter, true)
+	require.NoError(t, err)
+}
+
+func TestEqDeleteConflictCastValuePreservesEqualityPredicate(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "value", Type: iceberg.PrimitiveTypes.Float64},
+	)
+	meta := partitionedConflictMeta(t, schema, 1, nil)
+	spec := meta.PartitionSpec()
+	fieldID := spec.Field(0).FieldID
+
+	files := []iceberg.DataFile{
+		equalityDeleteTestFile(t, spec, "float-1.parquet", map[int]any{fieldID: float64(1)}),
+		equalityDeleteTestFile(t, spec, "cast-nan.parquet", map[int]any{fieldID: "NaN"}),
+		equalityDeleteTestFile(t, spec, "float-2.parquet", map[int]any{fieldID: float64(2)}),
+	}
+
+	filter, err := eqDeletePartitionsToFilter(files, meta)
+	require.NoError(t, err)
+	want := iceberg.NewOr(
+		iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference("value"), []iceberg.Literal{
+			iceberg.Float64Literal(1), iceberg.Float64Literal(2),
+		}),
+		iceberg.IsNaN(iceberg.Reference("value")),
+	)
+	require.True(t, filter.Equals(want), "got %s: cast values must stay out of the IN set, and a cast to NaN must use IsNaN", filter)
+	_, err = iceberg.BindExpr(meta.CurrentSchema(), filter, true)
+	require.NoError(t, err)
 }

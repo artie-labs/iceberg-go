@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"maps"
 	"math"
 	"math/big"
 	"strconv"
@@ -46,7 +47,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
-	internal2 "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/iomock"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/table/internal"
@@ -102,11 +103,11 @@ type trackingFileSystem struct {
 	file *trackingOpenFile
 }
 
-func (f *trackingFileSystem) Open(name string) (iceio.File, error) {
+func (f *trackingFileSystem) Open(_ context.Context, name string) (iceio.File, error) {
 	return f.file, nil
 }
 
-func (f *trackingFileSystem) Remove(name string) error {
+func (f *trackingFileSystem) Remove(_ context.Context, name string) error {
 	return nil
 }
 
@@ -467,19 +468,19 @@ func getCollector() map[int]internal.StatisticsCollector {
 			FieldID:    13,
 			Mode:       modeFull,
 			ColName:    "small_dec",
-			IcebergTyp: iceberg.DecimalTypeOf(8, 2),
+			IcebergTyp: iceberg.MustDecimalTypeOf(8, 2),
 		},
 		14: {
 			FieldID:    14,
 			Mode:       modeFull,
 			ColName:    "med_dec",
-			IcebergTyp: iceberg.DecimalTypeOf(16, 2),
+			IcebergTyp: iceberg.MustDecimalTypeOf(16, 2),
 		},
 		15: {
 			FieldID:    15,
 			Mode:       modeFull,
 			ColName:    "large_dec",
-			IcebergTyp: iceberg.DecimalTypeOf(24, 2),
+			IcebergTyp: iceberg.MustDecimalTypeOf(24, 2),
 		},
 	}
 }
@@ -588,16 +589,16 @@ func TestMetricsPrimitiveTypes(t *testing.T) {
 	assertBounds(t, df.LowerBoundValues()[11], iceberg.PrimitiveTypes.UUID,
 		uuid.NewMD5(uuid.NameSpaceDNS, []byte("foo")))
 	assertBounds(t, df.LowerBoundValues()[12], iceberg.PrimitiveTypes.Binary, []byte("he"))
-	assertBounds(t, df.LowerBoundValues()[13], iceberg.DecimalTypeOf(8, 2), iceberg.Decimal{
+	assertBounds(t, df.LowerBoundValues()[13], iceberg.MustDecimalTypeOf(8, 2), iceberg.Decimal{
 		Val:   decimal128.FromI64(12345678),
 		Scale: 2,
 	})
-	assertBounds(t, df.LowerBoundValues()[14], iceberg.DecimalTypeOf(16, 2), iceberg.Decimal{
+	assertBounds(t, df.LowerBoundValues()[14], iceberg.MustDecimalTypeOf(16, 2), iceberg.Decimal{
 		Val:   decimal128.FromI64(1234567890123456),
 		Scale: 2,
 	})
 	expected, _ := (&big.Int{}).SetString("123456789012345678901234", 10)
-	assertBounds(t, df.LowerBoundValues()[15], iceberg.DecimalTypeOf(24, 2), iceberg.Decimal{
+	assertBounds(t, df.LowerBoundValues()[15], iceberg.MustDecimalTypeOf(24, 2), iceberg.Decimal{
 		Val:   decimal128.FromBigInt(expected),
 		Scale: 2,
 	})
@@ -620,16 +621,16 @@ func TestMetricsPrimitiveTypes(t *testing.T) {
 	assertBounds(t, df.UpperBoundValues()[11], iceberg.PrimitiveTypes.UUID,
 		uuid.NewMD5(uuid.NameSpaceDNS, []byte("bar")))
 	assertBounds(t, df.UpperBoundValues()[12], iceberg.PrimitiveTypes.Binary, []byte("wp"))
-	assertBounds(t, df.UpperBoundValues()[13], iceberg.DecimalTypeOf(8, 2), iceberg.Decimal{
+	assertBounds(t, df.UpperBoundValues()[13], iceberg.MustDecimalTypeOf(8, 2), iceberg.Decimal{
 		Val:   decimal128.FromI64(87654321),
 		Scale: 2,
 	})
-	assertBounds(t, df.UpperBoundValues()[14], iceberg.DecimalTypeOf(16, 2), iceberg.Decimal{
+	assertBounds(t, df.UpperBoundValues()[14], iceberg.MustDecimalTypeOf(16, 2), iceberg.Decimal{
 		Val:   decimal128.FromI64(6543210987654321),
 		Scale: 2,
 	})
 	expectedUpper, _ := (&big.Int{}).SetString("432109876543210987654321", 10)
-	assertBounds(t, df.UpperBoundValues()[15], iceberg.DecimalTypeOf(24, 2), iceberg.Decimal{
+	assertBounds(t, df.UpperBoundValues()[15], iceberg.MustDecimalTypeOf(24, 2), iceberg.Decimal{
 		Val:   decimal128.FromBigInt(expectedUpper),
 		Scale: 2,
 	})
@@ -735,6 +736,31 @@ func TestDataFileStatsFromMetaWithMalformedFixedLenDecimalStats(t *testing.T) {
 	assert.Len(t, dataFile.LowerBoundValues(), len(collector)-1)
 	assert.NotContains(t, dataFile.LowerBoundValues(), 15)
 	assert.NotContains(t, dataFile.UpperBoundValues(), 15)
+}
+
+func TestDataFileStatsFromMetaPreservesCountsWhenStatsAreMissing(t *testing.T) {
+	format := internal.GetFileFormat(iceberg.ParquetFile)
+
+	meta, tblMeta := constructTestTablePrimitiveTypes(t)
+	secondMeta, _ := constructTestTablePrimitiveTypes(t)
+	secondRowGroup := *secondMeta.RowGroups[0]
+	secondRowGroup.Columns = append(secondRowGroup.Columns[:0:0], secondRowGroup.Columns...)
+	meta.RowGroups = append(meta.RowGroups, &secondRowGroup)
+
+	const columnPos = 1 // field id 2: ints
+	meta.RowGroups[0].Columns[columnPos].MetaData.Statistics = nil
+
+	mapping, err := format.PathToIDMapping(tblMeta.CurrentSchema())
+	require.NoError(t, err)
+	stats := format.DataFileStatsFromMeta(internal.Metadata(meta), getCollector(), mapping, nil, nil)
+	secondGroupStats := format.DataFileStatsFromMeta(internal.Metadata(secondMeta), getCollector(), mapping, nil, nil)
+
+	require.Greater(t, secondGroupStats.ColSizes[2], int64(0))
+	require.Greater(t, secondGroupStats.ValueCounts[2], int64(0))
+	assert.Equal(t, 2*secondGroupStats.ColSizes[2], stats.ColSizes[2])
+	assert.Equal(t, 2*secondGroupStats.ValueCounts[2], stats.ValueCounts[2])
+	assert.NotContains(t, stats.NullValueCounts, 2)
+	assert.NotContains(t, stats.ColAggs, 2)
 }
 
 func TestDataFileStatsFromMetaDoesNotSkipInvalidatedColumnMetadata(t *testing.T) {
@@ -984,7 +1010,7 @@ func TestDecimalPhysicalTypes(t *testing.T) {
 					FieldID:    1,
 					Mode:       internal.MetricsMode{Typ: internal.MetricModeFull},
 					ColName:    "value",
-					IcebergTyp: iceberg.DecimalTypeOf(tt.precision, tt.scale),
+					IcebergTyp: iceberg.MustDecimalTypeOf(tt.precision, tt.scale),
 				},
 			}
 
@@ -1006,13 +1032,13 @@ func TestDecimalPhysicalTypes(t *testing.T) {
 			require.Contains(t, df.UpperBoundValues(), 1)
 
 			// Verify the actual values
-			minLit, err := iceberg.LiteralFromBytes(iceberg.DecimalTypeOf(tt.precision, tt.scale), df.LowerBoundValues()[1])
+			minLit, err := iceberg.LiteralFromBytes(iceberg.MustDecimalTypeOf(tt.precision, tt.scale), df.LowerBoundValues()[1])
 			require.NoError(t, err)
 			minDec := minLit.(iceberg.TypedLiteral[iceberg.Decimal]).Value()
 			assert.Equal(t, uint64(tt.expectedMin), minDec.Val.LowBits())
 			assert.Equal(t, tt.scale, minDec.Scale)
 
-			maxLit, err := iceberg.LiteralFromBytes(iceberg.DecimalTypeOf(tt.precision, tt.scale), df.UpperBoundValues()[1])
+			maxLit, err := iceberg.LiteralFromBytes(iceberg.MustDecimalTypeOf(tt.precision, tt.scale), df.UpperBoundValues()[1])
 			require.NoError(t, err)
 			maxDec := maxLit.(iceberg.TypedLiteral[iceberg.Decimal]).Value()
 			assert.Equal(t, uint64(tt.expectedMax), maxDec.Val.LowBits())
@@ -1224,7 +1250,7 @@ func TestWriteDataFileNormalizesEWKBOnDisk(t *testing.T) {
 	}, []arrow.RecordBatch{record})
 	require.NoError(t, err)
 
-	output, err := fs.Open("geo.parquet")
+	output, err := fs.Open(context.Background(), "geo.parquet")
 	require.NoError(t, err)
 	data, err := io.ReadAll(output)
 	closeErr := output.Close()
@@ -1270,10 +1296,10 @@ func ewkbWithSRID(isoWKB []byte, srid uint32) []byte {
 func TestWriteDataFileErrOnClose(t *testing.T) {
 	ctx := context.Background()
 	fm := internal.GetFileFormat(iceberg.ParquetFile)
-	mockfs := internal2.MockFS{}
+	mockfs := iomock.MockFS{}
 	mockfs.Test(t)
 
-	mockfs.On("Create", "f").Return(&internal2.MockFile{
+	mockfs.On("Create", "f").Return(&iomock.MockFile{
 		ErrOnClose: true,
 	}, nil)
 
@@ -1375,12 +1401,12 @@ func TestParquetFileWriterAbortRemovesFile(t *testing.T) {
 
 	require.NoError(t, writer.Abort())
 
-	_, err := memFS.Open(fileName)
+	_, err := memFS.Open(context.Background(), fileName)
 	require.ErrorIs(t, err, iofs.ErrNotExist)
 }
 
 func TestParquetFileWriterAbortIgnoresRemoveNotExist(t *testing.T) {
-	mockfs := internal2.MockFS{}
+	mockfs := iomock.MockFS{}
 	mockfs.Test(t)
 	mockfs.On("Create", "f").Return(&abortTestFile{}, nil)
 	mockfs.On("Remove", "f").Return(&iofs.PathError{
@@ -1398,7 +1424,7 @@ func TestParquetFileWriterAbortJoinsCloseAndRemoveErrors(t *testing.T) {
 	closeErr := errors.New("close failed")
 	removeErr := errors.New("remove failed")
 
-	mockfs := internal2.MockFS{}
+	mockfs := iomock.MockFS{}
 	mockfs.Test(t)
 	mockfs.On("Create", "f").Return(&abortTestFile{closeErr: closeErr}, nil)
 	mockfs.On("Remove", "f").Return(removeErr)
@@ -1862,6 +1888,236 @@ func TestGetWritePropertiesBloomFilter(t *testing.T) {
 		assert.False(t, wp.BloomFilterEnabledFor("name"))
 		assert.False(t, wp.BloomFilterEnabledFor("unmentioned_col"), "columns absent from properties must default to no bloom filter")
 	})
+
+	t.Run("FPP NDV and adaptive sizing", func(t *testing.T) {
+		props := iceberg.Properties{
+			internal.ParquetBloomFilterColumnEnabledKeyPrefix + ".id": "true",
+			internal.ParquetBloomFilterColumnFPPKeyPrefix + ".id":     "0.005",
+			internal.ParquetBloomFilterColumnNDVKeyPrefix + ".id":     "100",
+			internal.ParquetBloomFilterAdaptiveEnabledKey:             "TRUE",
+		}
+		wp := parquet.NewWriterProperties(format.GetWriteProperties(props).([]parquet.WriterProperty)...)
+		assert.True(t, wp.AdaptiveBloomFilterEnabled())
+		assert.True(t, wp.AdaptiveBloomFilterEnabledFor("id"))
+		assert.True(t, wp.AdaptiveBloomFilterEnabledFor("unmentioned_col"),
+			"default adaptive setting must apply to every column")
+		assert.InDelta(t, 0.005, wp.BloomFilterFPPFor("id"), 1e-10)
+		assert.InDelta(t, parquet.DefaultBloomFilterFPP, wp.BloomFilterFPPFor("unmentioned_col"), 1e-10)
+		assert.Equal(t, int64(100), wp.BloomFilterNDVFor("id"))
+		assert.Zero(t, wp.BloomFilterNDVFor("unmentioned_col"))
+		assert.True(t, wp.BloomFilterEnabledFor("id"))
+		assert.False(t, wp.BloomFilterEnabledFor("unmentioned_col"))
+	})
+
+	t.Run("adaptive disabled by default", func(t *testing.T) {
+		wp := parquet.NewWriterProperties(format.GetWriteProperties(iceberg.Properties{}).([]parquet.WriterProperty)...)
+		assert.False(t, wp.AdaptiveBloomFilterEnabled())
+		assert.False(t, wp.AdaptiveBloomFilterEnabledFor("id"))
+	})
+
+	t.Run("Java-style adaptive boolean parsing", func(t *testing.T) {
+		wp := parquet.NewWriterProperties(format.GetWriteProperties(iceberg.Properties{
+			internal.ParquetBloomFilterAdaptiveEnabledKey: "1",
+		}).([]parquet.WriterProperty)...)
+		assert.False(t, wp.AdaptiveBloomFilterEnabled())
+	})
+}
+
+func TestValidateParquetBloomFilterProperties(t *testing.T) {
+	for _, tc := range []struct {
+		key     string
+		valid   []string
+		invalid []string
+	}{
+		{
+			key:     internal.ParquetBloomFilterColumnFPPKeyPrefix + ".id",
+			valid:   []string{"0.0001", "0.01", "0.999"},
+			invalid: []string{"", "bogus", "0", "-0.1", "1", "NaN", "+Inf", "-Inf"},
+		},
+		{
+			key:     internal.ParquetBloomFilterColumnNDVKeyPrefix + ".id",
+			valid:   []string{"1", "100", "4294967295"},
+			invalid: []string{"", "bogus", "0", "-1", "1.5", "4294967296", "9223372036854775808"},
+		},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			for _, value := range tc.valid {
+				t.Run("valid/"+value, func(t *testing.T) {
+					require.NoError(t, internal.ValidateParquetWriteProperties(iceberg.Properties{tc.key: value}))
+				})
+			}
+			for _, value := range tc.invalid {
+				t.Run("invalid/"+value, func(t *testing.T) {
+					err := internal.ValidateParquetWriteProperties(iceberg.Properties{tc.key: value})
+					require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+					assert.Contains(t, err.Error(), tc.key)
+				})
+			}
+		})
+	}
+}
+
+func TestValidateAdaptiveBloomFilterFPPNearOne(t *testing.T) {
+	const fpp = "0.9999999999999999"
+	fppKey := internal.ParquetBloomFilterColumnFPPKeyPrefix + ".id"
+	enabledKey := internal.ParquetBloomFilterColumnEnabledKeyPrefix + ".id"
+	ndvKey := internal.ParquetBloomFilterColumnNDVKeyPrefix + ".id"
+	for _, tc := range []struct {
+		name    string
+		props   iceberg.Properties
+		wantErr bool
+	}{
+		{"adaptive enabled", iceberg.Properties{fppKey: fpp, enabledKey: "true", internal.ParquetBloomFilterAdaptiveEnabledKey: "true"}, true},
+		{"adaptive disabled", iceberg.Properties{fppKey: fpp, enabledKey: "true"}, false},
+		{"filter disabled", iceberg.Properties{fppKey: fpp, internal.ParquetBloomFilterAdaptiveEnabledKey: "true"}, false},
+		{"explicit NDV", iceberg.Properties{fppKey: fpp, enabledKey: "true", ndvKey: "1", internal.ParquetBloomFilterAdaptiveEnabledKey: "true"}, false},
+		{"other column NDV", iceberg.Properties{fppKey: fpp, enabledKey: "true", internal.ParquetBloomFilterColumnNDVKeyPrefix + ".other": "1", internal.ParquetBloomFilterAdaptiveEnabledKey: "true"}, true},
+		{"minimum filter size", iceberg.Properties{fppKey: fpp, enabledKey: "true", internal.ParquetBloomFilterAdaptiveEnabledKey: "true", internal.ParquetBloomFilterMaxBytesKey: "32"}, false},
+		{"ordinary FPP", iceberg.Properties{fppKey: "0.99", enabledKey: "true", internal.ParquetBloomFilterAdaptiveEnabledKey: "true"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := internal.ValidateParquetWriteProperties(tc.props)
+			if tc.wantErr {
+				require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+				assert.Contains(t, err.Error(), fppKey)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// writeSizedBloomParquet uses the table's writer properties to produce a real
+// Parquet Bloom filter. It checks every inserted distinct value for false negatives.
+func writeSizedBloomParquet(t *testing.T, props iceberg.Properties, distinct, rows int) ([]byte, int64) {
+	t.Helper()
+	require.NoError(t, internal.ValidateParquetWriteProperties(props))
+	format := internal.GetFileFormat(iceberg.ParquetFile)
+	wp := parquet.NewWriterProperties(format.GetWriteProperties(props).([]parquet.WriterProperty)...)
+	idNode := schema.NewInt32Node("id", parquet.Repetitions.Required, 1)
+	rootNode, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{idNode}, -1)
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	pw := file.NewParquetWriter(&buf, rootNode, file.WithWriterProps(wp))
+	rgw, err := pw.AppendRowGroupChecked()
+	require.NoError(t, err)
+	cw, err := rgw.NextColumn()
+	require.NoError(t, err)
+	vals := make([]int32, rows)
+	for i := range vals {
+		vals[i] = int32(i % distinct)
+	}
+	_, err = cw.(*file.Int32ColumnChunkWriter).WriteBatch(vals, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, cw.Close())
+	require.NoError(t, rgw.Close())
+	require.NoError(t, pw.Close())
+
+	reader, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	defer reader.Close()
+	rgBloom, err := reader.GetBloomFilterReader().RowGroup(0)
+	require.NoError(t, err)
+	var size int64
+	err = rgBloom.VisitColumnBloomFilter(0, func(bf metadata.BloomFilter) error {
+		if bf == nil {
+			return errors.New("no bloom filter on id")
+		}
+		size = bf.Size()
+		hasher := bf.Hasher()
+		for v := range int32(distinct) {
+			if !bf.CheckHash(hasher.Sum64(int32PhysBytes(v))) {
+				return fmt.Errorf("bloom filter returned false for inserted value %d", v)
+			}
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	return buf.Bytes(), size
+}
+
+func TestAdaptiveParquetBloomFilterSizing(t *testing.T) {
+	const maxBytes = 16384
+	const rows = 20000
+	base := iceberg.Properties{
+		internal.ParquetBloomFilterMaxBytesKey:                    "16384",
+		internal.ParquetBloomFilterColumnEnabledKeyPrefix + ".id": "true",
+		internal.ParquetDictEnabledKey:                            "false",
+	}
+	with := func(add iceberg.Properties) iceberg.Properties {
+		result := make(iceberg.Properties, len(base)+len(add))
+		maps.Copy(result, base)
+		maps.Copy(result, add)
+
+		return result
+	}
+	adaptive := with(iceberg.Properties{internal.ParquetBloomFilterAdaptiveEnabledKey: "true"})
+	lowData, lowSize := writeSizedBloomParquet(t, adaptive, 100, rows)
+	highData, highSize := writeSizedBloomParquet(t, adaptive, 10000, rows)
+	assert.Less(t, lowSize, highSize)
+	assert.LessOrEqual(t, highSize, int64(maxBytes))
+
+	_, fixedSize := writeSizedBloomParquet(t, base, 100, rows)
+	assert.Equal(t, int64(maxBytes), fixedSize)
+	assert.Less(t, lowSize, fixedSize)
+
+	for _, tc := range []struct {
+		name  string
+		props iceberg.Properties
+	}{
+		{"explicit NDV", iceberg.Properties{internal.ParquetBloomFilterColumnNDVKeyPrefix + ".id": "10"}},
+		{"minimum filter size", iceberg.Properties{internal.ParquetBloomFilterMaxBytesKey: "32"}},
+	} {
+		t.Run("FPP near one/"+tc.name, func(t *testing.T) {
+			props := with(tc.props)
+			props[internal.ParquetBloomFilterAdaptiveEnabledKey] = "true"
+			props[internal.ParquetBloomFilterColumnFPPKeyPrefix+".id"] = "0.9999999999999999"
+			_, size := writeSizedBloomParquet(t, props, 10, 20)
+			assert.Equal(t, int64(32), size)
+		})
+	}
+
+	ndvProps := with(iceberg.Properties{
+		internal.ParquetBloomFilterAdaptiveEnabledKey:         "true",
+		internal.ParquetBloomFilterColumnNDVKeyPrefix + ".id": "100",
+	})
+	_, ndvSize := writeSizedBloomParquet(t, ndvProps, 100, rows)
+	assert.Less(t, ndvSize, lowSize, "explicit NDV overrides adaptive sizing")
+
+	looseProps := with(iceberg.Properties{
+		internal.ParquetBloomFilterColumnNDVKeyPrefix + ".id": "5000",
+		internal.ParquetBloomFilterColumnFPPKeyPrefix + ".id": "0.1",
+	})
+	strictProps := with(iceberg.Properties{
+		internal.ParquetBloomFilterColumnNDVKeyPrefix + ".id": "5000",
+		internal.ParquetBloomFilterColumnFPPKeyPrefix + ".id": "0.001",
+	})
+	_, looseSize := writeSizedBloomParquet(t, looseProps, 5000, rows)
+	_, strictSize := writeSizedBloomParquet(t, strictProps, 5000, rows)
+	assert.Less(t, looseSize, strictSize, "lower FPP needs more bits for the same NDV")
+
+	alwaysKeep := func(_ *metadata.RowGroupMetaData, _ []int) (bool, error) { return true, nil }
+	for _, tc := range []struct {
+		name string
+		data []byte
+		key  int32
+	}{
+		{"low cardinality", lowData, 42},
+		{"high cardinality", highData, 9000},
+	} {
+		t.Run("point lookup/"+tc.name, func(t *testing.T) {
+			rdr := openBloomTestReader(t, tc.data)
+			rr, err := rdr.GetRecords(context.Background(), []int{0}, &internal.ParquetRowGroupTester{
+				StatsFn:    alwaysKeep,
+				BloomPreds: []internal.RowGroupBloomPred{{FieldID: 1, PhysBytes: [][]byte{int32PhysBytes(tc.key)}}},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, int64(rows), countRecords(t, rr), "a present value must never prune its row group")
+		})
+	}
 }
 
 func TestParquetRowGroupTargetSizeBytes(t *testing.T) {
@@ -1979,7 +2235,7 @@ func TestParquetRowGroupTargetRotatesBeforeNextBatch(t *testing.T) {
 			}, []arrow.RecordBatch{first, second})
 			require.NoError(t, err)
 
-			input, err := fsys.Open("row-groups.parquet")
+			input, err := fsys.Open(context.Background(), "row-groups.parquet")
 			require.NoError(t, err)
 			defer input.Close()
 
@@ -3185,7 +3441,8 @@ func TestWriteDataFileGeoBounds(t *testing.T) {
 
 	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrowSchema, strings.NewReader(`[
 		{"id": 1, "geom": "`+wkbStr("POINT (30 10)")+`", "geog": "`+wkbStr("POINT (20 5)")+`"},
-		{"id": 2, "geom": "`+wkbStr("POINT (5 40)")+`", "geog": null}
+		{"id": 2, "geom": "`+wkbStr("POINT (5 40)")+`", "geog": null},
+		{"id": 3, "geom": null, "geog": "`+wkbStr("POINT (20 5)")+`"}
 	]`))
 	require.NoError(t, err)
 	defer rec.Release()
@@ -3220,7 +3477,7 @@ func TestWriteDataFileGeoBounds(t *testing.T) {
 		df := writeWithGeomMode(t, internal.MetricsMode{Typ: internal.MetricModeFull})
 		lower, upper := df.LowerBoundValues(), df.UpperBoundValues()
 
-		// Geometry bounds span both rows: lower (5, 10), upper (30, 40), encoded as
+		// Geometry bounds span both non-null rows: lower (5, 10), upper (30, 40), encoded as
 		// two little-endian float64 coordinates (16 bytes), not WKB.
 		require.Len(t, lower[2], 16)
 		require.Len(t, upper[2], 16)
@@ -3238,7 +3495,13 @@ func TestWriteDataFileGeoBounds(t *testing.T) {
 		assert.True(t, geomType.Equals(lit.Type()), "want geo type, got %s", lit.Type())
 		assert.Equal(t, geoBoundBytes(5, 10), lit.(iceberg.GeoLiteral).Value())
 
-		// Null counts are still recorded for geo columns.
+		// Null counts are still recorded for geo columns. The Parquet writer
+		// omits the Statistics block (min, max, null count) for GEOMETRY/
+		// GEOGRAPHY column chunks, so these come from the Arrow data rather
+		// than the footer.
+		require.Contains(t, df.NullValueCounts(), 2)
+		assert.Equal(t, int64(1), df.NullValueCounts()[2])
+		require.Contains(t, df.NullValueCounts(), 3)
 		assert.Equal(t, int64(1), df.NullValueCounts()[3])
 	})
 
@@ -3257,6 +3520,92 @@ func TestWriteDataFileGeoBounds(t *testing.T) {
 			df := writeWithGeomMode(t, tt.mode)
 			assert.NotContains(t, df.LowerBoundValues(), 2, "geometry lower bound must be omitted for %s", tt.mode.Typ)
 			assert.NotContains(t, df.UpperBoundValues(), 2, "geometry upper bound must be omitted for %s", tt.mode.Typ)
+
+			// Counts mode still records the geometry null count; none records nothing.
+			if tt.mode.Typ == internal.MetricModeCounts {
+				require.Contains(t, df.NullValueCounts(), 2, "counts mode must record the geometry null count")
+				assert.Equal(t, int64(1), df.NullValueCounts()[2])
+			} else {
+				assert.NotContains(t, df.NullValueCounts(), 2)
+			}
+		})
+	}
+}
+
+// TestWriteDataFileNestedGeoNullCount checks the metrics for geo columns nested
+// in a struct, a list and a map. The Parquet GEOMETRY logical type drops the
+// leaf's footer statistics, so null counts and bounds are computed from the
+// Arrow data. Null counts follow Parquet's leaf null_count: a null leaf, a null
+// parent, and an empty list or map each count once.
+func TestWriteDataFileNestedGeoNullCount(t *testing.T) {
+	iceSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+		iceberg.NestedField{ID: 2, Name: "s", Required: false, Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "g", Type: iceberg.GeometryType{}, Required: false},
+		)},
+		iceberg.NestedField{ID: 4, Name: "l", Required: false, Type: iceberg.NewListType(5, iceberg.GeometryType{}, false)},
+		iceberg.NestedField{ID: 6, Name: "m", Required: false, Type: iceberg.NewMapType(7, iceberg.PrimitiveTypes.String, 8, iceberg.GeometryType{}, false)},
+	)
+
+	arrowSchema, err := table.SchemaToArrowSchema(iceSchema, nil, true, false)
+	require.NoError(t, err)
+
+	wkbHex := func(s string) string {
+		g, err := wktToWKB(s)
+		require.NoError(t, err)
+
+		return g.String()
+	}
+
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrowSchema, strings.NewReader(`[
+		{"id": 1, "s": {"g": "`+wkbHex("POINT (1 2)")+`"},
+		 "l": ["`+wkbHex("POINT (3 4)")+`", null, "`+wkbHex("POINT (-1 7)")+`"],
+		 "m": [{"key": "a", "value": "`+wkbHex("POINT (5 6)")+`"}, {"key": "b", "value": null}]},
+		{"id": 2, "s": null, "l": null, "m": null},
+		{"id": 3, "s": {"g": null}, "l": [], "m": []}
+	]`))
+	require.NoError(t, err)
+	defer rec.Release()
+
+	full := internal.MetricsMode{Typ: internal.MetricModeFull}
+	fm := internal.GetFileFormat(iceberg.ParquetFile)
+	df, err := fm.WriteDataFile(context.Background(), iceio.NewMemFS(), nil, internal.WriteFileInfo{
+		FileSchema: iceSchema,
+		Spec:       *iceberg.UnpartitionedSpec,
+		FileName:   "nested-geo.parquet",
+		StatsCols: map[int]internal.StatisticsCollector{
+			1: {FieldID: 1, IcebergTyp: iceberg.PrimitiveTypes.Int32, ColName: "id", Mode: full},
+			3: {FieldID: 3, IcebergTyp: iceberg.GeometryType{}, ColName: "s.g", Mode: full},
+			5: {FieldID: 5, IcebergTyp: iceberg.GeometryType{}, ColName: "l.element", Mode: full},
+			7: {FieldID: 7, IcebergTyp: iceberg.PrimitiveTypes.String, ColName: "m.key", Mode: full},
+			8: {FieldID: 8, IcebergTyp: iceberg.GeometryType{}, ColName: "m.value", Mode: full},
+		},
+		WriteProps: fm.GetWriteProperties(iceberg.Properties{}),
+		Content:    iceberg.EntryContentData,
+	}, []arrow.RecordBatch{rec})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		fieldID      int
+		values       int64
+		nulls        int64
+		lower, upper []byte
+	}{
+		// rows: {g: POINT (1 2)}, null, {g: null}
+		{"struct", 3, 3, 2, geoBoundBytes(1, 2), geoBoundBytes(1, 2)},
+		// rows: [POINT (3 4), null, POINT (-1 7)], null, []
+		{"list", 5, 5, 3, geoBoundBytes(-1, 4), geoBoundBytes(3, 7)},
+		// rows: {a: POINT (5 6), b: null}, null, {}
+		{"map", 8, 4, 3, geoBoundBytes(5, 6), geoBoundBytes(5, 6)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.values, df.ValueCounts()[tt.fieldID])
+			require.Contains(t, df.NullValueCounts(), tt.fieldID)
+			assert.Equal(t, tt.nulls, df.NullValueCounts()[tt.fieldID])
+			assert.Equal(t, tt.lower, df.LowerBoundValues()[tt.fieldID])
+			assert.Equal(t, tt.upper, df.UpperBoundValues()[tt.fieldID])
 		})
 	}
 }
@@ -3270,43 +3619,6 @@ func geoBoundBytes(coords ...float64) []byte {
 	}
 
 	return buf
-}
-
-func TestGetWritePropertiesKeepsLargeValuePagesNearPageSize(t *testing.T) {
-	// 10 KiB values: with the old 20000-row batch, the whole column chunk became one ~40 MiB page.
-	value := strings.Repeat("x", 10*1024)
-	sc := arrow.NewSchema([]arrow.Field{{Name: "payload", Type: arrow.BinaryTypes.String}}, nil)
-	bldr := array.NewStringBuilder(memory.DefaultAllocator)
-	defer bldr.Release()
-	for range 4000 {
-		bldr.Append(value)
-	}
-	col := bldr.NewArray()
-	defer col.Release()
-	rec := array.NewRecordBatch(sc, []arrow.Array{col}, int64(col.Len()))
-	defer rec.Release()
-
-	props := internal.GetFileFormat(iceberg.ParquetFile).GetWriteProperties(iceberg.Properties{
-		internal.ParquetCompressionKey: "uncompressed",
-	}).([]parquet.WriterProperty)
-	props = append(props, parquet.WithDictionaryDefault(false))
-
-	var buf bytes.Buffer
-	w, err := pqarrow.NewFileWriter(sc, &buf, parquet.NewWriterProperties(props...), pqarrow.DefaultWriterProps())
-	require.NoError(t, err)
-	require.NoError(t, w.Write(rec))
-	require.NoError(t, w.Close())
-
-	rdr, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
-	require.NoError(t, err)
-	pages, err := rdr.RowGroup(0).GetColumnPageReader(0)
-	require.NoError(t, err)
-	maxPage := 0
-	for pages.Next() {
-		maxPage = max(maxPage, len(pages.Page().Data()))
-	}
-	require.NoError(t, pages.Err())
-	assert.LessOrEqual(t, maxPage, 2*internal.ParquetPageSizeBytesDefault)
 }
 
 func TestParquetGetReaderReadsPageLargerThanArrowDefault(t *testing.T) {
@@ -3347,4 +3659,41 @@ func TestParquetGetReaderReadsPageLargerThanArrowDefault(t *testing.T) {
 	defer records.Release()
 	require.True(t, records.Next(), "read failed: %v", records.Err())
 	assert.Len(t, records.RecordBatch().Column(0).(*array.Binary).Value(0), len(big))
+}
+
+func TestGetWritePropertiesKeepsLargeValuePagesNearPageSize(t *testing.T) {
+	// 10 KiB values: with the old 20000-row batch, the whole column chunk became one ~40 MiB page.
+	value := strings.Repeat("x", 10*1024)
+	sc := arrow.NewSchema([]arrow.Field{{Name: "payload", Type: arrow.BinaryTypes.String}}, nil)
+	bldr := array.NewStringBuilder(memory.DefaultAllocator)
+	defer bldr.Release()
+	for range 4000 {
+		bldr.Append(value)
+	}
+	col := bldr.NewArray()
+	defer col.Release()
+	rec := array.NewRecordBatch(sc, []arrow.Array{col}, int64(col.Len()))
+	defer rec.Release()
+
+	props := internal.GetFileFormat(iceberg.ParquetFile).GetWriteProperties(iceberg.Properties{
+		internal.ParquetCompressionKey: "uncompressed",
+	}).([]parquet.WriterProperty)
+	props = append(props, parquet.WithDictionaryDefault(false))
+
+	var buf bytes.Buffer
+	w, err := pqarrow.NewFileWriter(sc, &buf, parquet.NewWriterProperties(props...), pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	require.NoError(t, w.Write(rec))
+	require.NoError(t, w.Close())
+
+	rdr, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	pages, err := rdr.RowGroup(0).GetColumnPageReader(0)
+	require.NoError(t, err)
+	maxPage := 0
+	for pages.Next() {
+		maxPage = max(maxPage, len(pages.Page().Data()))
+	}
+	require.NoError(t, pages.Err())
+	assert.LessOrEqual(t, maxPage, 2*internal.ParquetPageSizeBytesDefault)
 }

@@ -318,6 +318,12 @@ func TestUnpartitionedWithVoidField(t *testing.T) {
 
 	assert.True(t, spec.IsUnpartitioned())
 
+	pointerSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{3}, FieldID: 1001, Name: "void", Transform: &iceberg.VoidTransform{},
+	})
+
+	assert.True(t, pointerSpec.IsUnpartitioned())
+
 	spec2 := iceberg.NewPartitionSpec(iceberg.PartitionField{
 		SourceIDs: []int{3}, FieldID: 1001, Name: "void", Transform: iceberg.VoidTransform{},
 	}, iceberg.PartitionField{
@@ -490,31 +496,111 @@ func TestPartitionType(t *testing.T) {
 		},
 	)
 
-	expected := &iceberg.StructType{
-		FieldList: []iceberg.NestedField{
-			{ID: 1000, Name: "str_truncate", Type: iceberg.PrimitiveTypes.String},
-			{ID: 1001, Name: "int_bucket", Type: iceberg.PrimitiveTypes.Int32},
-			{ID: 1002, Name: "bool_identity", Type: iceberg.PrimitiveTypes.Bool},
-			{ID: 1003, Name: "str_void", Type: iceberg.PrimitiveTypes.String},
-		},
-	}
+	expected := iceberg.NewStructType(
+		iceberg.NestedField{ID: 1000, Name: "str_truncate", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 1001, Name: "int_bucket", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 1002, Name: "bool_identity", Type: iceberg.PrimitiveTypes.Bool},
+		iceberg.NestedField{ID: 1003, Name: "str_void", Type: iceberg.PrimitiveTypes.String},
+	)
 	actual := spec.PartitionType(tableSchemaSimple)
 	assert.Truef(t, expected.Equals(actual), "expected: %s, got: %s", expected, actual)
 
 	droppedSourceSchema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 2, Name: "int", Type: iceberg.PrimitiveTypes.Int32},
 	)
-	expectedWithDroppedSources := &iceberg.StructType{
-		FieldList: []iceberg.NestedField{
-			{ID: 1000, Name: "str_truncate", Type: iceberg.UnknownType{}},
-			{ID: 1001, Name: "int_bucket", Type: iceberg.PrimitiveTypes.Int32},
-			{ID: 1002, Name: "bool_identity", Type: iceberg.UnknownType{}},
-			{ID: 1003, Name: "str_void", Type: iceberg.UnknownType{}},
-		},
-	}
+	expectedWithDroppedSources := iceberg.NewStructType(
+		iceberg.NestedField{ID: 1000, Name: "str_truncate", Type: iceberg.UnknownType{}},
+		iceberg.NestedField{ID: 1001, Name: "int_bucket", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 1002, Name: "bool_identity", Type: iceberg.UnknownType{}},
+		iceberg.NestedField{ID: 1003, Name: "str_void", Type: iceberg.UnknownType{}},
+	)
 	actual = spec.PartitionType(droppedSourceSchema)
 	assert.Truef(t, expectedWithDroppedSources.Equals(actual),
 		"expected: %s, got: %s", expectedWithDroppedSources, actual)
+}
+
+func TestPartitionTypePreservesFieldOrderAndResultTypes(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "record", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 2, Name: "nested", Type: iceberg.Int64Type{}, Required: true},
+		)},
+		iceberg.NestedField{ID: 3, Name: "ts", Type: iceberg.TimestampTzNsType{}, Required: true},
+		iceberg.NestedField{ID: 4, Name: "amount", Type: iceberg.MustDecimalTypeOf(12, 2)},
+	)
+	unknown, err := iceberg.ParseTransform("custom_transform[42]")
+	require.NoError(t, err)
+
+	fields := []iceberg.PartitionField{
+		{SourceIDs: []int{2}, FieldID: 1007, Name: "nested", Transform: iceberg.IdentityTransform{}},
+		{SourceIDs: []int{3}, FieldID: 1001, Name: "ts", Transform: iceberg.IdentityTransform{}},
+		{SourceIDs: []int{4}, FieldID: 1006, Name: "amount", Transform: iceberg.TruncateTransform{Width: 10}},
+		{SourceIDs: []int{99}, FieldID: 1002, Name: "missing_bucket", Transform: iceberg.BucketTransform{NumBuckets: 16}},
+		{SourceIDs: []int{99}, FieldID: 1005, Name: "missing_day", Transform: iceberg.DayTransform{}},
+		{SourceIDs: []int{99}, FieldID: 1003, Name: "missing_identity", Transform: iceberg.IdentityTransform{}},
+		{SourceIDs: []int{0}, FieldID: 1004, Name: "void", Transform: iceberg.VoidTransform{}},
+		{SourceIDs: []int{99}, FieldID: 1000, Name: "custom", Transform: unknown},
+	}
+	spec := iceberg.NewPartitionSpec(fields...)
+
+	want := []iceberg.NestedField{
+		{ID: 1007, Name: "nested", Type: iceberg.Int64Type{}},
+		{ID: 1001, Name: "ts", Type: iceberg.TimestampTzNsType{}},
+		{ID: 1006, Name: "amount", Type: iceberg.MustDecimalTypeOf(12, 2)},
+		{ID: 1002, Name: "missing_bucket", Type: iceberg.Int32Type{}},
+		{ID: 1005, Name: "missing_day", Type: iceberg.DateType{}},
+		{ID: 1003, Name: "missing_identity", Type: iceberg.UnknownType{}},
+		{ID: 1004, Name: "void", Type: iceberg.UnknownType{}},
+		{ID: 1000, Name: "custom", Type: iceberg.StringType{}},
+	}
+	require.Equal(t, want, spec.PartitionType(schema).Fields())
+
+	for i, field := range fields {
+		require.True(t, field.Equals(spec.Field(i)))
+	}
+}
+
+func TestPartitionTypeResolvesEachSchema(t *testing.T) {
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "value", Transform: iceberg.IdentityTransform{},
+	})
+	schemas := []*iceberg.Schema{
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "value", Type: iceberg.StringType{}}),
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "value", Type: iceberg.Int64Type{}}),
+		iceberg.NewSchema(0),
+	}
+	types := []iceberg.Type{iceberg.StringType{}, iceberg.Int64Type{}, iceberg.UnknownType{}}
+	for range 2 {
+		for i, schema := range schemas {
+			require.Equal(t, []iceberg.NestedField{
+				{ID: 1000, Name: "value", Type: types[i]},
+			}, spec.PartitionType(schema).Fields())
+		}
+	}
+}
+
+func TestPartitionTypeReturnsIndependentFields(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "value", Type: iceberg.StringType{}})
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "value", Transform: iceberg.IdentityTransform{},
+	})
+	first := spec.PartitionType(schema)
+	second := spec.PartitionType(schema)
+	first.FieldList[0] = iceberg.NestedField{ID: 2000, Name: "changed", Type: iceberg.Int64Type{}, Required: true}
+
+	want := []iceberg.NestedField{{ID: 1000, Name: "value", Type: iceberg.StringType{}}}
+	require.Equal(t, want, second.Fields())
+	require.Equal(t, want, spec.PartitionType(schema).Fields())
+	require.Equal(t, "value", spec.Field(0).Name)
+	require.Equal(t, 1000, spec.Field(0).FieldID)
+}
+
+func TestPartitionTypeUnpartitioned(t *testing.T) {
+	for _, spec := range []iceberg.PartitionSpec{{}, iceberg.NewPartitionSpec()} {
+		partitionType := spec.PartitionType(nil)
+		require.NotNil(t, partitionType)
+		require.NotNil(t, partitionType.Fields())
+		require.Empty(t, partitionType.Fields())
+	}
 }
 
 type partitionRecord []any
@@ -682,7 +768,7 @@ func TestPartitionFieldUnmarshalJSON(t *testing.T) {
 		var field iceberg.PartitionField
 		err := json.Unmarshal([]byte(jsonData), &field)
 		require.NoError(t, err)
-		assert.Equal(t, 1, field.SourceID())
+		assert.Equal(t, 1, field.FirstSourceID())
 		assert.Equal(t, 1000, field.FieldID)
 		assert.Equal(t, "str_truncate", field.Name)
 		assert.Equal(t, iceberg.TruncateTransform{Width: 19}, field.Transform)
@@ -699,36 +785,40 @@ func TestPartitionFieldUnmarshalJSON(t *testing.T) {
 		var field iceberg.PartitionField
 		err := json.Unmarshal([]byte(jsonData), &field)
 		require.NoError(t, err)
-		assert.Equal(t, 2, field.SourceID())
+		assert.Equal(t, 2, field.FirstSourceID())
 		assert.Equal(t, 1001, field.FieldID)
 		assert.Equal(t, "int_bucket", field.Name)
 		assert.Equal(t, iceberg.BucketTransform{NumBuckets: 25}, field.Transform)
+
+		data, err := json.Marshal(field)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"source-id":2`)
+		assert.NotContains(t, string(data), `"source-ids"`)
 	})
 
-	t.Run("unmarshal with multiple source-ids", func(t *testing.T) {
+	t.Run("unmarshal with multiple source-ids for unknown transform", func(t *testing.T) {
 		jsonData := `
 		{
 			"source-ids": [2, 3],
 			"field-id": 1001,
-			"transform": "bucket[25]",
-			"name": "int_bucket"
+			"transform": "custom",
+			"name": "multi_arg"
 		}`
 		var field iceberg.PartitionField
 		err := json.Unmarshal([]byte(jsonData), &field)
 		require.NoError(t, err)
-		assert.Equal(t, 2, field.SourceID(), "SourceID should be first element")
+		assert.Equal(t, 2, field.FirstSourceID(), "FirstSourceID should return the first element")
 		assert.Equal(t, []int{2, 3}, field.SourceIDs, "SourceIDs should contain all elements")
 		assert.Equal(t, 1001, field.FieldID)
-		assert.Equal(t, "int_bucket", field.Name)
+		assert.Equal(t, "multi_arg", field.Name)
+		assert.Equal(t, "custom", field.Transform.String())
 	})
 
 	t.Run("marshal multi-arg round-trip", func(t *testing.T) {
-		field := iceberg.PartitionField{
-			SourceIDs: []int{2, 3},
-			FieldID:   1001,
-			Name:      "multi_arg",
-			Transform: iceberg.BucketTransform{NumBuckets: 25},
-		}
+		var field iceberg.PartitionField
+		jsonData := `{"source-ids":[2,3],"field-id":1001,"name":"multi_arg","transform":"custom"}`
+		require.NoError(t, json.Unmarshal([]byte(jsonData), &field))
+
 		data, err := json.Marshal(field)
 		require.NoError(t, err)
 		assert.Contains(t, string(data), `"source-ids"`)
@@ -737,7 +827,7 @@ func TestPartitionFieldUnmarshalJSON(t *testing.T) {
 		var decoded iceberg.PartitionField
 		err = json.Unmarshal(data, &decoded)
 		require.NoError(t, err)
-		assert.Equal(t, 2, decoded.SourceID())
+		assert.Equal(t, 2, decoded.FirstSourceID())
 		assert.Equal(t, []int{2, 3}, decoded.SourceIDs)
 	})
 
@@ -796,7 +886,7 @@ func TestPartitionFieldUnmarshalJSON(t *testing.T) {
 		}`
 		var field iceberg.PartitionField
 		require.NoError(t, json.Unmarshal([]byte(jsonData), &field))
-		assert.Equal(t, 0, field.SourceID())
+		assert.Equal(t, 0, field.FirstSourceID())
 		assert.Equal(t, []int{0}, field.SourceIDs)
 	})
 
@@ -805,8 +895,157 @@ func TestPartitionFieldUnmarshalJSON(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(`{
 			"source-id": 1, "field-id": 1003, "transform": "void", "name": "void"
 		}`), &field))
-		assert.Equal(t, 1, field.SourceID())
+		assert.Equal(t, 1, field.FirstSourceID())
 	})
+}
+
+func TestUnboundPartitionSpecJSONRejectsMultipleSourcesForBuiltInTransforms(t *testing.T) {
+	tests := []struct {
+		name      string
+		transform string
+		value     iceberg.Transform
+		pointer   iceberg.Transform
+	}{
+		{name: "identity", transform: "identity", value: iceberg.IdentityTransform{}, pointer: &iceberg.IdentityTransform{}},
+		{name: "void", transform: "void", value: iceberg.VoidTransform{}, pointer: &iceberg.VoidTransform{}},
+		{name: "bucket", transform: "bucket[16]", value: iceberg.BucketTransform{NumBuckets: 16}, pointer: &iceberg.BucketTransform{NumBuckets: 16}},
+		{name: "truncate", transform: "truncate[4]", value: iceberg.TruncateTransform{Width: 4}, pointer: &iceberg.TruncateTransform{Width: 4}},
+		{name: "year", transform: "year", value: iceberg.YearTransform{}, pointer: &iceberg.YearTransform{}},
+		{name: "month", transform: "month", value: iceberg.MonthTransform{}, pointer: &iceberg.MonthTransform{}},
+		{name: "day", transform: "day", value: iceberg.DayTransform{}, pointer: &iceberg.DayTransform{}},
+		{name: "hour", transform: "hour", value: iceberg.HourTransform{}, pointer: &iceberg.HourTransform{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jsonData := fmt.Sprintf(`{"source-ids":[1,2],"field-id":1000,"name":"part","transform":%q}`, tt.transform)
+			var decodedField iceberg.PartitionField
+			err := json.Unmarshal([]byte(jsonData), &decodedField)
+			require.NoError(t, err, "bound fields remain readable for metadata compatibility")
+			assert.Equal(t, []int{1, 2}, decodedField.SourceIDs)
+			encodedField, err := json.Marshal(decodedField)
+			require.NoError(t, err, "bound fields remain writable for metadata compatibility")
+			assert.Contains(t, string(encodedField), `"source-ids":[1,2]`)
+
+			fieldJSON := `{"spec-id":1,"fields":[` + jsonData + `]}`
+			var decoded iceberg.UnboundPartitionSpec
+			err = json.Unmarshal([]byte(fieldJSON), &decoded)
+			require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
+			assert.ErrorContains(t, err, "requires exactly one source ID, got 2")
+
+			field := iceberg.PartitionField{
+				SourceIDs: []int{1, 2},
+				FieldID:   1000,
+				Name:      "part",
+				Transform: tt.value,
+			}
+			for _, transform := range []iceberg.Transform{tt.value, tt.pointer} {
+				field.Transform = transform
+				_, err = json.Marshal(iceberg.UnboundPartitionSpec{
+					PartitionSpec: iceberg.NewPartitionSpecID(1, field),
+				})
+				require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
+				assert.ErrorContains(t, err, "requires exactly one source ID, got 2")
+			}
+		})
+	}
+}
+
+func TestUnboundPartitionSpecJSONAcceptsSingleSourceIDsForBuiltInTransform(t *testing.T) {
+	data := []byte(`{"spec-id":1,"fields":[{"source-ids":[1],"field-id":1000,"name":"part","transform":"bucket[16]"}]}`)
+
+	var spec iceberg.UnboundPartitionSpec
+	require.NoError(t, json.Unmarshal(data, &spec))
+	assert.Equal(t, []int{1}, spec.Field(0).SourceIDs)
+
+	encoded, err := json.Marshal(spec)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"source-id":1`)
+	assert.NotContains(t, string(encoded), `"source-ids"`)
+}
+
+func TestUnboundPartitionSpecMarshalRequiresSourceIDs(t *testing.T) {
+	unknown, err := iceberg.ParseTransform("custom_transform")
+	require.NoError(t, err)
+	for _, transform := range []iceberg.Transform{iceberg.IdentityTransform{}, unknown} {
+		t.Run(transform.String(), func(t *testing.T) {
+			spec := iceberg.UnboundPartitionSpec{
+				PartitionSpec: iceberg.NewPartitionSpecID(1, iceberg.PartitionField{
+					FieldID: 1000, Name: "part", Transform: transform,
+				}),
+			}
+			_, err := json.Marshal(spec)
+			require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
+		})
+	}
+
+	// A decoded historical void field uses the zero sentinel for its absent
+	// source. Keep that distinct from a new field with an empty source list.
+	var spec iceberg.UnboundPartitionSpec
+	data := []byte(`{"spec-id":1,"fields":[{"field-id":1000,"name":"removed","transform":"void"}]}`)
+	require.NoError(t, json.Unmarshal(data, &spec))
+	encoded, err := json.Marshal(spec)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(data), string(encoded))
+}
+
+func TestUnboundPartitionSpecJSONRoundTripsMultiSourceUnknownTransform(t *testing.T) {
+	data := []byte(`{"spec-id":1,"fields":[{"source-ids":[1,2],"field-id":1000,"name":"combined","transform":"custom_two_arg"}]}`)
+
+	var spec iceberg.UnboundPartitionSpec
+	require.NoError(t, json.Unmarshal(data, &spec))
+	assert.Equal(t, []int{1, 2}, spec.Field(0).SourceIDs)
+
+	encoded, err := json.Marshal(spec)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"source-ids":[1,2]`)
+}
+
+func TestPartitionSpecJSONRoundTripsMultipleSourcesForBuiltInTransform(t *testing.T) {
+	fieldJSON := `{"source-ids":[1,2],"field-id":1000,"name":"part","transform":"bucket[16]"}`
+	specJSON := `{"spec-id":1,"fields":[` + fieldJSON + `]}`
+
+	var decoded iceberg.PartitionSpec
+	require.NoError(t, json.Unmarshal([]byte(specJSON), &decoded))
+	assert.Equal(t, []int{1, 2}, decoded.Field(0).SourceIDs)
+
+	encoded, err := json.Marshal(decoded)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"source-ids":[1,2]`)
+
+	var roundTripped iceberg.PartitionSpec
+	require.NoError(t, json.Unmarshal(encoded, &roundTripped))
+	assert.True(t, decoded.Equals(roundTripped))
+
+	spec := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{
+		SourceIDs: []int{1, 2},
+		FieldID:   1000,
+		Name:      "part",
+		Transform: iceberg.BucketTransform{NumBuckets: 16},
+	})
+	_, err = json.Marshal(spec)
+	require.NoError(t, err, "ordinary spec serialization must preserve historical metadata")
+}
+
+func TestPartitionSpecJSONRoundTripsMultiSourceUnknownTransform(t *testing.T) {
+	transform, err := iceberg.ParseTransform("custom_three_arg")
+	require.NoError(t, err)
+
+	spec := iceberg.NewPartitionSpecID(2, iceberg.PartitionField{
+		SourceIDs: []int{1, 2, 3},
+		FieldID:   1000,
+		Name:      "combined",
+		Transform: transform,
+	})
+
+	data, err := json.Marshal(spec)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"source-ids":[1,2,3]`)
+
+	var decoded iceberg.PartitionSpec
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	assert.True(t, spec.Equals(decoded))
+	assert.Equal(t, []int{1, 2, 3}, decoded.Field(0).SourceIDs)
 }
 
 func TestPartitionFieldUnmarshalPreservesJSONFieldPresence(t *testing.T) {
@@ -1082,7 +1321,7 @@ func TestUnboundPartitionSpecUnmarshalAcceptsZeroSourceID(t *testing.T) {
 
 	var spec iceberg.UnboundPartitionSpec
 	require.NoError(t, json.Unmarshal([]byte(data), &spec))
-	assert.Equal(t, 0, spec.Field(0).SourceID())
+	assert.Equal(t, 0, spec.Field(0).FirstSourceID())
 
 	roundTripped, err := json.Marshal(spec)
 	require.NoError(t, err)
@@ -1101,8 +1340,8 @@ func TestUnboundPartitionSpecUnmarshalAcceptsRepeatedZeroSourceID(t *testing.T) 
 	var spec iceberg.UnboundPartitionSpec
 	require.NoError(t, json.Unmarshal([]byte(data), &spec))
 	require.Equal(t, 2, spec.NumFields())
-	assert.Equal(t, 0, spec.Field(0).SourceID())
-	assert.Equal(t, 0, spec.Field(1).SourceID())
+	assert.Equal(t, 0, spec.Field(0).FirstSourceID())
+	assert.Equal(t, 0, spec.Field(1).FirstSourceID())
 }
 
 func TestUnboundPartitionSpecUnmarshalRejectsInvalidStructure(t *testing.T) {
@@ -1204,7 +1443,7 @@ func TestUnboundPartitionSpecBindToSchema(t *testing.T) {
 	bound, err := spec.BindToSchema(requestSchema, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, bound.NumFields())
-	source, ok := requestSchema.FindFieldByID(bound.Field(0).SourceID())
+	source, ok := requestSchema.FindFieldByID(bound.Field(0).FirstSourceID())
 	require.True(t, ok)
 	assert.Equal(t, "floats", source.Name)
 
@@ -1219,6 +1458,44 @@ func TestUnboundPartitionSpecBindToSchema(t *testing.T) {
 	_, err = spec.BindToSchema(freshSchema, nil, nil)
 	require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
 	assert.ErrorContains(t, err, "partition name floats matches schema column with field ID 2, but the field is sourced from 1")
+}
+
+func TestBindToSchemaPreservesMultipleSourceIDs(t *testing.T) {
+	transform, err := iceberg.ParseTransform("custom_two_arg")
+	require.NoError(t, err)
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 11, Name: "left", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 22, Name: "right", Type: iceberg.PrimitiveTypes.Int64},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{22, 11}, FieldID: 1000, Name: "combined", Transform: transform,
+	})
+
+	bound, err := spec.BindToSchema(schema, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []int{22, 11}, bound.Field(0).SourceIDs)
+	require.Equal(t, 1000, bound.Field(0).FieldID)
+}
+
+func TestAddPartitionFieldBySourceIDs(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 11, Name: "left", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 22, Name: "right", Type: iceberg.PrimitiveTypes.Int64},
+	)
+	transform, err := iceberg.ParseTransform("custom_two_arg")
+	require.NoError(t, err)
+	sourceIDs := []int{22, 11}
+	option := iceberg.AddPartitionFieldBySourceIDs(sourceIDs, "combined", transform, schema, nil)
+	sourceIDs[0] = 11
+
+	spec, err := iceberg.NewPartitionSpecOpts(option)
+	require.NoError(t, err)
+	require.Equal(t, []int{22, 11}, spec.Field(0).SourceIDs)
+
+	encoded, err := json.Marshal(spec)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"source-ids":[22,11]`)
+	require.NotContains(t, string(encoded), `"source-id":`)
 }
 
 // NewPartitionSpecOpts used to accept a redundant field and emit a spec that
@@ -1479,14 +1756,17 @@ func TestNewPartitionSpecOptsRejectsNilTransform(t *testing.T) {
 // Multi-argument transforms carry several source IDs, and redundancy is keyed on
 // the whole list, so neighbouring lists must not be conflated.
 func TestValidatePartitionFieldsMultiSourceRedundancy(t *testing.T) {
+	multiArgumentTransform, err := iceberg.ParseTransform("custom")
+	require.NoError(t, err)
+
 	redundant := iceberg.NewPartitionSpecID(1,
 		iceberg.PartitionField{
 			SourceIDs: []int{1, 2}, FieldID: 1000, Name: "first",
-			Transform: iceberg.IdentityTransform{},
+			Transform: multiArgumentTransform,
 		},
 		iceberg.PartitionField{
 			SourceIDs: []int{1, 2}, FieldID: 1001, Name: "second",
-			Transform: iceberg.IdentityTransform{},
+			Transform: multiArgumentTransform,
 		},
 	)
 	data, err := json.Marshal(redundant)
@@ -1501,11 +1781,11 @@ func TestValidatePartitionFieldsMultiSourceRedundancy(t *testing.T) {
 	distinct := iceberg.NewPartitionSpecID(1,
 		iceberg.PartitionField{
 			SourceIDs: []int{1, 2}, FieldID: 1000, Name: "first",
-			Transform: iceberg.IdentityTransform{},
+			Transform: multiArgumentTransform,
 		},
 		iceberg.PartitionField{
 			SourceIDs: []int{1, 23}, FieldID: 1001, Name: "second",
-			Transform: iceberg.IdentityTransform{},
+			Transform: multiArgumentTransform,
 		},
 	)
 	data, err = json.Marshal(distinct)
@@ -1567,9 +1847,10 @@ func TestNewPartitionSpecOptsTimeTransformMembership(t *testing.T) {
 	require.IsType(t, iceberg.UnknownTransform{}, unknown)
 
 	tests := []struct {
-		name          string
-		trans         iceberg.Transform
-		wantRedundant bool
+		name             string
+		trans            iceberg.Transform
+		wantRedundant    bool
+		wantIncompatible bool
 	}{
 		{name: "year", trans: iceberg.YearTransform{}, wantRedundant: true},
 		{name: "month", trans: iceberg.MonthTransform{}, wantRedundant: true},
@@ -1577,17 +1858,26 @@ func TestNewPartitionSpecOptsTimeTransformMembership(t *testing.T) {
 		{name: "hour", trans: iceberg.HourTransform{}, wantRedundant: true},
 		{name: "identity", trans: iceberg.IdentityTransform{}, wantRedundant: false},
 		{name: "bucket", trans: iceberg.BucketTransform{NumBuckets: 16}, wantRedundant: false},
-		{name: "truncate", trans: iceberg.TruncateTransform{Width: 4}, wantRedundant: false},
+		{name: "truncate", trans: iceberg.TruncateTransform{Width: 4}, wantIncompatible: true},
 		{name: "unknown", trans: unknown, wantRedundant: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			_, isTime := tt.trans.(iceberg.TimeTransform)
+			assert.Equal(t, tt.wantRedundant, isTime)
 			spec, err := iceberg.NewPartitionSpecOpts(
 				iceberg.WithSpecID(1),
 				iceberg.AddPartitionFieldByName("ts", "ts_day", iceberg.DayTransform{}, schema, nil),
 				iceberg.AddPartitionFieldByName("ts", "ts_other", tt.trans, schema, nil),
 			)
+
+			if tt.wantIncompatible {
+				require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
+				assert.ErrorContains(t, err, "invalid source type")
+
+				return
+			}
 
 			if tt.wantRedundant {
 				require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
@@ -1599,6 +1889,23 @@ func TestNewPartitionSpecOptsTimeTransformMembership(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 2, spec.NumFields())
 			assert.Equal(t, tt.trans, spec.Field(1).Transform)
+		})
+	}
+}
+
+func TestPartitionFieldFirstSourceID(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sourceIDs []int
+		want      int
+	}{
+		{name: "empty", sourceIDs: nil, want: 0},
+		{name: "single", sourceIDs: []int{7}, want: 7},
+		{name: "multiple", sourceIDs: []int{7, 9}, want: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := iceberg.PartitionField{SourceIDs: tc.sourceIDs}
+			assert.Equal(t, tc.want, field.FirstSourceID())
 		})
 	}
 }

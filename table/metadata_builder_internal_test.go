@@ -174,7 +174,7 @@ func TestBuildUnpartitionedUnsorted(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, meta)
 
-	require.Equal(t, 2, meta.Version())
+	require.Equal(t, 2, meta.FormatVersion())
 	require.Equal(t, TestLocation, meta.Location())
 	require.Equal(t, 0, meta.CurrentSchema().ID)
 	require.Equal(t, 0, meta.DefaultPartitionSpec())
@@ -209,16 +209,14 @@ func TestReassignIds(t *testing.T) {
 	}, iceberg.NestedField{
 		ID:   13,
 		Name: "struct",
-		Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{
-					Type:     iceberg.PrimitiveTypes.Int64,
-					ID:       14,
-					Name:     "nested",
-					Required: true,
-				},
+		Type: iceberg.NewStructType(
+			iceberg.NestedField{
+				Type:     iceberg.PrimitiveTypes.Int64,
+				ID:       14,
+				Name:     "nested",
+				Required: true,
 			},
-		},
+		),
 		Required: true,
 	},
 		iceberg.NestedField{
@@ -266,22 +264,18 @@ func TestReassignIds(t *testing.T) {
 	}, iceberg.NestedField{
 		ID:   3,
 		Name: "struct",
-		Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{
-					Type: iceberg.PrimitiveTypes.Int64,
-					// TODO: this is discrepancy with rust impl, is 5 over there
-					ID:       4,
-					Name:     "nested",
-					Required: true,
-				},
+		Type: iceberg.NewStructType(
+			iceberg.NestedField{
+				Type:     iceberg.PrimitiveTypes.Int64,
+				ID:       5,
+				Name:     "nested",
+				Required: true,
 			},
-		},
+		),
 		Required: true,
 	},
 		iceberg.NestedField{
-			// TODO: this is discrepancy with rust impl, is 4 over there
-			ID:       5,
+			ID:       4,
 			Name:     "c",
 			Type:     iceberg.PrimitiveTypes.Int64,
 			Required: true,
@@ -908,25 +902,32 @@ func TestSetSnapshotRefBranchToTagDropsAllRetention(t *testing.T) {
 		SchemaID:         &schemaID,
 	}
 	require.NoError(t, builder.AddSnapshot(&snapshot))
+	require.NoError(t, builder.SetSnapshotRef(MainBranch, 1, BranchRef))
 	require.NoError(t, builder.SetSnapshotRef(
-		MainBranch, 1, BranchRef,
+		"release", 1, BranchRef,
 		WithMinSnapshotsToKeep(5),
 		WithMaxSnapshotAgeMs(int64(172800000)),
 		WithMaxRefAgeMs(int64(604800000)),
 	))
 
 	// The retaining helper must not carry retention across a type change.
-	upd := builder.NewRetainingSnapshotRefUpdate(MainBranch, 1, TagRef)
+	upd := builder.NewRetainingSnapshotRefUpdate("release", 1, TagRef)
 	require.Zero(t, upd.MinSnapshotsToKeep)
 	require.Zero(t, upd.MaxSnapshotAgeMs)
 	require.Zero(t, upd.MaxRefAgeMs)
 
-	require.NoError(t, builder.SetSnapshotRef(MainBranch, 1, TagRef))
-	ref := builder.refs[MainBranch]
-	require.Equal(t, TagRef, ref.SnapshotRefType)
+	require.NoError(t, builder.SetSnapshotRef("release", 1, TagRef))
+	ref := builder.refs["release"]
+	require.Equal(t, TagRef, ref.Type)
 	require.Nil(t, ref.MinSnapshotsToKeep)
 	require.Nil(t, ref.MaxSnapshotAgeMs)
 	require.Nil(t, ref.MaxRefAgeMs)
+
+	err := builder.SetSnapshotRef(MainBranch, 1, TagRef)
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	require.Equal(t, BranchRef, builder.refs[MainBranch].Type)
+	_, err = builder.Build()
+	require.NoError(t, err)
 }
 
 func TestNewRetainingSnapshotRefUpdateTagPreservesMaxRefAge(t *testing.T) {
@@ -1062,6 +1063,52 @@ func TestSnapshotLogSkipsIntermediate(t *testing.T) {
 		TimestampMs: snapshot2.TimestampMs,
 	}, "expected snapshot to match added snapshot")
 	require.True(t, res.CurrentSnapshot().Equals(snapshot2))
+
+	require.Len(t, builder.snapshotLog, 2, "Build must not prune the builder's own log")
+	again, err := builder.Build()
+	require.NoError(t, err)
+	require.Equal(t, res.(*metadataV2).SnapshotLog, again.(*metadataV2).SnapshotLog)
+}
+
+func TestSnapshotLogAfterMovingMainBackAfterBuild(t *testing.T) {
+	// add A, set main to A, add B, set main to B, build, set main back to A, build.
+	// In the first build main moved from A to B, so A is the intermediate snapshot and
+	// that build logs [B]. Moving main back to A makes B the intermediate one, while
+	// both of A's entries stay, so the second build logs [A, A]. Before the fix, the
+	// first build wrote its pruned [B] back to the builder and the second returned [A].
+	builder := builderWithoutChanges(2)
+	schemaID := 0
+	newSnapshot := func(id int64) *Snapshot {
+		return &Snapshot{
+			SnapshotID:   id,
+			TimestampMs:  builder.base.LastUpdatedMillis() + id,
+			ManifestList: fmt.Sprintf("/snap-%d.avro", id),
+			Summary:      &Summary{Operation: OpAppend},
+			SchemaID:     &schemaID,
+		}
+	}
+
+	require.NoError(t, builder.AddSnapshot(newSnapshot(1)))
+	require.NoError(t, builder.SetSnapshotRef(MainBranch, 1, BranchRef))
+	require.NoError(t, builder.AddSnapshot(newSnapshot(2)))
+	require.NoError(t, builder.SetSnapshotRef(MainBranch, 2, BranchRef))
+	_, err := builder.Build()
+	require.NoError(t, err)
+
+	require.NoError(t, builder.SetSnapshotRef(MainBranch, 1, BranchRef))
+	res, err := builder.Build()
+	require.NoError(t, err)
+
+	ids := make([]int64, 0, 2)
+	for entry := range res.SnapshotLogs() {
+		ids = append(ids, entry.SnapshotID)
+	}
+	require.Equal(t, []int64{1, 1}, ids)
+
+	// Committing the same updates gives the same log.
+	committed, err := UpdateTableMetadata(builder.base, builder.updates, "")
+	require.NoError(t, err)
+	require.Equal(t, slices.Collect(committed.SnapshotLogs()), slices.Collect(res.SnapshotLogs()))
 }
 
 func TestRemoveSnapshotsPrunesSnapshotLogHistory(t *testing.T) {
@@ -1083,9 +1130,9 @@ func TestRemoveSnapshotsPrunesSnapshotLogHistory(t *testing.T) {
 		{SnapshotID: snapshot2ID, TimestampMs: baseTimestamp + 2},
 		{SnapshotID: snapshot3ID, TimestampMs: baseTimestamp + 3},
 	}
-	builder.currentSnapshotID = ptr(snapshot3ID)
+	builder.currentSnapshotID = new(snapshot3ID)
 	builder.refs = map[string]SnapshotRef{
-		MainBranch: {SnapshotID: snapshot3ID, SnapshotRefType: BranchRef},
+		MainBranch: {SnapshotID: snapshot3ID, Type: BranchRef},
 	}
 
 	meta, err := builder.Build()
@@ -1106,6 +1153,12 @@ func TestRemoveSnapshotsPrunesSnapshotLogHistory(t *testing.T) {
 		SnapshotID:  snapshot3ID,
 		TimestampMs: baseTimestamp + 3,
 	}}, slices.Collect(rebuilt.SnapshotLogs()))
+
+	// Building again prunes the same entries from the builder's log, which keeps them.
+	again, err := newBuilder.Build()
+	require.NoError(t, err)
+	require.Equal(t, slices.Collect(rebuilt.SnapshotLogs()), slices.Collect(again.SnapshotLogs()))
+	require.Len(t, newBuilder.snapshotLog, 3, "Build must not prune the builder's own log")
 }
 
 func TestSetBranchSnapshotCreatesBranchIfNotExists(t *testing.T) {
@@ -1139,7 +1192,7 @@ func TestSetBranchSnapshotCreatesBranchIfNotExists(t *testing.T) {
 	ref := meta.(*metadataV2).SnapshotRefs["new_branch"]
 	require.Len(t, meta.(*metadataV2).SnapshotRefs, 1)
 	require.Equal(t, int64(2), ref.SnapshotID)
-	require.Equal(t, BranchRef, ref.SnapshotRefType)
+	require.Equal(t, BranchRef, ref.Type)
 	require.True(t, builder.updates[0].(*addSnapshotUpdate).Snapshot.Equals(snapshot))
 	require.Equal(t, "new_branch", builder.updates[1].(*setSnapshotRefUpdate).RefName)
 	require.Equal(t, BranchRef, builder.updates[1].(*setSnapshotRefUpdate).RefType)
@@ -1177,7 +1230,7 @@ func TestRemoveSnapshotRemovesBranch(t *testing.T) {
 	ref := meta.(*metadataV2).SnapshotRefs["new_branch"]
 	require.Len(t, meta.(*metadataV2).SnapshotRefs, 1)
 	require.Equal(t, int64(2), ref.SnapshotID)
-	require.Equal(t, BranchRef, ref.SnapshotRefType)
+	require.Equal(t, BranchRef, ref.Type)
 	require.True(t, builder.updates[0].(*addSnapshotUpdate).Snapshot.Equals(snapshot))
 	require.Equal(t, "new_branch", builder.updates[1].(*setSnapshotRefUpdate).RefName)
 	require.Equal(t, BranchRef, builder.updates[1].(*setSnapshotRefUpdate).RefType)
@@ -1219,11 +1272,11 @@ func TestRemoveSnapshotsWithCurrentSnapshotAndEmptyLog(t *testing.T) {
 			LastPartitionID:   &lastPartitionID,
 			Props:             iceberg.Properties{},
 			SnapshotList:      []Snapshot{{SnapshotID: removedID}, {SnapshotID: currentID}},
-			CurrentSnapshotID: ptr(currentID),
+			CurrentSnapshotID: new(currentID),
 			SnapshotLog:       []SnapshotLogEntry{},
 			SortOrderList:     []SortOrder{UnsortedSortOrder},
 			SnapshotRefs: map[string]SnapshotRef{
-				MainBranch: {SnapshotID: currentID, SnapshotRefType: BranchRef},
+				MainBranch: {SnapshotID: currentID, Type: BranchRef},
 			},
 		},
 	}
@@ -1281,9 +1334,9 @@ func TestRemoveSnapshotsRemovesMultipleIDs(t *testing.T) {
 		SortOrderList:      []SortOrder{UnsortedSortOrder},
 		DefaultSortOrderID: 0,
 		SnapshotRefs: map[string]SnapshotRef{
-			MainBranch:       {SnapshotID: currentID, SnapshotRefType: BranchRef},
-			"removed-branch": {SnapshotID: removedID2, SnapshotRefType: BranchRef},
-			"kept-branch":    {SnapshotID: keptID, SnapshotRefType: BranchRef},
+			MainBranch:       {SnapshotID: currentID, Type: BranchRef},
+			"removed-branch": {SnapshotID: removedID2, Type: BranchRef},
+			"kept-branch":    {SnapshotID: keptID, Type: BranchRef},
 		},
 		StatisticsList: []StatisticsFile{
 			{SnapshotID: removedID1, StatisticsPath: "s3://stats/removed-1.puffin"},
@@ -1367,7 +1420,7 @@ func TestRemoveSnapshotsPrunesStatistics(t *testing.T) {
 		SnapshotLog:        []SnapshotLogEntry{{SnapshotID: currentID, TimestampMs: 1003}},
 		SortOrderList:      []SortOrder{UnsortedSortOrder},
 		DefaultSortOrderID: 0,
-		SnapshotRefs:       map[string]SnapshotRef{MainBranch: {SnapshotID: currentID, SnapshotRefType: BranchRef}},
+		SnapshotRefs:       map[string]SnapshotRef{MainBranch: {SnapshotID: currentID, Type: BranchRef}},
 		StatisticsList: []StatisticsFile{
 			{SnapshotID: removedID, StatisticsPath: "s3://stats/removed.puffin"},
 			{SnapshotID: keptID, StatisticsPath: "s3://stats/kept.puffin"},
@@ -1430,7 +1483,7 @@ func TestBuildPreservesStatistics(t *testing.T) {
 		SnapshotLog:        []SnapshotLogEntry{{SnapshotID: snapID, TimestampMs: 1001}},
 		SortOrderList:      []SortOrder{UnsortedSortOrder},
 		DefaultSortOrderID: 0,
-		SnapshotRefs:       map[string]SnapshotRef{MainBranch: {SnapshotID: snapID, SnapshotRefType: BranchRef}},
+		SnapshotRefs:       map[string]SnapshotRef{MainBranch: {SnapshotID: snapID, Type: BranchRef}},
 		StatisticsList: []StatisticsFile{
 			{SnapshotID: snapID, StatisticsPath: "s3://stats/snap.puffin"},
 		},
@@ -1489,6 +1542,60 @@ func TestExpireMetadataLog(t *testing.T) {
 	meta, err = newBuilder.Build()
 	require.NoError(t, err)
 	require.Len(t, meta.(*metadataV2).MetadataLog, 2)
+}
+
+func TestBuildDoesNotGrowMetadataLog(t *testing.T) {
+	builder := builderWithoutChanges(2)
+	require.NoError(t, builder.SetProperties(map[string]string{"test.prop": "value"}))
+
+	for range 3 {
+		meta, err := builder.Build()
+		require.NoError(t, err)
+		require.Len(t, meta.(*metadataV2).MetadataLog, 1)
+		require.Empty(t, builder.metadataLog, "Build must not append to the builder's own log")
+	}
+}
+
+func TestBuildWithoutChangesAddsNoMetadataLogEntry(t *testing.T) {
+	builder := builderWithoutChanges(2)
+	require.NotNil(t, builder.previousFileEntry, "setup: the builder must have a previous file")
+
+	for range 2 {
+		meta, err := builder.Build()
+		require.NoError(t, err)
+		require.Empty(t, meta.(*metadataV2).MetadataLog)
+	}
+}
+
+func TestBuildDoesNotTrimTheBuilderMetadataLog(t *testing.T) {
+	base := builderWithoutChanges(2)
+	require.NoError(t, base.SetProperties(map[string]string{MetadataPreviousVersionsMaxKey: "2"}))
+	meta1, err := base.Build()
+	require.NoError(t, err)
+
+	builder2, err := MetadataBuilderFromBase(meta1, "s3://bucket/test/location/metadata/v2.json")
+	require.NoError(t, err)
+	require.NoError(t, builder2.SetProperties(map[string]string{"test.prop": "value1"}))
+	meta2, err := builder2.Build()
+	require.NoError(t, err)
+
+	builder3, err := MetadataBuilderFromBase(meta2, "s3://bucket/test/location/metadata/v3.json")
+	require.NoError(t, err)
+	require.NoError(t, builder3.SetProperties(map[string]string{"test.prop": "value2"}))
+
+	want := []string{
+		"s3://bucket/test/location/metadata/v2.json",
+		"s3://bucket/test/location/metadata/v3.json",
+	}
+	for range 2 {
+		meta, err := builder3.Build()
+		require.NoError(t, err)
+		var got []string
+		for entry := range meta.PreviousFiles() {
+			got = append(got, entry.MetadataFile)
+		}
+		require.Equal(t, want, got)
+	}
 }
 
 func TestMetadataLogTrimsWithUpdatedProperty(t *testing.T) {
@@ -1824,6 +1931,114 @@ func TestAddSnapshotOnBuilderWithoutBaseV3(t *testing.T) {
 	require.Equal(t, addedRows, meta.NextRowID())
 }
 
+func TestAddSnapshotStaleValuesAreCommitConflicts(t *testing.T) {
+	now := time.Now().UnixMilli()
+	parentID := int64(1)
+
+	t.Run("sequence number taken by a peer", func(t *testing.T) {
+		builder := freshMetadataBuilder(t, 2)
+		peer := freshBuilderSnapshot(1, nil, 1, now)
+		require.NoError(t, builder.AddSnapshot(&peer))
+		stale := freshBuilderSnapshot(2, &parentID, 1, now)
+
+		err := builder.AddSnapshot(&stale)
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.ErrorContains(t, err, "can't add snapshot with sequence number 1, must be > than last sequence number 1")
+	})
+
+	t.Run("first-row-id behind next-row-id", func(t *testing.T) {
+		builder := freshMetadataBuilder(t, 3)
+		firstRowID, addedRows := int64(0), int64(10)
+		peer := freshBuilderSnapshot(1, nil, 1, now)
+		peer.FirstRowID, peer.AddedRows = &firstRowID, &addedRows
+		require.NoError(t, builder.AddSnapshot(&peer))
+		stale := freshBuilderSnapshot(2, &parentID, 2, now)
+		stale.FirstRowID, stale.AddedRows = &firstRowID, &addedRows
+
+		err := builder.AddSnapshot(&stale)
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.ErrorIs(t, err, ErrInvalidRowLineage)
+		require.ErrorContains(t, err, "first-row-id 0 is behind table next-row-id 10")
+	})
+
+	t.Run("timestamp before last update", func(t *testing.T) {
+		builder := freshMetadataBuilder(t, 2)
+		first := freshBuilderSnapshot(1, nil, 1, now)
+		require.NoError(t, builder.AddSnapshot(&first))
+		stale := freshBuilderSnapshot(2, &parentID, 2, now-2*oneMinuteInMs)
+
+		err := builder.AddSnapshot(&stale)
+		require.ErrorContains(t, err, "before last updated timestamp")
+		require.NotErrorIs(t, err, ErrCommitFailed)
+	})
+
+	t.Run("missing first-row-id", func(t *testing.T) {
+		builder := freshMetadataBuilder(t, 3)
+		snap := freshBuilderSnapshot(1, nil, 1, now)
+
+		err := builder.AddSnapshot(&snap)
+		require.ErrorIs(t, err, ErrInvalidRowLineage)
+		require.NotErrorIs(t, err, ErrCommitFailed)
+	})
+}
+
+func TestAddSnapshotV3RejectsFirstRowIDAheadOfNextRowID(t *testing.T) {
+	builder := freshMetadataBuilder(t, 3)
+	firstRowID, addedRows := int64(1), int64(1)
+	snapshot := freshBuilderSnapshot(1, nil, 0, time.Now().UnixMilli())
+	snapshot.FirstRowID, snapshot.AddedRows = &firstRowID, &addedRows
+
+	err := builder.AddSnapshot(&snapshot)
+	require.ErrorIs(t, err, ErrInvalidRowLineage)
+	require.ErrorContains(t, err, "first-row-id 1 is ahead of table next-row-id 0")
+	require.Zero(t, builder.NextRowID())
+
+	meta, err := builder.Build()
+	require.NoError(t, err)
+	require.Empty(t, meta.Snapshots())
+}
+
+func TestAddSnapshotV3RejectsForwardRowIDAfterAllocation(t *testing.T) {
+	builder := freshMetadataBuilder(t, 3)
+	now := time.Now().UnixMilli()
+	startRowID, addedRows := int64(0), int64(5)
+	committed := freshBuilderSnapshot(1, nil, 1, now)
+	committed.FirstRowID, committed.AddedRows = &startRowID, &addedRows
+	require.NoError(t, builder.AddSnapshot(&committed))
+	require.Equal(t, int64(5), builder.NextRowID())
+
+	parentID := int64(1)
+	forwardRowID, moreRows := int64(6), int64(1)
+	invalid := freshBuilderSnapshot(2, &parentID, 2, now+1)
+	invalid.FirstRowID, invalid.AddedRows = &forwardRowID, &moreRows
+	updateCount := len(builder.updates)
+	lastUpdated := builder.LastUpdatedMS()
+	lastSequence := builder.currentLastSequenceNumber()
+	err := builder.AddSnapshot(&invalid)
+	require.ErrorIs(t, err, ErrInvalidRowLineage)
+	require.NotErrorIs(t, err, ErrCommitFailed)
+	require.Equal(t, int64(5), builder.NextRowID())
+	require.Len(t, builder.updates, updateCount)
+	require.Equal(t, lastUpdated, builder.LastUpdatedMS())
+	require.Equal(t, lastSequence, builder.currentLastSequenceNumber())
+
+	meta, err := builder.Build()
+	require.NoError(t, err)
+	require.Len(t, meta.Snapshots(), 1)
+	require.Equal(t, int64(1), meta.Snapshots()[0].SnapshotID)
+
+	firstRowID := builder.NextRowID()
+	invalid.FirstRowID = &firstRowID
+	require.NoError(t, builder.AddSnapshot(&invalid))
+	require.Equal(t, int64(6), builder.NextRowID())
+	require.Len(t, builder.updates, updateCount+1)
+
+	meta, err = builder.Build()
+	require.NoError(t, err)
+	require.Len(t, meta.Snapshots(), 2)
+	require.Equal(t, int64(2), meta.Snapshots()[1].SnapshotID)
+}
+
 func TestAddSnapshotUpdateOnBuilderWithoutBase(t *testing.T) {
 	builder := freshMetadataBuilder(t, 2)
 	parentSnapshotID := int64(1)
@@ -2068,6 +2283,25 @@ func TestDefaultSpecCannotBeRemoved(t *testing.T) {
 	require.ErrorContains(t, builder.RemovePartitionSpecs([]int{0}), "can't remove default partition spec with id 0")
 }
 
+func TestReservedPropertiesCannotBeMutated(t *testing.T) {
+	properties := ReservedProperties()
+	index := slices.Index(properties, PropertyFormatVersion)
+	require.NotEqual(t, -1, index)
+
+	properties[index] = "not-reserved"
+	require.Contains(t, ReservedProperties(), PropertyFormatVersion)
+	require.NotContains(t, ReservedProperties(), "not-reserved")
+
+	builder := builderWithoutChanges(2)
+	require.ErrorContains(t,
+		builder.SetProperties(iceberg.Properties{PropertyFormatVersion: "2"}),
+		"can't set reserved property "+PropertyFormatVersion)
+	require.ErrorContains(t,
+		builder.RemoveProperties([]string{PropertyFormatVersion}),
+		"can't remove reserved property "+PropertyFormatVersion)
+	require.NoError(t, builder.SetProperties(iceberg.Properties{"not-reserved": "allowed"}))
+}
+
 func TestSetReservedPropertiesFails(t *testing.T) {
 	builder := builderWithoutChanges(2)
 
@@ -2080,7 +2314,7 @@ func TestSetReservedPropertiesFails(t *testing.T) {
 	require.True(t, builder.HasChanges())
 
 	// Test setting each reserved property individually
-	for _, reserved := range ReservedProperties {
+	for _, reserved := range ReservedProperties() {
 		err := builder.SetProperties(iceberg.Properties{reserved: "some-value"})
 		require.ErrorContains(t, err, "can't set reserved property "+reserved)
 	}
@@ -2088,10 +2322,28 @@ func TestSetReservedPropertiesFails(t *testing.T) {
 	// Test setting multiple properties where one is reserved
 	err = builder.SetProperties(iceberg.Properties{
 		"custom-property":         "allowed",
-		PropertyCurrentSnapshotId: "12345",
+		PropertyCurrentSnapshotID: "12345",
 		"another-custom-property": "also-allowed",
 	})
-	require.ErrorContains(t, err, "can't set reserved property "+PropertyCurrentSnapshotId)
+	require.ErrorContains(t, err, "can't set reserved property "+PropertyCurrentSnapshotID)
+}
+
+func TestSnapshotTimestampReservedPropertyKey(t *testing.T) {
+	const canonical = "current-snapshot-timestamp-ms"
+	const oldKey = "current-snapshot-timestamp"
+
+	require.Equal(t, canonical, PropertyCurrentSnapshotTimestamp)
+
+	builder := builderWithoutChanges(2)
+	require.ErrorContains(t, builder.SetProperties(iceberg.Properties{canonical: "123"}), "can't set reserved property "+canonical)
+	require.ErrorContains(t, builder.RemoveProperties([]string{canonical}), "can't remove reserved property "+canonical)
+	require.False(t, builder.HasChanges())
+
+	// The old spelling is not reserved by Iceberg.
+	require.NoError(t, builder.SetProperties(iceberg.Properties{oldKey: "custom"}))
+	require.Equal(t, "custom", builder.props[oldKey])
+	require.NoError(t, builder.RemoveProperties([]string{oldKey}))
+	require.NotContains(t, builder.props, oldKey)
 }
 
 func TestSetPropertiesClonesProperties(t *testing.T) {
@@ -2123,7 +2375,7 @@ func TestRemoveReservedPropertiesFails(t *testing.T) {
 	builder := builderWithoutChanges(2)
 
 	// Test removing each reserved property individually
-	for _, reserved := range ReservedProperties {
+	for _, reserved := range ReservedProperties() {
 		err := builder.RemoveProperties([]string{reserved})
 		require.ErrorContains(t, err, "can't remove reserved property "+reserved)
 	}
@@ -2131,10 +2383,10 @@ func TestRemoveReservedPropertiesFails(t *testing.T) {
 	// Test removing multiple properties where one is reserved
 	err := builder.RemoveProperties([]string{
 		"custom-property",
-		PropertyUuid,
+		PropertyUUID,
 		"another-custom-property",
 	})
-	require.ErrorContains(t, err, "can't remove reserved property "+PropertyUuid)
+	require.ErrorContains(t, err, "can't remove reserved property "+PropertyUUID)
 
 	// Add some custom properties first, then test that removing non-reserved properties works
 	require.NoError(t, builder.SetProperties(iceberg.Properties{
@@ -2747,40 +2999,34 @@ func generateTypeSchema(typ iceberg.Type) *iceberg.Schema {
 			Type: typ, ID: 2, Name: "top",
 		},
 		iceberg.NestedField{
-			Type: &iceberg.ListType{
-				ElementID: 4, Element: typ, ElementRequired: true,
-			}, ID: 3, Name: "arr",
+			Type: iceberg.NewListType(4, typ, true), ID: 3, Name: "arr",
 		},
 		iceberg.NestedField{
-			Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{
-						Type: typ,
-						ID:   6,
-						Name: "inner_op",
-					},
-					{
-						Type:     typ,
-						ID:       7,
-						Name:     "inner_req",
-						Required: true,
-					},
-					{
-						ID: 8,
-						Type: &iceberg.StructType{
-							FieldList: []iceberg.NestedField{
-								{
-									Type:     typ,
-									ID:       9,
-									Name:     "deep",
-									Required: false,
-								},
-							},
-						},
-						Name: "struct_arr",
-					},
+			Type: iceberg.NewStructType(
+				iceberg.NestedField{
+					Type: typ,
+					ID:   6,
+					Name: "inner_op",
 				},
-			},
+				iceberg.NestedField{
+					Type:     typ,
+					ID:       7,
+					Name:     "inner_req",
+					Required: true,
+				},
+				iceberg.NestedField{
+					ID: 8,
+					Type: iceberg.NewStructType(
+						iceberg.NestedField{
+							Type:     typ,
+							ID:       9,
+							Name:     "deep",
+							Required: false,
+						},
+					),
+					Name: "struct_arr",
+				},
+			),
 			ID:       5,
 			Name:     "struct",
 			Required: true,
@@ -2827,9 +3073,9 @@ func TestUnknownTypeValidation(t *testing.T) {
 	t.Run("ValidNestedUnknownType", func(t *testing.T) {
 		validSchema := iceberg.NewSchema(1,
 			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true},
-			iceberg.NestedField{ID: 2, Name: "nested", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "unknown_field", Type: iceberg.UnknownType{}, Required: false},
-			}}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "nested", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 3, Name: "unknown_field", Type: iceberg.UnknownType{}, Required: false},
+			), Required: false},
 		)
 		err := checkSchemaCompatibility(validSchema, 3)
 		require.NoError(t, err, "Valid nested unknown type schema should pass validation")
@@ -2837,9 +3083,9 @@ func TestUnknownTypeValidation(t *testing.T) {
 
 	t.Run("InvalidRequiredNestedUnknownType", func(t *testing.T) {
 		invalidSchema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 2, Name: "nested", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "unknown_field", Type: iceberg.UnknownType{}, Required: true},
-			}}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "nested", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 3, Name: "unknown_field", Type: iceberg.UnknownType{}, Required: true},
+			), Required: false},
 		)
 		err := checkSchemaCompatibility(invalidSchema, 3)
 		require.Error(t, err, "should error when unknown type is required")
@@ -2849,7 +3095,7 @@ func TestUnknownTypeValidation(t *testing.T) {
 	t.Run("ValidListWithUnknownType", func(t *testing.T) {
 		validSchema := iceberg.NewSchema(1,
 			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true},
-			iceberg.NestedField{ID: 2, Name: "list", Type: &iceberg.ListType{ElementID: 3, Element: iceberg.UnknownType{}, ElementRequired: false}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "list", Type: iceberg.NewListType(3, iceberg.UnknownType{}, false), Required: false},
 		)
 		err := checkSchemaCompatibility(validSchema, 3)
 		require.NoError(t, err, "Valid list with unknown type schema should pass validation")
@@ -2858,7 +3104,7 @@ func TestUnknownTypeValidation(t *testing.T) {
 	t.Run("InvalidRequiredListElement", func(t *testing.T) {
 		invalidSchema := iceberg.NewSchema(1,
 			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true},
-			iceberg.NestedField{ID: 2, Name: "list", Type: &iceberg.ListType{ElementID: 3, Element: iceberg.UnknownType{}, ElementRequired: true}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "list", Type: iceberg.NewListType(3, iceberg.UnknownType{}, true), Required: false},
 		)
 		err := checkSchemaCompatibility(invalidSchema, 3)
 		require.Error(t, err, "should error when unknown type is required")
@@ -2868,7 +3114,7 @@ func TestUnknownTypeValidation(t *testing.T) {
 	t.Run("ValidMapWithUnknownType", func(t *testing.T) {
 		validSchema := iceberg.NewSchema(1,
 			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true},
-			iceberg.NestedField{ID: 2, Name: "map", Type: &iceberg.MapType{KeyID: 3, KeyType: iceberg.StringType{}, ValueID: 4, ValueType: iceberg.UnknownType{}, ValueRequired: false}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "map", Type: iceberg.NewMapType(3, iceberg.StringType{}, 4, iceberg.UnknownType{}, false), Required: false},
 		)
 		err := checkSchemaCompatibility(validSchema, 3)
 		require.NoError(t, err, "Valid map with unknown type schema should pass validation")
@@ -2876,7 +3122,7 @@ func TestUnknownTypeValidation(t *testing.T) {
 
 	t.Run("InvalidUnknownMapKey", func(t *testing.T) {
 		invalidSchema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 2, Name: "invalid_map", Type: &iceberg.MapType{KeyID: 3, KeyType: iceberg.UnknownType{}, ValueID: 4, ValueType: iceberg.StringType{}, ValueRequired: false}, Required: true},
+			iceberg.NestedField{ID: 2, Name: "invalid_map", Type: iceberg.NewMapType(3, iceberg.UnknownType{}, 4, iceberg.StringType{}, false), Required: true},
 		)
 		err := checkSchemaCompatibility(invalidSchema, 3)
 		require.Error(t, err, "should error when unknown type is used as map key")
@@ -2885,7 +3131,7 @@ func TestUnknownTypeValidation(t *testing.T) {
 
 	t.Run("InvalidUnknownMapValue", func(t *testing.T) {
 		invalidSchema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 2, Name: "invalid_map", Type: &iceberg.MapType{KeyID: 3, KeyType: iceberg.StringType{}, ValueID: 4, ValueType: iceberg.UnknownType{}, ValueRequired: true}, Required: false},
+			iceberg.NestedField{ID: 2, Name: "invalid_map", Type: iceberg.NewMapType(3, iceberg.StringType{}, 4, iceberg.UnknownType{}, true), Required: false},
 		)
 		err := checkSchemaCompatibility(invalidSchema, 3)
 		require.Error(t, err, "should error when unknown type is used as map value")
@@ -2895,7 +3141,7 @@ func TestUnknownTypeValidation(t *testing.T) {
 
 // reservedNonLineageFieldID is a spec-reserved metadata column ID (_file) that
 // is not one of the row-lineage columns, exercising the full reserved range
-// rather than just iceberg.IsMetadataColumn.
+// rather than just iceberg.IsRowLineageColumn.
 const reservedNonLineageFieldID = 2147483646
 
 func TestValidateNoReservedFieldIDs(t *testing.T) {
@@ -2925,11 +3171,9 @@ func TestValidateNoReservedFieldIDs(t *testing.T) {
 		{
 			name: "reserved id inside struct child",
 			schema: iceberg.NewSchema(1,
-				iceberg.NestedField{ID: 1, Name: "outer", Required: true, Type: &iceberg.StructType{
-					FieldList: []iceberg.NestedField{
-						{ID: reservedNonLineageFieldID, Name: "inner", Type: iceberg.PrimitiveTypes.Int64},
-					},
-				}},
+				iceberg.NestedField{ID: 1, Name: "outer", Required: true, Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: reservedNonLineageFieldID, Name: "inner", Type: iceberg.PrimitiveTypes.Int64},
+				)},
 			),
 			wantColumn: "outer.inner",
 			wantID:     reservedNonLineageFieldID,
@@ -2937,9 +3181,7 @@ func TestValidateNoReservedFieldIDs(t *testing.T) {
 		{
 			name: "reserved id on list element",
 			schema: iceberg.NewSchema(1,
-				iceberg.NestedField{ID: 1, Name: "arr", Required: true, Type: &iceberg.ListType{
-					ElementID: reservedNonLineageFieldID, Element: iceberg.PrimitiveTypes.Int64, ElementRequired: false,
-				}},
+				iceberg.NestedField{ID: 1, Name: "arr", Required: true, Type: iceberg.NewListType(reservedNonLineageFieldID, iceberg.PrimitiveTypes.Int64, false)},
 			),
 			wantColumn: "arr.element",
 			wantID:     reservedNonLineageFieldID,
@@ -2947,10 +3189,7 @@ func TestValidateNoReservedFieldIDs(t *testing.T) {
 		{
 			name: "reserved id on map key",
 			schema: iceberg.NewSchema(1,
-				iceberg.NestedField{ID: 1, Name: "m", Required: true, Type: &iceberg.MapType{
-					KeyID: reservedNonLineageFieldID, KeyType: iceberg.PrimitiveTypes.String,
-					ValueID: 2, ValueType: iceberg.PrimitiveTypes.Int64, ValueRequired: false,
-				}},
+				iceberg.NestedField{ID: 1, Name: "m", Required: true, Type: iceberg.NewMapType(reservedNonLineageFieldID, iceberg.PrimitiveTypes.String, 2, iceberg.PrimitiveTypes.Int64, false)},
 			),
 			wantColumn: "m.key",
 			wantID:     reservedNonLineageFieldID,
@@ -2958,10 +3197,7 @@ func TestValidateNoReservedFieldIDs(t *testing.T) {
 		{
 			name: "reserved id on map value",
 			schema: iceberg.NewSchema(1,
-				iceberg.NestedField{ID: 1, Name: "m", Required: true, Type: &iceberg.MapType{
-					KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-					ValueID: reservedNonLineageFieldID, ValueType: iceberg.PrimitiveTypes.Int64, ValueRequired: false,
-				}},
+				iceberg.NestedField{ID: 1, Name: "m", Required: true, Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, reservedNonLineageFieldID, iceberg.PrimitiveTypes.Int64, false)},
 			),
 			wantColumn: "m.value",
 			wantID:     reservedNonLineageFieldID,
@@ -3012,6 +3248,76 @@ func TestNewMetadataRejectsReservedFieldIDsBeforeReassignment(t *testing.T) {
 			assert.Contains(t, err.Error(), "reserved metadata column ID")
 		})
 	}
+}
+
+// With two fields at ID 0, day(created_at) could randomly become
+// day(event) (#2393).
+func TestNewMetadataRejectsDuplicateFieldIDs(t *testing.T) {
+	newInput := func(createdAtID, eventID int) (*iceberg.Schema, iceberg.PartitionSpec) {
+		sc := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: createdAtID, Name: "created_at", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
+			iceberg.NestedField{ID: eventID, Name: "event", Type: iceberg.PrimitiveTypes.String, Required: true},
+		)
+		// Keep the spec unbound: the duplicate IDs are intentionally invalid and
+		// must be detected when NewMetadata checks the submitted schema.
+		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+			SourceIDs: []int{createdAtID}, FieldID: 1000, Name: "created_day", Transform: iceberg.DayTransform{},
+		})
+
+		return sc, spec
+	}
+
+	t.Run("partitioned, both ids unset", func(t *testing.T) {
+		sc, spec := newInput(0, 0)
+		_, err := NewMetadata(sc, &spec, UnsortedSortOrder, "s3://bucket/table", nil)
+		require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+		assert.ErrorContains(t, err, "multiple fields for id 0: created_at and event")
+	})
+
+	t.Run("unpartitioned, both ids unset", func(t *testing.T) {
+		sc, _ := newInput(0, 0)
+		_, err := NewMetadata(sc, iceberg.UnpartitionedSpec, UnsortedSortOrder, "s3://bucket/table", nil)
+		require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	})
+
+	t.Run("single zero id keeps the partition on its column", func(t *testing.T) {
+		sc, spec := newInput(0, 1)
+		meta, err := NewMetadata(sc, &spec, UnsortedSortOrder, "s3://bucket/table", nil)
+		require.NoError(t, err)
+
+		gotSpec := meta.PartitionSpec()
+		col, ok := meta.CurrentSchema().FindColumnName(gotSpec.Field(0).FirstSourceID())
+		require.True(t, ok)
+		assert.Equal(t, "created_at", col)
+	})
+
+	// Sort source IDs go through the same lookup. A REST create-table request
+	// can carry source-id 0 (e.g. Spark numbers new columns from zero), so the
+	// order is decoded unbound.
+	sortOnFirstColumn := func(t *testing.T) SortOrder {
+		var order UnboundSortOrder
+		require.NoError(t, json.Unmarshal([]byte(`{"order-id": 1, "fields": [
+			{"transform": "identity", "source-id": 0, "direction": "asc", "null-order": "nulls-first"}]}`), &order))
+
+		return order.SortOrder
+	}
+
+	t.Run("sorted, both ids unset", func(t *testing.T) {
+		sc, _ := newInput(0, 0)
+		_, err := NewMetadata(sc, iceberg.UnpartitionedSpec, sortOnFirstColumn(t), "s3://bucket/table", nil)
+		require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+		assert.ErrorContains(t, err, "multiple fields for id 0: created_at and event")
+	})
+
+	t.Run("single zero id keeps the sort on its column", func(t *testing.T) {
+		sc, _ := newInput(0, 1)
+		meta, err := NewMetadata(sc, iceberg.UnpartitionedSpec, sortOnFirstColumn(t), "s3://bucket/table", nil)
+		require.NoError(t, err)
+
+		col, ok := meta.CurrentSchema().FindColumnName(meta.SortOrder().Field(0).SourceIDs[0])
+		require.True(t, ok)
+		assert.Equal(t, "created_at", col)
+	})
 }
 
 // TestCheckSchemaCompatibilityReservedIDs locks in the deliberate asymmetry of
@@ -3348,49 +3654,41 @@ func TestNonSpecialDefaultsRequireV3(t *testing.T) {
 func TestComplexTypeDefaultValidation(t *testing.T) {
 	t.Run("InvalidStructInitialDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "s", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
-				},
-			}, Required: false, InitialDefault: "not a struct"},
+			iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
+			), Required: false, InitialDefault: "not a struct"},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
-		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or JSON object initial-default")
+		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or empty JSON object initial-default")
 	})
 
 	t.Run("InvalidStructWriteDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "s", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
-				},
-			}, Required: false, WriteDefault: float64(42)},
+			iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
+			), Required: false, WriteDefault: float64(42)},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
-		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or JSON object write-default")
+		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or empty JSON object write-default")
 	})
 
 	t.Run("ValidStructNullDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "s", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
-				},
-			}, Required: false},
+			iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
+			), Required: false},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.NoError(t, err)
 	})
 
-	t.Run("ValidStructObjectDefault", func(t *testing.T) {
+	t.Run("ValidStructEmptyObjectDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "s", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
-				},
-			}, Required: false, InitialDefault: map[string]any{"x": float64(1)}},
+			iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
+			), Required: false, InitialDefault: map[string]any{}},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.NoError(t, err)
@@ -3398,9 +3696,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("InvalidListInitialDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "l", Type: &iceberg.ListType{
-				ElementID: 2, Element: iceberg.StringType{}, ElementRequired: false,
-			}, Required: false, InitialDefault: "not a list"},
+			iceberg.NestedField{ID: 1, Name: "l", Type: iceberg.NewListType(2, iceberg.StringType{}, false), Required: false, InitialDefault: "not a list"},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
@@ -3409,9 +3705,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("InvalidListWriteDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "l", Type: &iceberg.ListType{
-				ElementID: 2, Element: iceberg.StringType{}, ElementRequired: false,
-			}, Required: false, WriteDefault: map[string]any{"a": "b"}},
+			iceberg.NestedField{ID: 1, Name: "l", Type: iceberg.NewListType(2, iceberg.StringType{}, false), Required: false, WriteDefault: map[string]any{"a": "b"}},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
@@ -3420,9 +3714,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("ValidListNullDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "l", Type: &iceberg.ListType{
-				ElementID: 2, Element: iceberg.StringType{}, ElementRequired: false,
-			}, Required: false},
+			iceberg.NestedField{ID: 1, Name: "l", Type: iceberg.NewListType(2, iceberg.StringType{}, false), Required: false},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.NoError(t, err)
@@ -3430,9 +3722,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("ValidListArrayDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "l", Type: &iceberg.ListType{
-				ElementID: 2, Element: iceberg.StringType{}, ElementRequired: false,
-			}, Required: false, InitialDefault: []any{"a", "b"}},
+			iceberg.NestedField{ID: 1, Name: "l", Type: iceberg.NewListType(2, iceberg.StringType{}, false), Required: false, InitialDefault: []any{"a", "b"}},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.NoError(t, err)
@@ -3440,9 +3730,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("InvalidMapInitialDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-				KeyID: 2, KeyType: iceberg.StringType{}, ValueID: 3, ValueType: iceberg.Int32Type{}, ValueRequired: false,
-			}, Required: false, InitialDefault: []any{"not", "a", "map"}},
+			iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.StringType{}, 3, iceberg.Int32Type{}, false), Required: false, InitialDefault: []any{"not", "a", "map"}},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
@@ -3451,9 +3739,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("InvalidMapWriteDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-				KeyID: 2, KeyType: iceberg.StringType{}, ValueID: 3, ValueType: iceberg.Int32Type{}, ValueRequired: false,
-			}, Required: false, WriteDefault: "not a map"},
+			iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.StringType{}, 3, iceberg.Int32Type{}, false), Required: false, WriteDefault: "not a map"},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
@@ -3462,9 +3748,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("ValidMapNullDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-				KeyID: 2, KeyType: iceberg.StringType{}, ValueID: 3, ValueType: iceberg.Int32Type{}, ValueRequired: false,
-			}, Required: false},
+			iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.StringType{}, 3, iceberg.Int32Type{}, false), Required: false},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.NoError(t, err)
@@ -3472,9 +3756,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("ValidMapObjectDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "m", Type: &iceberg.MapType{
-				KeyID: 2, KeyType: iceberg.StringType{}, ValueID: 3, ValueType: iceberg.Int32Type{}, ValueRequired: false,
-			}, Required: false, InitialDefault: map[string]any{"keys": []any{"a"}, "values": []any{float64(1)}}},
+			iceberg.NestedField{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.StringType{}, 3, iceberg.Int32Type{}, false), Required: false, InitialDefault: map[string]any{"keys": []any{"a"}, "values": []any{float64(1)}}},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.NoError(t, err)
@@ -3490,13 +3772,9 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 
 	t.Run("InvalidNestedStructDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
-			iceberg.NestedField{ID: 1, Name: "outer", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "inner", Type: &iceberg.ListType{
-						ElementID: 3, Element: iceberg.StringType{}, ElementRequired: false,
-					}, Required: false, InitialDefault: "not a list"},
-				},
-			}, Required: false},
+			iceberg.NestedField{ID: 1, Name: "outer", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "inner", Type: iceberg.NewListType(3, iceberg.StringType{}, false), Required: false, InitialDefault: "not a list"},
+			), Required: false},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
@@ -3510,7 +3788,7 @@ func TestSetFormatVersionV1ToV2InitializesSequenceNumber(t *testing.T) {
 
 	meta, err := builder.Build()
 	require.NoError(t, err)
-	require.Equal(t, 2, meta.Version())
+	require.Equal(t, 2, meta.FormatVersion())
 	require.Equal(t, int64(0), meta.LastSequenceNumber())
 }
 
@@ -3520,7 +3798,7 @@ func TestSetFormatVersionV1ToV3InitializesSequenceNumberAndNextRowID(t *testing.
 
 	meta, err := builder.Build()
 	require.NoError(t, err)
-	require.Equal(t, 3, meta.Version())
+	require.Equal(t, 3, meta.FormatVersion())
 	require.Equal(t, int64(0), meta.LastSequenceNumber())
 	require.Equal(t, int64(0), meta.NextRowID())
 }
@@ -3531,7 +3809,7 @@ func TestSetFormatVersionV2ToV3InitializesNextRowID(t *testing.T) {
 
 	meta, err := builder.Build()
 	require.NoError(t, err)
-	require.Equal(t, 3, meta.Version())
+	require.Equal(t, 3, meta.FormatVersion())
 	require.Equal(t, int64(0), meta.NextRowID())
 }
 
@@ -3628,6 +3906,42 @@ func TestSetFormatVersionValidatesLastColumnID(t *testing.T) {
 	require.Equal(t, 1, builder.formatVersion)
 }
 
+func TestMetadataBuilderFromBaseRaisesStaleLastColumnID(t *testing.T) {
+	// Field "z" has ID 3, but the stale counter says 2. The upgrade
+	// must succeed and raise the counter to 3.
+	data := strings.Replace(ExampleTableMetadataV2,
+		`"last-column-id": 3`, `"last-column-id": 2`, 1)
+	meta, err := ParseMetadataString(data)
+	require.NoError(t, err)
+	require.Equal(t, 2, meta.LastColumnID())
+
+	tbl := New([]string{"id"}, meta, "", nil, nil)
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.UpgradeFormatVersion(3))
+
+	b, err := txn.txnMeta()
+	require.NoError(t, err)
+	require.Equal(t, 3, b.LastColumnID())
+}
+
+func TestMetadataBuilderFromBaseRaisesStaleLastColumnIDWithoutSchemaChange(t *testing.T) {
+	// A commit that doesn't touch the schema should also raise the stale
+	// counter, not just a format upgrade.
+	data := strings.Replace(ExampleTableMetadataV2,
+		`"last-column-id": 3`, `"last-column-id": 2`, 1)
+	meta, err := ParseMetadataString(data)
+	require.NoError(t, err)
+	require.Equal(t, 2, meta.LastColumnID())
+
+	tbl := New([]string{"id"}, meta, "", nil, nil)
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(map[string]string{"k": "v"}))
+
+	b, err := txn.txnMeta()
+	require.NoError(t, err)
+	require.Equal(t, 3, b.LastColumnID())
+}
+
 func TestSetFormatVersionV2ToV3PreservesSequenceNumber(t *testing.T) {
 	builder := builderWithoutChanges(2)
 
@@ -3646,7 +3960,7 @@ func TestSetFormatVersionV2ToV3PreservesSequenceNumber(t *testing.T) {
 func TestSetFormatVersionV1ToV3FromDeserializedMetadata(t *testing.T) {
 	meta, err := ParseMetadataString(ExampleTableMetadataV1)
 	require.NoError(t, err)
-	require.Equal(t, 1, meta.Version())
+	require.Equal(t, 1, meta.FormatVersion())
 
 	builder, err := MetadataBuilderFromBase(meta, "")
 	require.NoError(t, err)
@@ -3654,7 +3968,7 @@ func TestSetFormatVersionV1ToV3FromDeserializedMetadata(t *testing.T) {
 
 	meta3, err := builder.Build()
 	require.NoError(t, err)
-	require.Equal(t, 3, meta3.Version())
+	require.Equal(t, 3, meta3.FormatVersion())
 	require.Equal(t, int64(0), meta3.LastSequenceNumber())
 	require.Equal(t, int64(0), meta3.NextRowID())
 	require.NotEqual(t, uuid.UUID{}, meta3.TableUUID())
@@ -3663,7 +3977,7 @@ func TestSetFormatVersionV1ToV3FromDeserializedMetadata(t *testing.T) {
 func TestSetFormatVersionV2ToV3FromDeserializedMetadata(t *testing.T) {
 	meta, err := ParseMetadataString(ExampleTableMetadataV2)
 	require.NoError(t, err)
-	require.Equal(t, 2, meta.Version())
+	require.Equal(t, 2, meta.FormatVersion())
 
 	builder, err := MetadataBuilderFromBase(meta, "")
 	require.NoError(t, err)
@@ -3671,7 +3985,7 @@ func TestSetFormatVersionV2ToV3FromDeserializedMetadata(t *testing.T) {
 
 	meta3, err := builder.Build()
 	require.NoError(t, err)
-	require.Equal(t, 3, meta3.Version())
+	require.Equal(t, 3, meta3.FormatVersion())
 	require.Equal(t, int64(34), meta3.LastSequenceNumber())
 	require.Equal(t, int64(0), meta3.NextRowID())
 }
@@ -3681,6 +3995,7 @@ func TestSetFormatVersionV2ToV3FromDeserializedMetadata(t *testing.T) {
 // both the drift guard and its filler consult it.
 var sharedCloneFields = map[string]struct{}{
 	"base":               {}, // immutable snapshot, shared by design.
+	"deferredSnapshots":  {}, // immutable snapshot source with concurrency-safe caches.
 	"schemaIndex":        {}, // immutable schema references, copied on schema mutation.
 	"partitionSpecIndex": {}, // immutable index positions, copied on spec mutation.
 	"snapshotIndex":      {}, // immutable index positions, copied on snapshot mutation.
@@ -3796,8 +4111,8 @@ func fillNonZero(v reflect.Value, seen map[reflect.Type]bool) bool {
 		return true
 	case reflect.Struct:
 		filled := false
-		for i := range v.NumField() {
-			if fillNonZero(fieldValue(v.Field(i)), seen) {
+		for _, field := range v.Fields() {
+			if fillNonZero(fieldValue(field), seen) {
 				filled = true
 			}
 		}
@@ -3832,4 +4147,21 @@ func fillNonZero(v reflect.Value, seen map[reflect.Type]bool) bool {
 // reflect.ValueOf(ptr).Elem()); UnsafeAddr panics otherwise.
 func fieldValue(f reflect.Value) reflect.Value {
 	return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
+}
+
+func TestAddSchemaRejectsDuplicateFieldIDs(t *testing.T) {
+	// Reading metadata rejects a schema with duplicate IDs, so the builder
+	// must not write one.
+	meta, err := ParseMetadataString(ExampleTableMetadataV2)
+	require.NoError(t, err)
+	b, err := MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+
+	err = b.AddSchema(sc)
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	assert.ErrorContains(t, err, "multiple fields for id 0: a and b")
 }

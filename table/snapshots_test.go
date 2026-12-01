@@ -19,11 +19,14 @@ package table_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/iomock"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
@@ -145,10 +148,10 @@ func TestDeserializeSnapshotWithEmbeddedManifestLocations(t *testing.T) {
 
 	assert.Equal(t, paths, snapshot.ManifestLocations)
 	fs := iceio.NewMemFS()
-	require.NoError(t, fs.WriteFile(paths[0], []byte("manifest-one")))
-	require.NoError(t, fs.WriteFile(paths[1], []byte("manifest-two-longer")))
+	require.NoError(t, fs.WriteFile(context.Background(), paths[0], []byte("manifest-one")))
+	require.NoError(t, fs.WriteFile(context.Background(), paths[1], []byte("manifest-two-longer")))
 
-	manifests, err := snapshot.Manifests(fs)
+	manifests, err := snapshot.Manifests(t.Context(), fs)
 	require.NoError(t, err)
 	require.Len(t, manifests, 2)
 	assert.Equal(t, paths[0], manifests[0].FilePath())
@@ -370,32 +373,32 @@ func TestValidateRowLineage(t *testing.T) {
 		},
 		{
 			name:       "valid: both set",
-			firstRowID: ptr(int64(0)),
-			addedRows:  ptr(int64(100)),
+			firstRowID: new(int64(0)),
+			addedRows:  new(int64(100)),
 			wantErr:    "",
 		},
 		{
 			name:       "valid: zero added rows",
-			firstRowID: ptr(int64(30)),
-			addedRows:  ptr(int64(0)),
+			firstRowID: new(int64(30)),
+			addedRows:  new(int64(0)),
 			wantErr:    "",
 		},
 		{
 			name:       "invalid: first-row-id set but added-rows nil",
-			firstRowID: ptr(int64(0)),
+			firstRowID: new(int64(0)),
 			addedRows:  nil,
 			wantErr:    "added-rows is required when first-row-id is set",
 		},
 		{
 			name:       "invalid: negative added-rows",
-			firstRowID: ptr(int64(0)),
-			addedRows:  ptr(int64(-1)),
+			firstRowID: new(int64(0)),
+			addedRows:  new(int64(-1)),
 			wantErr:    "added-rows cannot be negative: -1",
 		},
 		{
 			name:       "invalid: negative first-row-id",
-			firstRowID: ptr(int64(-1)),
-			addedRows:  ptr(int64(100)),
+			firstRowID: new(int64(-1)),
+			addedRows:  new(int64(100)),
 			wantErr:    "first-row-id cannot be negative: -1",
 		},
 	}
@@ -417,10 +420,6 @@ func TestValidateRowLineage(t *testing.T) {
 			}
 		})
 	}
-}
-
-func ptr[T any](v T) *T {
-	return &v
 }
 
 func TestSnapshotUnmarshalRequiresSnapshotIDAndTimestamp(t *testing.T) {
@@ -583,4 +582,44 @@ func TestParseMetadataRejectsSnapshotMissingRequiredFields(t *testing.T) {
 			assert.EqualError(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestSnapshotManifestsPassContextToOpen(t *testing.T) {
+	type key struct{}
+	ctx := context.WithValue(t.Context(), key{}, "caller")
+
+	for name, snap := range map[string]table.Snapshot{
+		"manifest list":      {SnapshotID: 1, ManifestList: "s3://bucket/snap-1.avro"},
+		"embedded manifests": {SnapshotID: 1, ManifestLocations: []string{"s3://bucket/m1.avro"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			probe := &iomock.ContextProbe{}
+			_, err := snap.Manifests(ctx, probe)
+			require.ErrorIs(t, err, iomock.ErrContextProbe)
+			require.NotNil(t, probe.Ctx)
+			require.Equal(t, "caller", probe.Ctx.Value(key{}))
+		})
+	}
+}
+
+type contextStatProbe struct {
+	iomock.ContextProbe
+}
+
+func (p *contextStatProbe) Stat(ctx context.Context, _ string) (fs.FileInfo, error) {
+	p.Ctx = ctx
+
+	return nil, iomock.ErrContextProbe
+}
+
+func TestSnapshotEmbeddedManifestStatPassesContext(t *testing.T) {
+	type key struct{}
+	ctx := context.WithValue(t.Context(), key{}, "caller")
+	probe := &contextStatProbe{}
+	snapshot := table.Snapshot{SnapshotID: 1, ManifestLocations: []string{"s3://bucket/m1.avro"}}
+
+	_, err := snapshot.Manifests(ctx, probe)
+	require.ErrorIs(t, err, iomock.ErrContextProbe)
+	require.NotNil(t, probe.Ctx)
+	assert.Equal(t, "caller", probe.Ctx.Value(key{}))
 }

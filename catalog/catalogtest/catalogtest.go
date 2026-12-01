@@ -30,7 +30,9 @@
 //	}
 //
 // Each test gets its own catalog from Config.NewCatalog, so tests never share
-// state and may run in any order.
+// state and may run in any order. The view tests are skipped for catalogs that
+// do not implement [catalog.ViewCatalog] or whose view calls return
+// [iceberg.ErrNotImplemented].
 package catalogtest
 
 import (
@@ -84,11 +86,27 @@ type Config struct {
 	NewCatalog func(t *testing.T) catalog.Catalog
 
 	// SupportsNamespaceProperties reports whether the catalog can store
-	// properties against a namespace. Tests that write properties are skipped
-	// when it is false, as they are for the Hadoop catalog, whose namespaces
-	// are directories with nowhere to keep them. Loading is required of every
-	// catalog and is tested either way.
+	// properties against a namespace. When it is false, as it is for the
+	// Hadoop catalog, whose namespaces are directories with nowhere to keep
+	// them, the tests that write properties are replaced by one asserting that
+	// writing them returns iceberg.ErrNotImplemented and changes nothing.
+	// Loading is required of every catalog and is tested either way.
 	SupportsNamespaceProperties bool
+
+	// SupportsRenameTable reports whether the catalog can rename tables.
+	// When it is false, as it is for the Hadoop catalog until #1097 lands,
+	// the rename tests are replaced by one asserting that RenameTable returns
+	// iceberg.ErrNotImplemented and leaves the source table in place.
+	SupportsRenameTable bool
+
+	// SupportsNestedNamespaces reports whether the catalog follows Java's
+	// nested namespace behavior: listing a namespace returns only its direct
+	// children, and a namespace that still has children cannot be dropped.
+	// When it is true, the suite checks both. It mirrors Java's
+	// supportsNestedNamespaces, which is false by default. Unlike the other
+	// flags it has no not-supported test: Hive and Glue reject nested
+	// namespaces with their own error, not iceberg.ErrNotImplemented.
+	SupportsNestedNamespaces bool
 }
 
 // RunCatalogTests runs the conformance suite against the catalog described by
@@ -102,21 +120,57 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	t.Run("LoadMissingTable", func(t *testing.T) { testLoadMissingTable(t, cfg) })
 	t.Run("LoadTableWithNonExistingNamespace", func(t *testing.T) { testLoadTableWithNonExistingNamespace(t, cfg) })
 
+	t.Run("ListTables", func(t *testing.T) { testListTables(t, cfg) })
+	t.Run("DropTable", func(t *testing.T) { testDropTable(t, cfg) })
+	t.Run("DropMissingTable", func(t *testing.T) { testDropMissingTable(t, cfg) })
+	if cfg.SupportsRenameTable {
+		t.Run("RenameTable", func(t *testing.T) { testRenameTable(t, cfg) })
+		t.Run("RenameTableToExisting", func(t *testing.T) { testRenameTableToExisting(t, cfg) })
+		t.Run("RenameMissingTable", func(t *testing.T) { testRenameMissingTable(t, cfg) })
+		t.Run("RenameTableAcrossNamespaces", func(t *testing.T) { testRenameTableAcrossNamespaces(t, cfg) })
+		t.Run("RenameTableToMissingNamespace", func(t *testing.T) { testRenameTableToMissingNamespace(t, cfg) })
+		t.Run("RenameTableToSelf", func(t *testing.T) { testRenameTableToSelf(t, cfg) })
+	} else {
+		t.Run("RenameTableNotSupported", func(t *testing.T) { testRenameTableNotSupported(t, cfg) })
+	}
+
+	t.Run("CreateTableWithProperties", func(t *testing.T) { testCreateTableWithProperties(t, cfg) })
+	t.Run("UpdateTableProperties", func(t *testing.T) { testUpdateTableProperties(t, cfg) })
+	t.Run("UpdateTableSchema", func(t *testing.T) { testUpdateTableSchema(t, cfg) })
+	t.Run("CommitWithStaleRequirement", func(t *testing.T) { testCommitWithStaleRequirement(t, cfg) })
+	t.Run("CommitToDroppedTable", func(t *testing.T) { testCommitToDroppedTable(t, cfg) })
+
 	t.Run("CreateNamespace", func(t *testing.T) { testCreateNamespace(t, cfg) })
 	t.Run("CreateNamespaceThatAlreadyExists", func(t *testing.T) { testCreateNamespaceThatAlreadyExists(t, cfg) })
 	t.Run("DropNamespace", func(t *testing.T) { testDropNamespace(t, cfg) })
 	t.Run("DropMissingNamespace", func(t *testing.T) { testDropMissingNamespace(t, cfg) })
 	t.Run("DropNamespaceNotEmpty", func(t *testing.T) { testDropNamespaceNotEmpty(t, cfg) })
 	t.Run("ListNamespaces", func(t *testing.T) { testListNamespaces(t, cfg) })
+	if cfg.SupportsNestedNamespaces {
+		t.Run("ListNestedNamespaces", func(t *testing.T) { testListNestedNamespaces(t, cfg) })
+		t.Run("DropNamespaceWithNestedNamespace", func(t *testing.T) { testDropNamespaceWithNestedNamespace(t, cfg) })
+	}
 
-	t.Run("CreateNamespaceWithProperties", func(t *testing.T) { testCreateNamespaceWithProperties(t, cfg) })
 	t.Run("LoadNamespaceProperties", func(t *testing.T) { testLoadNamespaceProperties(t, cfg) })
-	t.Run("SetNamespaceProperties", func(t *testing.T) { testSetNamespaceProperties(t, cfg) })
-	t.Run("UpdateNamespaceProperties", func(t *testing.T) { testUpdateNamespaceProperties(t, cfg) })
-	t.Run("UpdateAndSetNamespaceProperties", func(t *testing.T) { testUpdateAndSetNamespaceProperties(t, cfg) })
-	t.Run("RemoveNamespaceProperties", func(t *testing.T) { testRemoveNamespaceProperties(t, cfg) })
-	t.Run("SetNamespacePropertiesNamespaceDoesNotExist", func(t *testing.T) { testSetNamespacePropertiesNamespaceDoesNotExist(t, cfg) })
-	t.Run("RemoveNamespacePropertiesNamespaceDoesNotExist", func(t *testing.T) { testRemoveNamespacePropertiesNamespaceDoesNotExist(t, cfg) })
+	if cfg.SupportsNamespaceProperties {
+		t.Run("CreateNamespaceWithProperties", func(t *testing.T) { testCreateNamespaceWithProperties(t, cfg) })
+		t.Run("SetNamespaceProperties", func(t *testing.T) { testSetNamespaceProperties(t, cfg) })
+		t.Run("UpdateNamespaceProperties", func(t *testing.T) { testUpdateNamespaceProperties(t, cfg) })
+		t.Run("UpdateAndSetNamespaceProperties", func(t *testing.T) { testUpdateAndSetNamespaceProperties(t, cfg) })
+		t.Run("RemoveNamespaceProperties", func(t *testing.T) { testRemoveNamespaceProperties(t, cfg) })
+		t.Run("SetNamespacePropertiesNamespaceDoesNotExist", func(t *testing.T) { testSetNamespacePropertiesNamespaceDoesNotExist(t, cfg) })
+		t.Run("RemoveNamespacePropertiesNamespaceDoesNotExist", func(t *testing.T) { testRemoveNamespacePropertiesNamespaceDoesNotExist(t, cfg) })
+	} else {
+		t.Run("NamespacePropertiesNotSupported", func(t *testing.T) { testNamespacePropertiesNotSupported(t, cfg) })
+	}
+
+	t.Run("BasicCreateView", func(t *testing.T) { testBasicCreateView(t, cfg) })
+	t.Run("CreateViewThatAlreadyExists", func(t *testing.T) { testCreateViewThatAlreadyExists(t, cfg) })
+	t.Run("LoadMissingView", func(t *testing.T) { testLoadMissingView(t, cfg) })
+	t.Run("ListViews", func(t *testing.T) { testListViews(t, cfg) })
+	t.Run("DropView", func(t *testing.T) { testDropView(t, cfg) })
+	t.Run("DropMissingView", func(t *testing.T) { testDropMissingView(t, cfg) })
+	t.Run("DropNamespaceWithView", func(t *testing.T) { testDropNamespaceWithView(t, cfg) })
 }
 
 // testBasicCreateTable asserts that a newly created table is visible to the

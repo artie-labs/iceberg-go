@@ -215,7 +215,9 @@ func TestParquetRowGroupFilter_PromotedIntToLong(t *testing.T) {
 }
 
 func TestParquetRowGroupFilter_Decimal(t *testing.T) {
-	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.DecimalTypeOf(9, 2)})
+	decType, err := iceberg.DecimalTypeOf(9, 2)
+	require.NoError(t, err)
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: decType})
 	decimal := func(unscaled int64) iceberg.Decimal {
 		return iceberg.Decimal{Val: decimal128.FromI64(unscaled), Scale: 2}
 	}

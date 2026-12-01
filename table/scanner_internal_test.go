@@ -44,16 +44,16 @@ import (
 )
 
 func newDataManifest(minSeqNum int64) iceberg.ManifestFile {
-	return iceberg.NewManifestFile(2, "/path/to/manifest.avro", 1000, 0, 1).
+	return iceberg.NewManifestBuilder(2, "/path/to/manifest.avro", 1000, 0, 1).
 		Content(iceberg.ManifestContentData).
-		SequenceNum(minSeqNum, minSeqNum).
+		SequenceNumber(minSeqNum, minSeqNum).
 		Build()
 }
 
 func newDeleteManifest(minSeqNum int64) iceberg.ManifestFile {
-	return iceberg.NewManifestFile(2, "/path/to/manifest.avro", 1000, 0, 1).
+	return iceberg.NewManifestBuilder(2, "/path/to/manifest.avro", 1000, 0, 1).
 		Content(iceberg.ManifestContentDeletes).
-		SequenceNum(minSeqNum, minSeqNum).
+		SequenceNumber(minSeqNum, minSeqNum).
 		Build()
 }
 
@@ -82,12 +82,12 @@ type expiringManifestIO struct {
 	expired      atomic.Bool
 }
 
-func (fs *expiringManifestIO) Open(name string) (iceio.File, error) {
+func (fs *expiringManifestIO) Open(_ context.Context, name string) (iceio.File, error) {
 	if name != fs.manifestList && fs.expired.Load() {
 		return nil, errors.New("credentials expired")
 	}
 
-	file, err := fs.base.Open(name)
+	file, err := fs.base.Open(context.Background(), name)
 	if err == nil && name == fs.manifestList {
 		fs.expired.Store(true)
 	}
@@ -95,8 +95,8 @@ func (fs *expiringManifestIO) Open(name string) (iceio.File, error) {
 	return file, err
 }
 
-func (fs *expiringManifestIO) Remove(name string) error {
-	return fs.base.Remove(name)
+func (fs *expiringManifestIO) Remove(_ context.Context, name string) error {
+	return fs.base.Remove(context.Background(), name)
 }
 
 type failingManifestIO struct {
@@ -105,18 +105,18 @@ type failingManifestIO struct {
 	laterOpens  atomic.Int64
 }
 
-func (fs *failingManifestIO) Open(name string) (iceio.File, error) {
+func (fs *failingManifestIO) Open(_ context.Context, name string) (iceio.File, error) {
 	if name == fs.failingPath {
 		return nil, errors.New("manifest failed")
 	}
 
 	fs.laterOpens.Add(1)
 
-	return fs.base.Open(name)
+	return fs.base.Open(context.Background(), name)
 }
 
-func (fs *failingManifestIO) Remove(name string) error {
-	return fs.base.Remove(name)
+func (fs *failingManifestIO) Remove(_ context.Context, name string) error {
+	return fs.base.Remove(context.Background(), name)
 }
 
 func TestPlanFilesRefreshesFileIODuringManifestPlanning(t *testing.T) {
@@ -396,7 +396,8 @@ func TestEqualityDeletePartitionKeyNormalizesValues(t *testing.T) {
 	}{
 		{name: "integer widths", left: int32(7), right: int64(7), equal: true},
 		{name: "date and integer", left: iceberg.Date(7), right: int32(7), equal: true},
-		{name: "float widths", left: float32(1.5), right: float64(1.5)},
+		{name: "float widths", left: float32(1.5), right: float64(1.5), equal: true},
+		{name: "float widths differ", left: float32(4.5), right: float64(4.6)},
 		{
 			name:  "float32 NaN payloads",
 			left:  math.Float32frombits(0x7fc00001),
@@ -410,9 +411,15 @@ func TestEqualityDeletePartitionKeyNormalizesValues(t *testing.T) {
 			equal: true,
 		},
 		{
-			name:  "float widths keep NaNs distinct",
+			name:  "float NaN across widths",
 			left:  math.Float32frombits(0x7fc00001),
 			right: math.Float64frombits(0x7ff8000000000001),
+			equal: true,
+		},
+		{
+			name:  "signed zero across widths",
+			left:  float32(math.Copysign(0, -1)),
+			right: float64(0),
 		},
 		{
 			name:  "float32 signed zero",
@@ -481,9 +488,15 @@ func TestEqualityDeleteIndexUsesFloatSemantics(t *testing.T) {
 			match:           true,
 		},
 		{
-			name:            "float widths stay distinct",
+			name:            "float widened to double matches",
 			dataPartition:   float32(1.5),
 			deletePartition: float64(1.5),
+			match:           true,
+		},
+		{
+			name:            "float widened to double differs",
+			dataPartition:   float32(4.5),
+			deletePartition: float64(4.6),
 		},
 		{
 			name:            "float32 signed zero stays distinct",
@@ -557,7 +570,7 @@ func scanWithManifestCount(tb testing.TB, manifestCount int) (*Scan, *iceio.MemF
 			iceberg.EntryStatusADDED,
 			&snapshotID,
 			dataFile.Build(),
-		).SequenceNum(1).Build()
+		).DataSequenceNumber(1).Build()
 		manifestPath := fmt.Sprintf("mem://planning/table/metadata/manifest-%d.avro", i)
 		var manifestData bytes.Buffer
 		manifests[i], err = iceberg.WriteManifest(
@@ -570,7 +583,7 @@ func scanWithManifestCount(tb testing.TB, manifestCount int) (*Scan, *iceio.MemF
 			[]iceberg.ManifestEntry{entry},
 		)
 		require.NoError(tb, err)
-		require.NoError(tb, fs.WriteFile(manifestPath, manifestData.Bytes()))
+		require.NoError(tb, fs.WriteFile(context.Background(), manifestPath, manifestData.Bytes()))
 	}
 
 	const manifestListPath = "mem://planning/table/metadata/snap-1.avro"
@@ -585,7 +598,7 @@ func scanWithManifestCount(tb testing.TB, manifestCount int) (*Scan, *iceio.MemF
 		0,
 		manifests,
 	))
-	require.NoError(tb, fs.WriteFile(manifestListPath, manifestListData.Bytes()))
+	require.NoError(tb, fs.WriteFile(context.Background(), manifestListPath, manifestListData.Bytes()))
 
 	builder, err := MetadataBuilderFromBase(metadata, "")
 	require.NoError(tb, err)
@@ -664,7 +677,7 @@ func TestOpenManifestShortCircuitsMetricsEvaluation(t *testing.T) {
 	require.NoError(t, err)
 
 	fs := iceio.NewMemFS()
-	require.NoError(t, fs.WriteFile(manifestPath, manifestBytes.Bytes()))
+	require.NoError(t, fs.WriteFile(context.Background(), manifestPath, manifestBytes.Bytes()))
 
 	tests := []struct {
 		name             string
@@ -704,7 +717,7 @@ func TestOpenManifestShortCircuitsMetricsEvaluation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			evaluations := make([]string, 0, 2)
-			entries, err := openManifest(
+			entries, err := openManifest(t.Context(),
 				fs,
 				manifest,
 				func(iceberg.DataFile) (bool, error) {
@@ -738,7 +751,13 @@ func TestPartitionsMatchUsesFloatSemantics(t *testing.T) {
 		{name: "float64 NaN payloads", left: math.Float64frombits(0x7ff8000000000001), right: math.Float64frombits(0x7ff8000000000002), match: true},
 		{name: "float32 signed zero", left: float32(math.Copysign(0, -1)), right: float32(0), match: false},
 		{name: "float64 signed zero", left: math.Copysign(0, -1), right: float64(0), match: false},
-		{name: "float widths differ", left: float32(1), right: float64(1), match: false},
+		{name: "float widened to double", left: float32(1), right: float64(1), match: true},
+		{name: "float widened to double differs", left: float32(4.5), right: 4.6, match: false},
+		{name: "float NaN across widths", left: float32(math.NaN()), right: math.NaN(), match: true},
+		{name: "signed zero across widths", left: float32(math.Copysign(0, -1)), right: float64(0), match: false},
+		{name: "int widened to long", left: int32(7), right: int64(7), match: true},
+		{name: "int widened to long differs", left: int32(7), right: int64(8), match: false},
+		{name: "int and double not widened", left: int32(1), right: float64(1), match: false},
 		{name: "pass-through integer", left: int64(42), right: int64(42), match: true},
 		{name: "pass-through strings differ", left: "a", right: "b", match: false},
 		{name: "nil values", left: nil, right: nil, match: true},
@@ -945,10 +964,10 @@ func TestPlanDataManifestTasksPreservesManifestOrder(t *testing.T) {
 	assert.Equal(t, "mem://streamed-planning/data-a.parquet", tasks[0].File.FilePath())
 	assert.Equal(t, "mem://streamed-planning/data-b.parquet", tasks[1].File.FilePath())
 
-	unknownCounts := iceberg.NewManifestFile(
+	unknownCounts := iceberg.NewManifestBuilder(
 		2, manifests[0].FilePath(), manifests[0].Length(), 0, snapshotID,
 	).
-		SequenceNum(1, 1).
+		SequenceNumber(1, 1).
 		AddedFiles(-1).
 		ExistingFiles(-1).
 		Build()
@@ -1098,7 +1117,7 @@ func TestFetchPartitionSpecFilteredManifests_PropagatesEvalError(t *testing.T) {
 
 	// Invalid int32 bounds trigger a LiteralFromBytes error during manifest eval.
 	badBounds := []byte{0x00, 0x01}
-	mf := iceberg.NewManifestFile(2, "mem://default/table-location/metadata/manifest.avro", 100, int32(spec.ID()), snapshotID).
+	mf := iceberg.NewManifestBuilder(2, "mem://default/table-location/metadata/manifest.avro", 100, int32(spec.ID()), snapshotID).
 		Partitions([]iceberg.FieldSummary{
 			{LowerBound: &badBounds, UpperBound: &badBounds, ContainsNull: false},
 		}).Build()
@@ -1106,7 +1125,7 @@ func TestFetchPartitionSpecFilteredManifests_PropagatesEvalError(t *testing.T) {
 	var listBuf bytes.Buffer
 	seqNum := int64(1)
 	require.NoError(t, iceberg.WriteManifestList(2, &listBuf, snapshotID, nil, &seqNum, 0, []iceberg.ManifestFile{mf}))
-	require.NoError(t, memIO.WriteFile(manifestListPath, listBuf.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestListPath, listBuf.Bytes()))
 
 	snapID := snapshotID
 	txn.meta.snapshotList = []Snapshot{{
@@ -1147,12 +1166,12 @@ func TestFetchPartitionSpecFilteredManifests_InvalidSpecIDDoesNotPanic(t *testin
 		manifestListPath = "mem://default/table-location/metadata/snap-1-manifest-list.avro"
 	)
 
-	mf := iceberg.NewManifestFile(2, "mem://default/table-location/metadata/manifest.avro", 100, 999, snapshotID).Build()
+	mf := iceberg.NewManifestBuilder(2, "mem://default/table-location/metadata/manifest.avro", 100, 999, snapshotID).Build()
 
 	var listBuf bytes.Buffer
 	seqNum := int64(1)
 	require.NoError(t, iceberg.WriteManifestList(2, &listBuf, snapshotID, nil, &seqNum, 0, []iceberg.ManifestFile{mf}))
-	require.NoError(t, memIO.WriteFile(manifestListPath, listBuf.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestListPath, listBuf.Bytes()))
 
 	snapID := snapshotID
 	txn.meta.snapshotList = []Snapshot{{
@@ -1208,19 +1227,19 @@ func TestFetchManifestCountersWithRealSnapshot(t *testing.T) {
 	)
 	specID := int32(spec.ID())
 
-	dataScanned := iceberg.NewManifestFile(2, "mem://default/table-location/metadata/data-scanned.avro", 100, specID, snapshotID).
+	dataScanned := iceberg.NewManifestBuilder(2, "mem://default/table-location/metadata/data-scanned.avro", 100, specID, snapshotID).
 		Content(iceberg.ManifestContentData).
 		AddedFiles(1).
 		Partitions([]iceberg.FieldSummary{{ContainsNull: false, LowerBound: match, UpperBound: match}}).
 		Build()
-	dataSkipped := iceberg.NewManifestFile(2, "mem://default/table-location/metadata/data-skipped.avro", 100, specID, snapshotID).
+	dataSkipped := iceberg.NewManifestBuilder(2, "mem://default/table-location/metadata/data-skipped.avro", 100, specID, snapshotID).
 		Content(iceberg.ManifestContentData).
 		AddedFiles(1).
 		Partitions([]iceberg.FieldSummary{{ContainsNull: false, LowerBound: noMatch, UpperBound: noMatch}}).
 		Build()
-	deleteScanned := iceberg.NewManifestFile(2, "mem://default/table-location/metadata/delete-scanned.avro", 100, specID, snapshotID).
+	deleteScanned := iceberg.NewManifestBuilder(2, "mem://default/table-location/metadata/delete-scanned.avro", 100, specID, snapshotID).
 		Content(iceberg.ManifestContentDeletes).
-		SequenceNum(1, 1).
+		SequenceNumber(1, 1).
 		AddedFiles(1).
 		Partitions([]iceberg.FieldSummary{{ContainsNull: false, LowerBound: match, UpperBound: match}}).
 		Build()
@@ -1229,7 +1248,7 @@ func TestFetchManifestCountersWithRealSnapshot(t *testing.T) {
 	seqNum := int64(1)
 	require.NoError(t, iceberg.WriteManifestList(2, &listBuf, snapshotID, nil, &seqNum, 0,
 		[]iceberg.ManifestFile{dataScanned, dataSkipped, deleteScanned}))
-	require.NoError(t, memIO.WriteFile(manifestListPath, listBuf.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestListPath, listBuf.Bytes()))
 
 	snapID := snapshotID
 	txn.meta.snapshotList = []Snapshot{{
@@ -1289,24 +1308,24 @@ func TestFilterManifestsWithSchemaSkipsKnownEmptyManifests(t *testing.T) {
 		rowFilter:     iceberg.AlwaysTrue{},
 		caseSensitive: true,
 	}
-	knownEmptyData := iceberg.NewManifestFile(2, "data-empty.avro", 100, 0, 1).
+	knownEmptyData := iceberg.NewManifestBuilder(2, "data-empty.avro", 100, 0, 1).
 		Content(iceberg.ManifestContentData).
 		AddedFiles(0).
 		ExistingFiles(0).
 		DeletedFiles(2).
 		Build()
-	knownEmptyDelete := iceberg.NewManifestFile(2, "delete-empty.avro", 100, 0, 1).
+	knownEmptyDelete := iceberg.NewManifestBuilder(2, "delete-empty.avro", 100, 0, 1).
 		Content(iceberg.ManifestContentDeletes).
 		AddedFiles(0).
 		ExistingFiles(0).
 		DeletedFiles(1).
 		Build()
-	unknownCounts := iceberg.NewManifestFile(2, "data-unknown.avro", 100, 0, 1).
+	unknownCounts := iceberg.NewManifestBuilder(2, "data-unknown.avro", 100, 0, 1).
 		Content(iceberg.ManifestContentData).
 		AddedFiles(-1).
 		ExistingFiles(-1).
 		Build()
-	live := iceberg.NewManifestFile(2, "data-live.avro", 100, 0, 1).
+	live := iceberg.NewManifestBuilder(2, "data-live.avro", 100, 0, 1).
 		Content(iceberg.ManifestContentData).
 		AddedFiles(0).
 		ExistingFiles(1).
@@ -1351,16 +1370,16 @@ func TestPlanFilesSkipsKnownEmptyManifestsBeforeOpening(t *testing.T) {
 
 	dataPath := tableLocation + "/metadata/data-empty.avro"
 	deletePath := tableLocation + "/metadata/delete-empty.avro"
-	dataManifest := iceberg.NewManifestFile(2, dataPath, 100, int32(spec.ID()), snapshotID).
+	dataManifest := iceberg.NewManifestBuilder(2, dataPath, 100, int32(spec.ID()), snapshotID).
 		Content(iceberg.ManifestContentData).
-		SequenceNum(1, 1).
+		SequenceNumber(1, 1).
 		AddedFiles(0).
 		ExistingFiles(0).
 		DeletedFiles(2).
 		Build()
-	deleteManifest := iceberg.NewManifestFile(2, deletePath, 100, int32(spec.ID()), snapshotID).
+	deleteManifest := iceberg.NewManifestBuilder(2, deletePath, 100, int32(spec.ID()), snapshotID).
 		Content(iceberg.ManifestContentDeletes).
-		SequenceNum(1, 1).
+		SequenceNumber(1, 1).
 		AddedFiles(0).
 		ExistingFiles(0).
 		DeletedFiles(1).
@@ -1370,7 +1389,7 @@ func TestPlanFilesSkipsKnownEmptyManifestsBeforeOpening(t *testing.T) {
 	sequenceNumber := int64(1)
 	require.NoError(t, iceberg.WriteManifestList(2, &listBuf, snapshotID, nil, &sequenceNumber, 0,
 		[]iceberg.ManifestFile{dataManifest, deleteManifest}))
-	require.NoError(t, fs.WriteFile(manifestListPath, listBuf.Bytes()))
+	require.NoError(t, fs.WriteFile(context.Background(), manifestListPath, listBuf.Bytes()))
 
 	schemaID := metadata.CurrentSchema().ID
 	require.NoError(t, builder.AddSnapshot(&Snapshot{
@@ -1424,7 +1443,7 @@ func TestScanReusesPartitionFiltersAcrossPlanningPhases(t *testing.T) {
 	require.NoError(t, err)
 	entry := iceberg.NewManifestEntryBuilder(
 		iceberg.EntryStatusADDED, &snapshotID, dataFile.Build(),
-	).SequenceNum(1).Build()
+	).DataSequenceNumber(1).Build()
 	var manifestBytes bytes.Buffer
 	manifest, err := iceberg.WriteManifest(
 		manifestPath, &manifestBytes, 2, spec, schema, snapshotID, []iceberg.ManifestEntry{entry},
@@ -1432,7 +1451,7 @@ func TestScanReusesPartitionFiltersAcrossPlanningPhases(t *testing.T) {
 	require.NoError(t, err)
 
 	memIO := iceio.NewMemFS()
-	require.NoError(t, memIO.WriteFile(manifestPath, manifestBytes.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestPath, manifestBytes.Bytes()))
 
 	scan := &Scan{
 		metadata:      metadata,
@@ -1574,6 +1593,47 @@ func TestBuildPartitionEvaluatorMatchesPartitionValues(t *testing.T) {
 	assert.False(t, matches)
 }
 
+type noPartitionAccessDataFile struct {
+	iceberg.DataFile
+}
+
+func (noPartitionAccessDataFile) Partition() map[int]any {
+	panic("partition should not be read")
+}
+
+func TestBuildPartitionEvaluatorAlwaysTrue(t *testing.T) {
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1},
+		FieldID:   1000,
+		Name:      "id_part",
+		Transform: iceberg.IdentityTransform{},
+	})
+	schema := iceberg.NewSchema(1, iceberg.NestedField{
+		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
+	})
+	metadata, err := NewMetadata(
+		schema, &spec, UnsortedSortOrder, "s3://test-bucket/test_table", iceberg.Properties{},
+	)
+	require.NoError(t, err)
+
+	partitionFilters := newKeyDefaultMapWrapErr(func(int) (iceberg.BooleanExpression, error) {
+		return iceberg.AlwaysTrue{}, nil
+	})
+	evaluator, err := buildPartitionEvaluator(spec.ID(), metadata, schema, partitionFilters, true)
+	require.NoError(t, err)
+
+	matches, err := evaluator(noPartitionAccessDataFile{})
+	require.NoError(t, err)
+	assert.True(t, matches)
+
+	filterErr := errors.New("partition filter failed")
+	partitionFilters = newKeyDefaultMapWrapErr(func(int) (iceberg.BooleanExpression, error) {
+		return iceberg.AlwaysTrue{}, filterErr
+	})
+	_, err = buildPartitionEvaluator(spec.ID(), metadata, schema, partitionFilters, true)
+	require.ErrorIs(t, err, filterErr)
+}
+
 func TestTimeTravelManifestPruningUsesSnapshotSchema(t *testing.T) {
 	spec := iceberg.NewPartitionSpecID(0, iceberg.PartitionField{
 		SourceIDs: []int{1},
@@ -1587,7 +1647,7 @@ func TestTimeTravelManifestPruningUsesSnapshotSchema(t *testing.T) {
 
 	lower := int32Bound(10)
 	upper := int32Bound(20)
-	manifest := iceberg.NewManifestFile(2, "mem://default/table/metadata/manifest.avro", 100, int32(spec.ID()), snapshotID).
+	manifest := iceberg.NewManifestBuilder(2, "mem://default/table/metadata/manifest.avro", 100, int32(spec.ID()), snapshotID).
 		Partitions([]iceberg.FieldSummary{{
 			ContainsNull: false,
 			LowerBound:   &lower,
@@ -1599,7 +1659,7 @@ func TestTimeTravelManifestPruningUsesSnapshotSchema(t *testing.T) {
 	seqNum := int64(1)
 	err := iceberg.WriteManifestList(2, &listBytes, snapshotID, nil, &seqNum, 0, []iceberg.ManifestFile{manifest})
 	require.NoError(t, err)
-	require.NoError(t, memIO.WriteFile(manifestListPath, listBytes.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestListPath, listBytes.Bytes()))
 
 	tasks, err := scan.PlanFiles(context.Background())
 	require.NoError(t, err)
@@ -1629,13 +1689,13 @@ func TestTimeTravelMetricsPruningUsesSnapshotSchema(t *testing.T) {
 		dataFile.LowerBoundValues(map[int][]byte{1: lower}).
 			UpperBoundValues(map[int][]byte{1: upper}).
 			Build(),
-	).SequenceNum(1).Build()
+	).DataSequenceNumber(1).Build()
 
 	manifestPath := "mem://default/table/metadata/manifest.avro"
 	var manifestBytes bytes.Buffer
 	manifest, err := iceberg.WriteManifest(manifestPath, &manifestBytes, 2, spec, oldSchema, snapshotID, []iceberg.ManifestEntry{entry})
 	require.NoError(t, err)
-	require.NoError(t, memIO.WriteFile(manifestPath, manifestBytes.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestPath, manifestBytes.Bytes()))
 
 	entries, err := scan.collectManifestEntries(context.Background(), []iceberg.ManifestFile{manifest})
 	require.NoError(t, err)
@@ -2081,7 +2141,7 @@ func TestProjectionV3SelectRowLineageColumns(t *testing.T) {
 		iceberg.Properties{"format-version": "3"},
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 3, metadata.Version(), "sanity: must be v3")
+	assert.Equal(t, 3, metadata.FormatVersion(), "sanity: must be v3")
 
 	scan := &Scan{
 		metadata:       metadata,
@@ -2222,7 +2282,7 @@ func TestProjectionV3SchemaAlreadyHasRowID(t *testing.T) {
 
 	metadata, err := ParseMetadataString(metadataJSON)
 	require.NoError(t, err)
-	assert.Equal(t, 3, metadata.Version(), "sanity: must be v3")
+	assert.Equal(t, 3, metadata.FormatVersion(), "sanity: must be v3")
 
 	scan := &Scan{
 		metadata:          metadata,
@@ -2276,18 +2336,18 @@ func TestPlanFilesUnknownTransformDoesNotPrune(t *testing.T) {
 			dataFile.LowerBoundValues(map[int][]byte{1: int32Bound(5)}).
 				UpperBoundValues(map[int][]byte{1: int32Bound(5)}).
 				Build(),
-		).SequenceNum(1).Build()
+		).DataSequenceNumber(1).Build()
 
 		var manifestBytes bytes.Buffer
 		_, err = iceberg.WriteManifest(manifestPath, &manifestBytes, 2, spec, oldSchema, snapshotID,
 			[]iceberg.ManifestEntry{entry})
 		require.NoError(t, err)
-		require.NoError(t, memIO.WriteFile(manifestPath, manifestBytes.Bytes()))
+		require.NoError(t, memIO.WriteFile(context.Background(), manifestPath, manifestBytes.Bytes()))
 
 		// Partition summary excludes the filter value (id == 5).
-		manifest := iceberg.NewManifestFile(2, manifestPath, int64(manifestBytes.Len()), int32(spec.ID()), snapshotID).
+		manifest := iceberg.NewManifestBuilder(2, manifestPath, int64(manifestBytes.Len()), int32(spec.ID()), snapshotID).
 			Partitions([]iceberg.FieldSummary{{ContainsNull: false, LowerBound: &lower, UpperBound: &upper}}).
-			SequenceNum(1, 1).
+			SequenceNumber(1, 1).
 			AddedFiles(1).
 			Build()
 
@@ -2295,7 +2355,7 @@ func TestPlanFilesUnknownTransformDoesNotPrune(t *testing.T) {
 		seqNum := int64(1)
 		require.NoError(t, iceberg.WriteManifestList(2, &listBytes, snapshotID, nil, &seqNum, 0,
 			[]iceberg.ManifestFile{manifest}))
-		require.NoError(t, memIO.WriteFile(manifestListPath, listBytes.Bytes()))
+		require.NoError(t, memIO.WriteFile(context.Background(), manifestListPath, listBytes.Bytes()))
 
 		tasks, err := scan.PlanFiles(context.Background())
 		require.NoError(t, err)
@@ -2327,7 +2387,7 @@ func TestArrowScanFiltersMissingColumnInitialDefault(t *testing.T) {
 		).
 		AddColumn(
 			[]string{"new_decimal"},
-			iceberg.DecimalTypeOf(9, 2),
+			iceberg.MustDecimalTypeOf(9, 2),
 			"",
 			false,
 			iceberg.DecimalLiteral(decimalDefault),
@@ -2414,13 +2474,48 @@ func TestArrowScanFiltersMissingColumnInitialDefault(t *testing.T) {
 	})
 }
 
+// TestArrowScanFiltersMissingColumnWithoutDefault checks that rows of a file
+// written before an optional column was added read the column as null, so a
+// filter matches them as it would a stored null.
+func TestArrowScanFiltersMissingColumnWithoutDefault(t *testing.T) {
+	tbl := buildV3TableWithRows(t, `[{"id":1,"data":"a"},{"id":2,"data":"b"}]`)
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSchema(true, false).
+		AddColumn([]string{"x"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+		Commit())
+	var err error
+	tbl, err = txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	x := iceberg.Reference("x")
+	for _, tt := range []struct {
+		name     string
+		filter   iceberg.BooleanExpression
+		expected int64
+	}{
+		{"is null", iceberg.IsNull(x), 2},
+		{"not null", iceberg.NotNull(x), 0},
+		{"is nan", iceberg.IsNaN(x), 0},
+		{"not nan", iceberg.NotNaN(x), 2},
+		{"not is nan", iceberg.NewNot(iceberg.IsNaN(x)), 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tbl.Scan(WithRowFilter(tt.filter)).ToArrowTable(t.Context())
+			require.NoError(t, err)
+			defer result.Release()
+			assert.Equal(t, tt.expected, result.NumRows())
+		})
+	}
+}
+
 func TestPlanDataManifestTasksHandlesInaccurateCounts(t *testing.T) {
 	for _, counts := range [][]int32{{5, 5, 5}, {0, 2, 1}, {-1, -1, -1}} {
 		scan, schema, manifests, posIndex, dvIndex, eqIndex := newPlanTasksBenchmarkFixture(t, 3, 3)
 		for i, manifest := range manifests {
-			manifests[i] = iceberg.NewManifestFile(2, manifest.FilePath(), manifest.Length(),
+			manifests[i] = iceberg.NewManifestBuilder(2, manifest.FilePath(), manifest.Length(),
 				manifest.PartitionSpecID(), manifest.SnapshotID()).
-				SequenceNum(manifest.SequenceNum(), manifest.MinSequenceNum()).
+				SequenceNumber(manifest.SequenceNumber(), manifest.MinSequenceNumber()).
 				AddedFiles(counts[i]).
 				Build()
 		}

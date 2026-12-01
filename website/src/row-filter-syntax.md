@@ -22,7 +22,7 @@
 Row filters drive predicate pushdown during scans, partition pruning, and row-level deletes. The DSL lives in the root `iceberg` package - all you need is the import:
 
 ```go
-import "github.com/apache/iceberg-go"
+import "github.com/artie-labs/iceberg-go"
 ```
 
 A column is referenced with `iceberg.Reference("column_name")`. Predicate constructors return a `BooleanExpression` (or an `UnboundPredicate`, which satisfies `BooleanExpression`) that can be combined with the boolean combinators in the [Expression DSL](./expression-dsl.md) and passed to APIs like `table.WithRowFilter(...)`.
@@ -77,7 +77,7 @@ iceberg.IsNaN(iceberg.Reference("ratio"))
 iceberg.NotNaN(iceberg.Reference("ratio"))
 ```
 
-Operators `OpIsNan` and `OpNotNan`. Use these instead of `EqualTo(..., math.NaN())` - NaN is never equal to itself.
+Operators `OpIsNan` and `OpNotNan`. Use these instead of `EqualTo(..., math.NaN())` - NaN is never equal to itself, so a comparison or `In`/`NotIn` with a NaN literal fails to bind with `ErrInvalidArgument`.
 
 ## String prefix
 

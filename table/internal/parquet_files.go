@@ -53,28 +53,35 @@ import (
 )
 
 const (
-	ParquetRowGroupSizeBytesKey       = "write.parquet.row-group-size-bytes"
-	ParquetRowGroupSizeBytesDefault   = 128 * 1024 * 1024 // 128 MB
-	ParquetRowGroupLimitKey           = "write.parquet.row-group-limit"
-	ParquetRowGroupLimitDefault       = 1048576
-	ParquetPageSizeBytesKey           = "write.parquet.page-size-bytes"
-	ParquetPageSizeBytesDefault       = 1024 * 1024 // 1 MB
-	ParquetPageRowLimitKey            = "write.parquet.page-row-limit"
-	ParquetPageRowLimitDefault        = 20000
-	ParquetDictSizeBytesKey           = "write.parquet.dict-size-bytes"
-	ParquetDictSizeBytesDefault       = 2 * 1024 * 1024 // 2 MB
-	ParquetPageVersionKey             = "write.parquet.page-version"
-	ParquetPageVersionDefault         = "2"
-	ParquetCompressionKey             = "write.parquet.compression-codec"
-	ParquetCompressionDefault         = "zstd"
-	ParquetCompressionLevelKey        = "write.parquet.compression-level"
-	ParquetCompressionLevelDefault    = -1
-	ParquetBloomFilterMaxBytesKey     = "write.parquet.bloom-filter-max-bytes"
-	ParquetBloomFilterMaxBytesDefault = 1024 * 1024
+	ParquetRowGroupSizeBytesKey            = "write.parquet.row-group-size-bytes"
+	ParquetRowGroupSizeBytesDefault        = 128 * 1024 * 1024 // 128 MB
+	ParquetRowGroupLimitKey                = "write.parquet.row-group-limit"
+	ParquetRowGroupLimitDefault            = 1048576
+	ParquetPageSizeBytesKey                = "write.parquet.page-size-bytes"
+	ParquetPageSizeBytesDefault            = 1024 * 1024 // 1 MB
+	ParquetPageRowLimitKey                 = "write.parquet.page-row-limit"
+	ParquetPageRowLimitDefault             = 20000
+	ParquetDictSizeBytesKey                = "write.parquet.dict-size-bytes"
+	ParquetDictSizeBytesDefault            = 2 * 1024 * 1024 // 2 MB
+	ParquetPageVersionKey                  = "write.parquet.page-version"
+	ParquetPageVersionDefault              = "2"
+	ParquetCompressionKey                  = "write.parquet.compression-codec"
+	ParquetCompressionDefault              = "zstd"
+	ParquetCompressionLevelKey             = "write.parquet.compression-level"
+	ParquetCompressionLevelDefault         = -1
+	ParquetCompressionColumnCodecKeyPrefix = "write.parquet.compression-codec.column"
+	ParquetCompressionColumnLevelKeyPrefix = "write.parquet.compression-level.column"
+	ParquetBloomFilterMaxBytesKey          = "write.parquet.bloom-filter-max-bytes"
+	ParquetBloomFilterMaxBytesDefault      = 1024 * 1024
 	// These bounds mirror Arrow's public bloom-filter writer-property constraint.
 	parquetBloomFilterMaxBytesMin            = 32
 	parquetBloomFilterMaxBytesMax            = 128 * 1024 * 1024
 	ParquetBloomFilterColumnEnabledKeyPrefix = "write.parquet.bloom-filter-enabled.column"
+	ParquetBloomFilterColumnFPPKeyPrefix     = "write.parquet.bloom-filter-fpp.column"
+	ParquetBloomFilterColumnNDVKeyPrefix     = "write.parquet.bloom-filter-ndv.column"
+	ParquetBloomFilterAdaptiveEnabledKey     = "write.parquet.bloom-filter-adaptive-enabled"
+	ParquetBloomFilterAdaptiveEnabledDefault = false
+	ParquetColumnStatsEnabledKeyPrefix       = "write.parquet.stats-enabled.column"
 
 	// These bounds mirror the compression libraries used by Arrow's Parquet
 	// writers. -1 is the shared default level and is included in each range.
@@ -105,7 +112,12 @@ const (
 type parquetFormat struct{}
 
 func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ FileReader, err error) {
-	inputfile, err := fs.Open(path)
+	alloc := compute.GetAllocator(ctx)
+	readProps, err := newParquetReaderProperties(ctx, alloc)
+	if err != nil {
+		return nil, err
+	}
+	inputfile, err := fs.Open(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -118,8 +130,7 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 		}
 	}()
 
-	alloc := compute.GetAllocator(ctx)
-	rdr, err := file.NewParquetReader(inputfile, file.WithReadProps(newReaderProperties(alloc)))
+	rdr, err := file.NewParquetReader(inputfile, file.WithReadProps(readProps))
 	if err != nil {
 		return nil, err
 	}
@@ -130,9 +141,10 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 	}
 
 	return wrapPqArrowReader{
-		FileReader:       arrRdr,
-		dictionarySource: inputfile,
-		dictionaryMem:    alloc,
+		FileReader:          arrRdr,
+		dictionarySource:    inputfile,
+		dictionaryMem:       alloc,
+		dictionaryReadProps: readProps,
 	}, nil
 }
 
@@ -237,38 +249,56 @@ func (p parquetFormat) createStatsAgg(typ iceberg.PrimitiveType, physicalTypeStr
 	}
 }
 
-func (parquetFormat) PrimitiveTypeToPhysicalType(typ iceberg.PrimitiveType) string {
-	switch typ.(type) {
-	case iceberg.BooleanType:
-		return "BOOLEAN"
-	case iceberg.Int32Type:
-		return "INT32"
-	case iceberg.Int64Type:
-		return "INT64"
-	case iceberg.Float32Type:
-		return "FLOAT"
-	case iceberg.Float64Type:
-		return "DOUBLE"
-	case iceberg.DateType:
-		return "INT32"
-	case iceberg.TimeType:
-		return "INT64"
-	case iceberg.TimestampType, iceberg.TimestampTzType,
-		iceberg.TimestampNsType, iceberg.TimestampTzNsType:
-		return "INT64"
-	case iceberg.StringType:
-		return "BYTE_ARRAY"
-	case iceberg.UUIDType:
-		return "FIXED_LEN_BYTE_ARRAY"
-	case iceberg.FixedType:
-		return "FIXED_LEN_BYTE_ARRAY"
-	case iceberg.BinaryType:
-		return "BYTE_ARRAY"
-	case iceberg.DecimalType:
-		return "FIXED_LEN_BYTE_ARRAY"
-	default:
-		panic(fmt.Errorf("expected primitive type, got: %s", typ))
+// ResolveParquetStatsColumnPaths maps Iceberg field names to the physical
+// Parquet paths in a data file. The schema used for writing may have sanitized
+// names or be a projection of the table schema. Java ignores these settings for
+// delete files, which also protects position-delete file_path and pos bounds.
+func ResolveParquetStatsColumnPaths(props iceberg.Properties, tableSchema, fileSchema *iceberg.Schema, pathToID map[string]int, content iceberg.ManifestEntryContent) iceberg.Properties {
+	prefix := ParquetColumnStatsEnabledKeyPrefix + "."
+	var mapped iceberg.Properties
+	var configured map[string]string
+	for key, value := range props {
+		name, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			continue
+		}
+		if mapped == nil {
+			mapped = maps.Clone(props)
+			if content == iceberg.EntryContentData {
+				configured = make(map[string]string)
+			}
+		}
+		delete(mapped, key)
+		if configured != nil {
+			configured[name] = value
+		}
 	}
+	if mapped == nil {
+		return props
+	}
+	if content != iceberg.EntryContentData {
+		return mapped
+	}
+
+	for path, fieldID := range pathToID {
+		var name string
+		var ok bool
+		if tableSchema != nil {
+			name, ok = tableSchema.FindColumnName(fieldID)
+		}
+		if !ok && fileSchema != nil {
+			name, ok = fileSchema.FindColumnName(fieldID)
+		}
+		if !ok {
+			continue
+		}
+		// Avoid building a prefixed property key for every Parquet column.
+		if value, found := configured[name]; found {
+			mapped[prefix+path] = value
+		}
+	}
+
+	return mapped
 }
 
 // maxWriteBatchRows caps arrow-go's write batch. 32 rows costs about 4% write time on narrow tables, and keeps
@@ -279,10 +309,10 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 	pageVersion := props.Get(ParquetPageVersionKey, ParquetPageVersionDefault)
 
 	var dpVersion parquet.DataPageVersion
-	switch pageVersion {
-	case "1":
+	switch strings.ToLower(pageVersion) {
+	case "1", "v1":
 		dpVersion = parquet.DataPageV1
-	case "2":
+	case "2", "v2":
 		dpVersion = parquet.DataPageV2
 	default:
 		slog.Warn("unrecognized data page version, falling back to v2", "version", pageVersion)
@@ -307,25 +337,8 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 	compressionLevel := props.GetInt(ParquetCompressionLevelKey,
 		ParquetCompressionLevelDefault)
 
-	var codec compress.Compression
-	switch compression {
-	case "snappy":
-		codec = compress.Codecs.Snappy
-	case "zstd":
-		codec = compress.Codecs.Zstd
-	case "uncompressed":
-		codec = compress.Codecs.Uncompressed
-	case "gzip":
-		codec = compress.Codecs.Gzip
-	case "brotli":
-		codec = compress.Codecs.Brotli
-	case "lz4":
-		codec = compress.Codecs.Lz4
-	case "lz4raw":
-		codec = compress.Codecs.Lz4Raw
-	case "lzo":
-		codec = compress.Codecs.Lzo
-	default:
+	codec, validCodec := ParquetCompressionCodec(compression)
+	if !validCodec {
 		slog.Warn("unrecognized compression codec, falling back to uncompressed", "codec", compression)
 	}
 
@@ -336,6 +349,13 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 	// write.parquet.bloom-filter-max-bytes caps the per-column bloom filter size.
 	bloomMaxBytes := props.GetInt(ParquetBloomFilterMaxBytesKey, ParquetBloomFilterMaxBytesDefault)
 	writerProps = append(writerProps, parquet.WithMaxBloomFilterBytes(int64(bloomMaxBytes)))
+
+	// Adaptive sizing applies to enabled columns without an explicit NDV.
+	adaptiveEnabled := ParquetBloomFilterAdaptiveEnabledDefault
+	if val, ok := props[ParquetBloomFilterAdaptiveEnabledKey]; ok {
+		adaptiveEnabled = javaBool(val)
+	}
+	writerProps = append(writerProps, parquet.WithAdaptiveBloomFilterEnabled(adaptiveEnabled))
 
 	// write.parquet.bloom-filter-enabled.column.<col-name> enables bloom filters
 	// for individual columns. Scan all properties for the prefix.
@@ -348,6 +368,32 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		writerProps = append(writerProps, parquet.WithBloomFilterEnabledFor(colName, javaBool(val)))
 	}
 
+	// Column-specific FPP and NDV apply to enabled bloom filters. Arrow uses
+	// the explicit NDV in preference to adaptive sizing for that column.
+	fppPrefix := ParquetBloomFilterColumnFPPKeyPrefix + "."
+	ndvPrefix := ParquetBloomFilterColumnNDVKeyPrefix + "."
+	for key, val := range props {
+		if colName, ok := strings.CutPrefix(key, fppPrefix); ok && colName != "" {
+			// Values have already been validated by ValidateParquetWriteProperties.
+			fpp, _ := strconv.ParseFloat(val, 64)
+			writerProps = append(writerProps, parquet.WithBloomFilterFPPFor(colName, fpp))
+		}
+		if colName, ok := strings.CutPrefix(key, ndvPrefix); ok && colName != "" {
+			ndv, _ := strconv.ParseInt(val, 10, 64)
+			writerProps = append(writerProps, parquet.WithBloomFilterNDVFor(colName, ndv))
+		}
+	}
+
+	// Column statistics are on by default; override only the named columns.
+	prefix = ParquetColumnStatsEnabledKeyPrefix + "."
+	for key, val := range props {
+		colName, ok := strings.CutPrefix(key, prefix)
+		if !ok || colName == "" {
+			continue
+		}
+		writerProps = append(writerProps, parquet.WithStatsFor(colName, javaBool(val)))
+	}
+
 	// Dictionary encoding is on unless parquet.enable.dictionary disables it;
 	// write.parquet.dict-encoding-enabled.column.<col-name> overrides per column.
 	dictEnabled := ParquetDictEnabledDefault
@@ -356,10 +402,8 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 	}
 	writerProps = append(writerProps, parquet.WithDictionaryDefault(dictEnabled))
 
-	// The suffix is matched against the Parquet physical column path, not the
-	// Iceberg field name. These differ for nested fields (Iceberg `items.element`
-	// is `items.list.element` in Parquet), so a per-column override on one of
-	// those has no effect. Same for the bloom filter prefix above.
+	// Dictionary overrides use physical Parquet paths. Table writers resolve
+	// Bloom filter and statistics settings from logical names before building these properties.
 	prefix = ParquetDictEncodingColumnEnabledKeyPrefix + "."
 	for key, val := range props {
 		colName, ok := strings.CutPrefix(key, prefix)
@@ -369,7 +413,31 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		writerProps = append(writerProps, parquet.WithDictionaryFor(colName, javaBool(val)))
 	}
 
-	return writerProps
+	return columnCompressionWriteProperties(props, writerProps)
+}
+
+// ParquetCompressionCodec resolves the names accepted by the Parquet writer.
+func ParquetCompressionCodec(value string) (compress.Compression, bool) {
+	switch strings.ToLower(value) {
+	case "snappy":
+		return compress.Codecs.Snappy, true
+	case "zstd":
+		return compress.Codecs.Zstd, true
+	case "uncompressed":
+		return compress.Codecs.Uncompressed, true
+	case "gzip":
+		return compress.Codecs.Gzip, true
+	case "brotli":
+		return compress.Codecs.Brotli, true
+	case "lz4":
+		return compress.Codecs.Lz4, true
+	case "lz4raw", "lz4_raw":
+		return compress.Codecs.Lz4Raw, true
+	case "lzo":
+		return compress.Codecs.Lzo, true
+	default:
+		return compress.Codecs.Uncompressed, false
+	}
 }
 
 // javaBool matches Java's Boolean.parseBoolean, which Iceberg's Java writer uses
@@ -416,6 +484,38 @@ func ValidateParquetWriteProperties(props iceberg.Properties) error {
 		}
 	}
 
+	// Arrow's bloom-filter writer narrows NDV to uint32 when allocating the
+	// bitset, so reject values that would silently wrap.
+	fppPrefix := ParquetBloomFilterColumnFPPKeyPrefix + "."
+	ndvPrefix := ParquetBloomFilterColumnNDVKeyPrefix + "."
+	for key, value := range props {
+		if colName, ok := strings.CutPrefix(key, fppPrefix); ok && colName != "" {
+			fpp, err := strconv.ParseFloat(value, 64)
+			if err != nil || !(fpp > 0 && fpp < 1) {
+				return fmt.Errorf("%w: invalid %s value %q: FPP must be between 0 and 1 (exclusive)",
+					iceberg.ErrInvalidArgument, key, value)
+			}
+
+			// Arrow's adaptive sizing can loop forever if the eighth root rounds
+			// to 1. Explicit NDV uses a different, non-adaptive sizing path.
+			_, hasNDV := props[ndvPrefix+colName]
+			if javaBool(props[ParquetBloomFilterAdaptiveEnabledKey]) &&
+				javaBool(props[ParquetBloomFilterColumnEnabledKeyPrefix+"."+colName]) && !hasNDV &&
+				props.GetInt(ParquetBloomFilterMaxBytesKey, ParquetBloomFilterMaxBytesDefault) > parquetBloomFilterMaxBytesMin &&
+				math.Pow(fpp, 1.0/8.0) == 1 {
+				return fmt.Errorf("%w: invalid %s value %q: FPP is too close to 1 for adaptive sizing",
+					iceberg.ErrInvalidArgument, key, value)
+			}
+		}
+		if colName, ok := strings.CutPrefix(key, ndvPrefix); ok && colName != "" {
+			ndv, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || ndv <= 0 || ndv > int64(^uint32(0)) {
+				return fmt.Errorf("%w: invalid %s value %q: NDV must be between 1 and %d",
+					iceberg.ErrInvalidArgument, key, value, uint64(^uint32(0)))
+			}
+		}
+	}
+
 	if value, ok := props[ParquetCompressionLevelKey]; ok {
 		level, err := strconv.Atoi(value)
 		if err != nil {
@@ -424,7 +524,7 @@ func ValidateParquetWriteProperties(props iceberg.Properties) error {
 		}
 
 		compression := props.Get(ParquetCompressionKey, ParquetCompressionDefault)
-		if err := validateParquetCompressionLevel(compression, level); err != nil {
+		if err := validateParquetCompressionLevel(ParquetCompressionLevelKey, compression, level); err != nil {
 			return err
 		}
 	}
@@ -432,9 +532,9 @@ func ValidateParquetWriteProperties(props iceberg.Properties) error {
 	return nil
 }
 
-func validateParquetCompressionLevel(compression string, level int) error {
+func validateParquetCompressionLevel(key, compression string, level int) error {
 	min, max := 0, 0
-	switch compression {
+	switch strings.ToLower(compression) {
 	case "gzip":
 		min, max = parquetGzipCompressionLevelMin, parquetGzipCompressionLevelMax
 	case "zstd":
@@ -454,7 +554,7 @@ func validateParquetCompressionLevel(compression string, level int) error {
 
 	if level < min || level > max {
 		return fmt.Errorf("%w: invalid %s value %d for %s; supported range is %d..%d (or %d for the default)",
-			iceberg.ErrInvalidArgument, ParquetCompressionLevelKey, level, compression, min, max,
+			iceberg.ErrInvalidArgument, key, level, compression, min, max,
 			ParquetCompressionLevelDefault)
 	}
 
@@ -523,32 +623,58 @@ type ParquetFileWriter struct {
 	geoCols          []geoColumn
 	geoNormalizeCols []int
 	geoAccs          map[int]*geoBoundsAccumulator
+	nanCols          []nanColumn
+	nanCounts        map[int]int64
 	arrowSchema      *arrow.Schema
 	rowGroupBytes    int64
 }
 
-// geoColumn locates a top-level geometry/geography column: its position in the
-// Arrow record batch and the Iceberg field ID its bounds are recorded under.
+// geoColumn locates a geometry/geography leaf: the position of its top-level
+// column in the Arrow record batch, the struct child index taken at each
+// struct (including a map's key/value entries) on the way down to the leaf,
+// and the Iceberg field ID its bounds are recorded under.
 type geoColumn struct {
 	colIdx  int
+	path    []int
 	fieldID int
 }
 
-// collectGeoColumns finds top-level WKB-encoded geo columns in the Arrow schema
-// and pairs each with its Iceberg field ID. Geo bounds for columns nested inside
-// structs/lists/maps are not yet computed, which diverges from Java/PyIceberg.
-// TODO(#992): compute geo bounds for geo columns nested in structs/lists/maps.
+// collectGeoColumns finds WKB-encoded geo leaves in the Arrow schema, including
+// those nested in structs/lists/maps, and pairs each with its Iceberg field ID.
+//
+// Parquet drops the Statistics block (min, max, null count) for GEOMETRY and
+// GEOGRAPHY columns because their sort order is undefined, so these metrics are
+// computed from the Arrow data instead. Geo files imported via
+// DataFileStatsFromMeta alone (e.g. AddDataFilesByPath) get no geo null counts
+// or bounds, which costs pruning but never gives a wrong answer.
 func collectGeoColumns(sc *arrow.Schema, colMapping map[string]int) []geoColumn {
 	var result []geoColumn
 	for i, f := range sc.Fields() {
-		if _, ok := f.Type.(*geoarrow.WKBType); !ok {
-			continue
+		result = appendGeoColumns(result, f.Type, f.Name, i, nil, colMapping)
+	}
+
+	return result
+}
+
+// appendGeoColumns walks dt and appends a geoColumn for each WKB leaf. name is
+// the Parquet column path used as the colMapping key.
+func appendGeoColumns(result []geoColumn, dt arrow.DataType, name string, colIdx int, path []int, colMapping map[string]int) []geoColumn {
+	switch t := dt.(type) {
+	case *geoarrow.WKBType:
+		if fieldID, ok := colMapping[name]; ok {
+			result = append(result, geoColumn{colIdx: colIdx, path: slices.Clone(path), fieldID: fieldID})
 		}
-		fieldID, ok := colMapping[f.Name]
-		if !ok {
-			continue
+	case *arrow.StructType:
+		for i, f := range t.Fields() {
+			result = appendGeoColumns(result, f.Type, name+"."+f.Name, colIdx, append(path, i), colMapping)
 		}
-		result = append(result, geoColumn{colIdx: i, fieldID: fieldID})
+	case *arrow.MapType:
+		kv := name + ".key_value."
+		result = appendGeoColumns(result, t.KeyType(), kv+t.KeyField().Name, colIdx, append(path, 0), colMapping)
+		result = appendGeoColumns(result, t.ItemType(), kv+t.ItemField().Name, colIdx, append(path, 1), colMapping)
+	case *arrow.ListType, *arrow.LargeListType, *arrow.FixedSizeListType:
+		elem := dt.(arrow.ListLikeType).ElemField()
+		result = appendGeoColumns(result, elem.Type, name+".list."+elem.Name, colIdx, path, colMapping)
 	}
 
 	return result
@@ -603,17 +729,11 @@ func (p parquetFormat) NewFileWriter(ctx context.Context, fs iceio.WriteFileIO,
 			iceberg.ErrInvalidArgument, rowGroupTargetSizeBytes)
 	}
 
-	fw, err := fs.Create(info.FileName)
-	if err != nil {
-		return nil, err
-	}
-
 	colMapping := info.ColMapping
 	if colMapping == nil {
+		var err error
 		colMapping, err = p.PathToIDMapping(info.FileSchema)
 		if err != nil {
-			fw.Close()
-
 			return nil, err
 		}
 	}
@@ -623,16 +743,34 @@ func (p parquetFormat) NewFileWriter(ctx context.Context, fs iceio.WriteFileIO,
 		variantFieldIDs = VariantFieldIDsFromSchema(info.FileSchema)
 	}
 
-	counter := &internal.CountingWriter{W: fw}
 	mem := compute.GetAllocator(ctx)
 	arrProps := writeArrowProps(mem)
-	writerProps, err := getWriteProperties(info.WriteProps, arrowSchema, arrProps)
+	writeProps := info.WriteProps
+	if config, ok := writeProps.(parquetColumnCompressionConfig); ok {
+		if info.Content == iceberg.EntryContentData {
+			propertySchema := info.FileSchema
+			if info.PropertySchema != nil {
+				propertySchema = info.PropertySchema
+			}
+			var err error
+			writeProps, err = config.forSchema(propertySchema, arrowSchema, arrProps)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			writeProps = config.base
+		}
+	}
+	writerProps, err := getWriteProperties(writeProps, arrowSchema, arrProps)
 	if err != nil {
-		fw.Close()
-
 		return nil, err
 	}
 
+	fw, err := fs.Create(ctx, info.FileName)
+	if err != nil {
+		return nil, err
+	}
+	counter := &internal.CountingWriter{W: fw}
 	writer, err := pqarrow.NewFileWriter(arrowSchema, counter, writerProps, arrProps)
 	if err != nil {
 		fw.Close()
@@ -653,6 +791,12 @@ func (p parquetFormat) NewFileWriter(ctx context.Context, fs iceio.WriteFileIO,
 		geoAccs[gc.fieldID] = newGeoBoundsAccumulator(isGeog)
 	}
 
+	nanCols := collectNaNColumns(arrowSchema, colMapping, info.StatsCols)
+	nanCounts := make(map[int]int64, len(nanCols))
+	for _, nc := range nanCols {
+		nanCounts[nc.fieldID] = 0
+	}
+
 	return &ParquetFileWriter{
 		pqWriter:         writer,
 		counter:          counter,
@@ -667,40 +811,11 @@ func (p parquetFormat) NewFileWriter(ctx context.Context, fs iceio.WriteFileIO,
 		geoCols:          geoCols,
 		geoNormalizeCols: geoNormalizeCols,
 		geoAccs:          geoAccs,
+		nanCols:          nanCols,
+		nanCounts:        nanCounts,
 		arrowSchema:      arrowSchema,
 		rowGroupBytes:    rowGroupTargetSizeBytes,
 	}, nil
-}
-
-// arrowSchemaHasShreddedDecimal reports whether any top-level shredded variant's
-// typed_value carries a Decimal128 leaf (recursively).
-func arrowSchemaHasShreddedDecimal(sc *arrow.Schema) bool {
-	for _, f := range sc.Fields() {
-		if vt, ok := f.Type.(*extensions.VariantType); ok {
-			if tv := vt.TypedValue().Type; tv != nil && typeHasDecimal128(tv) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-func typeHasDecimal128(dt arrow.DataType) bool {
-	switch t := dt.(type) {
-	case *arrow.Decimal128Type:
-		return true
-	case *arrow.StructType:
-		for _, f := range t.Fields() {
-			if typeHasDecimal128(f.Type) {
-				return true
-			}
-		}
-	case *arrow.ListType:
-		return typeHasDecimal128(t.Elem())
-	}
-
-	return false
 }
 
 func writeArrowProps(mem memory.Allocator) pqarrow.ArrowWriterProperties {
@@ -721,11 +836,9 @@ func getWriteProperties(writeProps any, arrowSchema *arrow.Schema, arrProps pqar
 
 	// Clone: WriteProps is shared across concurrent partition writers; appending in place races.
 	wp := slices.Clone(writerProperties)
-	// Shredded decimals need the spec's INT32/INT64/FLBA-by-precision types; arrow-go
-	// emits those only with StoreDecimalAsInteger, so gate it per file on one being present.
-	if arrowSchemaHasShreddedDecimal(arrowSchema) {
-		wp = append(wp, parquet.WithStoreDecimalAsInteger(true))
-	}
+	// Iceberg stores decimals as INT32 through precision 9, INT64 through 18,
+	// and fixed-length byte arrays above 18, including nested and shredded leaves.
+	wp = append(wp, parquet.WithStoreDecimalAsInteger(true))
 
 	// Match Iceberg Java: apply parquet-mr's cost-based dictionary fallback to every leaf
 	// column so high-cardinality columns fall back to PLAIN rather than keeping a dictionary.
@@ -835,6 +948,10 @@ func (w *ParquetFileWriter) Write(batch arrow.RecordBatch) error {
 	}
 
 	if err := w.accumulateGeoBounds(writeBatch); err != nil {
+		return err
+	}
+
+	if err := w.countNaNs(writeBatch); err != nil {
 		return err
 	}
 
@@ -1194,36 +1311,210 @@ func normalizeWKBArrayReachable(ext array.ExtensionArray, active []bool, mem mem
 }
 
 // accumulateGeoBounds extends the per-field bounding boxes with the WKB values
-// in this batch. Null rows are skipped; a malformed WKB value fails the write.
+// in this batch and tallies their null counts. Null rows are skipped; a
+// malformed WKB value fails the write.
+//
+// Every geoCols entry comes from a *geoarrow.WKBType leaf of the writer's
+// schema, so a batch whose column does not match is an error rather than a
+// skip: skipping would leave a partial null count that under-reports nulls.
 func (w *ParquetFileWriter) accumulateGeoBounds(batch arrow.RecordBatch) error {
 	for _, gc := range w.geoCols {
 		if gc.colIdx >= int(batch.NumCols()) {
-			continue
-		}
-		ext, ok := batch.Column(gc.colIdx).(array.ExtensionArray)
-		if !ok {
-			continue
-		}
-		storage, ok := ext.Storage().(wkbStorage)
-		if !ok {
-			continue
+			return fmt.Errorf("geo field %d: column %d missing from batch with %d columns",
+				gc.fieldID, gc.colIdx, batch.NumCols())
 		}
 
 		acc, ok := w.geoAccs[gc.fieldID]
 		if !ok {
-			continue
+			return fmt.Errorf("geo field %d: no bounds accumulator", gc.fieldID)
 		}
-		for i := range storage.Len() {
-			if storage.IsNull(i) {
-				continue
-			}
-			if err := acc.AddWKB(storage.Value(i)); err != nil {
-				return fmt.Errorf("computing geo bounds for field %d: %w", gc.fieldID, err)
-			}
+		col := batch.Column(gc.colIdx)
+		if err := accumulateGeoValues(acc, col, gc.path, 0, col.Len()); err != nil {
+			return fmt.Errorf("geo field %d: %w", gc.fieldID, err)
 		}
 	}
 
 	return nil
+}
+
+// accumulateGeoValues feeds the WKB values in arr[lo:hi] to acc, following path
+// down to the geo leaf. Nulls are counted the way Parquet's leaf null_count
+// does: a null leaf, a null parent, and an empty list or map each count once.
+// Values under a null parent are never decoded.
+func accumulateGeoValues(acc *geoBoundsAccumulator, arr arrow.Array, path []int, lo, hi int) error {
+	switch arr := arr.(type) {
+	case *array.Struct:
+		if len(path) == 0 || path[0] >= arr.NumField() {
+			return fmt.Errorf("struct array %s does not match the geo column path", arr.DataType())
+		}
+		child := arr.Field(path[0])
+		for i := lo; i < hi; i++ {
+			if arr.IsNull(i) {
+				acc.nulls++
+
+				continue
+			}
+			if err := accumulateGeoValues(acc, child, path[1:], i, i+1); err != nil {
+				return err
+			}
+		}
+	case array.ListLike:
+		for i := lo; i < hi; i++ {
+			start, end := arr.ValueOffsets(i)
+			if arr.IsNull(i) || start == end {
+				acc.nulls++
+
+				continue
+			}
+			if err := accumulateGeoValues(acc, arr.ListValues(), path, int(start), int(end)); err != nil {
+				return err
+			}
+		}
+	default:
+		if len(path) != 0 {
+			return fmt.Errorf("%s array does not match the geo column path", arr.DataType())
+		}
+
+		return accumulateWKBValues(acc, arr, lo, hi)
+	}
+
+	return nil
+}
+
+func accumulateWKBValues(acc *geoBoundsAccumulator, arr arrow.Array, lo, hi int) error {
+	ext, ok := arr.(array.ExtensionArray)
+	if !ok {
+		return fmt.Errorf("expected a WKB extension array, got %s", arr.DataType())
+	}
+	storage, ok := ext.Storage().(wkbStorage)
+	if !ok {
+		return fmt.Errorf("unsupported WKB storage type %s", ext.Storage().DataType())
+	}
+
+	for i := lo; i < hi; i++ {
+		if storage.IsNull(i) {
+			acc.nulls++
+
+			continue
+		}
+		if err := acc.AddWKB(storage.Value(i)); err != nil {
+			return fmt.Errorf("computing geo bounds: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// nanColumn locates a float or double leaf whose NaN values are counted during
+// the write: the position of its top-level column in the Arrow record batch,
+// the struct child index taken at each struct on the way down, and the Iceberg
+// field ID the count is recorded under.
+type nanColumn struct {
+	colIdx  int
+	path    []int
+	fieldID int
+}
+
+// collectNaNColumns finds the float and double leaves that get a NaN value
+// count. Parquet column statistics carry no NaN count, so it comes from the
+// written values. Like Java's MetricsUtil.createNanValueCounts, this skips
+// leaves inside a list or map and columns whose metrics mode is none.
+func collectNaNColumns(sc *arrow.Schema, colMapping map[string]int, statsCols map[int]StatisticsCollector) []nanColumn {
+	var result []nanColumn
+	for i, f := range sc.Fields() {
+		result = appendNaNColumns(result, f.Type, f.Name, i, nil, colMapping, statsCols)
+	}
+
+	return result
+}
+
+// appendNaNColumns walks dt through structs only and appends a nanColumn for
+// each float or double leaf. name is the Parquet column path used as the
+// colMapping key.
+func appendNaNColumns(result []nanColumn, dt arrow.DataType, name string, colIdx int, path []int, colMapping map[string]int, statsCols map[int]StatisticsCollector) []nanColumn {
+	switch t := dt.(type) {
+	case *arrow.Float32Type, *arrow.Float64Type:
+		fieldID, ok := colMapping[name]
+		if !ok {
+			return result
+		}
+		if sc, ok := statsCols[fieldID]; !ok || sc.Mode.Typ == MetricModeNone {
+			return result
+		}
+		result = append(result, nanColumn{colIdx: colIdx, path: slices.Clone(path), fieldID: fieldID})
+	case *arrow.StructType:
+		for i, f := range t.Fields() {
+			result = appendNaNColumns(result, f.Type, name+"."+f.Name, colIdx, append(path, i), colMapping, statsCols)
+		}
+	}
+
+	return result
+}
+
+// countNaNs adds the NaN values in this batch to the per-field counts. A value
+// under a null struct is not counted, since the row has no value there.
+func (w *ParquetFileWriter) countNaNs(batch arrow.RecordBatch) error {
+	for _, nc := range w.nanCols {
+		if nc.colIdx >= int(batch.NumCols()) {
+			return fmt.Errorf("float field %d: column %d missing from batch with %d columns",
+				nc.fieldID, nc.colIdx, batch.NumCols())
+		}
+
+		col := batch.Column(nc.colIdx)
+		n, err := countNaNValues(col, nc.path, 0, col.Len())
+		if err != nil {
+			return fmt.Errorf("float field %d: %w", nc.fieldID, err)
+		}
+		w.nanCounts[nc.fieldID] += n
+	}
+
+	return nil
+}
+
+func countNaNValues(arr arrow.Array, path []int, lo, hi int) (int64, error) {
+	var n int64
+	switch arr := arr.(type) {
+	case *array.Struct:
+		if len(path) == 0 || path[0] >= arr.NumField() {
+			return 0, fmt.Errorf("struct array %s does not match the float column path", arr.DataType())
+		}
+		child := arr.Field(path[0])
+		if arr.NullN() == 0 {
+			return countNaNValues(child, path[1:], lo, hi)
+		}
+		for i := lo; i < hi; i++ {
+			if arr.IsNull(i) {
+				continue
+			}
+			c, err := countNaNValues(child, path[1:], i, i+1)
+			if err != nil {
+				return 0, err
+			}
+			n += c
+		}
+	case *array.Float32:
+		if len(path) != 0 {
+			return 0, fmt.Errorf("%s array does not match the float column path", arr.DataType())
+		}
+		for i := lo; i < hi; i++ {
+			if arr.IsValid(i) && math.IsNaN(float64(arr.Value(i))) {
+				n++
+			}
+		}
+	case *array.Float64:
+		if len(path) != 0 {
+			return 0, fmt.Errorf("%s array does not match the float column path", arr.DataType())
+		}
+		for i := lo; i < hi; i++ {
+			if arr.IsValid(i) && math.IsNaN(arr.Value(i)) {
+				n++
+			}
+		}
+	default:
+		return 0, fmt.Errorf("unexpected %s array for a float column", arr.DataType())
+	}
+
+	return n, nil
 }
 
 // BytesWritten returns the number of bytes flushed to the output so far.
@@ -1252,7 +1543,9 @@ func (w *ParquetFileWriter) Close() (_ iceberg.DataFile, err error) {
 		return nil, err
 	}
 
-	return stats.ToDataFile(DataFileOpts{
+	maps.Copy(stats.NanValueCounts, w.nanCounts)
+
+	opts := DataFileOpts{
 		Schema:          w.info.FileSchema,
 		Spec:            w.info.Spec,
 		Path:            w.info.FileName,
@@ -1261,12 +1554,44 @@ func (w *ParquetFileWriter) Close() (_ iceberg.DataFile, err error) {
 		FileSize:        w.counter.Count,
 		PartitionValues: w.partition,
 		SortOrderID:     w.info.SortOrderID,
-	}), nil
+	}
+	if w.info.Content == iceberg.EntryContentPosDeletes {
+		opts.ReferencedDataFile = singleReferencedDataFile(stats)
+	}
+
+	return stats.ToDataFile(opts), nil
+}
+
+// singleReferencedDataFile returns the data file path when every delete in a
+// position delete file targets that one file, or nil otherwise. It compares
+// the untruncated file_path min and max, which position delete writers always
+// collect (see table.positionDeleteMetricsProps). Java's v2
+// PositionDeleteWriter leaves the field unset; the spec allows it on position
+// delete files with a single target.
+func singleReferencedDataFile(stats *DataFileStatistics) *string {
+	agg, ok := stats.ColAggs[iceberg.DeleteFilePathFieldID]
+	if !ok {
+		return nil
+	}
+
+	lower, ok := agg.Min().(iceberg.StringLiteral)
+	if !ok || lower == "" {
+		return nil
+	}
+	upper, ok := agg.Max().(iceberg.StringLiteral)
+	if !ok || lower != upper {
+		return nil
+	}
+
+	path := string(lower)
+
+	return &path
 }
 
 func (w *ParquetFileWriter) Abort() error {
 	closeErr := w.fileCloser.Close()
-	removeErr := w.fs.Remove(w.info.FileName)
+	// Abort is a best-effort cleanup with no caller context to thread.
+	removeErr := w.fs.Remove(context.Background(), w.info.FileName)
 	if errors.Is(removeErr, fs.ErrNotExist) || os.IsNotExist(removeErr) {
 		removeErr = nil
 	}
@@ -1274,17 +1599,30 @@ func (w *ParquetFileWriter) Abort() error {
 	return errors.Join(closeErr, removeErr)
 }
 
-// applyGeoBounds injects the WKB single-point bounds accumulated during the
-// write into the file statistics, so they flow through ToDataFile into the
-// manifest entry like any other typed bound.
+// applyGeoBounds injects the WKB single-point bounds and null counts
+// accumulated during the write into the file statistics, so they flow through
+// ToDataFile into the manifest entry like any other typed bound.
+//
+// Parquet GEOMETRY/GEOGRAPHY columns have an undefined sort order, so the
+// Parquet writer omits the standard Statistics block (min, max, null count)
+// from their column chunks and DataFileStatsFromMeta cannot recover null
+// counts for them.
 func (w *ParquetFileWriter) applyGeoBounds(stats *DataFileStatistics) error {
 	for fieldID, acc := range w.geoAccs {
 		// Honor the column's metrics mode: a column the caller never registered
-		// (missing key) or one set to counts/none does not record bounds. Check
-		// presence first — a missing key yields a zero-value mode of "" that would
-		// otherwise fall through and write bounds the caller asked to skip.
+		// (missing key) or one set to none records nothing, and counts records
+		// no bounds. Check presence first — a missing key yields a zero-value
+		// mode of "" that would otherwise fall through and write bounds the
+		// caller asked to skip.
 		sc, ok := w.info.StatsCols[fieldID]
-		if !ok || sc.Mode.Typ == MetricModeNone || sc.Mode.Typ == MetricModeCounts {
+		if !ok || sc.Mode.Typ == MetricModeNone {
+			continue
+		}
+		if stats.NullValueCounts == nil {
+			stats.NullValueCounts = make(map[int]int64)
+		}
+		stats.NullValueCounts[fieldID] = acc.nulls
+		if sc.Mode.Typ == MetricModeCounts {
 			continue
 		}
 
@@ -1547,7 +1885,7 @@ func resolveParquetStatsColumns(meta *metadata.FileMetaData, statsCols map[int]S
 			// _last_updated_sequence_number) may legitimately appear in a file
 			// without a metrics-plan entry. Writers materialize them without
 			// adding them to the table schema, so skip them entirely.
-			if iceberg.IsMetadataColumn(fieldID) {
+			if iceberg.IsRowLineageColumn(fieldID) {
 				descriptor.skipStats = true
 			} else {
 				descriptor.resolveErr = fmt.Errorf("field id %d (column %q) not found in the metrics plan", fieldID, descriptor.path)
@@ -1608,12 +1946,14 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 				panic(err)
 			}
 
+			// These metrics come from column chunk metadata, so keep totaling them even when stats are invalid.
+			// This deliberately diverges from Java, which drops value_counts for a column once any row group lacks stats.
+			colSizes[fieldID] += colChunk.TotalCompressedSize()
+			valueCounts[fieldID] += colChunk.NumValues()
 			if _, invalid := invalidateCol[fieldID]; invalid {
 				continue
 			}
 
-			colSizes[fieldID] += colChunk.TotalCompressedSize()
-			valueCounts[fieldID] += colChunk.NumValues()
 			set, err := colChunk.StatsSet()
 			if err != nil {
 				panic(err)
@@ -1863,6 +2203,7 @@ func (p parquetFormat) collectVariantBoundsWithColumns(meta *metadata.FileMetaDa
 		perParent[e.parentID] = append(perParent[e.parentID], variantFieldBound{
 			jsonPath:    e.leaf.jsonPath,
 			icebergType: e.leaf.icebergType,
+			intWidth:    e.leaf.intWidth,
 			lower:       lo,
 			upper:       hi,
 		})
@@ -1918,7 +2259,11 @@ type RowGroupDictionaryPred struct {
 // group pruning.
 // Pass it as the tester argument to wrapPqArrowReader.GetRecords.
 type ParquetRowGroupTester struct {
-	StatsFn         func(*metadata.RowGroupMetaData, []int) (bool, error)
+	StatsFn func(*metadata.RowGroupMetaData, []int) (bool, error)
+	// StatsFieldIDs limits StatsFn to Parquet columns referenced by the pruning
+	// expression. Nil preserves the historical behavior of using all read columns.
+	// A non-nil empty slice requests no column statistics.
+	StatsFieldIDs   []int
 	BloomPreds      []RowGroupBloomPred      // nil = no bloom filter pass
 	DictionaryPreds []RowGroupDictionaryPred // nil = no dictionary filter pass
 	// RangeSet indicates that Start and Length came from an explicit scan task.
@@ -1929,9 +2274,11 @@ type ParquetRowGroupTester struct {
 	// Parquet row-group offset falls in [Start, Start+Length).
 	Start, Length int64
 	// PlanningSplitOffsets contains the split offsets used when the scan task
-	// was planned. When it contains one valid offset per row group, range
-	// selection uses these offsets instead of re-deriving them from the opened
-	// Parquet footer. Sparse split-offset lists fall back to the footer offsets.
+	// was planned. It may be a borrowed view of DataFile state and must be
+	// treated as read-only for the lifetime of this tester. When it contains one
+	// valid offset per row group, range selection uses these offsets instead of
+	// re-deriving them from the opened Parquet footer. Sparse split-offset lists
+	// fall back to the footer offsets.
 	PlanningSplitOffsets []int64
 	// Survivors, if non-nil, is reset and then filled with one span per row group
 	// that survives pruning, in file order, with positions relative to the full
@@ -1972,8 +2319,18 @@ type RowGroupChecker struct {
 // read through rdr.
 func NewRowGroupChecker(tester *ParquetRowGroupTester, rdr *file.Reader, cols []int) *RowGroupChecker {
 	c := &RowGroupChecker{tester: tester, fileMeta: rdr.MetaData(), cols: cols}
-	if len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 {
+	if (tester.StatsFn != nil && len(tester.StatsFieldIDs) > 0) ||
+		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 {
 		c.fieldIDToColIdx = buildFieldIDToColIdx(c.fileMeta)
+	}
+	if tester.StatsFn != nil && tester.StatsFieldIDs != nil {
+		statsCols := make([]int, 0, len(tester.StatsFieldIDs))
+		for _, fieldID := range tester.StatsFieldIDs {
+			if colIdx, ok := c.fieldIDToColIdx[fieldID]; ok {
+				statsCols = append(statsCols, colIdx)
+			}
+		}
+		c.cols = statsCols
 	}
 	if len(tester.DictionaryPreds) > 0 {
 		c.dictionaryPreds = groupRowGroupDictionaryPredicates(c.fieldIDToColIdx, tester.DictionaryPreds)
@@ -2025,8 +2382,9 @@ type wrapPqArrowReader struct {
 	rowGroupInfos []parquetRowGroupInfo
 	// dictionarySource is shared with FileReader. The temporary reader created
 	// from it wraps the source so it cannot close the main reader's input.
-	dictionarySource parquet.ReaderAtSeeker
-	dictionaryMem    memory.Allocator
+	dictionarySource    parquet.ReaderAtSeeker
+	dictionaryMem       memory.Allocator
+	dictionaryReadProps *parquet.ReaderProperties
 }
 
 func (w wrapPqArrowReader) Metadata() Metadata {
@@ -2139,7 +2497,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 			// section-read reader cannot be created, use the main reader and
 			// keep the existing conservative behaviour.
 			dictionaryReader, _ := newParquetDictionaryReader(
-				w.dictionarySource, fileMeta, w.dictionaryMem)
+				w.dictionarySource, fileMeta, w.dictionaryMem, w.dictionaryReadProps)
 			if dictionaryReader != nil {
 				// The temporary reader owns only its buffers. Its source is
 				// wrapped so this cannot close the main reader's input.
@@ -2222,24 +2580,14 @@ func (nonClosingReaderAtSeeker) Close() error {
 	return nil
 }
 
-// Spark can write pages larger than arrow-go's 64 MiB default, so raise the read limits.
-const (
-	maxCompressedPageSize   = 250 * 1024 * 1024
-	maxUncompressedPageSize = 1024 * 1024 * 1024
-)
-
-func newReaderProperties(mem memory.Allocator) *parquet.ReaderProperties {
-	props := parquet.NewReaderProperties(mem)
-	props.MaxCompressedPageSize = maxCompressedPageSize
-	props.MaxUncompressedPageSize = maxUncompressedPageSize
-
-	return props
-}
-
 func newParquetDictionaryReader(
-	source parquet.ReaderAtSeeker, fileMeta *metadata.FileMetaData, mem memory.Allocator,
+	source parquet.ReaderAtSeeker, fileMeta *metadata.FileMetaData, mem memory.Allocator, configured *parquet.ReaderProperties,
 ) (*file.Reader, error) {
-	readProps := newReaderProperties(mem)
+	readProps := parquet.NewReaderProperties(mem)
+	if configured != nil {
+		props := *configured
+		readProps = &props
+	}
 	readProps.BufferedStreamEnabled = true
 
 	return file.NewParquetReader(nonClosingReaderAtSeeker{ReaderAtSeeker: source},
@@ -2672,7 +3020,11 @@ func checkRowGroupBloomFilters(
 }
 
 func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader, err error) {
-	pf, err := pfs.fs.Open(pfs.file.FilePath())
+	readProps, err := newParquetReaderProperties(ctx, pfs.mem)
+	if err != nil {
+		return nil, err
+	}
+	pf, err := pfs.fs.Open(ctx, pfs.file.FilePath())
 	if err != nil {
 		return nil, err
 	}
@@ -2685,7 +3037,6 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		}
 	}()
 
-	readProps := newReaderProperties(pfs.mem)
 	var rdr *file.Reader
 	var rowGroupInfos []parquetRowGroupInfo
 	if cache := parquetMetadataCacheFromContext(ctx); cache != nil {
@@ -2740,10 +3091,11 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	}
 
 	result = wrapPqArrowReader{
-		FileReader:       fr,
-		rowGroupInfos:    rowGroupInfos,
-		dictionarySource: pf,
-		dictionaryMem:    pfs.mem,
+		FileReader:          fr,
+		rowGroupInfos:       rowGroupInfos,
+		dictionarySource:    pf,
+		dictionaryMem:       pfs.mem,
+		dictionaryReadProps: readProps,
 	}
 
 	return result, nil
@@ -2776,7 +3128,7 @@ func visitParquetManifest[T any](manifest *pqarrow.SchemaManifest, visitor manif
 	results := make([]T, len(manifest.Fields))
 	for i, f := range manifest.Fields {
 		if mapping != nil {
-			fieldMap = mapping.GetField(f.Field.Name)
+			fieldMap, _ = mapping.FindFieldByName(f.Field.Name)
 		}
 		res := visitManifestField(f, visitor, fieldMap)
 		results[i] = visitor.Field(f, res, fieldMap)
@@ -2790,7 +3142,7 @@ func visitParquetManifestStruct[T any](field pqarrow.SchemaField, visitor manife
 	var fieldMap *iceberg.MappedField
 	for i, f := range field.Children {
 		if mapping != nil {
-			fieldMap = mapping.GetField(f.Field.Name)
+			fieldMap, _ = mapping.FindFieldByName(f.Field.Name)
 		}
 		res := visitManifestField(f, visitor, fieldMap)
 		results[i] = visitor.Field(f, res, fieldMap)
@@ -2803,7 +3155,7 @@ func visitManifestList[T any](field pqarrow.SchemaField, visitor manifestVisitor
 	elemField := field.Children[0]
 	var elemMapping *iceberg.MappedField
 	if mapping != nil {
-		elemMapping = mapping.GetField("element")
+		elemMapping, _ = mapping.FindFieldByName("element")
 	}
 	res := visitManifestField(elemField, visitor, elemMapping)
 
@@ -2815,8 +3167,8 @@ func visitManifestMap[T any](field pqarrow.SchemaField, visitor manifestVisitor[
 	keyField, valField := kvfield.Children[0], kvfield.Children[1]
 	var keyMapping, valMapping *iceberg.MappedField
 	if mapping != nil {
-		keyMapping = mapping.GetField("key")
-		valMapping = mapping.GetField("value")
+		keyMapping, _ = mapping.FindFieldByName("key")
+		valMapping, _ = mapping.FindFieldByName("value")
 	}
 
 	return visitor.Map(field, visitManifestField(keyField, visitor, keyMapping), visitManifestField(valField, visitor, valMapping), mapping)
@@ -2886,9 +3238,7 @@ func (p *pruneParquetSchema) fieldID(field arrow.Field, mapping *iceberg.MappedF
 	}
 
 	if mapping != nil {
-		if mapping.FieldID != nil {
-			return *mapping.FieldID
-		}
+		return mapping.ID()
 	}
 
 	panic(fmt.Errorf("%w: cannot convert %s to Iceberg field, missing field_id",
@@ -2911,19 +3261,20 @@ func (p *pruneParquetSchema) Struct(field pqarrow.SchemaField, children []arrow.
 	selected, fields := []arrow.Field{}, field.Children
 	sameType := true
 
-	for i, t := range children {
-		field := fields[i]
-		if arrow.TypeEqual(field.Field.Type, t.Type) {
-			selected = append(selected, *field.Field)
-		} else if t.Type == nil {
+	for i, child := range children {
+		original := fields[i].Field
+		if child.Type == nil {
 			sameType = false
-			// type has changed, create a new field with the projected type
-			selected = append(selected, arrow.Field{
-				Name:     field.Field.Name,
-				Type:     field.Field.Type,
-				Nullable: field.Field.Nullable,
-				Metadata: field.Field.Metadata,
-			})
+
+			continue
+		}
+		if arrow.TypeEqual(original.Type, child.Type) {
+			selected = append(selected, *original)
+		} else {
+			sameType = false
+			projected := *original
+			projected.Type = child.Type
+			selected = append(selected, projected)
 		}
 	}
 
@@ -2981,7 +3332,7 @@ func (p *pruneParquetSchema) Field(field pqarrow.SchemaField, result arrow.Field
 func (p *pruneParquetSchema) List(field pqarrow.SchemaField, elemResult arrow.Field, mapping *iceberg.MappedField) arrow.Field {
 	var elemMapping *iceberg.MappedField
 	if mapping != nil {
-		elemMapping = mapping.GetField("element")
+		elemMapping, _ = mapping.FindFieldByName("element")
 	}
 
 	_, ok := p.selected[p.fieldID(*field.Children[0].Field, elemMapping)]
@@ -3021,7 +3372,7 @@ func (p *pruneParquetSchema) List(field pqarrow.SchemaField, elemResult arrow.Fi
 func (p *pruneParquetSchema) Map(field pqarrow.SchemaField, keyResult, valResult arrow.Field, mapping *iceberg.MappedField) arrow.Field {
 	var valMapping *iceberg.MappedField
 	if mapping != nil {
-		valMapping = mapping.GetField("value")
+		valMapping, _ = mapping.FindFieldByName("value")
 	}
 
 	_, ok := p.selected[p.fieldID(*field.Children[0].Children[1].Field, valMapping)]

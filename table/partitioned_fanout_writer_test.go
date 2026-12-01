@@ -37,6 +37,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/config"
+	"github.com/artie-labs/iceberg-go/internal"
 
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/google/uuid"
@@ -214,6 +215,59 @@ func (s *FanoutWriterTestSuite) TestCloseAllFlushesAfterFanoutSuccessContextCanc
 	s.Equal(int64(totalRows), sum.total)
 }
 
+func (s *FanoutWriterTestSuite) TestWriteReportsFailedUploadAfterWriterLeftFactory() {
+	arrSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "part", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+	}, nil)
+	icebergSchema, err := ArrowSchemaToIcebergWithFreshIDs(arrSchema, false)
+	s.Require().NoError(err)
+	partField, ok := icebergSchema.FindFieldByName("part")
+	s.Require().True(ok)
+
+	loc := filepath.ToSlash(s.T().TempDir())
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{partField.ID},
+		FieldID:   1000,
+		Transform: iceberg.IdentityTransform{},
+		Name:      "part",
+	})
+	meta, err := NewMetadata(icebergSchema, &spec, UnsortedSortOrder, loc, iceberg.Properties{})
+	s.Require().NoError(err)
+	metaBuilder, err := MetadataBuilderFromBase(meta, "")
+	s.Require().NoError(err)
+
+	bldr := array.NewRecordBuilder(s.mem, arrSchema)
+	bldr.Field(0).(*array.Int64Builder).Append(1)
+	bldr.Field(1).(*array.Int32Builder).Append(1)
+	batch := bldr.NewRecordBatch()
+	bldr.Release()
+	defer batch.Release()
+
+	fs := newFailingCloseFS()
+	writeUUID := uuid.New()
+	args := recordWritingArgs{
+		sc:        arrSchema,
+		fs:        fs,
+		writeUUID: &writeUUID,
+		counter:   internal.Counter(0),
+	}
+	// A one byte target rolls to a new file, and so closes it, after the batch.
+	factory, err := newWriterFactory(loc, args, metaBuilder, icebergSchema, 1)
+	s.Require().NoError(err)
+
+	itr := fs.batchThenWriterExit(factory, batch)
+	var writeErr error
+	for _, iterErr := range newPartitionedFanoutWriter(spec, icebergSchema, itr, factory).Write(s.ctx, 1) {
+		if iterErr != nil {
+			writeErr = iterErr
+		}
+	}
+
+	s.Equal(int64(1), fs.created.Load())
+	s.ErrorContains(writeErr, "upload failed")
+}
+
 func (s *FanoutWriterTestSuite) testTransformPartition(transform iceberg.Transform, sourceFieldName string, transformName string, testRecord arrow.RecordBatch, expectedPartitionCount int) {
 	icebergSchema, err := ArrowSchemaToIcebergWithFreshIDs(testRecord.Schema(), false)
 	s.Require().NoError(err, "Failed to convert Arrow Schema to Iceberg Schema")
@@ -315,7 +369,7 @@ func (s *FanoutWriterTestSuite) TestBinaryPartitionValuesUseComparableKeys() {
 		icebergType iceberg.Type
 	}{
 		{name: "binary", arrowType: arrow.BinaryTypes.Binary, icebergType: iceberg.PrimitiveTypes.Binary},
-		{name: "fixed", arrowType: &arrow.FixedSizeBinaryType{ByteWidth: 4}, icebergType: iceberg.FixedTypeOf(4)},
+		{name: "fixed", arrowType: &arrow.FixedSizeBinaryType{ByteWidth: 4}, icebergType: iceberg.MustFixedTypeOf(4)},
 	}
 
 	for _, test := range tests {
@@ -1476,11 +1530,9 @@ func (s *FanoutWriterTestSuite) TestPartitionExtractionPlanSourceFieldPaths() {
 		// "payload" is a struct column; the partition source field ("event_time",
 		// iceberg field ID 2) lives inside it rather than at the top level.
 		icebergSchema := iceberg.NewSchema(0,
-			iceberg.NestedField{ID: 1, Name: "payload", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
-				},
-			}},
+			iceberg.NestedField{ID: 1, Name: "payload", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
+			)},
 		)
 		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 			SourceIDs: []int{2}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "event_time",
@@ -1561,11 +1613,9 @@ func (s *FanoutWriterTestSuite) TestPartitionExtractionPlanSourceFieldPaths() {
 		icebergSchema := iceberg.NewSchema(0,
 			iceberg.NestedField{ID: 1, Name: "region", Type: iceberg.PrimitiveTypes.String},
 			iceberg.NestedField{ID: 2, Name: "user.name", Type: iceberg.PrimitiveTypes.String},
-			iceberg.NestedField{ID: 3, Name: "payload", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 4, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
-				},
-			}},
+			iceberg.NestedField{ID: 3, Name: "payload", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 4, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
+			)},
 		)
 		spec := iceberg.NewPartitionSpec(
 			iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "region"},
@@ -1632,19 +1682,13 @@ func (s *FanoutWriterTestSuite) TestPartitionExtractionPlanSourceFieldPaths() {
 
 	s.Run("three levels of nesting", func() {
 		icebergSchema := iceberg.NewSchema(0,
-			iceberg.NestedField{ID: 1, Name: "a", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "b", Type: &iceberg.StructType{
-						FieldList: []iceberg.NestedField{
-							{ID: 3, Name: "c", Type: &iceberg.StructType{
-								FieldList: []iceberg.NestedField{
-									{ID: 4, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
-								},
-							}},
-						},
-					}},
-				},
-			}},
+			iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 3, Name: "c", Type: iceberg.NewStructType(
+						iceberg.NestedField{ID: 4, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
+					)},
+				)},
+			)},
 		)
 		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 			SourceIDs: []int{4}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "event_time",
@@ -1701,11 +1745,9 @@ func (s *FanoutWriterTestSuite) TestPartitionExtractionPlanSourceFieldPaths() {
 
 	s.Run("literal dot in nested field name", func() {
 		icebergSchema := iceberg.NewSchema(0,
-			iceberg.NestedField{ID: 1, Name: "payload", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "user.name", Type: iceberg.PrimitiveTypes.String},
-				},
-			}},
+			iceberg.NestedField{ID: 1, Name: "payload", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "user.name", Type: iceberg.PrimitiveTypes.String},
+			)},
 		)
 		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 			SourceIDs: []int{2}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "user.name",
@@ -1746,15 +1788,11 @@ func (s *FanoutWriterTestSuite) TestPartitionExtractionPlanSourceFieldPaths() {
 
 	s.Run("mistyped intermediate struct errors", func() {
 		icebergSchema := iceberg.NewSchema(0,
-			iceberg.NestedField{ID: 1, Name: "a", Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 2, Name: "b", Type: &iceberg.StructType{
-						FieldList: []iceberg.NestedField{
-							{ID: 3, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
-						},
-					}},
-				},
-			}},
+			iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 3, Name: "event_time", Type: iceberg.PrimitiveTypes.Int32},
+				)},
+			)},
 		)
 		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 			SourceIDs: []int{3}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "event_time",
@@ -2038,13 +2076,13 @@ func (s *FanoutWriterTestSuite) TestBoundPartitionTransformsMatchArrowValues() {
 		},
 		{
 			name:       "bucket decimal",
-			sourceType: iceberg.DecimalTypeOf(10, 2),
+			sourceType: iceberg.MustDecimalTypeOf(10, 2),
 			transform:  iceberg.BucketTransform{NumBuckets: 16},
 			build:      buildDecimal,
 		},
 		{
 			name:       "truncate decimal",
-			sourceType: iceberg.DecimalTypeOf(10, 2),
+			sourceType: iceberg.MustDecimalTypeOf(10, 2),
 			transform:  iceberg.TruncateTransform{Width: 10},
 			build:      buildDecimal,
 		},
@@ -2064,7 +2102,7 @@ func (s *FanoutWriterTestSuite) TestBoundPartitionTransformsMatchArrowValues() {
 		},
 		{
 			name:       "bucket fixed",
-			sourceType: iceberg.FixedTypeOf(4),
+			sourceType: iceberg.MustFixedTypeOf(4),
 			transform:  iceberg.BucketTransform{NumBuckets: 16},
 			build: func() arrow.Array {
 				builder := array.NewFixedSizeBinaryBuilder(s.mem, &arrow.FixedSizeBinaryType{ByteWidth: 4})
@@ -2126,7 +2164,7 @@ func (s *FanoutWriterTestSuite) TestArrowDecimalValuesPreserveSign() {
 	}{
 		{
 			name:       "decimal32",
-			sourceType: iceberg.DecimalTypeOf(8, 2),
+			sourceType: iceberg.MustDecimalTypeOf(8, 2),
 			build: func() arrow.Array {
 				builder := array.NewDecimal32Builder(s.mem, &arrow.Decimal32Type{Precision: 8, Scale: 2})
 				builder.Append(arrowdecimal.Decimal32(-1234))
@@ -2139,7 +2177,7 @@ func (s *FanoutWriterTestSuite) TestArrowDecimalValuesPreserveSign() {
 		},
 		{
 			name:       "decimal64",
-			sourceType: iceberg.DecimalTypeOf(18, 2),
+			sourceType: iceberg.MustDecimalTypeOf(18, 2),
 			build: func() arrow.Array {
 				builder := array.NewDecimal64Builder(s.mem, &arrow.Decimal64Type{Precision: 18, Scale: 2})
 				builder.Append(arrowdecimal.Decimal64(-1234))
@@ -2196,7 +2234,7 @@ func (s *FanoutWriterTestSuite) TestPartitionTransformBindingFallsBackForInvalid
 	s.Nil(partitions[0].partitionRec.Get(0))
 }
 
-func (s *FanoutWriterTestSuite) TestPartitionTransformBindingFallsBackForUnsupportedSource() {
+func (s *FanoutWriterTestSuite) TestPartitionTransformBindingRejectsUnsupportedSource() {
 	arrSchema := arrow.NewSchema([]arrow.Field{{Name: "part", Type: arrow.FixedWidthTypes.Boolean}}, nil)
 	record := s.createCustomTestRecord(arrSchema, [][]any{{true}})
 	defer record.Release()
@@ -2210,9 +2248,50 @@ func (s *FanoutWriterTestSuite) TestPartitionTransformBindingFallsBackForUnsuppo
 	})
 
 	partitions, err := getRecordPartitions(spec, icebergSchema, record)
-	s.Require().NoError(err)
-	s.Require().Len(partitions, 1)
-	s.Nil(partitions[0].partitionRec.Get(0))
+	s.Require().ErrorIs(err, iceberg.ErrInvalidTransform)
+	s.ErrorContains(err, "invalid source type boolean for transform bucket[16]")
+	s.Nil(partitions)
+}
+
+func (s *FanoutWriterTestSuite) TestPartitionTransformBindingRejectsMultipleSources() {
+	arrSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "first", Type: arrow.BinaryTypes.String},
+		{Name: "second", Type: arrow.BinaryTypes.String},
+	}, nil)
+	record := s.createCustomTestRecord(arrSchema, [][]any{{"a", "b"}})
+	defer record.Release()
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "first", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 2, Name: "second", Type: iceberg.PrimitiveTypes.String},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1, 2}, FieldID: 1000, Name: "first", Transform: iceberg.IdentityTransform{},
+	})
+
+	_, err := getRecordPartitions(spec, schema, record)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidTransform)
+	s.ErrorContains(err, "multiple source fields")
+}
+
+type pointerSourceTransform struct{ iceberg.IdentityTransform }
+
+func (pointerSourceTransform) CanTransform(source iceberg.Type) bool {
+	_, ok := source.(*iceberg.StringType)
+
+	return ok
+}
+
+func (s *FanoutWriterTestSuite) TestPartitionTransformBindingAcceptsPointerSource() {
+	arrSchema := arrow.NewSchema([]arrow.Field{{Name: "source", Type: arrow.BinaryTypes.String}}, nil)
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "source", Type: &iceberg.StringType{}})
+	for _, transform := range []iceberg.Transform{iceberg.BucketTransform{NumBuckets: 8}, pointerSourceTransform{}} {
+		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+			SourceIDs: []int{1}, FieldID: 1000, Name: "partition", Transform: transform,
+		})
+
+		_, err := newPartitionExtractionPlan(spec, schema, arrSchema)
+		s.Require().NoError(err)
+	}
 }
 
 func (s *FanoutWriterTestSuite) TestVoidTransform() {
@@ -2236,7 +2315,7 @@ func (s *FanoutWriterTestSuite) TestVoidTransform() {
 func (s *FanoutWriterTestSuite) TestPartitionedLogicalTypesRequireIntFieldIDCase() {
 	icebergSchema := iceberg.NewSchemaWithIdentifiers(1, []int{1},
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 2, Name: "decimal_col", Type: iceberg.DecimalTypeOf(10, 6), Required: true},
+		iceberg.NestedField{ID: 2, Name: "decimal_col", Type: iceberg.MustDecimalTypeOf(10, 6), Required: true},
 		iceberg.NestedField{ID: 3, Name: "time_col", Type: iceberg.PrimitiveTypes.Time, Required: true},
 		iceberg.NestedField{ID: 4, Name: "timestamp_col", Type: iceberg.PrimitiveTypes.Timestamp, Required: true},
 		iceberg.NestedField{ID: 5, Name: "timestamptz_col", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},

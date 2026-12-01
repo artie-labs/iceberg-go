@@ -32,13 +32,11 @@ var testSchema = iceberg.NewSchema(1,
 	iceberg.NestedField{ID: 1, Name: "id", Required: true, Type: iceberg.PrimitiveTypes.Int64},
 	iceberg.NestedField{ID: 2, Name: "name", Required: true, Type: iceberg.PrimitiveTypes.String},
 	iceberg.NestedField{ID: 3, Name: "ts", Required: false, Type: iceberg.PrimitiveTypes.Timestamp},
-	iceberg.NestedField{ID: 4, Name: "address", Required: false, Type: &iceberg.StructType{
-		FieldList: []iceberg.NestedField{
-			{ID: 5, Name: "street", Type: iceberg.PrimitiveTypes.String, Required: true},
-			{ID: 6, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: true},
-			{ID: 7, Name: "zip_code", Type: iceberg.PrimitiveTypes.Int64, Required: false},
-		},
-	}},
+	iceberg.NestedField{ID: 4, Name: "address", Required: false, Type: iceberg.NewStructType(
+		iceberg.NestedField{ID: 5, Name: "street", Type: iceberg.PrimitiveTypes.String, Required: true},
+		iceberg.NestedField{ID: 6, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: true},
+		iceberg.NestedField{ID: 7, Name: "zip_code", Type: iceberg.PrimitiveTypes.Int64, Required: false},
+	)},
 )
 
 var partitionSpec = iceberg.NewPartitionSpec(
@@ -90,6 +88,35 @@ func TestNewUpdateSpecWithNilTransactionReturnsError(t *testing.T) {
 	assert.ErrorContains(t, err, "transaction is nil")
 }
 
+func TestUpdateSpecRejectsAmbiguousCaseInsensitiveSourceName(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "ID", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 3, Name: "unique", Type: iceberg.PrimitiveTypes.Int64},
+	)
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "", nil)
+	require.NoError(t, err)
+	tbl := table.New([]string{"ambiguous-partition-name"}, meta, "", nil, nil)
+	txn := tbl.NewTransaction()
+
+	updates, _, err := txn.UpdateSpec(false).
+		AddIdentity("id").
+		BuildUpdates()
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.Empty(t, updates)
+
+	commit, err := txn.TableCommit()
+	require.NoError(t, err)
+	require.Empty(t, commit.Updates)
+
+	txn = tbl.NewTransaction()
+	updates, _, err = txn.UpdateSpec(false).
+		AddIdentity("UNIQUE").
+		BuildUpdates()
+	require.NoError(t, err)
+	require.NotEmpty(t, updates)
+}
+
 func TestUpdateSpecPreservesSourceLessVoidTombstone(t *testing.T) {
 	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 		SourceIDs: []int{1}, FieldID: 1000, Name: "id",
@@ -118,7 +145,7 @@ func TestUpdateSpecPreservesSourceLessVoidTombstone(t *testing.T) {
 	assert.Equal(t, 1000, newSpec.Field(0).FieldID)
 	assert.Equal(t, "id", newSpec.Field(0).Name)
 	assert.Equal(t, iceberg.VoidTransform{}, newSpec.Field(0).Transform)
-	assert.Equal(t, 2, newSpec.Field(1).SourceID())
+	assert.Equal(t, 2, newSpec.Field(1).FirstSourceID())
 	assert.Equal(t, "name_identity", newSpec.Field(1).Name)
 }
 
@@ -169,7 +196,7 @@ func TestUpdateSpecAllowsReplacingTimeTransformOnSameSource(t *testing.T) {
 		require.Equal(t, 1, newSpec.NumFields())
 		assert.Equal(t, "ts_month", newSpec.Field(0).Name)
 		assert.Equal(t, iceberg.MonthTransform{}, newSpec.Field(0).Transform)
-		assert.Equal(t, 3, newSpec.Field(0).SourceID())
+		assert.Equal(t, 3, newSpec.Field(0).FirstSourceID())
 	}
 
 	t.Run("remove then add", func(t *testing.T) {
@@ -197,7 +224,7 @@ func TestUpdateSpecReplacesTimeTransformOverV1VoidTombstone(t *testing.T) {
 	meta, err := table.NewMetadata(testSchema, &baseSpec, table.UnsortedSortOrder, "",
 		iceberg.Properties{"format-version": "1"})
 	require.NoError(t, err)
-	require.Equal(t, 1, meta.Version())
+	require.Equal(t, 1, meta.FormatVersion())
 	tbl := table.New([]string{"v1_year_partitioned"}, meta, "", nil, nil)
 
 	specUpdate := table.NewUpdateSpec(tbl.NewTransaction(), false).
@@ -211,10 +238,10 @@ func TestUpdateSpecReplacesTimeTransformOverV1VoidTombstone(t *testing.T) {
 	require.Equal(t, 2, newSpec.NumFields())
 	assert.Equal(t, "ts_year", newSpec.Field(0).Name)
 	assert.Equal(t, iceberg.VoidTransform{}, newSpec.Field(0).Transform)
-	assert.Equal(t, 3, newSpec.Field(0).SourceID())
+	assert.Equal(t, 3, newSpec.Field(0).FirstSourceID())
 	assert.Equal(t, "ts_month", newSpec.Field(1).Name)
 	assert.Equal(t, iceberg.MonthTransform{}, newSpec.Field(1).Transform)
-	assert.Equal(t, 3, newSpec.Field(1).SourceID())
+	assert.Equal(t, 3, newSpec.Field(1).FirstSourceID())
 }
 
 // Iceberg-Java writes this metadata today, so loading it has to keep working: the
@@ -328,13 +355,13 @@ func TestUpdateSpecAddField(t *testing.T) {
 		assert.Equal(t, "street_void", newSpec.FieldsBySourceID(5)[0].Name)
 
 		addedField := newSpec.FieldsBySourceID(3)[0]
-		assert.Equal(t, 3, addedField.SourceID())
+		assert.Equal(t, 3, addedField.FirstSourceID())
 		assert.Equal(t, 1002, addedField.FieldID)
 		assert.Equal(t, "year_transform", addedField.Name)
 		assert.Equal(t, iceberg.YearTransform{}, addedField.Transform)
 
 		addedField = newSpec.FieldsBySourceID(7)[0]
-		assert.Equal(t, 7, addedField.SourceID())
+		assert.Equal(t, 7, addedField.FirstSourceID())
 		assert.Equal(t, 1003, addedField.FieldID)
 		assert.Equal(t, "zipcode_bucket", addedField.Name)
 		assert.Equal(t, iceberg.BucketTransform{NumBuckets: 5}, addedField.Transform)
@@ -643,13 +670,13 @@ func TestUpdateSpecAddIdentityField(t *testing.T) {
 		assert.Equal(t, "street_void", newSpec.FieldsBySourceID(5)[0].Name)
 
 		addedField := newSpec.FieldsBySourceID(3)[0]
-		assert.Equal(t, 3, addedField.SourceID())
+		assert.Equal(t, 3, addedField.FirstSourceID())
 		assert.Equal(t, 1002, addedField.FieldID)
 		assert.Equal(t, "ts", addedField.Name)
 		assert.Equal(t, iceberg.IdentityTransform{}, addedField.Transform)
 
 		addedField = newSpec.FieldsBySourceID(2)[0]
-		assert.Equal(t, 2, addedField.SourceID())
+		assert.Equal(t, 2, addedField.FirstSourceID())
 		assert.Equal(t, 1003, addedField.FieldID)
 		assert.Equal(t, "name", addedField.Name)
 		assert.Equal(t, iceberg.IdentityTransform{}, addedField.Transform)
@@ -718,6 +745,39 @@ func TestUpdateSpecRenameField(t *testing.T) {
 		assert.Nil(t, updates)
 		assert.Nil(t, reqs)
 	})
+}
+
+func TestUpdateSpecRenameFieldIntoVoidTombstoneName(t *testing.T) {
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{
+			SourceIDs: []int{1},
+			FieldID:   iceberg.PartitionDataIDStart,
+			Name:      "region",
+			Transform: iceberg.IdentityTransform{},
+		},
+		iceberg.PartitionField{
+			SourceIDs: []int{2},
+			FieldID:   iceberg.PartitionDataIDStart + 1,
+			Name:      "country",
+			Transform: iceberg.VoidTransform{},
+		},
+	)
+	meta, err := table.NewMetadata(testSchema, &spec, table.UnsortedSortOrder, "",
+		iceberg.Properties{table.PropertyFormatVersion: "1"})
+	require.NoError(t, err)
+	tbl := table.New([]string{"v1_void_rename"}, meta, "", nil, nil)
+
+	update := table.NewUpdateSpec(tbl.NewTransaction(), false).RenameField("region", "country")
+	_, _, err = update.BuildUpdates()
+	require.NoError(t, err)
+
+	newSpec, err := update.Apply()
+	require.NoError(t, err)
+	require.Equal(t, 2, newSpec.NumFields())
+	assert.Equal(t, "country", newSpec.Field(0).Name)
+	assert.Equal(t, iceberg.IdentityTransform{}, newSpec.Field(0).Transform)
+	assert.Equal(t, "country_1001", newSpec.Field(1).Name)
+	assert.Equal(t, iceberg.VoidTransform{}, newSpec.Field(1).Transform)
 }
 
 func TestUpdateSpecRemoveField(t *testing.T) {
@@ -910,13 +970,13 @@ func TestUpdateSpecCommit(t *testing.T) {
 		assert.Equal(t, []iceberg.PartitionField(nil), currSpec.FieldsBySourceID(1))
 
 		addedField := currSpec.FieldsBySourceID(6)[0]
-		assert.Equal(t, 6, addedField.SourceID())
+		assert.Equal(t, 6, addedField.FirstSourceID())
 		assert.Equal(t, 1002, addedField.FieldID)
 		assert.Equal(t, "address.city_trunc_3", addedField.Name)
 		assert.Equal(t, iceberg.TruncateTransform{Width: 3}, addedField.Transform)
 
 		addedIdentity := currSpec.FieldsBySourceID(7)[0]
-		assert.Equal(t, 7, addedIdentity.SourceID())
+		assert.Equal(t, 7, addedIdentity.FirstSourceID())
 		assert.Equal(t, 1003, addedIdentity.FieldID)
 		assert.Equal(t, "address.zip_code", addedIdentity.Name)
 		assert.Equal(t, iceberg.IdentityTransform{}, addedIdentity.Transform)

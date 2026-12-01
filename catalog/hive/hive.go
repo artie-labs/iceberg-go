@@ -25,14 +25,13 @@ import (
 	"log"
 	"maps"
 	"strings"
-	_ "unsafe"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
 	"github.com/artie-labs/iceberg-go/catalog/internal"
-	"github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/metrics"
 	"github.com/artie-labs/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go/table/maintenance"
 	"github.com/artie-labs/iceberg-go/view"
 	"github.com/beltran/gohive/hive_metastore"
 )
@@ -43,15 +42,17 @@ const (
 	descriptionKey = "description"
 )
 
-var _ catalog.Catalog = (*Catalog)(nil)
+var (
+	_ catalog.Catalog             = (*Catalog)(nil)
+	_ catalog.ViewCatalog         = (*Catalog)(nil)
+	_ catalog.RegisterableCatalog = (*Catalog)(nil)
+)
 
 func init() {
-	catalog.Register("hive", catalog.RegistrarFunc(func(ctx context.Context, _ string, props iceberg.Properties) (catalog.Catalog, error) {
-		return NewCatalog(props)
+	catalog.MustRegister("hive", catalog.RegistrarFunc(func(ctx context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
+		return NewCatalog(ctx, props, WithName(name))
 	}))
 }
-
-var _ catalog.PurgeableTable = (*Catalog)(nil)
 
 type Catalog struct {
 	client HiveClient
@@ -61,7 +62,7 @@ type Catalog struct {
 	reporter metrics.CachedReporter
 }
 
-func NewCatalog(props iceberg.Properties, opts ...Option) (*Catalog, error) {
+func NewCatalog(ctx context.Context, props iceberg.Properties, opts ...Option) (*Catalog, error) {
 	o := NewHiveOptions()
 	o.ApplyProperties(props)
 
@@ -73,7 +74,7 @@ func NewCatalog(props iceberg.Properties, opts ...Option) (*Catalog, error) {
 		return nil, errors.New("hive.uri is required")
 	}
 
-	client, err := newHiveClient(o.URI, o)
+	client, err := newHiveClient(ctx, o.URI, o)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Hive client: %w", err)
 	}
@@ -84,15 +85,21 @@ func NewCatalog(props iceberg.Properties, opts ...Option) (*Catalog, error) {
 	}, nil
 }
 
-func NewCatalogWithClient(client HiveClient, props iceberg.Properties) *Catalog {
+func NewCatalogWithClient(client HiveClient, props iceberg.Properties, opts ...Option) *Catalog {
 	o := NewHiveOptions()
 	o.ApplyProperties(props)
+
+	for _, opt := range opts {
+		opt(o)
+	}
 
 	return &Catalog{
 		client: client,
 		opts:   o,
 	}
 }
+
+func (c *Catalog) Name() string { return c.opts.Name }
 
 func (c *Catalog) CatalogType() catalog.Type {
 	return catalog.Hive
@@ -103,8 +110,7 @@ func (c *Catalog) CatalogType() catalog.Type {
 // resource — not just when a close returns an error (errors.Join already keeps
 // both), but when it panics: a bare errors.Join(c.client.Close(), c.reporter.Close())
 // would let a panic in the first close abort the second. Recovered panics are
-// converted to errors and joined with any close errors. Callers holding a
-// [catalog.Catalog] can reach this via a [catalog.Closer] type assertion.
+// converted to errors and joined with any close errors. Close is required by [catalog.Catalog].
 func (c *Catalog) Close() error {
 	return errors.Join(
 		closeIsolated(c.client.Close),
@@ -123,8 +129,6 @@ func closeIsolated(closeFn func() error) (err error) {
 
 	return closeFn()
 }
-
-var _ catalog.Closer = (*Catalog)(nil)
 
 // ListTables returns a list of table identifiers in the given namespace.
 func (c *Catalog) ListTables(ctx context.Context, namespace table.Identifier) iter.Seq2[table.Identifier, error] {
@@ -192,9 +196,10 @@ func (c *Catalog) LoadTable(ctx context.Context, identifier table.Identifier) (*
 		ctx,
 		identifier,
 		metadataLocation,
-		io.LoadFSFunc(c.opts.props, metadataLocation),
+		internal.LoadFSFuncWithRegistry(c.opts.ioRegistry, c.opts.props, metadataLocation),
 		c,
 		table.WithMetricsReporter(reporter),
+		table.WithScanPlanningIOProperties(c.opts.props),
 	)
 }
 
@@ -222,7 +227,7 @@ func (c *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 		return nil, fmt.Errorf("%w: %s.%s", catalog.ErrViewAlreadyExists, database, tableName)
 	}
 
-	staged, err := internal.CreateStagedTable(ctx, c.opts.props, c.LoadNamespaceProperties, identifier, schema, opts...)
+	staged, err := internal.CreateStagedTable(ctx, c.opts.props, c.LoadNamespaceProperties, identifier, schema, c.opts.ioRegistry, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -284,9 +289,10 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 		ctx,
 		identifier,
 		metadataLocation,
-		io.LoadFSFunc(c.opts.props, metadataLocation),
+		internal.LoadFSFuncWithRegistry(c.opts.ioRegistry, c.opts.props, metadataLocation),
 		c,
 		table.WithMetricsReporter(reporter),
+		table.WithScanPlanningIOProperties(c.opts.props),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read table metadata from %s: %w", metadataLocation, err)
@@ -307,6 +313,7 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 
 // CreateView creates a new view in the catalog. It uses the same signature as the REST catalog:
 // identifier, version (with SQL representations), schema, and optional CreateViewOpt for location and properties.
+// The metastore's view text uses the Hive-dialect SQL, or the first SQL representation.
 // Returns the created *view.View, or an error if the namespace is missing, a view/table already exists, or creation fails.
 func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, version *view.Version, schema *iceberg.Schema, opts ...catalog.CreateViewOpt) (*view.View, error) {
 	database, viewName, err := identifierToViewName(identifier)
@@ -357,13 +364,10 @@ func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 		return nil, err
 	}
 
-	viewSQL, err := sqlFromVersion(version)
+	representation, err := sqlFromVersion(version)
 	if err != nil {
 		return nil, err
 	}
-
-	defaultNS := catalog.NamespaceFromIdent(identifier)
-	catalogName := "hive"
 
 	ioProps := make(iceberg.Properties)
 	if c.opts.props != nil {
@@ -373,9 +377,7 @@ func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 		maps.Copy(ioProps, cfg.Properties)
 	}
 
-	createdView, err := view.CreateViewWithIOProperties(
-		ctx, catalogName, identifier, freshSchema, viewSQL, defaultNS, loc, ioProps, cfg.Properties,
-	)
+	createdView, err := view.CreateViewFromVersion(ctx, identifier, freshSchema, version, loc, ioProps, cfg.Properties, view.WithIORegistry(c.opts.ioRegistry))
 	if err != nil {
 		return nil, err
 	}
@@ -385,7 +387,7 @@ func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 		maps.Copy(viewProps, cfg.Properties)
 	}
 
-	hiveTbl := constructHiveViewTable(database, viewName, loc, createdView.MetadataLocation(), freshSchema, viewSQL, viewProps)
+	hiveTbl := constructHiveViewTable(database, viewName, loc, createdView.MetadataLocation(), freshSchema, representation.SQL, viewProps)
 	if err := c.client.CreateTable(ctx, hiveTbl); err != nil {
 		if isAlreadyExistsError(err) {
 			return nil, fmt.Errorf("%w: %s.%s", catalog.ErrViewAlreadyExists, database, viewName)
@@ -397,28 +399,29 @@ func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 	return createdView, nil
 }
 
-// sqlFromVersion returns the SQL from the first SQL representation in version, preferring dialect "hive".
-func sqlFromVersion(v *view.Version) (string, error) {
+// sqlFromVersion picks the SQL for the metastore's view text, preferring the Hive dialect.
+func sqlFromVersion(v *view.Version) (view.Representation, error) {
 	if v == nil || len(v.Representations) == 0 {
-		return "", errors.New("view version has no representations")
+		return view.Representation{}, errors.New("view version has no representations")
 	}
-	var fallback string
-	for _, r := range v.Representations {
+	var fallback *view.Representation
+	for i := range v.Representations {
+		r := &v.Representations[i]
 		if r.Type != "sql" {
 			continue
 		}
 		if strings.EqualFold(r.Dialect, "hive") {
-			return r.Sql, nil
+			return *r, nil
 		}
-		if fallback == "" {
-			fallback = r.Sql
+		if fallback == nil {
+			fallback = r
 		}
 	}
-	if fallback != "" {
-		return fallback, nil
+	if fallback != nil {
+		return *fallback, nil
 	}
 
-	return "", errors.New("view version has no SQL representation")
+	return view.Representation{}, errors.New("view version has no SQL representation")
 }
 
 func (c *Catalog) DropTable(ctx context.Context, identifier table.Identifier) (err error) {
@@ -467,7 +470,7 @@ func (c *Catalog) PurgeTable(ctx context.Context, identifier table.Identifier) e
 	}
 
 	// Physically delete all table files on storage best-effort
-	if purgeErr := tbl.PurgeFiles(ctx); purgeErr != nil {
+	if purgeErr := maintenance.PurgeFiles(ctx, tbl); purgeErr != nil {
 		log.Printf("WARNING: dropped table %s but failed to purge files: %v", identifier, purgeErr)
 	}
 
@@ -539,10 +542,28 @@ func (c *Catalog) RenameTable(ctx context.Context, from, to table.Identifier) (_
 			table.ErrCommitFailed, fromDB, fromTable, sourceMetadataLocation, lockedMetadataLocation)
 	}
 
+	// Use a raw GetTable instead of CheckTableExists so that non-Iceberg
+	// Hive tables at the destination are also detected as conflicts.
+	_, err = c.client.GetTable(ctx, toDB, toTable)
+	if err == nil {
+		return nil, fmt.Errorf("%w: %s.%s", catalog.ErrTableAlreadyExists, toDB, toTable)
+	}
+	if !isNoSuchObjectError(err) {
+		return nil, fmt.Errorf("failed to check destination table %s.%s: %w", toDB, toTable, err)
+	}
+
 	hiveTbl.TableName = toTable
 	hiveTbl.DbName = toDB
 
+	// The pre-check above is best-effort: a writer that does not take these HMS
+	// locks (Hive DDL, say) can create the destination before AlterTable runs.
+	// The metastore then rejects the rename, which is mapped to the same
+	// sentinel so callers can match it either way.
 	if err := c.client.AlterTable(ctx, fromDB, fromTable, hiveTbl); err != nil {
+		if isAlreadyExistsError(err) {
+			return nil, fmt.Errorf("%w: %s.%s: %w", catalog.ErrTableAlreadyExists, toDB, toTable, err)
+		}
+
 		return nil, fmt.Errorf("failed to rename table %s.%s to %s.%s: %w", fromDB, fromTable, toDB, toTable, err)
 	}
 
@@ -584,13 +605,16 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 		if err != nil {
 			return nil, "", err
 		}
-		current, err = table.NewFromLocation(ctx, identifier, metadataLoc, io.LoadFSFunc(c.opts.props, metadataLoc), c)
+		current, err = table.NewFromLocation(
+			ctx, identifier, metadataLoc, internal.LoadFSFuncWithRegistry(c.opts.ioRegistry, c.opts.props, metadataLoc), c,
+			table.WithScanPlanningIOProperties(c.opts.props),
+		)
 		if err != nil {
 			return nil, "", err
 		}
 	}
 
-	staged, err := internal.UpdateAndStageTable(ctx, c.opts.props, current, identifier, requirements, updates, c)
+	staged, err := internal.UpdateAndStageTable(ctx, c.opts.props, current, identifier, requirements, updates, c, c.opts.ioRegistry)
 	if err != nil {
 		return nil, "", err
 	}
@@ -726,7 +750,7 @@ func (c *Catalog) LoadView(ctx context.Context, identifier table.Identifier) (*v
 		ctx,
 		identifier,
 		metadataLocation,
-		io.LoadFSFunc(c.opts.props, metadataLocation),
+		internal.LoadFSFuncWithRegistry(c.opts.ioRegistry, c.opts.props, metadataLocation),
 	)
 }
 
@@ -759,12 +783,12 @@ func (c *Catalog) DropView(ctx context.Context, identifier table.Identifier) err
 		return fmt.Errorf("failed to drop view %s.%s: %w", database, viewName, err)
 	}
 
-	fs, err := io.LoadFS(ctx, c.opts.props, metadataLocation)
+	fs, err := internal.LoadFSWithRegistry(ctx, c.opts.ioRegistry, c.opts.props, metadataLocation)
 	if err != nil {
 		return fmt.Errorf("failed to load filesystem for view metadata: %w", err)
 	}
 
-	if err := fs.Remove(metadataLocation); err != nil {
+	if err := fs.Remove(ctx, metadataLocation); err != nil {
 		return fmt.Errorf("failed to remove view metadata file at %s: %w", metadataLocation, err)
 	}
 
@@ -934,9 +958,6 @@ func (c *Catalog) LoadNamespaceProperties(ctx context.Context, namespace table.I
 	return props, nil
 }
 
-//go:linkname getUpdatedPropsAndUpdateSummary github.com/artie-labs/iceberg-go/catalog.getUpdatedPropsAndUpdateSummary
-func getUpdatedPropsAndUpdateSummary(currentProps iceberg.Properties, removals []string, updates iceberg.Properties) (iceberg.Properties, catalog.PropertiesUpdateSummary, error)
-
 // UpdateNamespaceProperties updates the properties for a namespace.
 func (c *Catalog) UpdateNamespaceProperties(ctx context.Context, namespace table.Identifier,
 	removals []string, updates iceberg.Properties,
@@ -946,7 +967,7 @@ func (c *Catalog) UpdateNamespaceProperties(ctx context.Context, namespace table
 		return catalog.PropertiesUpdateSummary{}, err
 	}
 
-	updatedProperties, propertiesUpdateSummary, err := getUpdatedPropsAndUpdateSummary(currentProps, removals, updates)
+	updatedProperties, propertiesUpdateSummary, err := internal.GetUpdatedPropsAndUpdateSummary(currentProps, removals, updates)
 	if err != nil {
 		return catalog.PropertiesUpdateSummary{}, err
 	}
@@ -1036,8 +1057,7 @@ func isNoSuchObjectError(err error) bool {
 		return false
 	}
 
-	var noSuchObjectErr *hive_metastore.NoSuchObjectException
-	if errors.As(err, &noSuchObjectErr) {
+	if _, ok := errors.AsType[*hive_metastore.NoSuchObjectException](err); ok {
 		return true
 	}
 

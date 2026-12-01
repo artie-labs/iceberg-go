@@ -27,6 +27,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/artie-labs/iceberg-go"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 )
 
 // clusteredPartitionedWrite writes records to partitioned data files,
@@ -126,7 +127,7 @@ func clusteredPartitionedWrite(
 				}
 				partitionPath := extractionPlan.pathPlan.format(part.partitionRec)
 				currentWriter = factory.newRollingDataWriter(
-					ctx, partitionPath, part.partitionValues, outputCh)
+					ctx, partitionPath, part.partitionValues, outputCh, factory.currentSpec)
 				currentRec = part.partitionRec
 			}
 
@@ -217,13 +218,13 @@ func clusteredPartitionedWrite(
 // tree keyed on each partition field's value, mirroring the layout of
 // partitionMapNode. Go's any-equality at each level distinguishes SQL
 // NULL from the literal string "null" — the same property that
-// PartitionToPath drops via Transform.ToHumanStr.
+// PartitionToPath drops via Transform.ToHumanString.
 type closedPartitionSet map[any]closedPartitionSet
 
 func (s closedPartitionSet) add(rec partitionRecord) {
 	node := s
 	for _, part := range rec {
-		key := comparablePartitionKey(part)
+		key := tblutils.ComparablePartitionKey(part)
 		next, ok := node[key]
 		if !ok {
 			next = make(closedPartitionSet)
@@ -236,7 +237,7 @@ func (s closedPartitionSet) add(rec partitionRecord) {
 func (s closedPartitionSet) contains(rec partitionRecord) bool {
 	node := s
 	for _, part := range rec {
-		next, ok := node[comparablePartitionKey(part)]
+		next, ok := node[tblutils.ComparablePartitionKey(part)]
 		if !ok {
 			return false
 		}

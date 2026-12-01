@@ -38,6 +38,7 @@ If two PRs land for the same issue, we will generally keep the one from the cont
 - Keep PRs focused — one issue per PR.
 - Run `make test` and `make lint` before pushing. CI runs all of these too, but catching issues locally saves a round-trip. `make lint-install` will install the linter if you don't have it yet.
 - All commits must have a `Signed-off-by` line ([DCO](https://developercertificate.org/)).
+- CI checks the exported API against the base branch with `apidiff`. If your PR changes it incompatibly on purpose, mark the PR title as breaking with a `!`, for example `refactor(io)!: add context to IO.Open`. You can run the same check locally with `dev/check-api-compat.sh` after installing the `apidiff` version it names.
 
 ## Code Review
 
@@ -61,5 +62,28 @@ Integration tests require Docker and are gated behind a build tag:
 
 ```bash
 docker compose -f internal/recipe/docker-compose.yml up -d rest object-store create-bucket --wait
-go test -tags integration ./...
+export AWS_S3_ENDPOINT=http://localhost:9000 AWS_REGION=us-east-1
+go test -tags integration ./catalog/rest/... ./catalog/sql/... ./table/maintenance/... ./io/gocloud/s3/...
 ```
+
+Without `AWS_S3_ENDPOINT`, the S3-backed tests send requests to real AWS S3 and fail (for example with a `301 PermanentRedirect`).
+
+This starts only the REST catalog and object store, so it runs only the packages they serve. To run the full suite CI runs (Hive, Azure, GCS and Spark), see [Integration tests](https://github.com/apache/iceberg-go/blob/main/README.md#integration-tests) in the README.
+
+#### External REST Catalog Conformance
+
+`TestExternalRestCatalogConformance` runs the catalog conformance suite against any REST catalog server. It is skipped unless `REST_CATALOG_URI` is set. CI runs it against [Apache Polaris](https://polaris.apache.org/); to do the same locally (requires `jq`):
+
+```bash
+make integration-setup-polaris
+make integration-external-rest
+```
+
+To test another catalog, override the Polaris defaults with `REST_CATALOG_URI`, `REST_CATALOG_CREDENTIAL` (`client_id:client_secret`), `REST_CATALOG_SCOPE` and `REST_CATALOG_WAREHOUSE`. Set any of them to an empty value to leave it unset, for example:
+
+```bash
+REST_CATALOG_URI=http://localhost:8181 REST_CATALOG_CREDENTIAL= REST_CATALOG_SCOPE= REST_CATALOG_WAREHOUSE= \
+  make integration-external-rest
+```
+
+The nested namespace tests are off by default. Set `REST_CATALOG_NESTED_NAMESPACES=true` to run them against a catalog that lists only direct children and refuses to drop a namespace with children; CI sets it for Polaris.

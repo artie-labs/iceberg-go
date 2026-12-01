@@ -20,7 +20,6 @@ package table_test
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"testing"
 
@@ -28,7 +27,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
-	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,26 +111,6 @@ func TestDeleteKeepsNullRowsInSingleMatchFile(t *testing.T) {
 }
 
 // idsMatching returns the sorted ids a scan with filter returns.
-func idsMatching(t *testing.T, tbl *table.Table, filter iceberg.BooleanExpression) []int64 {
-	t.Helper()
-
-	_, itr, err := tbl.Scan(table.WithRowFilter(filter), table.WithSelectedFields("id")).ToArrowRecords(context.Background())
-	require.NoError(t, err)
-
-	var ids []int64
-	for rec, err := range itr {
-		require.NoError(t, err)
-		col := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.Int64)
-		for i := range int(rec.NumRows()) {
-			ids = append(ids, col.Value(i))
-		}
-		rec.Release()
-	}
-	slices.Sort(ids)
-
-	return ids
-}
-
 func nullableTestArrowSchema() *arrow.Schema {
 	return arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
@@ -154,26 +132,4 @@ func appendNullableRows(t *testing.T, tbl *table.Table) *table.Table {
 	require.NoError(t, err)
 
 	return tbl
-}
-
-func newDeleteModeTestTable(t *testing.T, mode, formatVersion string) *table.Table {
-	t.Helper()
-
-	location := filepath.ToSlash(t.TempDir())
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
-	)
-	props := iceberg.Properties{
-		table.PropertyFormatVersion: formatVersion,
-		table.WriteDeleteModeKey:    mode,
-	}
-	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, props)
-	require.NoError(t, err)
-
-	metaLoc := location + "/metadata/v1.metadata.json"
-	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
-	cat := &concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF}
-
-	return table.New(table.Identifier{"db", "delete_null_test"}, meta, metaLoc, fsF, cat)
 }

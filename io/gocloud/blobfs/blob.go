@@ -46,7 +46,7 @@ type blobOpenFile struct {
 	*blob.Reader
 
 	name, key string
-	b         *FileIO
+	b         *fileIO
 	ctx       context.Context
 }
 
@@ -205,7 +205,21 @@ func defaultKeyExtractor(bucketName string, allowedSchemes ...string) KeyExtract
 }
 
 // FileIO is the iceberg-go/io implementation backed by a gocloud.dev bucket.
-type FileIO struct {
+// Close closes the bucket passed to New.
+type FileIO interface {
+	icebergio.ReadFileIO
+	icebergio.WriteFileIO
+	icebergio.ListableIO
+	icebergio.BulkRemovableIO
+	icebergio.StatIO
+	icebergio.RenameIO
+	icebergio.RenameNoReplaceIO
+	icebergio.RemoveAllIO
+	icebergio.MkdirAllIO
+	io.Closer
+}
+
+type fileIO struct {
 	*blob.Bucket
 
 	extractObject ObjectLocationExtractor
@@ -216,10 +230,7 @@ type FileIO struct {
 	newRangeReader func(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 }
 
-var (
-	_ icebergio.ListableIO      = (*FileIO)(nil)
-	_ icebergio.BulkRemovableIO = (*FileIO)(nil)
-)
+var _ FileIO = (*fileIO)(nil)
 
 // deleteFilesMaxConcurrency bounds the number of in-flight object-store
 // deletes without creating one goroutine per path for large cleanup jobs.
@@ -244,7 +255,7 @@ func (f blobFileInfo) IsDir() bool        { return f.mode.IsDir() }
 func (f blobFileInfo) Sys() any           { return f.sys }
 
 // preprocess returns the object key from an input path
-func (bfs *FileIO) preprocess(path string) (string, error) {
+func (bfs *fileIO) preprocess(path string) (string, error) {
 	location, err := bfs.resolveLocation(path)
 	if err != nil {
 		return "", err
@@ -285,7 +296,9 @@ func directoryName(key string) string {
 	return pathpkg.Base(key)
 }
 
-func (bfs *FileIO) Open(path string) (icebergio.File, error) {
+func (bfs *fileIO) Open(_ context.Context, path string) (icebergio.File, error) {
+	// The returned File is read after Open returns, so its reads stay bound to
+	// the FileIO's lifetime context (bfs.ctx) rather than this per-call ctx.
 	originalPath := path
 	var err error
 	path, err = bfs.preprocess(path)
@@ -306,17 +319,17 @@ func (bfs *FileIO) Open(path string) (icebergio.File, error) {
 	return &blobOpenFile{Reader: r, name: name, key: key, b: bfs, ctx: bfs.ctx}, nil
 }
 
-func (bfs *FileIO) Remove(name string) error {
+func (bfs *fileIO) Remove(ctx context.Context, name string) error {
 	key, err := bfs.preprocess(name)
 	if err != nil {
 		return &fs.PathError{Op: "remove", Path: name, Err: err}
 	}
 
-	if err := bfs.Delete(bfs.ctx, key); err != nil {
+	if err := bfs.Delete(ctx, key); err != nil {
 		if gcerrors.Code(err) == gcerrors.NotFound {
 			marker := directoryMarker(key)
 			if marker != "" {
-				if markerErr := bfs.Delete(bfs.ctx, marker); markerErr == nil {
+				if markerErr := bfs.Delete(ctx, marker); markerErr == nil {
 					return nil
 				} else if gcerrors.Code(markerErr) != gcerrors.NotFound {
 					return &fs.PathError{Op: "remove", Path: name, Err: markerErr}
@@ -332,51 +345,34 @@ func (bfs *FileIO) Remove(name string) error {
 	return nil
 }
 
-func (bfs *FileIO) Create(name string) (icebergio.FileWriter, error) {
-	return bfs.NewWriter(bfs.ctx, name, true, nil)
-}
-
-func (bfs *FileIO) WriteFile(name string, content []byte) error {
+func (bfs *fileIO) WriteFile(ctx context.Context, name string, content []byte) error {
 	key, err := bfs.preprocess(name)
 	if err != nil {
 		return &fs.PathError{Op: "write file", Path: name, Err: err}
 	}
 
-	return bfs.WriteAll(bfs.ctx, key, content, nil)
+	return bfs.WriteAll(ctx, key, content, nil)
 }
 
-// NewWriter returns a Writer that writes to the blob stored at path.
-// A nil WriterOptions is treated the same as the zero value.
+// Create returns a writer that overwrites the blob stored at name.
 //
-// If overwrite is disabled and a blob with this path already exists,
-// an error will be returned.
-//
-// The caller must call Close on the returned Writer, even if the write is
+// The caller must call Close on the returned writer, even if the write is
 // aborted.
-func (bfs *FileIO) NewWriter(ctx context.Context, path string, overwrite bool, opts *blob.WriterOptions) (w *Writer, err error) {
-	key, err := bfs.preprocess(path)
+func (bfs *fileIO) Create(ctx context.Context, name string) (icebergio.FileWriter, error) {
+	key, err := bfs.preprocess(name)
 	if err != nil {
-		return nil, &fs.PathError{Op: "new writer", Path: path, Err: err}
+		return nil, &fs.PathError{Op: "new writer", Path: name, Err: err}
 	}
 	if !fs.ValidPath(key) {
-		return nil, &fs.PathError{Op: "new writer", Path: path, Err: fs.ErrInvalid}
+		return nil, &fs.PathError{Op: "new writer", Path: name, Err: fs.ErrInvalid}
 	}
 
-	if !overwrite {
-		if exists, err := bfs.Exists(ctx, key); err != nil || exists {
-			if err != nil {
-				return nil, &fs.PathError{Op: "new writer", Path: path, Err: err}
-			}
-
-			return nil, &fs.PathError{Op: "new writer", Path: path, Err: fs.ErrInvalid}
-		}
-	}
-	bw, err := bfs.Bucket.NewWriter(ctx, key, opts)
+	bw, err := bfs.NewWriter(ctx, key, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	return &Writer{
+	return &writer{
 			Writer: bw,
 			name:   key,
 		},
@@ -385,11 +381,11 @@ func (bfs *FileIO) NewWriter(ctx context.Context, path string, overwrite bool, o
 
 // New returns a FileIO backed by bucket,
 // using extractObject to map input paths to object keys within it.
-func New(ctx context.Context, bucket *blob.Bucket, extractObject ObjectLocationExtractor) *FileIO {
-	return &FileIO{Bucket: bucket, extractObject: extractObject, ctx: ctx}
+func New(ctx context.Context, bucket *blob.Bucket, extractObject ObjectLocationExtractor) FileIO {
+	return &fileIO{Bucket: bucket, extractObject: extractObject, ctx: ctx}
 }
 
-func (bfs *FileIO) resolveLocation(root string) (ObjectLocation, error) {
+func (bfs *fileIO) resolveLocation(root string) (ObjectLocation, error) {
 	if bfs.extractObject == nil {
 		return ObjectLocation{}, errors.New("blob file IO missing object location extractor")
 	}
@@ -409,27 +405,145 @@ func walkedURIPath(location ObjectLocation, walked string) string {
 	return location.uriPrefix + walked
 }
 
-// isDirectoryMarker reports whether dirEntry is the marker object for the
-// path passed to WalkDir
-func isDirectoryMarker(walkRootKey string, dirEntry fs.DirEntry) bool {
-	// Directory entries and nil entries are never the marker object itself.
-	if dirEntry == nil || dirEntry.IsDir() {
-		return false
-	}
-
-	info, err := dirEntry.Info()
-	if err != nil {
-		return false
-	}
-
-	// blob fs is the only implementation that uses directory markers
-	// so we can use a type assertion to check
-	obj, ok := info.Sys().(*blob.ListObject)
-
-	return ok && obj.Key == directoryMarker(walkRootKey)
+// walkFS walks a bucket for fs.WalkDir, treating any key with children as a directory,
+// so the 0-byte directory blobs of ADLS hierarchical namespaces (OneLake) aren't files.
+type walkFS struct {
+	bfs *fileIO
+	ctx context.Context
 }
 
-func (bfs *FileIO) WalkDir(root string, fn fs.WalkDirFunc) error {
+var (
+	_ fs.StatFS    = walkFS{}
+	_ fs.ReadDirFS = walkFS{}
+)
+
+func (w walkFS) Open(name string) (fs.File, error) { return w.bfs.Bucket.Open(name) }
+
+func (w walkFS) Stat(name string) (fs.FileInfo, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrInvalid}
+	}
+
+	if name == "." {
+		return walkDirEntry{name: "."}, nil
+	}
+
+	// One child is enough to make name a directory, so fetch a single key.
+	children, _, err := w.bfs.ListPage(w.ctx, blob.FirstPageToken, 1, &blob.ListOptions{Prefix: name + "/"})
+	if err != nil {
+		return nil, blobErrToFsErr("stat", name, err)
+	}
+	if len(children) > 0 {
+		return walkDirEntry{name: pathpkg.Base(name)}, nil
+	}
+
+	attrs, err := w.bfs.Attributes(w.ctx, name)
+	if err != nil {
+		return nil, blobErrToFsErr("stat", name, err)
+	}
+
+	return blobFileInfo{
+		name:    pathpkg.Base(name),
+		size:    attrs.Size,
+		mode:    fs.ModeIrregular,
+		modTime: attrs.ModTime,
+		sys:     attrs,
+	}, nil
+}
+
+func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
+	}
+
+	prefix := ""
+	if name != "." {
+		prefix = name + "/"
+	}
+
+	var files []*blob.ListObject
+	dirs := map[string]bool{}
+	hasMarker := false
+	iter := w.bfs.List(&blob.ListOptions{Prefix: prefix, Delimiter: "/"})
+	for {
+		obj, err := iter.Next(w.ctx)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, blobErrToFsErr("readdir", name, err)
+		}
+
+		if obj.Key == prefix {
+			// The "name/" marker of the directory being read, not a child of it.
+			hasMarker = true
+
+			continue
+		}
+
+		if obj.IsDir {
+			dirs[strings.TrimSuffix(strings.TrimPrefix(obj.Key, prefix), "/")] = true
+		} else {
+			files = append(files, obj)
+		}
+	}
+
+	entries := make([]fs.DirEntry, 0, len(dirs)+len(files))
+	for child := range dirs {
+		entries = append(entries, walkDirEntry{name: child})
+	}
+	for _, obj := range files {
+		child := strings.TrimPrefix(obj.Key, prefix)
+		if obj.Size == 0 && dirs[child] {
+			// A hierarchical-namespace blob for a child directory. An empty directory's blob
+			// can't be told apart without hdi_isfolder metadata, so it stays a 0-byte file.
+			continue
+		}
+
+		entries = append(entries, walkFileEntry{blobFileInfo{
+			name:    pathpkg.Base(obj.Key),
+			size:    obj.Size,
+			mode:    fs.ModeIrregular,
+			modTime: obj.ModTime,
+			sys:     obj,
+		}})
+	}
+
+	// A directory holding only its marker is empty, not missing.
+	if len(entries) == 0 && name != "." && !hasMarker {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+	}
+
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+
+	return entries, nil
+}
+
+// walkDirEntry is a directory found by walkFS. It implements fs.FileInfo and
+// fs.DirEntry.
+type walkDirEntry struct{ name string }
+
+func (d walkDirEntry) Name() string               { return d.name }
+func (d walkDirEntry) Size() int64                { return 0 }
+func (d walkDirEntry) Mode() fs.FileMode          { return fs.ModeDir }
+func (d walkDirEntry) Type() fs.FileMode          { return fs.ModeDir }
+func (d walkDirEntry) ModTime() time.Time         { return time.Time{} }
+func (d walkDirEntry) IsDir() bool                { return true }
+func (d walkDirEntry) Sys() any                   { return nil }
+func (d walkDirEntry) Info() (fs.FileInfo, error) { return d, nil }
+
+// walkFileEntry is an object found by walkFS. Its Info().Sys() is the
+// *blob.ListObject it was listed from.
+type walkFileEntry struct{ blobFileInfo }
+
+func (f walkFileEntry) Type() fs.FileMode          { return f.mode.Type() }
+func (f walkFileEntry) Info() (fs.FileInfo, error) { return f.blobFileInfo, nil }
+
+func (bfs *fileIO) WalkDir(ctx context.Context, root string, fn fs.WalkDirFunc) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	location, err := bfs.resolveLocation(root)
 	var walkPath string
 	if err != nil {
@@ -439,14 +553,17 @@ func (bfs *FileIO) WalkDir(root string, fn fs.WalkDirFunc) error {
 
 		walkPath = "."
 	} else {
-		walkPath = location.key
+		// fs.WalkDir rejects a path with a trailing slash, and a directory
+		// root is often written with one.
+		walkPath = strings.TrimRight(location.key, "/")
+		if walkPath == "" {
+			walkPath = "."
+		}
 	}
 
-	return fs.WalkDir(bfs.Bucket, walkPath, func(path string, d fs.DirEntry, err error) error {
-		// Skip the marker for the path passed to WalkDir. Otherwise walking
-		// "warehouse/ns" reports "warehouse/ns/" as a child file.
-		if err == nil && isDirectoryMarker(walkPath, d) {
-			return nil
+	return fs.WalkDir(walkFS{bfs: bfs, ctx: ctx}, walkPath, func(path string, d fs.DirEntry, err error) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		if location.hasAuthority {
@@ -457,7 +574,7 @@ func (bfs *FileIO) WalkDir(root string, fn fs.WalkDirFunc) error {
 	})
 }
 
-func (bfs *FileIO) deleteFile(ctx context.Context, p string) (bool, error) {
+func (bfs *fileIO) deleteFile(ctx context.Context, p string) (bool, error) {
 	key, err := bfs.preprocess(p)
 	if err != nil {
 		return false, fmt.Errorf("failed to delete %s: %w", p, err)
@@ -475,7 +592,7 @@ func (bfs *FileIO) deleteFile(ctx context.Context, p string) (bool, error) {
 	return true, nil
 }
 
-func (bfs *FileIO) DeleteFiles(ctx context.Context, paths []string) ([]string, error) {
+func (bfs *fileIO) DeleteFiles(ctx context.Context, paths []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -486,10 +603,7 @@ func (bfs *FileIO) DeleteFiles(ctx context.Context, paths []string) ([]string, e
 	}
 
 	results := make([]result, len(paths))
-	workers := len(paths)
-	if workers > deleteFilesMaxConcurrency {
-		workers = deleteFilesMaxConcurrency
-	}
+	workers := min(len(paths), deleteFilesMaxConcurrency)
 
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -527,7 +641,11 @@ func (bfs *FileIO) DeleteFiles(ctx context.Context, paths []string) ([]string, e
 }
 
 // MkdirAll mimics creating a directory by creating a zero-length object for each component of the path
-func (bfs *FileIO) MkdirAll(path string) error {
+func (bfs *fileIO) MkdirAll(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return &fs.PathError{Op: "mkdir", Path: path, Err: err}
+	}
+
 	key, err := bfs.preprocess(path)
 	if err != nil {
 		return &fs.PathError{Op: "mkdir", Path: path, Err: err}
@@ -540,8 +658,12 @@ func (bfs *FileIO) MkdirAll(path string) error {
 
 	parts := strings.Split(key, "/")
 	for idx := range parts {
+		if err := ctx.Err(); err != nil {
+			return &fs.PathError{Op: "mkdir", Path: path, Err: err}
+		}
+
 		marker := strings.Join(parts[:idx+1], "/") + "/"
-		if err := bfs.WriteAll(bfs.ctx, marker, nil, nil); err != nil {
+		if err := bfs.WriteAll(ctx, marker, nil, nil); err != nil {
 			return &fs.PathError{Op: "mkdir", Path: path, Err: err}
 		}
 	}
@@ -550,13 +672,13 @@ func (bfs *FileIO) MkdirAll(path string) error {
 }
 
 // ReadFile reads the contents of the file at the given path and returns it as a byte slice.
-func (bfs *FileIO) ReadFile(path string) ([]byte, error) {
+func (bfs *fileIO) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	key, err := bfs.preprocess(path)
 	if err != nil {
 		return nil, &fs.PathError{Op: "ReadFile", Path: path, Err: err}
 	}
 
-	data, err := bfs.ReadAll(bfs.ctx, key)
+	data, err := bfs.ReadAll(ctx, key)
 	if err != nil {
 		return nil, blobErrToFsErr("ReadFile", path, err)
 	}
@@ -566,7 +688,7 @@ func (bfs *FileIO) ReadFile(path string) ([]byte, error) {
 
 // Stat interprets the input path as a directory or file and returns the corresponding FileInfo.
 // If the path does not exist, it returns fs.ErrNotExist
-func (bfs *FileIO) Stat(path string) (fs.FileInfo, error) {
+func (bfs *fileIO) Stat(ctx context.Context, path string) (fs.FileInfo, error) {
 	key, err := bfs.preprocess(path)
 	if err != nil {
 		return nil, &fs.PathError{Op: "Stat", Path: path, Err: err}
@@ -576,7 +698,7 @@ func (bfs *FileIO) Stat(path string) (fs.FileInfo, error) {
 	// check for a directory immediately and skip needing to check it as both an object
 	// or a directory marker.
 	if strings.HasSuffix(key, "/") {
-		if attrs, markerErr := bfs.Attributes(bfs.ctx, key); markerErr == nil {
+		if attrs, markerErr := bfs.Attributes(ctx, key); markerErr == nil {
 			return blobFileInfo{
 				name:    directoryName(key),
 				mode:    fs.ModeDir,
@@ -588,7 +710,7 @@ func (bfs *FileIO) Stat(path string) (fs.FileInfo, error) {
 		}
 	}
 
-	attrs, err := bfs.Attributes(bfs.ctx, key)
+	attrs, err := bfs.Attributes(ctx, key)
 	// if there is no error and we have attributes, we can return a FileInfo for object
 	if err == nil {
 		return blobFileInfo{
@@ -607,7 +729,7 @@ func (bfs *FileIO) Stat(path string) (fs.FileInfo, error) {
 	marker := directoryMarker(key)
 	// if the marker exists, we can return a FileInfo for the directory
 	if marker != "" {
-		if attrs, markerErr := bfs.Attributes(bfs.ctx, marker); markerErr == nil {
+		if attrs, markerErr := bfs.Attributes(ctx, marker); markerErr == nil {
 			return blobFileInfo{
 				name:    directoryName(key),
 				mode:    fs.ModeDir,
@@ -625,7 +747,7 @@ func (bfs *FileIO) Stat(path string) (fs.FileInfo, error) {
 	}
 
 	iter := bfs.List(&blob.ListOptions{Prefix: prefix})
-	if obj, listErr := iter.Next(bfs.ctx); listErr == nil {
+	if obj, listErr := iter.Next(ctx); listErr == nil {
 		return blobFileInfo{
 			name: directoryName(key),
 			mode: fs.ModeDir,
@@ -639,7 +761,11 @@ func (bfs *FileIO) Stat(path string) (fs.FileInfo, error) {
 }
 
 // Rename renames one file from oldpath to newpath, replacing newpath if it already exists.
-func (bfs *FileIO) Rename(oldpath, newpath string) error {
+func (bfs *fileIO) Rename(ctx context.Context, oldpath, newpath string) error {
+	if err := ctx.Err(); err != nil {
+		return &fs.PathError{Op: "Rename", Path: oldpath, Err: err}
+	}
+
 	oldKey, err := bfs.preprocess(oldpath)
 	if err != nil {
 		return &fs.PathError{Op: "Rename", Path: oldpath, Err: err}
@@ -650,11 +776,13 @@ func (bfs *FileIO) Rename(oldpath, newpath string) error {
 		return &fs.PathError{Op: "Rename", Path: newpath, Err: err}
 	}
 
-	if err := bfs.Copy(bfs.ctx, newKey, oldKey, nil); err != nil {
+	if err := bfs.Copy(ctx, newKey, oldKey, nil); err != nil {
 		return blobErrToFsErr("Rename", oldpath, err)
 	}
 
-	if err := bfs.Delete(bfs.ctx, oldKey); err != nil && gcerrors.Code(err) != gcerrors.NotFound {
+	// The destination is already published. Finish source cleanup even if the
+	// caller cancels, so a committed rename is not reported as failed.
+	if err := bfs.Delete(context.WithoutCancel(ctx), oldKey); err != nil && gcerrors.Code(err) != gcerrors.NotFound {
 		return blobErrToFsErr("Rename", oldpath, err)
 	}
 
@@ -662,27 +790,33 @@ func (bfs *FileIO) Rename(oldpath, newpath string) error {
 }
 
 // RenameNoReplace renames one file/object (non-recursive) from oldpath to newpath, returning an error if newpath already exists.
-func (bfs *FileIO) RenameNoReplace(oldpath, newpath string) error {
-	if _, err := bfs.Stat(newpath); err == nil {
+func (bfs *fileIO) RenameNoReplace(ctx context.Context, oldpath, newpath string) error {
+	if err := ctx.Err(); err != nil {
+		return &fs.PathError{Op: "RenameNoReplace", Path: newpath, Err: err}
+	}
+
+	if _, err := bfs.Stat(ctx, newpath); err == nil {
 		return &fs.PathError{Op: "RenameNoReplace", Path: newpath, Err: fs.ErrExist}
-		// if the error is just that the file doesn't exist, we can continue with the rename
-		// since we will be creating the new file. If the error is something else, we should return it.
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 
-	return bfs.Rename(oldpath, newpath)
+	return bfs.Rename(ctx, oldpath, newpath)
 }
 
 // RemoveAll removes either a single file or interprets the path as and removes both
 // it and and all its children.
-func (bfs *FileIO) RemoveAll(name string) error {
+func (bfs *fileIO) RemoveAll(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return &fs.PathError{Op: "RemoveAll", Path: name, Err: err}
+	}
+
 	key, err := bfs.preprocess(name)
 	if err != nil {
 		return &fs.PathError{Op: "RemoveAll", Path: name, Err: err}
 	}
 
-	if err := bfs.Delete(bfs.ctx, key); err != nil && gcerrors.Code(err) != gcerrors.NotFound {
+	if err := bfs.Delete(ctx, key); err != nil && gcerrors.Code(err) != gcerrors.NotFound {
 		return &fs.PathError{Op: "RemoveAll", Path: name, Err: err}
 	}
 
@@ -693,7 +827,11 @@ func (bfs *FileIO) RemoveAll(name string) error {
 
 	iter := bfs.List(&blob.ListOptions{Prefix: prefix})
 	for {
-		obj, err := iter.Next(bfs.ctx)
+		if err := ctx.Err(); err != nil {
+			return &fs.PathError{Op: "RemoveAll", Path: name, Err: err}
+		}
+
+		obj, err := iter.Next(ctx)
 		if err == io.EOF {
 			break
 		}
@@ -702,7 +840,7 @@ func (bfs *FileIO) RemoveAll(name string) error {
 		}
 		// If the err in question was NotFound, that just means the object was already deleted,
 		// so we can ignore it and continue deleting the rest of the objects.
-		if err := bfs.Delete(bfs.ctx, obj.Key); err != nil && gcerrors.Code(err) != gcerrors.NotFound {
+		if err := bfs.Delete(ctx, obj.Key); err != nil && gcerrors.Code(err) != gcerrors.NotFound {
 			return &fs.PathError{Op: "RemoveAll", Path: name, Err: err}
 		}
 	}
@@ -710,15 +848,14 @@ func (bfs *FileIO) RemoveAll(name string) error {
 	return nil
 }
 
-// Writer is the FileWriter returned by NewWriter.
-// It exposes the underlying gocloud.dev writer for callers that need its options.
-type Writer struct {
+// writer is the FileWriter returned by Create.
+type writer struct {
 	*blob.Writer
 	name string
-	b    *FileIO
+	b    *fileIO
 }
 
-func (f *Writer) Name() string                { return f.name }
-func (f *Writer) Sys() any                    { return f.b }
-func (f *Writer) Close() error                { return f.Writer.Close() }
-func (f *Writer) Write(p []byte) (int, error) { return f.Writer.Write(p) }
+func (f *writer) Name() string                { return f.name }
+func (f *writer) Sys() any                    { return f.b }
+func (f *writer) Close() error                { return f.Writer.Close() }
+func (f *writer) Write(p []byte) (int, error) { return f.Writer.Write(p) }

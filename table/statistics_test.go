@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/artie-labs/iceberg-go/puffin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +33,7 @@ func TestMetadataPreservesUnknownStatisticsBlobType(t *testing.T) {
 		SnapshotID:     3055729675574597004,
 		StatisticsPath: "s3://bucket/stats/vendor.puffin",
 		BlobMetadata: []BlobMetadata{{
-			Type:           BlobType("vendor-sketch-v1"),
+			Type:           puffin.BlobType("vendor-sketch-v1"),
 			SnapshotID:     3055729675574597004,
 			SequenceNumber: 2,
 			Fields:         []int32{1},
@@ -51,18 +52,53 @@ func TestMetadataPreservesUnknownStatisticsBlobType(t *testing.T) {
 	}
 	require.Len(t, stats, 1)
 	require.Len(t, stats[0].BlobMetadata, 1)
-	assert.Equal(t, BlobType("vendor-sketch-v1"), stats[0].BlobMetadata[0].Type)
+	assert.Equal(t, puffin.BlobType("vendor-sketch-v1"), stats[0].BlobMetadata[0].Type)
 	assert.False(t, stats[0].BlobMetadata[0].Type.IsKnown())
-	assert.False(t, stats[0].BlobMetadata[0].Type.IsValid())
 }
 
-func TestBlobTypeRejectsNullAndEmptyValues(t *testing.T) {
-	for _, value := range []string{"null", `""`} {
-		t.Run(value, func(t *testing.T) {
+func TestBlobMetadataRejectsNullAndEmptyType(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		value   string
+		wantErr string
+	}{
+		{name: "null", value: "null", wantErr: `required statistics field "type"`},
+		{name: "empty", value: `""`, wantErr: "invalid blob type"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			var blob BlobMetadata
-			err := json.Unmarshal([]byte(`{"type":`+value+`}`), &blob)
+			data := `{"type":` + tt.value + `,"snapshot-id":1,"sequence-number":2,"fields":[]}`
+			err := json.Unmarshal([]byte(data), &blob)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "invalid blob type")
+			assert.Contains(t, err.Error(), tt.wantErr)
 		})
+	}
+}
+
+func TestStatisticsJSONMatchesJava(t *testing.T) {
+	for _, tt := range []struct {
+		value any
+		want  string
+	}{
+		{
+			value: BlobMetadata{Type: puffin.BlobTypeDataSketchesTheta, SnapshotID: 1, SequenceNumber: 2, Fields: []int32{1}},
+			want:  `{"type":"apache-datasketches-theta-v1","snapshot-id":1,"sequence-number":2,"fields":[1]}`,
+		},
+		{
+			value: BlobMetadata{Type: puffin.BlobTypeDataSketchesTheta, SnapshotID: 1, SequenceNumber: 2, Fields: []int32{1}, Properties: map[string]string{}},
+			want:  `{"type":"apache-datasketches-theta-v1","snapshot-id":1,"sequence-number":2,"fields":[1]}`,
+		},
+		{
+			value: BlobMetadata{Type: "vendor-sketch-v1", SnapshotID: 1, SequenceNumber: 2, Properties: map[string]string{"k": "v"}},
+			want:  `{"type":"vendor-sketch-v1","snapshot-id":1,"sequence-number":2,"fields":[],"properties":{"k":"v"}}`,
+		},
+		{
+			value: StatisticsFile{SnapshotID: 1, StatisticsPath: "s3://bucket/stats.puffin", FileSizeInBytes: 10, FileFooterSizeInBytes: 2},
+			want:  `{"snapshot-id":1,"statistics-path":"s3://bucket/stats.puffin","file-size-in-bytes":10,"file-footer-size-in-bytes":2,"blob-metadata":[]}`,
+		},
+	} {
+		data, err := json.Marshal(tt.value)
+		require.NoError(t, err)
+		assert.JSONEq(t, tt.want, string(data))
 	}
 }

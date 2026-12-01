@@ -406,6 +406,44 @@ func TestPositionDeletePartitionedFanoutWriterRoutesPartitionsIndependently(t *t
 	assert.Equal(t, int64(1), byPart[2].Count(), "id=2 delete file must contain only the one row targeting pathB")
 }
 
+func TestPositionDeletePartitionedFanoutWriterReportsFailedUploadAfterWriterLeftFactory(t *testing.T) {
+	metadataBuilder := newPositionDeletePartitionedMetadata(t, 2)
+	latestMeta, err := metadataBuilder.Build()
+	require.NoError(t, err)
+
+	const path = "file://namespace/age_bucket=1/test.parquet"
+	pathToCtx := map[string]partitionContext{
+		path: {partitionData: map[int]any{iceberg.PartitionDataIDStart: 1}, specID: 0},
+	}
+	batch := mustLoadRecordBatchFromJSON(PositionalDeleteArrowSchema,
+		fmt.Sprintf(`[{"file_path": %q, "pos": 0}]`, path))
+	defer batch.Release()
+
+	fs := newFailingCloseFS()
+	writeUUID := uuid.New()
+	// A one byte target rolls to a new file, and so closes it, after the batch.
+	factory, err := newWriterFactory(t.TempDir(), recordWritingArgs{
+		fs:        fs,
+		sc:        PositionalDeleteArrowSchema,
+		writeUUID: &writeUUID,
+		counter:   internal.Counter(0),
+	}, metadataBuilder, iceberg.PositionalDeleteSchema, 1,
+		withContentType(iceberg.EntryContentPosDeletes),
+		withFactoryFileSchema(iceberg.PositionalDeleteSchema))
+	require.NoError(t, err)
+
+	itr := fs.batchThenWriterExit(factory, batch)
+	var writeErr error
+	for _, iterErr := range newPositionDeletePartitionedFanoutWriter(latestMeta, pathToCtx, itr, factory).Write(t.Context()) {
+		if iterErr != nil {
+			writeErr = iterErr
+		}
+	}
+
+	assert.Equal(t, int64(1), fs.created.Load())
+	assert.ErrorContains(t, writeErr, "upload failed")
+}
+
 func TestPositionDeletePartitionedFanoutWriterEarlyStopCancelsRecordProduction(t *testing.T) {
 	t.Parallel()
 
@@ -465,7 +503,7 @@ func TestPositionDeletePartitionedFanoutWriterEarlyStopCancelsRecordProduction(t
 		factory,
 	)
 
-	for dataFile, writeErr := range writer.Write(ctx, 1) {
+	for dataFile, writeErr := range writer.Write(ctx) {
 		require.NoError(t, writeErr)
 		require.NotNil(t, dataFile)
 
@@ -477,9 +515,9 @@ func TestPositionDeletePartitionedFanoutWriterEarlyStopCancelsRecordProduction(t
 	require.Zero(t, mem.CurrentAlloc())
 }
 
+// Not parallel: runtime.NumGoroutine counts every goroutine in the test binary,
+// so goroutines started by concurrently running tests would count as leaks.
 func TestPositionDeletePartitionedNoGoroutineLeak(t *testing.T) {
-	t.Parallel()
-
 	partitionSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 		SourceIDs: []int{2},
 		Name:      "age_bucket",
@@ -541,9 +579,11 @@ func TestPositionDeletePartitionedNoGoroutineLeak(t *testing.T) {
 	after := runtime.NumGoroutine()
 
 	// Before the fix, each iteration leaked a goroutine from iter.Pull(args.counter)
-	// being called unconditionally but stopCount never invoked in the partitioned path.
-	// Allow a small margin for background runtime goroutines.
-	assert.LessOrEqual(t, after, before+5,
+	// being called unconditionally but stopCount never invoked in the partitioned path,
+	// so a regression grows the count by about one per iteration. Goroutines left by
+	// earlier tests can still start or exit in between, so only fail on growth that
+	// scales with the iteration count.
+	assert.Less(t, after-before, iterations/2,
 		"expected no goroutine growth after %d iterations, got %d -> %d (delta: %d)",
 		iterations, before, after, after-before)
 }
@@ -573,17 +613,6 @@ func withFileFormatMatching() dataFileMatcherOption {
 		})
 		m.formatters = append(m.formatters, func(val iceberg.DataFile) string {
 			return fmt.Sprintf("FileFormat: %s", val.FileFormat())
-		})
-	}
-}
-
-func withPathMatching() dataFileMatcherOption {
-	return func(m *dataFileMatcher) {
-		m.matchers = append(m.matchers, func(expected iceberg.DataFile, actual iceberg.DataFile) bool {
-			return expected.FilePath() == actual.FilePath()
-		})
-		m.formatters = append(m.formatters, func(val iceberg.DataFile) string {
-			return "FilePath: " + val.FilePath()
 		})
 	}
 }
@@ -639,36 +668,6 @@ func withColumnSizesMatching() dataFileMatcherOption {
 		})
 		m.formatters = append(m.formatters, func(val iceberg.DataFile) string {
 			return fmt.Sprintf("ColumnSizes: %v", val.ColumnSizes())
-		})
-	}
-}
-
-func withContentOffsetMatching() dataFileMatcherOption {
-	return func(m *dataFileMatcher) {
-		m.matchers = append(m.matchers, func(expected iceberg.DataFile, actual iceberg.DataFile) bool {
-			return comparePointerAndValue(expected.ContentOffset(), actual.ContentOffset())
-		})
-		m.formatters = append(m.formatters, func(val iceberg.DataFile) string {
-			if val.ContentSizeInBytes() == nil {
-				return "ContentOffset: nil"
-			}
-
-			return fmt.Sprintf("ContentOffset: %d", *val.ContentOffset())
-		})
-	}
-}
-
-func withContentSizeInBytesMatching() dataFileMatcherOption {
-	return func(m *dataFileMatcher) {
-		m.matchers = append(m.matchers, func(expected iceberg.DataFile, actual iceberg.DataFile) bool {
-			return comparePointerAndValue(expected.ContentSizeInBytes(), actual.ContentSizeInBytes())
-		})
-		m.formatters = append(m.formatters, func(val iceberg.DataFile) string {
-			if val.ContentSizeInBytes() == nil {
-				return "ContentSizeInBytes: nil"
-			}
-
-			return fmt.Sprintf("ContentSizeInBytes: %d", *val.ContentSizeInBytes())
 		})
 	}
 }
@@ -735,10 +734,6 @@ func (m *dataFileMatcher) Format(val iceberg.DataFile) string {
 
 // defaultPositionDeleteMatching is a convenience preset for the options we want to match for position delete matching
 var defaultPositionDeleteMatching = []dataFileMatcherOption{withContentTypeMatching(), withColumnSizesMatching(), withCountMatching(), withFileFormatMatching(), withSpecIDMatching(), withPartitionMatching(), withCountMatching(), withSortOrderIDMatching()}
-
-// ptr returns a pointer to v. A generic stand-in for the various one-off
-// ptr-helpers previously sprinkled across the internal package tests.
-func ptr[T any](v T) *T { return &v }
 
 // Position deletes are ordered by (file_path, pos), never by a table sort
 // order, so their sort order id stays null.

@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"golang.org/x/oauth2"
+	"golang.org/x/sync/singleflight"
 )
 
 // AuthManager is an interface for providing custom authorization headers.
@@ -44,40 +45,77 @@ type ContextAuthManager interface {
 	AuthHeaderWithContext(ctx context.Context) (string, string, error)
 }
 
-// Oauth2AuthManager is an implementation of the AuthManager interface which
+// OAuth2AuthManager is an implementation of the AuthManager interface which
 // uses an oauth2.TokenSource to provide bearer tokens. The token source
 // handles caching, thread-safe refresh, and expiry management.
-type Oauth2AuthManager struct {
+type OAuth2AuthManager struct {
 	tokenSource oauth2.TokenSource
+	// refresh shares one in-flight Token call, so a caller that stops waiting
+	// leaves nothing queued behind it.
+	refresh singleflight.Group
 }
 
-var _ ContextAuthManager = (*Oauth2AuthManager)(nil)
+var _ ContextAuthManager = (*OAuth2AuthManager)(nil)
+
+// NewOAuth2AuthManager returns an AuthManager that sends tokens from ts, for
+// identity providers the built-in client-credentials flow can't reach, such as
+// Google Application Default Credentials for BigLake. Pass the result to
+// WithAuthManager.
+//
+// Like oauth2.NewClient, it wraps ts in oauth2.ReuseTokenSource, so ts is
+// called only when the cached token is missing or expired. A token without an
+// expiry is reused indefinitely. The header uses the token's type, and an
+// *oauth2.RetrieveError from ts is reported as ErrOAuthError.
+//
+// The built-in flows bound each refresh with their own HTTP client timeout.
+// A refresh through ts is bounded only by the HTTP client ts uses; for
+// sources built from a context, such as google.DefaultTokenSource, that is
+// the client in the context's oauth2.HTTPClient value, or
+// http.DefaultClient, which has no timeout. AuthHeaderWithContext still
+// returns when its context is done.
+//
+// NewOAuth2AuthManager panics if ts is nil.
+func NewOAuth2AuthManager(ts oauth2.TokenSource) *OAuth2AuthManager {
+	if ts == nil {
+		panic("rest: NewOAuth2AuthManager called with a nil oauth2.TokenSource")
+	}
+
+	return &OAuth2AuthManager{tokenSource: oauth2.ReuseTokenSource(nil, ts)}
+}
 
 // AuthHeader returns the authorization header with the bearer token.
-func (o *Oauth2AuthManager) AuthHeader() (string, string, error) {
-	return o.authHeader()
+func (o *OAuth2AuthManager) AuthHeader() (string, string, error) {
+	tok, err, _ := o.refresh.Do("token", o.fetchToken)
+
+	return o.authHeader(tok, err)
 }
 
 // AuthHeaderWithContext returns the authorization header, honoring ctx. A
-// cached, unexpired token is returned without any network call, so a bounded
-// caller (such as the metrics dispatcher) pays no auth latency in the common
-// case. When a refresh is required it goes through the token-refresh HTTP
-// client, whose Timeout bounds how long a stalled token endpoint can block; the
-// ctx check here additionally short-circuits work for a caller whose deadline
-// has already elapsed.
-func (o *Oauth2AuthManager) AuthHeaderWithContext(ctx context.Context) (string, string, error) {
+// cached, unexpired token is returned without a network call. When a refresh
+// is required, the caller waits for it only until ctx is done; the refresh
+// itself keeps running, bounded by the token-refresh client's Timeout, and its
+// result serves later callers.
+func (o *OAuth2AuthManager) AuthHeaderWithContext(ctx context.Context) (string, string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", "", err
 	}
 
-	return o.authHeader()
+	select {
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	case result := <-o.refresh.DoChan("token", o.fetchToken):
+		return o.authHeader(result.Val, result.Err)
+	}
 }
 
-func (o *Oauth2AuthManager) authHeader() (string, string, error) {
-	tok, err := o.tokenSource.Token()
+// fetchToken adapts the token source to singleflight's untyped callback.
+func (o *OAuth2AuthManager) fetchToken() (any, error) {
+	return o.tokenSource.Token()
+}
+
+func (o *OAuth2AuthManager) authHeader(tok any, err error) (string, string, error) {
 	if err != nil {
-		var re *oauth2.RetrieveError
-		if errors.As(err, &re) {
+		if re, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 			return "", "", oauthError{
 				code: re.ErrorCode,
 				desc: re.ErrorDescription,
@@ -88,7 +126,9 @@ func (o *Oauth2AuthManager) authHeader() (string, string, error) {
 		return "", "", fmt.Errorf("%w: %s", ErrOAuthError, err)
 	}
 
-	return "Authorization", tok.Type() + " " + tok.AccessToken, nil
+	token := tok.(*oauth2.Token)
+
+	return "Authorization", token.Type() + " " + token.AccessToken, nil
 }
 
 // oauthError wraps OAuth2 error details and implements the error chain

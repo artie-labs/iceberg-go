@@ -167,12 +167,13 @@ func NewUpdateSchema(txn *Transaction, caseSensitive bool, allowIncompatibleChan
 		return u
 	}
 
-	// Seed from metadata's last-column-id rather than the current schema's
-	// highest field id. Per the Iceberg spec, last-column-id is a monotonic
-	// counter that preserves ids across schema evolution (including
-	// deletions) so that newly-allocated ids never collide with ids still
-	// referenced by historical schemas.
-	u.lastColumnID = meta.LastColumnID()
+	// Seed from the larger of metadata's last-column-id and the highest
+	// field id in any schema, including historical ones. Per the Iceberg
+	// spec, last-column-id is a monotonic counter that preserves ids across
+	// schema evolution (including deletions), but it may be stale in
+	// metadata written by other tools. Taking the max ensures newly-allocated
+	// ids never collide with ids in the current or historical schemas.
+	u.lastColumnID = columnIDFloor(meta.LastColumnID(), meta.schemaList)
 
 	for _, opt := range opts {
 		opt(u)
@@ -256,6 +257,37 @@ func (u *UpdateSchema) isDeleted(fieldID int) bool {
 	return ok
 }
 
+// checkIdentifierNotDeleted returns an error if the identifier field with the
+// given name in the original schema, or one of its parents, is being deleted.
+// A name that is not in the original schema (an added or renamed field) is
+// skipped, as in Java's SchemaUpdate.
+func (u *UpdateSchema) checkIdentifierNotDeleted(name string) error {
+	var field iceberg.NestedField
+	var ok bool
+	if u.caseSensitive {
+		field, ok = u.schema.FindFieldByName(name)
+	} else {
+		field, ok = u.schema.FindFieldByNameCaseInsensitive(name)
+	}
+	if !ok {
+		return nil
+	}
+
+	if _, deleted := u.deletes[field.ID]; deleted {
+		return fmt.Errorf("cannot delete identifier field %s: to force deletion, also update the identifier fields with SetIdentifierField", name)
+	}
+
+	for parentID, ok := u.parentID[field.ID]; ok; parentID, ok = u.parentID[parentID] {
+		if _, deleted := u.deletes[parentID]; deleted {
+			parentName, _ := u.schema.FindColumnName(parentID)
+
+			return fmt.Errorf("cannot delete field %s as it will delete nested identifier field %s", parentName, name)
+		}
+	}
+
+	return nil
+}
+
 func (u *UpdateSchema) findParentID(fieldID int) int {
 	parentID, ok := u.parentID[fieldID]
 	if !ok {
@@ -263,6 +295,42 @@ func (u *UpdateSchema) findParentID(fieldID int) int {
 	}
 
 	return parentID
+}
+
+// checkNameAvailable returns an error if the struct with the given parent ID
+// already has a column called name, or will have one after this update. A
+// column that is deleted, or renamed to another name, in this update gives up
+// its name, so a new column may take it.
+func (u *UpdateSchema) checkNameAvailable(parentID int, name, fullName string) error {
+	for _, add := range u.adds[parentID] {
+		if u.sameName(add.Name, name) {
+			return fmt.Errorf("field already exists in adds: %s", fullName)
+		}
+	}
+
+	if field, ok := u.findField(fullName); ok && !u.isDeleted(field.ID) {
+		if upd, updated := u.updates[parentID][field.ID]; !updated || u.sameName(upd.Name, name) {
+			return fmt.Errorf("cannot add column, name already exists: %s", fullName)
+		}
+	}
+
+	// Another column in the same struct may be renamed to this name.
+	for _, upd := range u.updates[parentID] {
+		if u.sameName(upd.Name, name) {
+			return fmt.Errorf("field already exists: %s", fullName)
+		}
+	}
+
+	return nil
+}
+
+// sameName compares two column names using the case sensitivity of the update.
+func (u *UpdateSchema) sameName(a, b string) bool {
+	if u.caseSensitive {
+		return a == b
+	}
+
+	return strings.EqualFold(a, b)
 }
 
 func (u *UpdateSchema) AddColumn(path []string, fieldType iceberg.Type, doc string, required bool, defaultValue iceberg.Literal) *UpdateSchema {
@@ -281,7 +349,7 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	fullName := strings.Join(path, ".")
 
 	switch t := fieldType.(type) {
-	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType:
+	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType, iceberg.VariantType:
 		if defaultValue != nil {
 			return fmt.Errorf("default values are not supported for %s", t.String())
 		}
@@ -323,21 +391,8 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	}
 
 	name := path[len(path)-1]
-	for _, add := range u.adds[parentID] {
-		if add.Name == name {
-			return fmt.Errorf("field already exists in adds: %s", fullName)
-		}
-	}
-
-	// support add field with the same name as deleted field and renamed field
-	if field, ok := u.findField(fullName); ok {
-		if !u.isDeleted(field.ID) {
-			for _, upd := range u.updates[parentID] {
-				if upd.Name == name {
-					return fmt.Errorf("field already exists: %s", fullName)
-				}
-			}
-		}
+	if err := u.checkNameAvailable(parentID, name, fullName); err != nil {
+		return err
 	}
 
 	field := iceberg.NestedField{
@@ -394,8 +449,8 @@ func (u *UpdateSchema) deleteColumn(path []string) error {
 		}
 	}
 
-	delete(u.identifierFieldNames, fullName)
-
+	// Identifier fields are left alone: Apply rejects a deleted identifier
+	// field unless SetIdentifierField replaces the identifier fields, as Java does.
 	u.deletes[field.ID] = struct{}{}
 
 	return nil
@@ -447,7 +502,7 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 			return fmt.Errorf("cannot rename field to the same name: %s", fullName)
 		}
 
-		newFullName := strings.Join(append(path[:len(path)-1], update.Name.Val), ".")
+		newFullName := strings.Join(append(slices.Clone(path[:len(path)-1]), update.Name.Val), ".")
 		if existingField, ok := u.findField(newFullName); ok {
 			if !u.isDeleted(existingField.ID) {
 				return fmt.Errorf("field already exists: %s", newFullName)
@@ -477,11 +532,16 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 			return fmt.Errorf("cannot update field type for non-primitive type: %s", fullName)
 		}
 		if !update.FieldType.Val.Equals(field.Type) && !u.allowIncompatibleChanges {
-			fieldType, err := iceberg.PromoteType(field.Type, update.FieldType.Val)
-			if err != nil {
-				return err
+			from := field.Type.(iceberg.PrimitiveType)
+			_, fromUnknown := from.(iceberg.UnknownType)
+			to, toPrimitive := update.FieldType.Val.(iceberg.PrimitiveType)
+			// Schema evolution allows only Iceberg type promotions; read-time casts
+			// such as string to binary would reinterpret existing data. A v3 unknown
+			// column may be promoted to any type.
+			if !fromUnknown && (!toPrimitive || !iceberg.IsPromotionAllowed(from, to)) {
+				return fmt.Errorf("%w: cannot promote %s to %s",
+					iceberg.ErrResolve, field.Type, update.FieldType.Val)
 			}
-			update.FieldType.Val = fieldType
 		}
 	}
 
@@ -719,7 +779,7 @@ func (u *UpdateSchema) unionField(path []string, newField iceberg.NestedField) e
 
 	switch t := newField.Type.(type) {
 	case *iceberg.StructType:
-		for _, child := range t.FieldList {
+		for _, child := range t.Fields() {
 			if err := u.unionField(childPath(path, child.Name), child); err != nil {
 				return err
 			}
@@ -782,21 +842,8 @@ func (u *UpdateSchema) unionAddColumn(path []string, newField iceberg.NestedFiel
 	}
 
 	name := path[len(path)-1]
-	for _, add := range u.adds[parentID] {
-		if add.Name == name {
-			return fmt.Errorf("field already exists in adds: %s", fullName)
-		}
-	}
-
-	// guard against colliding with a pending rename
-	if field, ok := u.findField(fullName); ok {
-		if !u.isDeleted(field.ID) {
-			for _, upd := range u.updates[parentID] {
-				if upd.Name == name {
-					return fmt.Errorf("field already exists: %s", fullName)
-				}
-			}
-		}
+	if err := u.checkNameAvailable(parentID, name, fullName); err != nil {
+		return err
 	}
 
 	if err := validateFieldDefaults(newField); err != nil {
@@ -834,7 +881,7 @@ func (u *UpdateSchema) unionUpdateColumn(path []string, existing, newField icebe
 		// else (non-primitive, cross-kind, or a disallowed promotion) is an error.
 		existingPrim, existingIsPrim := existing.Type.(iceberg.PrimitiveType)
 		newPrim, newIsPrim := newField.Type.(iceberg.PrimitiveType)
-		if !existingIsPrim || !newIsPrim || !isPromotionAllowed(existingPrim, newPrim) {
+		if !existingIsPrim || !newIsPrim || !iceberg.IsPromotionAllowed(existingPrim, newPrim) {
 			return fmt.Errorf("cannot change column type: %s: %s -> %s",
 				strings.Join(path, "."), existing.Type, newField.Type)
 		}
@@ -895,7 +942,7 @@ func (u *UpdateSchema) setWriteDefault(existing iceberg.NestedField, fieldType i
 func validateNestedDefaults(t iceberg.Type) error {
 	switch typ := t.(type) {
 	case *iceberg.StructType:
-		for _, f := range typ.FieldList {
+		for _, f := range typ.Fields() {
 			if err := validateFieldDefaults(f); err != nil {
 				return err
 			}
@@ -915,7 +962,7 @@ func validateNestedDefaults(t iceberg.Type) error {
 
 func validateFieldDefaults(f iceberg.NestedField) error {
 	switch f.Type.(type) {
-	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
+	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType, iceberg.VariantType:
 		if err := validateComplexDefault(f); err != nil {
 			return err
 		}
@@ -1010,7 +1057,7 @@ func isIgnorableTypeUpdate(existingType, newType iceberg.Type) bool {
 			return false
 		}
 
-		return isPromotionAllowed(newPrimitive, existingPrim)
+		return iceberg.IsPromotionAllowed(newPrimitive, existingPrim)
 	}
 
 	switch existingType.(type) {
@@ -1026,31 +1073,6 @@ func isIgnorableTypeUpdate(existingType, newType iceberg.Type) bool {
 		_, ok := newType.(*iceberg.MapType)
 
 		return ok
-	}
-
-	return false
-}
-
-func isPromotionAllowed(from, to iceberg.PrimitiveType) bool {
-	if from.Equals(to) {
-		return true
-	}
-	switch f := from.(type) {
-	case iceberg.Int32Type:
-		_, ok := to.(iceberg.Int64Type)
-
-		return ok
-	case iceberg.Float32Type:
-		_, ok := to.(iceberg.Float64Type)
-
-		return ok
-	case iceberg.DecimalType:
-		t, ok := to.(iceberg.DecimalType)
-		if !ok {
-			return false
-		}
-
-		return f.Scale() == t.Scale() && f.Precision() <= t.Precision()
 	}
 
 	return false
@@ -1086,10 +1108,20 @@ func (u *UpdateSchema) BuildUpdates() ([]Update, []Requirement, error) {
 	if existingSchemaID != u.schema.ID {
 		requirements = append(requirements, AssertCurrentSchemaID(u.schema.ID))
 		if existingSchemaID == -1 {
+			// A stale writer must not reuse field IDs assigned since its
+			// base. Skipped when the stored last-column-id is below the
+			// schema history: the catalog and the transaction then disagree
+			// on the counter and every commit would fail.
+			base := u.txn.tbl.Metadata()
+			if base.LastColumnID() == columnIDFloor(base.LastColumnID(), base.Schemas()) {
+				requirements = append(requirements, AssertLastAssignedFieldID(base.LastColumnID()))
+			}
 			updates = append(
 				updates,
 				NewAddSchemaUpdate(newSchema),
-				NewSetCurrentSchemaUpdate(newSchema.ID),
+				// -1 selects the last added schema; the catalog may assign newSchema a different ID.
+				// Java's SchemaUpdate sends the same pair; Java catalogs reject -1 when a concurrent writer already added an equivalent schema.
+				NewSetCurrentSchemaUpdate(-1),
 			)
 		} else {
 			updates = append(updates,
@@ -1114,9 +1146,70 @@ func (u *UpdateSchema) BuildUpdates() ([]Update, []Requirement, error) {
 				DefaultNameMappingKey: string(mappingJSON),
 			}))
 		}
+
+		updates = append(updates, columnPropertyUpdates(meta.props, u.schema, newSchema, []string{
+			MetricsModeColumnConfPrefix,
+			ParquetBloomFilterColumnEnabledKeyPrefix,
+			ParquetBloomFilterColumnFPPKeyPrefix,
+			ParquetBloomFilterColumnNDVKeyPrefix,
+			ParquetColumnStatsEnabledKeyPrefix,
+			ParquetCompressionColumnCodecKeyPrefix,
+			ParquetCompressionColumnLevelKeyPrefix,
+		})...)
 	}
 
 	return updates, requirements, nil
+}
+
+// columnPropertyUpdates follows field IDs across schema changes for supported
+// per-column properties. A deleted field's settings must not attach to a new
+// field with the same name. Remove old keys before setting renamed keys,
+// because a rename may reuse the name of a deleted field.
+func columnPropertyUpdates(props iceberg.Properties, oldSchema, newSchema *iceberg.Schema, prefixes []string) []Update {
+	var removals []string
+	set := make(iceberg.Properties)
+	for key, value := range props {
+		prefix, name, ok := columnPropertyField(key, prefixes)
+		if !ok {
+			continue
+		}
+		field, found := oldSchema.FindFieldByName(name)
+		if !found {
+			continue
+		}
+		oldName, _ := oldSchema.FindColumnName(field.ID)
+		if name != oldName {
+			continue
+		}
+		newName, exists := newSchema.FindColumnName(field.ID)
+		if !exists || oldName != newName {
+			removals = append(removals, key)
+			if exists {
+				set[prefix+newName] = value
+			}
+		}
+	}
+	var updates []Update
+	if len(removals) > 0 {
+		slices.Sort(removals)
+		updates = append(updates, NewRemovePropertiesUpdate(removals))
+	}
+	if len(set) > 0 {
+		updates = append(updates, NewSetPropertiesUpdate(set))
+	}
+
+	return updates
+}
+
+func columnPropertyField(key string, prefixes []string) (prefix, name string, ok bool) {
+	for _, base := range prefixes {
+		prefix := base + "."
+		if name, ok := strings.CutPrefix(key, prefix); ok && name != "" {
+			return prefix, name, true
+		}
+	}
+
+	return "", "", false
 }
 
 func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
@@ -1149,8 +1242,16 @@ func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
 	}
 
 	identifierFieldIDs := make([]int, 0)
-	newSchema := iceberg.NewSchema(0, st.(*iceberg.StructType).FieldList...)
+	newSchema := iceberg.NewSchema(0, st.(*iceberg.StructType).Fields()...)
 	for name := range u.identifierFieldNames {
+		// As in Java, check the identifier fields against the original schema
+		// first, so deleting one (or a struct that contains one) is reported as
+		// such, and a new column that reuses a deleted identifier's name does not
+		// silently become the identifier.
+		if err := u.checkIdentifierNotDeleted(name); err != nil {
+			return nil, err
+		}
+
 		var field iceberg.NestedField
 		var ok bool
 		if u.caseSensitive {
@@ -1182,7 +1283,7 @@ func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
 		}).ID
 	}
 
-	return iceberg.NewSchemaWithIdentifiers(nextSchemaID, identifierFieldIDs, st.(*iceberg.StructType).FieldList...), nil
+	return iceberg.NewSchemaWithIdentifiers(nextSchemaID, identifierFieldIDs, st.(*iceberg.StructType).Fields()...), nil
 }
 
 func (u *UpdateSchema) Commit() error {
@@ -1214,7 +1315,7 @@ func (a *applyChanges) Schema(schema *iceberg.Schema, structResult iceberg.Type)
 
 	if len(added) > 0 || len(moves) > 0 {
 		if newFields := addAndMoveFields(structResult.(*iceberg.StructType).Fields(), added, moves); newFields != nil {
-			return &iceberg.StructType{FieldList: newFields}
+			return iceberg.NewStructType(newFields...)
 		}
 	}
 
@@ -1232,7 +1333,7 @@ func (a *applyChanges) Struct(structType iceberg.StructType, fieldResults []iceb
 			continue
 		}
 
-		field := structType.Fields()[i]
+		field := structType.Field(i)
 
 		name := field.Name
 		doc := field.Doc
@@ -1266,7 +1367,7 @@ func (a *applyChanges) Struct(structType iceberg.StructType, fieldResults []iceb
 	}
 
 	if hasChanges {
-		return &iceberg.StructType{FieldList: newFields}
+		return iceberg.NewStructType(newFields...)
 	}
 
 	return &structType
@@ -1289,9 +1390,9 @@ func (a *applyChanges) Field(field iceberg.NestedField, fieldResult iceberg.Type
 	added := a.adds[field.ID]
 	moves := a.moves[field.ID]
 	if len(added) > 0 || len(moves) > 0 {
-		newFields := addAndMoveFields(st.FieldList, added, moves)
+		newFields := addAndMoveFields(st.Fields(), added, moves)
 		if len(newFields) > 0 {
-			return &iceberg.StructType{FieldList: newFields}
+			return iceberg.NewStructType(newFields...)
 		}
 	}
 
@@ -1319,11 +1420,7 @@ func (a *applyChanges) List(listType iceberg.ListType, elementResult iceberg.Typ
 		panic(fmt.Sprintf("cannot delete element type from list: %s", elementResult))
 	}
 
-	return &iceberg.ListType{
-		ElementID:       listType.ElementID,
-		Element:         elementType,
-		ElementRequired: a.updatedRequired(listType.ElementID, listType.ElementRequired),
-	}
+	return iceberg.NewListType(listType.ElementID, elementType, a.updatedRequired(listType.ElementID, listType.ElementRequired))
 }
 
 func (a *applyChanges) Map(mapType iceberg.MapType, keyResult, valueResult iceberg.Type) iceberg.Type {
@@ -1351,13 +1448,7 @@ func (a *applyChanges) Map(mapType iceberg.MapType, keyResult, valueResult icebe
 		panic(fmt.Errorf("cannot delete value type from map: %s", mapType.String()))
 	}
 
-	return &iceberg.MapType{
-		KeyID:         mapType.KeyID,
-		KeyType:       mapType.KeyType,
-		ValueID:       mapType.ValueID,
-		ValueType:     valueType,
-		ValueRequired: a.updatedRequired(mapType.ValueID, mapType.ValueRequired),
-	}
+	return iceberg.NewMapType(mapType.KeyID, mapType.KeyType, mapType.ValueID, valueType, a.updatedRequired(mapType.ValueID, mapType.ValueRequired))
 }
 
 func (a *applyChanges) Primitive(primitive iceberg.PrimitiveType) iceberg.Type {
@@ -1372,7 +1463,104 @@ func addFields(fields []iceberg.NestedField, adds []iceberg.NestedField) []icebe
 	return append(fields, adds...)
 }
 
+// fieldMoveLink stores stable field positions while moves relink their order.
+// Unlike slice insertions, each move changes only the adjacent links.
+type fieldMoveLink struct {
+	prev int
+	next int
+}
+
+// moveFields avoids the repeated linear searches and slice copies involved
+// in bulk reordering wide schemas. Small move sets keep the simpler linear
+// path to avoid allocating an index for the common one- or two-move case.
 func moveFields(fields []iceberg.NestedField, moves []move) []iceberg.NestedField {
+	if len(fields) < 64 || len(moves) < 8 {
+		return moveFieldsLinear(fields, moves)
+	}
+
+	for _, m := range moves {
+		// Preserve the existing handling of unexpected move operations.
+		if m.Op != MoveOpFirst && m.Op != MoveOpBefore && m.Op != MoveOpAfter {
+			return moveFieldsLinear(fields, moves)
+		}
+	}
+
+	links := make([]fieldMoveLink, len(fields))
+	positions := make(map[int]int, len(fields))
+	for i, field := range fields {
+		// Duplicate IDs are invalid for a normal schema, but preserve the
+		// original first-match behavior if they reach this helper.
+		if _, exists := positions[field.ID]; exists {
+			return moveFieldsLinear(fields, moves)
+		}
+		positions[field.ID] = i
+		links[i] = fieldMoveLink{prev: i - 1, next: i + 1}
+	}
+	links[len(links)-1].next = -1
+
+	head := 0
+	for _, m := range moves {
+		idx, ok := positions[m.FieldID]
+		if !ok {
+			panic(fmt.Errorf("cannot move field %d: field not found", m.FieldID))
+		}
+
+		relativeIdx := -1
+		if m.Op == MoveOpBefore || m.Op == MoveOpAfter {
+			var found bool
+			relativeIdx, found = positions[m.RelativeTo]
+			// The original implementation removes the source before finding
+			// the target, so a self-relative move must still fail.
+			if !found || relativeIdx == idx {
+				panic(fmt.Errorf("cannot move field %d: target field %d not found", m.FieldID, m.RelativeTo))
+			}
+		}
+
+		prev, next := links[idx].prev, links[idx].next
+		if prev >= 0 {
+			links[prev].next = next
+		} else {
+			head = next
+		}
+		if next >= 0 {
+			links[next].prev = prev
+		}
+
+		switch m.Op {
+		case MoveOpFirst:
+			links[idx] = fieldMoveLink{prev: -1, next: head}
+			if head >= 0 {
+				links[head].prev = idx
+			}
+			head = idx
+		case MoveOpBefore:
+			prev = links[relativeIdx].prev
+			links[idx] = fieldMoveLink{prev: prev, next: relativeIdx}
+			links[relativeIdx].prev = idx
+			if prev >= 0 {
+				links[prev].next = idx
+			} else {
+				head = idx
+			}
+		case MoveOpAfter:
+			next = links[relativeIdx].next
+			links[idx] = fieldMoveLink{prev: relativeIdx, next: next}
+			links[relativeIdx].next = idx
+			if next >= 0 {
+				links[next].prev = idx
+			}
+		}
+	}
+
+	reordered := make([]iceberg.NestedField, 0, len(fields))
+	for idx := head; idx >= 0; idx = links[idx].next {
+		reordered = append(reordered, fields[idx])
+	}
+
+	return reordered
+}
+
+func moveFieldsLinear(fields []iceberg.NestedField, moves []move) []iceberg.NestedField {
 	reordered := slices.Clone(fields)
 	for _, move := range moves {
 		var fieldToMove iceberg.NestedField

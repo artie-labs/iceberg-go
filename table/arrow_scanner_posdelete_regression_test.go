@@ -60,7 +60,7 @@ func TestPositionDeleteColumnIndices(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			filePathIndex, posIndex, err := positionDeleteColumnIndices(arrow.NewSchema(test.fields, nil))
+			filePathIndex, posIndex, err := internal.PositionDeleteColumnIndices(arrow.NewSchema(test.fields, nil))
 			if test.wantErr != "" {
 				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 				require.ErrorContains(t, err, test.wantErr)
@@ -88,7 +88,7 @@ func TestReadDeletesRejectsMissingFilePath(t *testing.T) {
 	defer tbl.Release()
 
 	memFS := iceio.NewMemFS()
-	fw, err := memFS.Create(deletePath)
+	fw, err := memFS.Create(context.Background(), deletePath)
 	require.NoError(t, err)
 	require.NoError(t, pqarrow.WriteTable(tbl, fw, rec.NumRows(),
 		parquet.NewWriterProperties(parquet.WithStats(true)),
@@ -493,7 +493,7 @@ func TestReadDeletesProjectsColumnsAndAccumulatesBatches(t *testing.T) {
 	defer tbl.Release()
 
 	memFS := iceio.NewMemFS()
-	fw, err := memFS.Create(deletePath)
+	fw, err := memFS.Create(context.Background(), deletePath)
 	require.NoError(t, err)
 	require.NoError(t, pqarrow.WriteTable(tbl, fw, rec.NumRows(),
 		parquet.NewWriterProperties(parquet.WithStats(true)),
@@ -1472,7 +1472,7 @@ func TestReadDeletesRejectsNullPos(t *testing.T) {
 	defer tbl.Release()
 
 	memFS := iceio.NewMemFS()
-	fw, err := memFS.Create(deletePath)
+	fw, err := memFS.Create(context.Background(), deletePath)
 	require.NoError(t, err)
 	require.NoError(t, pqarrow.WriteTable(tbl, fw, rec.NumRows(),
 		parquet.NewWriterProperties(parquet.WithStats(true)),

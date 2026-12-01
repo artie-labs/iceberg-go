@@ -29,8 +29,8 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
@@ -152,6 +152,11 @@ func LiteralFromBytes(typ Type, data []byte) (Literal, error) {
 
 		return v, err
 	case Int64Type:
+		// Old int bounds retain their 4-byte encoding after promotion to long.
+		if len(data) == 4 {
+			return Int64Literal(int32(binary.LittleEndian.Uint32(data))), nil
+		}
+
 		var v Int64Literal
 		err := v.UnmarshalBinary(data)
 
@@ -162,6 +167,11 @@ func LiteralFromBytes(typ Type, data []byte) (Literal, error) {
 
 		return v, err
 	case Float64Type:
+		// Old float bounds retain their 4-byte encoding after promotion to double.
+		if len(data) == 4 {
+			return Float64Literal(math.Float32frombits(binary.LittleEndian.Uint32(data))), nil
+		}
+
 		var v Float64Literal
 		err := v.UnmarshalBinary(data)
 
@@ -620,13 +630,35 @@ func (i *Int64Literal) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
+// Java Float.compare distinguishes signed zeros and places NaNs after all
+// non-NaN values. Go's cmp.Compare does not, which is unsafe for Iceberg bounds.
+func compareFloat32Literal(left, right float32) int {
+	switch {
+	case left < right:
+		return -1
+	case left > right:
+		return 1
+	}
+
+	leftBits, rightBits := math.Float32bits(left), math.Float32bits(right)
+	if math.IsNaN(float64(left)) {
+		leftBits = 0x7fc00000
+	}
+	if math.IsNaN(float64(right)) {
+		rightBits = 0x7fc00000
+	}
+
+	return cmp.Compare(int32(leftBits), int32(rightBits))
+}
+
 type Float32Literal float32
 
-func (Float32Literal) Comparator() Comparator[float32] { return cmp.Compare[float32] }
+func (Float32Literal) Comparator() Comparator[float32] { return compareFloat32Literal }
 func (f Float32Literal) Type() Type                    { return PrimitiveTypes.Float32 }
 func (f Float32Literal) Value() float32                { return float32(f) }
 func (f Float32Literal) Any() any                      { return f.Value() }
 func (f Float32Literal) String() string                { return strconv.FormatFloat(float64(f), 'g', -1, 32) }
+
 func (f Float32Literal) To(t Type) (Literal, error) {
 	switch t := t.(type) {
 	case Float32Type:
@@ -668,19 +700,45 @@ func (f *Float32Literal) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
+// Match Java Double.compare for signed zeros and canonical NaN ordering.
+func compareFloat64Literal(left, right float64) int {
+	switch {
+	case left < right:
+		return -1
+	case left > right:
+		return 1
+	}
+
+	leftBits, rightBits := math.Float64bits(left), math.Float64bits(right)
+	if math.IsNaN(left) {
+		leftBits = 0x7ff8000000000000
+	}
+	if math.IsNaN(right) {
+		rightBits = 0x7ff8000000000000
+	}
+
+	return cmp.Compare(int64(leftBits), int64(rightBits))
+}
+
 type Float64Literal float64
 
-func (Float64Literal) Comparator() Comparator[float64] { return cmp.Compare[float64] }
+func (Float64Literal) Comparator() Comparator[float64] { return compareFloat64Literal }
 func (f Float64Literal) Type() Type                    { return PrimitiveTypes.Float64 }
 func (f Float64Literal) Value() float64                { return float64(f) }
 func (f Float64Literal) Any() any                      { return f.Value() }
 func (f Float64Literal) String() string                { return strconv.FormatFloat(float64(f), 'g', -1, 64) }
+
 func (f Float64Literal) To(t Type) (Literal, error) {
 	switch t := t.(type) {
 	case Float32Type:
-		if math.MaxFloat32 < f {
+		switch {
+		case math.IsInf(float64(f), 0):
+			// infinity is a float32 value, unlike a finite value beyond
+			// the float32 range, and x <= +Inf holds for +Inf
+			return Float32Literal(f), nil
+		case math.MaxFloat32 < f:
 			return Float32AboveMaxLiteral(), nil
-		} else if -math.MaxFloat32 > f {
+		case -math.MaxFloat32 > f:
 			return Float32BelowMinLiteral(), nil
 		}
 
@@ -873,9 +931,10 @@ func (t *TimestampLiteral) UnmarshalBinary(data []byte) error {
 type TimestampNsLiteral TimestampNano
 
 func (TimestampNsLiteral) Comparator() Comparator[TimestampNano] { return cmp.Compare[TimestampNano] }
-func (t TimestampNsLiteral) Type() Type                          { return PrimitiveTypes.TimestampNs }
-func (t TimestampNsLiteral) Value() TimestampNano                { return TimestampNano(t) }
-func (t TimestampNsLiteral) Any() any                            { return t.Value() }
+
+func (t TimestampNsLiteral) Type() Type           { return PrimitiveTypes.TimestampNs }
+func (t TimestampNsLiteral) Value() TimestampNano { return TimestampNano(t) }
+func (t TimestampNsLiteral) Any() any             { return t.Value() }
 func (t TimestampNsLiteral) String() string {
 	tm := TimestampNano(t).ToTime()
 
@@ -932,6 +991,18 @@ func (s StringLiteral) Type() Type                   { return PrimitiveTypes.Str
 func (s StringLiteral) Value() string                { return string(s) }
 func (s StringLiteral) Any() any                     { return s.Value() }
 func (s StringLiteral) String() string               { return string(s) }
+
+// timestampNanoFromTime checks the signed 64-bit nanosecond range before
+// UnixNano, which otherwise silently wraps out-of-range timestamps.
+func timestampNanoFromTime(tm time.Time, source StringLiteral, typ Type) (Literal, error) {
+	if tm.Before(time.Unix(0, math.MinInt64)) || tm.After(time.Unix(0, math.MaxInt64)) {
+		return nil, fmt.Errorf("%w: casting '%s' to %s - timestamp is outside the nanosecond range",
+			ErrBadCast, source, typ)
+	}
+
+	return TimestampNsLiteral(TimestampNano(tm.UnixNano())), nil
+}
+
 func (s StringLiteral) To(typ Type) (Literal, error) {
 	switch t := typ.(type) {
 	case StringType:
@@ -1016,7 +1087,7 @@ func (s StringLiteral) To(typ Type) (Literal, error) {
 				ErrBadCast, s, err.Error())
 		}
 
-		return TimestampNsLiteral(TimestampNano(tm.UTC().UnixNano())), nil
+		return timestampNanoFromTime(tm, s, typ)
 	case TimestampTzNsType:
 		// Same as timestamptz but nanosecond precision.
 		tm, err := time.Parse("2006-01-02T15:04:05.999999999Z07:00", string(s))
@@ -1025,7 +1096,7 @@ func (s StringLiteral) To(typ Type) (Literal, error) {
 				ErrBadCast, s, err.Error())
 		}
 
-		return TimestampNsLiteral(TimestampNano(tm.UTC().UnixNano())), nil
+		return timestampNanoFromTime(tm, s, typ)
 	case UUIDType:
 		val, err := uuid.Parse(string(s))
 		if err != nil {
@@ -1039,6 +1110,14 @@ func (s StringLiteral) To(typ Type) (Literal, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: casting '%s' to %s - %s",
 				ErrBadCast, s, typ, err.Error())
+		}
+
+		// FromString rounds to the scale. A rounded bound changes which rows
+		// a predicate matches (price > 12.345 is not price > 12.35), so
+		// reject values with more fractional digits than the scale.
+		if decimalStringScale(string(s)) > int64(t.scale) {
+			return nil, fmt.Errorf("%w: casting '%s' to %s - value has more fractional digits than the scale",
+				ErrBadCast, s, typ)
 		}
 
 		return DecimalLiteral{Val: n, Scale: t.scale}, nil
@@ -1068,19 +1147,15 @@ func (s StringLiteral) Equals(other Literal) bool {
 	return literalEq(s, other)
 }
 
-func (s StringLiteral) MarshalBinary() (data []byte, err error) {
-	// stored as UTF-8 bytes without length
-	// avoid copying by just returning a slice of the raw bytes
-	data = unsafe.Slice(unsafe.StringData(string(s)), len(s))
-
-	return data, err
+func (s StringLiteral) MarshalBinary() ([]byte, error) {
+	// Stored as UTF-8 bytes without length. Copy so callers cannot change the
+	// string, and so "" stays non-nil: a nil partition bound is written as null (#2407).
+	return []byte(s), nil
 }
 
 func (s *StringLiteral) UnmarshalBinary(data []byte) error {
-	// stored as UTF-8 bytes without length
-	// avoid copy, but this means that the passed in slice is being given
-	// to the literal for ownership
-	*s = StringLiteral(unsafe.String(unsafe.SliceData(data), len(data)))
+	// The input buffer may be reused, so the decoded string must own its bytes.
+	*s = StringLiteral(string(data))
 
 	return nil
 }
@@ -1307,12 +1382,20 @@ func (DecimalLiteral) Comparator() Comparator[Decimal] {
 			return v1.Val.Cmp(v2.Val)
 		}
 
-		rescaled, err := v2.Val.Rescale(int32(v2.Scale), int32(v1.Scale))
-		if err != nil {
-			return -1
+		// Rescale can fail when it would discard fractional digits or
+		// overflow decimal128. Compare the exact values at a common scale.
+		left, right := v1.Val.BigInt(), v2.Val.BigInt()
+		scale := max(v1.Scale, v2.Scale)
+		if v1.Scale < scale {
+			factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale-v1.Scale)), nil)
+			left.Mul(left, factor)
+		}
+		if v2.Scale < scale {
+			factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale-v2.Scale)), nil)
+			right.Mul(right, factor)
 		}
 
-		return v1.Val.Cmp(rescaled)
+		return left.Cmp(right)
 	}
 }
 
@@ -1340,7 +1423,10 @@ func (d DecimalLiteral) To(t Type) (Literal, error) {
 		return nil, fmt.Errorf("%w: could not convert %v to %s",
 			ErrBadCast, d, t)
 	case Int32Type:
-		v := d.Val.BigInt()
+		v, err := d.integral(t)
+		if err != nil {
+			return nil, err
+		}
 		if !v.IsInt64() {
 			if v.Sign() > 0 {
 				return Int32AboveMaxLiteral(), nil
@@ -1357,7 +1443,10 @@ func (d DecimalLiteral) To(t Type) (Literal, error) {
 
 		return Int32Literal(int32(i)), nil
 	case Int64Type:
-		v := d.Val.BigInt()
+		v, err := d.integral(t)
+		if err != nil {
+			return nil, err
+		}
 		if !v.IsInt64() {
 			if v.Sign() > 0 {
 				return Int64AboveMaxLiteral(), nil
@@ -1381,6 +1470,71 @@ func (d DecimalLiteral) To(t Type) (Literal, error) {
 	}
 
 	return nil, fmt.Errorf("%w: DecimalLiteral to %s", ErrBadCast, t)
+}
+
+// integral returns the decimal's value as a whole number, or ErrBadCast if
+// it has a nonzero fractional part. Rounding would be unsafe for range
+// predicates: qty < 12.34 must not bind as qty < 12.
+//
+// It uses big.Int rather than decimal128.Rescale, which panics on scales
+// outside [-38, 38] or when scaling up overflows 128 bits; DecimalLiteral
+// can be constructed directly without scale validation.
+func (d DecimalLiteral) integral(t Type) (*big.Int, error) {
+	v := d.Val.BigInt()
+	switch {
+	case d.Scale == 0 || v.Sign() == 0:
+		return v, nil
+	case d.Scale > 38:
+		// |v| < 10^39, so any scale above 38 leaves a fractional part. The
+		// literal is not formatted: String cannot render this scale.
+		return nil, fmt.Errorf("%w: decimal scale %d is out of range for conversion to %s",
+			ErrBadCast, d.Scale, t)
+	case d.Scale > 0:
+		q, r := v.QuoRem(v, pow10Big(d.Scale), new(big.Int))
+		if r.Sign() != 0 {
+			return nil, fmt.Errorf("%w: could not convert %v to %s without losing its fractional part",
+				ErrBadCast, d, t)
+		}
+
+		return q, nil
+	default:
+		// A nonzero value times 10^19 is already outside int64, and callers
+		// clamp that to above max or below min, so larger exponents add nothing.
+		shift := 19
+		if d.Scale > -shift {
+			shift = -d.Scale
+		}
+
+		return v.Mul(v, pow10Big(shift)), nil
+	}
+}
+
+func pow10Big(n int) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n)), nil)
+}
+
+// decimalStringScale returns the smallest scale that represents the decimal
+// string s exactly: its fractional digits less its exponent, not counting
+// trailing zeros. s must already parse as a number. An exponent outside the
+// int32 range returns math.MaxInt64, so the value is rejected.
+func decimalStringScale(s string) int64 {
+	mantissa, exp := s, int64(0)
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		var err error
+		if exp, err = strconv.ParseInt(s[i+1:], 10, 32); err != nil {
+			return math.MaxInt64
+		}
+		mantissa = s[:i]
+	}
+
+	whole, frac, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole, "+-") + frac
+	significant := strings.TrimRight(digits, "0")
+	if significant == "" {
+		return 0
+	}
+
+	return int64(len(frac)) - exp - int64(len(digits)-len(significant))
 }
 
 func (d DecimalLiteral) Equals(other Literal) bool {
@@ -1521,14 +1675,30 @@ func (v VariantLiteral) MarshalBinary() ([]byte, error) {
 	return variant.Value(v).Bytes(), nil
 }
 
+// To returns v for VariantType. For other types, a primitive variant is
+// converted with the cast rules of the literal for its value (int8/int16 widen
+// to int32, timestamps are tz-agnostic), not the stricter CastVariantLiteral
+// rules. Null, object, array and zero-value variants return ErrBadCast.
 func (v VariantLiteral) To(typ Type) (Literal, error) {
 	if _, ok := typ.(VariantType); ok {
 		return v, nil
 	}
 
-	// TODO: improve by getting the actual value (using .Type()) and attempting
-	// to convert, or returning an error if it can't.
-	return nil, fmt.Errorf("%w: VariantLiteral to %s", ErrBadCast, typ)
+	lit, ok := literalFromVariant(variant.Value(v))
+	if !ok {
+		return nil, fmt.Errorf("%w: VariantLiteral to %s", ErrBadCast, typ)
+	}
+
+	out, err := lit.To(typ)
+	if err != nil {
+		if !errors.Is(err, ErrBadCast) {
+			err = fmt.Errorf("%w: %w", ErrBadCast, err)
+		}
+
+		return nil, fmt.Errorf("VariantLiteral: %w", err)
+	}
+
+	return out, nil
 }
 
 func (v VariantLiteral) Equals(other Literal) bool {
