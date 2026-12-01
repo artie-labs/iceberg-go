@@ -39,6 +39,7 @@ func BenchmarkInclusiveMetricsEvaluatorLargeIn(b *testing.B) {
 	encode := func(v int64) []byte {
 		encoded, err := iceberg.NewLiteral(v).MarshalBinary()
 		require.NoError(b, err)
+
 		return encoded
 	}
 

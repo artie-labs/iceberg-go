@@ -988,10 +988,18 @@ func newParquetRowGroupStatsEvaluator(fileSchema *iceberg.Schema, expr iceberg.B
 func newParquetRowGroupStatsEvaluatorFromRewritten(
 	expr iceberg.BooleanExpression, includeEmptyFiles bool,
 ) func(*metadata.RowGroupMetaData, []int) (bool, error) {
+	return newParquetRowGroupStatsEvaluatorWithSortedSets(expr, collectSortedInSets(expr), includeEmptyFiles)
+}
+
+func newParquetRowGroupStatsEvaluatorWithSortedSets(
+	expr iceberg.BooleanExpression,
+	sortedInSets map[iceberg.BoundPredicate][]iceberg.Literal,
+	includeEmptyFiles bool,
+) func(*metadata.RowGroupMetaData, []int) (bool, error) {
 	return (&inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              expr,
-		sortedInSets:      collectSortedInSets(expr),
+		sortedInSets:      sortedInSets,
 	}).TestRowGroup
 }
 

@@ -34,6 +34,7 @@ func TestInclusiveMetricsEvaluatorLargeInPrunesGaps(t *testing.T) {
 	encode := func(v int64) []byte {
 		encoded, err := iceberg.NewLiteral(v).MarshalBinary()
 		require.NoError(t, err)
+
 		return encoded
 	}
 
@@ -46,7 +47,7 @@ func TestInclusiveMetricsEvaluatorLargeInPrunesGaps(t *testing.T) {
 	// Build an IN set well above inPredicateLimit (200) with two clusters separated
 	// by a wide gap: [0..199] and [100_000..100_199].
 	keys := make([]int64, 0, 400)
-	for i := int64(0); i < 200; i++ {
+	for i := range int64(200) {
 		keys = append(keys, i, 100_000+i)
 	}
 	eval, err := newInclusiveMetricsEvaluator(schema, iceberg.IsIn(iceberg.Reference("id"), keys...), true, true)
@@ -102,9 +103,7 @@ func TestInclusiveMetricsEvaluatorLargeInPrunesGaps(t *testing.T) {
 		// Concurrent Eval calls over the same evaluator must be race-free.
 		var wg sync.WaitGroup
 		for range 8 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for range 50 {
 					gap, err := eval(inclusiveMetricsInTestFile(t, encode(500), encode(99_500)))
 					assert.NoError(t, err)
@@ -114,7 +113,7 @@ func TestInclusiveMetricsEvaluatorLargeInPrunesGaps(t *testing.T) {
 					assert.NoError(t, err)
 					assert.True(t, hit)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 	}
@@ -124,6 +123,7 @@ func TestInclusiveMetricsEvaluatorLargeInTypes(t *testing.T) {
 	encode := func(lit iceberg.Literal) []byte {
 		encoded, err := lit.MarshalBinary()
 		require.NoError(t, err)
+
 		return encoded
 	}
 
@@ -169,7 +169,7 @@ func TestInclusiveMetricsEvaluatorLargeInTypes(t *testing.T) {
 		dec := func(v int64) iceberg.Decimal { return iceberg.Decimal{Val: decimal128.FromI64(v), Scale: 2} }
 		schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "k", Type: iceberg.MustDecimalTypeOf(12, 2)})
 		keys := make([]iceberg.Decimal, 0, 250)
-		for i := int64(0); i < 125; i++ {
+		for i := range int64(125) {
 			keys = append(keys, dec(i), dec(100_000+i))
 		}
 		eval, err := newInclusiveMetricsEvaluator(schema, iceberg.IsIn(iceberg.Reference("k"), keys...), true, true)
@@ -203,7 +203,7 @@ func TestManifestEvaluatorLargeInPrunesGaps(t *testing.T) {
 	})
 
 	keys := make([]int32, 0, 250)
-	for i := int32(0); i < 125; i++ {
+	for i := range int32(125) {
 		keys = append(keys, i, 10_000+i)
 	}
 	eval, err := newManifestEvaluator(spec, schema, iceberg.IsIn(iceberg.Reference("part"), keys...), true)
