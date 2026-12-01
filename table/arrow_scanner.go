@@ -2272,7 +2272,17 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		pipeline = append(pipeline, eqFn)
 	}
 
-	if filterPlans != nil {
+	useCachedRecordPlan := filterPlans != nil
+	if useCachedRecordPlan {
+		if readSchema != iceSchema {
+			if filterPlans.record != nil {
+				if len(filterPlans.record.extracts) > 0 {
+					useCachedRecordPlan = false
+				}
+			}
+		}
+	}
+	if useCachedRecordPlan {
 		filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
 	} else {
 		filterFunc, dropFile, err = as.getRecordFilter(ctx, readSchema, rowFilter)
