@@ -1907,6 +1907,66 @@ func synthesizeRowLineageColumns(
 	return array.NewRecordBatch(arrow.NewSchema(fields, &meta), newCols, nrows), nil
 }
 
+func synthesizeRowPositionColumns(
+	ctx context.Context,
+	filePath string,
+	cursor *rowPositionCursor,
+	batch arrow.RecordBatch,
+	wantFilePath, wantRowPos bool,
+) (arrow.RecordBatch, error) {
+	alloc := compute.GetAllocator(ctx)
+	schema := batch.Schema()
+	nrows := batch.NumRows()
+
+	fields := append([]arrow.Field(nil), schema.Fields()...)
+	newCols := append([]arrow.Array(nil), batch.Columns()...)
+	var built []arrow.Array
+	defer func() {
+		for _, a := range built {
+			a.Release()
+		}
+	}()
+
+	if wantFilePath {
+		bldr := array.NewStringBuilder(alloc)
+		defer bldr.Release()
+		bldr.Reserve(int(nrows))
+		for range nrows {
+			bldr.Append(filePath)
+		}
+		arr := bldr.NewArray()
+		built = append(built, arr)
+		fields = append(fields, arrow.Field{
+			Name:     iceberg.FilePathColumnName,
+			Type:     arrow.BinaryTypes.String,
+			Nullable: false,
+			Metadata: arrow.NewMetadata([]string{ArrowParquetFieldIDKey}, []string{strconv.Itoa(iceberg.FilePathFieldID)}),
+		})
+		newCols = append(newCols, arr)
+	}
+	if wantRowPos {
+		bldr := array.NewInt64Builder(alloc)
+		defer bldr.Release()
+		bldr.Reserve(int(nrows))
+		for range nrows {
+			bldr.Append(cursor.next())
+		}
+		arr := bldr.NewArray()
+		built = append(built, arr)
+		fields = append(fields, arrow.Field{
+			Name:     iceberg.RowPositionColumnName,
+			Type:     arrow.PrimitiveTypes.Int64,
+			Nullable: false,
+			Metadata: arrow.NewMetadata([]string{ArrowParquetFieldIDKey}, []string{strconv.Itoa(iceberg.RowPositionFieldID)}),
+		})
+		newCols = append(newCols, arr)
+	}
+
+	meta := schema.Metadata()
+
+	return array.NewRecordBatch(arrow.NewSchema(fields, &meta), newCols, nrows), nil
+}
+
 func (as *arrowScan) processRecords(
 	ctx context.Context,
 	task tblutils.Enumerated[FileScanTask],
@@ -2138,10 +2198,12 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	}
 	_, wantRowID := as.projectedSchema.FindFieldByID(iceberg.RowIDFieldID)
 	_, wantSeqNum := as.projectedSchema.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
+	_, wantFilePath := as.projectedSchema.FindFieldByID(iceberg.FilePathFieldID)
+	_, wantRowPos := as.projectedSchema.FindFieldByID(iceberg.RowPositionFieldID)
 	synthesizeRowID := rowLineageEnabled && wantRowID && task.Value.FirstRowID != nil
 	synthesizeSeq := rowLineageEnabled && wantSeqNum && task.Value.DataSequenceNumber != nil
 
-	// Every position-keyed step (_row_id synthesis, positional/DV deletes) needs
+	// Every position-keyed step (_row_id synthesis, _pos synthesis, positional/DV deletes) needs
 	// each row's original file position; under row-group pruning the emitted rows
 	// are non-contiguous. processRecords seeds one shared source with the
 	// surviving groups and each step takes its own cursor over it.
@@ -2154,7 +2216,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	// sequence an earlier step already shortened.
 	applyPosDeletes := len(positionalDeletes) > 0 && !hasDV
 	var posSource *rowPositionSource
-	if synthesizeRowID || applyPosDeletes || hasDV {
+	if synthesizeRowID || applyPosDeletes || hasDV || wantRowPos {
 		posSource = &rowPositionSource{}
 	}
 
@@ -2175,6 +2237,19 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		})
 	}
 
+	if wantFilePath || wantRowPos {
+		readSchema = iceberg.SchemaWithRowPositionColumns(readSchema, wantFilePath, wantRowPos)
+		filePath := task.Value.File.FilePath()
+		var cursor *rowPositionCursor
+		if wantRowPos {
+			cursor = posSource.cursor()
+		}
+		pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+			defer r.Release()
+
+			return synthesizeRowPositionColumns(ctx, filePath, cursor, r, wantFilePath, wantRowPos)
+		})
+	}
 	if applyPosDeletes {
 		deletes, err := collectPosDeletePositions(positionalDeletes)
 		if err != nil {
@@ -2197,10 +2272,20 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		pipeline = append(pipeline, eqFn)
 	}
 
-	if filterPlans != nil {
+	useCachedRecordPlan := filterPlans != nil
+	if useCachedRecordPlan {
+		if readSchema != iceSchema {
+			if filterPlans.record != nil {
+				if len(filterPlans.record.extracts) > 0 {
+					useCachedRecordPlan = false
+				}
+			}
+		}
+	}
+	if useCachedRecordPlan {
 		filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
 	} else {
-		filterFunc, dropFile, err = as.getRecordFilter(ctx, iceSchema, rowFilter)
+		filterFunc, dropFile, err = as.getRecordFilter(ctx, readSchema, rowFilter)
 	}
 	if err != nil {
 		return err

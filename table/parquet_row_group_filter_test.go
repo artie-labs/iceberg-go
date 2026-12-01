@@ -124,9 +124,10 @@ func TestParquetRowGroupFilter_Stats(t *testing.T) {
 			rowGroupMatches(t, rdr, schema, iceberg.IsIn(iceberg.Reference("id"), values...)))
 	}
 	{
-		// 201 values are past the limit, so like a scan it keeps every row group.
+		// Past 200 values, binary search over the pre-sorted set still prunes
+		// the two middle row groups in the gap.
 		values := append(int64Range(0, 101), int64Range(900, 1000)...)
-		require.Equal(t, []bool{true, true, true, true},
+		require.Equal(t, []bool{true, false, false, true},
 			rowGroupMatches(t, rdr, schema, iceberg.IsIn(iceberg.Reference("id"), values...)))
 	}
 }
