@@ -99,6 +99,7 @@ func SchemaWithRowPositionColumns(s *Schema, filePath, rowPos bool) *Schema {
 
 	return NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs, fields...)
 }
+
 // IsReservedFieldID reports whether fieldID falls in the range the spec reserves
 // for metadata columns. User schemas must not assign IDs in this range; table
 // schema field IDs must not exceed MaxStructFieldID.
