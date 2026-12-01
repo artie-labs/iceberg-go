@@ -55,12 +55,27 @@ func newManifestEvaluator(spec iceberg.PartitionSpec, schema *iceberg.Schema, pa
 		return nil, err
 	}
 
+<<<<<<< HEAD
 	return (&manifestEvalVisitor{partitionFilter: boundFilter}).Eval, nil
 }
 
 type manifestEvalVisitor struct {
 	partitionFields []iceberg.FieldSummary
 	partitionFilter iceberg.BooleanExpression
+=======
+	return (&manifestEvalVisitor{
+		partitionFilter:     boundFilter,
+		partitionFieldCount: spec.NumFields(),
+		sortedInSets:        collectSortedInSets(boundFilter),
+	}).Eval, nil
+}
+
+type manifestEvalVisitor struct {
+	partitionFields     []iceberg.FieldSummary
+	partitionFilter     iceberg.BooleanExpression
+	partitionFieldCount int
+	sortedInSets        map[iceberg.BoundPredicate][]iceberg.Literal
+>>>>>>> f620c923 (perf(table): binary-search pre-sorted IN sets to prune gaps past 200 literals (#50))
 }
 
 func (m *manifestEvalVisitor) Eval(manifest iceberg.ManifestFile) (bool, error) {
@@ -76,6 +91,7 @@ func (m *manifestEvalVisitor) Eval(manifest iceberg.ManifestFile) (bool, error) 
 	ev := manifestEvalVisitor{
 		partitionFields: parts,
 		partitionFilter: m.partitionFilter,
+		sortedInSets:    m.sortedInSets,
 	}
 
 	result, err := iceberg.VisitExprEvaluator(ev.partitionFilter, &ev)
@@ -603,10 +619,52 @@ func (m *manifestEvalVisitor) VisitBound(pred iceberg.BoundPredicate) bool {
 	if isTransformedTerm(pred.Term()) {
 		return rowsMightMatch
 	}
+	if sorted, ok := m.sortedInSets[pred]; ok {
+		return m.visitInSorted(pred.Term(), sorted)
+	}
 
 	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
 }
 
+<<<<<<< HEAD
+=======
+func (m *manifestEvalVisitor) visitInSorted(term iceberg.BoundTerm, sorted []iceberg.Literal) bool {
+	pos := term.Ref().Pos()
+	field := m.partitionFields[pos]
+	if field.LowerBound == nil {
+		return rowsCannotMatch
+	}
+
+	lower, err := iceberg.LiteralFromBytes(term.Type(), *field.LowerBound)
+	if err != nil {
+		panic(err)
+	}
+	if compareBoundLiterals(lower, sorted[len(sorted)-1]) > 0 {
+		return rowsCannotMatch
+	}
+
+	if field.UpperBound == nil {
+		return rowsMightMatch
+	}
+
+	upper, err := iceberg.LiteralFromBytes(term.Type(), *field.UpperBound)
+	if err != nil {
+		panic(err)
+	}
+	if compareBoundLiterals(upper, sorted[0]) < 0 {
+		return rowsCannotMatch
+	}
+	if !sortedSetOverlapsBounds(sorted, lower, upper) {
+		return rowsCannotMatch
+	}
+
+	return rowsMightMatch
+}
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*manifestEvalVisitor) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
+
+>>>>>>> f620c923 (perf(table): binary-search pre-sorted IN sets to prune gaps past 200 literals (#50))
 func (m *manifestEvalVisitor) VisitNot(child bool) bool       { return !child }
 func (m *manifestEvalVisitor) VisitAnd(left, right bool) bool { return left && right }
 func (m *manifestEvalVisitor) VisitOr(left, right bool) bool  { return left || right }
@@ -763,6 +821,7 @@ func newInclusiveMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpress
 	return (&inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              bound,
+		sortedInSets:      collectSortedInSets(bound),
 	}).Eval, nil
 }
 
@@ -780,9 +839,18 @@ func newParquetRowGroupStatsEvaluator(fileSchema *iceberg.Schema, expr iceberg.B
 func newParquetRowGroupStatsEvaluatorFromRewritten(
 	expr iceberg.BooleanExpression, includeEmptyFiles bool,
 ) func(*metadata.RowGroupMetaData, []int) (bool, error) {
+	return newParquetRowGroupStatsEvaluatorWithSortedSets(expr, collectSortedInSets(expr), includeEmptyFiles)
+}
+
+func newParquetRowGroupStatsEvaluatorWithSortedSets(
+	expr iceberg.BooleanExpression,
+	sortedInSets map[iceberg.BoundPredicate][]iceberg.Literal,
+	includeEmptyFiles bool,
+) func(*metadata.RowGroupMetaData, []int) (bool, error) {
 	return (&inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              expr,
+		sortedInSets:      sortedInSets,
 	}).TestRowGroup
 }
 
@@ -790,6 +858,64 @@ type inclusiveMetricsEval struct {
 	metricsEvaluator
 	expr              iceberg.BooleanExpression
 	includeEmptyFiles bool
+	sortedInSets      map[iceberg.BoundPredicate][]iceberg.Literal
+}
+
+type sortedInSetCollector struct {
+	sets map[iceberg.BoundPredicate][]iceberg.Literal
+}
+
+func (c *sortedInSetCollector) VisitTrue() struct{}                            { return struct{}{} }
+func (c *sortedInSetCollector) VisitFalse() struct{}                           { return struct{}{} }
+func (c *sortedInSetCollector) VisitNot(struct{}) struct{}                     { return struct{}{} }
+func (c *sortedInSetCollector) VisitAnd(struct{}, struct{}) struct{}           { return struct{}{} }
+func (c *sortedInSetCollector) VisitOr(struct{}, struct{}) struct{}            { return struct{}{} }
+func (c *sortedInSetCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} { return struct{}{} }
+
+func (c *sortedInSetCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
+	setPred, ok := pred.(iceberg.BoundSetPredicate)
+	if !ok {
+		return struct{}{}
+	}
+	if setPred.Op() != iceberg.OpIn {
+		return struct{}{}
+	}
+	if isTransformedTerm(setPred.Term()) {
+		return struct{}{}
+	}
+	switch setPred.Term().Type().(type) {
+	case iceberg.GeometryType, iceberg.GeographyType:
+		return struct{}{}
+	}
+	vals := setPred.Literals().Members()
+	if len(vals) == 0 {
+		return struct{}{}
+	}
+	slices.SortFunc(vals, compareBoundLiterals)
+	if c.sets == nil {
+		c.sets = make(map[iceberg.BoundPredicate][]iceberg.Literal)
+	}
+	c.sets[pred] = vals
+
+	return struct{}{}
+}
+
+func collectSortedInSets(expr iceberg.BooleanExpression) map[iceberg.BoundPredicate][]iceberg.Literal {
+	var collector sortedInSetCollector
+	_, _ = iceberg.VisitExpr(expr, &collector)
+
+	return collector.sets
+}
+
+// sortedSetOverlapsBounds reports whether any literal in the non-empty,
+// ascending-sorted slice falls within [lowerBound, upperBound].
+func sortedSetOverlapsBounds(sorted []iceberg.Literal, lowerBound, upperBound iceberg.Literal) bool {
+	idx, _ := slices.BinarySearchFunc(sorted, lowerBound, compareBoundLiterals)
+	if idx >= len(sorted) {
+		return false
+	}
+
+	return compareBoundLiterals(sorted[idx], upperBound) <= 0
 }
 
 // intBackedDecimal reports whether a column's statistics are a decimal that
@@ -906,6 +1032,7 @@ func (m *inclusiveMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
 	ev := inclusiveMetricsEval{
 		includeEmptyFiles: m.includeEmptyFiles,
 		expr:              m.expr,
+		sortedInSets:      m.sortedInSets,
 	}
 
 	ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
@@ -936,9 +1063,57 @@ func (m *inclusiveMetricsEval) VisitBound(pred iceberg.BoundPredicate) bool {
 	if isTransformedTerm(pred.Term()) {
 		return rowsMightMatch
 	}
+	if sorted, ok := m.sortedInSets[pred]; ok {
+		return m.visitInSorted(pred.Term(), sorted)
+	}
 
 	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
 }
+
+func (m *inclusiveMetricsEval) visitInSorted(t iceberg.BoundTerm, sorted []iceberg.Literal) bool {
+	fieldID := t.Ref().Field().ID
+
+	if m.containsNullsOnly(fieldID) {
+		return rowsCannotMatch
+	}
+	if m.containsNansOnly(fieldID) {
+		return rowsCannotMatch
+	}
+
+	lowerBound, hasLowerBound := m.boundFor(t, m.lowerBounds[fieldID])
+	if hasLowerBound {
+		if m.isNan(lowerBound) {
+			return rowsMightMatch
+		}
+		// Short-circuit before decoding an unnecessary (possibly invalid) upper bound.
+		if compareBoundLiterals(lowerBound, sorted[len(sorted)-1]) > 0 {
+			return rowsCannotMatch
+		}
+	}
+
+	upperBound, hasUpperBound := m.boundFor(t, m.upperBounds[fieldID])
+	if hasUpperBound {
+		if m.isNan(upperBound) {
+			return rowsMightMatch
+		}
+		if compareBoundLiterals(upperBound, sorted[0]) < 0 {
+			return rowsCannotMatch
+		}
+	}
+
+	if hasLowerBound {
+		if hasUpperBound {
+			if !sortedSetOverlapsBounds(sorted, lowerBound, upperBound) {
+				return rowsCannotMatch
+			}
+		}
+	}
+
+	return rowsMightMatch
+}
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*inclusiveMetricsEval) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
 func (m *inclusiveMetricsEval) VisitIsNull(t iceberg.BoundTerm) bool {
 	if _, ok := t.(iceberg.BoundExtract); ok {
