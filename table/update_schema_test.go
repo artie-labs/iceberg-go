@@ -333,6 +333,58 @@ func TestAddColumn(t *testing.T) {
 		assert.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 		assert.Contains(t, err.Error(), "is not supported until v3")
 	})
+
+	t.Run("test update schema with add variant column in v3", func(t *testing.T) {
+		metaV3, err := NewMetadata(originalSchema, nil, UnsortedSortOrder, "", iceberg.Properties{
+			PropertyFormatVersion: "3",
+		})
+		assert.NoError(t, err)
+
+		tbl := New([]string{"id"}, metaV3, "", nil, nil)
+		txn := tbl.NewTransaction()
+
+		err = NewUpdateSchema(txn, true, true).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "semi-structured", false, nil).
+			Commit()
+		assert.NoError(t, err)
+
+		newSchema := txn.meta.CurrentSchema()
+		assert.NotNil(t, newSchema)
+
+		payloadField, ok := newSchema.FindFieldByName("payload")
+		assert.True(t, ok)
+		assert.Equal(t, 12, payloadField.ID)
+		assert.Equal(t, iceberg.VariantType{}, payloadField.Type)
+		assert.Equal(t, "semi-structured", payloadField.Doc)
+	})
+
+	t.Run("test update schema with add variant column rejects default value", func(t *testing.T) {
+		metaV3, err := NewMetadata(originalSchema, nil, UnsortedSortOrder, "", iceberg.Properties{
+			PropertyFormatVersion: "3",
+		})
+		assert.NoError(t, err)
+
+		tbl := New([]string{"id"}, metaV3, "", nil, nil)
+		txn := tbl.NewTransaction()
+
+		_, err = NewUpdateSchema(txn, true, true).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "", false, iceberg.StringLiteral("{}")).
+			Apply()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "default values are not supported for variant")
+	})
+
+	t.Run("test update schema with add variant column errors in v2", func(t *testing.T) {
+		tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+		txn := tbl.NewTransaction()
+
+		err := NewUpdateSchema(txn, true, true).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "", false, nil).
+			Commit()
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+		assert.Contains(t, err.Error(), "is not supported until v3")
+	})
 }
 
 func TestAddColumnNameAlreadyExists(t *testing.T) {
