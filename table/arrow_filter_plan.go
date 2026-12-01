@@ -42,8 +42,8 @@ type compiledFileFilterPlan struct {
 	statsFilter       iceberg.BooleanExpression
 	statsSortedInSets map[iceberg.BoundPredicate][]iceberg.Literal
 	statsFieldIDs     []int
-	bloomPreds      []tblutils.RowGroupBloomPred
-	dictionaryPreds []tblutils.RowGroupDictionaryPred
+	bloomPreds        []tblutils.RowGroupBloomPred
+	dictionaryPreds   []tblutils.RowGroupDictionaryPred
 
 	recordFilter      expr.Expression
 	extensionRegistry *expr.ExtensionRegistry

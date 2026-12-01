@@ -214,6 +214,7 @@ func TestManifestEvaluatorLargeInPrunesGaps(t *testing.T) {
 		require.NoError(t, err)
 		hiBytes, err := iceberg.NewLiteral(hi).MarshalBinary()
 		require.NoError(t, err)
+
 		return iceberg.NewManifestBuilder(2, "manifest.avro", 1, 0, 1).Partitions(
 			[]iceberg.FieldSummary{{LowerBound: &loBytes, UpperBound: &hiBytes}},
 		).Build()
