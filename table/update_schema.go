@@ -349,7 +349,7 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	fullName := strings.Join(path, ".")
 
 	switch t := fieldType.(type) {
-	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType:
+	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType, iceberg.VariantType:
 		if defaultValue != nil {
 			return fmt.Errorf("default values are not supported for %s", t.String())
 		}
@@ -962,7 +962,7 @@ func validateNestedDefaults(t iceberg.Type) error {
 
 func validateFieldDefaults(f iceberg.NestedField) error {
 	switch f.Type.(type) {
-	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
+	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType, iceberg.VariantType:
 		if err := validateComplexDefault(f); err != nil {
 			return err
 		}
