@@ -203,7 +203,7 @@ func TestLazyDeletionVectorLoaderReadPath(t *testing.T) {
 		assert.Nil(t, bitmap)
 	})
 
-	t.Run("DV identity mismatch propagates from ReadDVs", func(t *testing.T) {
+	t.Run("DV identity mismatch propagates from ReadDVs with footer validation", func(t *testing.T) {
 		puffinPath, offset, length, card := writeDVPuffinFixture(t, []uint64{0}, "file:///table/data/data-001.parquet")
 		dvFile := newDVMockDataFile(puffinPath, "file:///table/data/data-002.parquet", offset, length, card)
 		loader, err := newLazyDeletionVectorLoader(fs, []FileScanTask{{
@@ -211,7 +211,7 @@ func TestLazyDeletionVectorLoaderReadPath(t *testing.T) {
 		}})
 		require.NoError(t, err)
 
-		_, err = loader.load(ctx, "file:///table/data/data-002.parquet")
+		_, err = loader.load(dv.WithPuffinFooterValidation(ctx), "file:///table/data/data-002.parquet")
 		require.ErrorIs(t, err, dv.ErrInvalidDeletionVector)
 		assert.Contains(t, err.Error(), "manifest referenced_data_file")
 	})
