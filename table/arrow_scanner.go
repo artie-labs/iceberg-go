@@ -1633,6 +1633,7 @@ type arrowScan struct {
 
 	useLargeTypes bool
 	concurrency   int
+	unordered     bool
 
 	// deleteMatcher, when set, narrows the rows a merge-on-read delete scan reports; see WithDeleteRowMatcher.
 	deleteMatcher *deleteRowMatcher
@@ -1880,6 +1881,9 @@ func newRecordSink(out chan<- enumeratedRecord) *recordSink {
 }
 
 func (s *recordSink) reserve(ctx context.Context) error {
+	if s.credits == nil {
+		return nil
+	}
 	if err := s.credits.acquire(ctx); err != nil {
 		return err
 	}
@@ -3224,11 +3228,16 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 			}
 		})
 
+	return iterateRecords(ctx, sequenced, deletesPerFile, cancel, rowLimit, cleanup)
+}
+
+// iterateRecords yields batches in the order they arrive on records.
+func iterateRecords(ctx context.Context, records <-chan enumeratedRecord, deletesPerFile perFilePosDeletes, cancel context.CancelCauseFunc, rowLimit int64, cleanup func()) iter.Seq2[arrow.RecordBatch, error] {
 	totalRowCount := int64(0)
 
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		defer func() {
-			for rec := range sequenced {
+			for rec := range records {
 				rec.credits.release()
 				if rec.Record.Value != nil {
 					rec.Record.Value.Release()
@@ -3251,7 +3260,7 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 				}
 
 				return
-			case enum, ok := <-sequenced:
+			case enum, ok := <-records:
 				if !ok {
 					if err := context.Cause(ctx); err != nil {
 						yield(nil, err)
@@ -3333,7 +3342,10 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 		for range numWorkers {
 			go func() {
 				defer wg.Done()
-				sink := newRecordSink(records)
+				sink := &recordSink{out: records}
+				if !as.unordered {
+					sink = newRecordSink(records)
+				}
 				for {
 					if err := sink.reserve(scanCtx); err != nil {
 						return
@@ -3409,6 +3421,11 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 			}
 		}()
 
+		if as.unordered {
+			iterateRecords(scanCtx, records, nil, cancel, as.rowLimit, cleanup)(yield)
+
+			return
+		}
 		createIteratorWithCleanup(scanCtx, uint(numWorkers), records, nil,
 			cancel, as.rowLimit, cleanup)(yield)
 	}
