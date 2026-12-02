@@ -1638,3 +1638,61 @@ func TestBlobFileIORemoveFallsBackToDirectoryMarker(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, exists)
 }
+
+func TestBlobFileIOOpenSized(t *testing.T) {
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	content := []byte("0123456789")
+	require.NoError(t, bucket.WriteAll(ctx, "test-file", content, nil))
+
+	var requests int
+	bfs := &fileIO{
+		Bucket:        bucket,
+		extractObject: identityObjectLocation,
+		ctx:           ctx,
+		newRangeReader: func(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+			requests++
+
+			return bucket.NewRangeReader(ctx, key, offset, length, nil)
+		},
+	}
+
+	open := func(t *testing.T, name string) icebergio.File {
+		requests = 0
+		f, err := bfs.OpenSized(ctx, name, int64(len(content)))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, f.Close()) })
+
+		return f
+	}
+
+	t.Run("open, stat and seek send no request", func(t *testing.T) {
+		f := open(t, "test-file")
+		info, err := f.Stat()
+		require.NoError(t, err)
+		assert.Equal(t, int64(len(content)), info.Size())
+
+		end, err := f.Seek(0, io.SeekEnd)
+		require.NoError(t, err)
+		assert.Equal(t, int64(len(content)), end)
+		assert.Zero(t, requests)
+	})
+
+	t.Run("Read streams from the offset", func(t *testing.T) {
+		f := open(t, "test-file")
+		_, err := f.Seek(3, io.SeekStart)
+		require.NoError(t, err)
+		got, err := io.ReadAll(f)
+		require.NoError(t, err)
+		assert.Equal(t, "3456789", string(got))
+		assert.Equal(t, 1, requests)
+	})
+
+	t.Run("missing file fails on read", func(t *testing.T) {
+		f := open(t, "missing-file")
+		_, err := f.ReadAt(make([]byte, 4), 0)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+	})
+}
