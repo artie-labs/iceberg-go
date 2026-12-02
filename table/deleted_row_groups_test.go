@@ -78,6 +78,31 @@ func writeDeletionVector(tb testing.TB, dataPath string, positions []int64) iceb
 	return files[0]
 }
 
+func writePositionDeletes(tb testing.TB, dataPath string, positions []int64) iceberg.DataFile {
+	tb.Helper()
+
+	bldr := array.NewRecordBuilder(memory.DefaultAllocator, PositionalDeleteArrowSchema)
+	defer bldr.Release()
+	for _, p := range positions {
+		bldr.Field(0).(*array.StringBuilder).Append(dataPath)
+		bldr.Field(1).(*array.Int64Builder).Append(p)
+	}
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(PositionalDeleteArrowSchema, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+	deletePath := dataPath + ".deletes.parquet"
+	fo, err := iceio.LocalFS{}.Create(context.Background(), deletePath)
+	require.NoError(tb, err)
+	require.NoError(tb, pqarrow.WriteTable(tbl, fo, tbl.NumRows(), nil, pqarrow.DefaultWriterProps()))
+
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+		deletePath, iceberg.ParquetFile, nil, nil, nil, int64(len(positions)), 1024)
+	require.NoError(tb, err)
+
+	return builder.Build()
+}
+
 func positionRange(start, end int64) []int64 {
 	out := make([]int64, 0, end-start)
 	for p := start; p < end; p++ {
@@ -139,29 +164,13 @@ func TestScanSkipsFullyDeletedRowGroups(t *testing.T) {
 	})
 
 	t.Run("position deletes drop a whole group and part of the next", func(t *testing.T) {
-		dir := t.TempDir()
-		path := filepath.Join(dir, "data.parquet")
+		path := filepath.Join(t.TempDir(), "data.parquet")
 		data := writeGroupedIDParquet(t, path, 4, 10, 40)
 		deletes := append(positionRange(10, 20), 25)
 
-		bldr := array.NewRecordBuilder(memory.DefaultAllocator, PositionalDeleteArrowSchema)
-		defer bldr.Release()
-		for _, p := range deletes {
-			bldr.Field(0).(*array.StringBuilder).Append(path)
-			bldr.Field(1).(*array.Int64Builder).Append(p)
-		}
-		rec := bldr.NewRecordBatch()
-		defer rec.Release()
-		tbl := array.NewTableFromRecords(PositionalDeleteArrowSchema, []arrow.RecordBatch{rec})
-		defer tbl.Release()
-		deletePath := filepath.Join(dir, "deletes.parquet")
-		fo, err := iceio.LocalFS{}.Create(context.Background(), deletePath)
-		require.NoError(t, err)
-		require.NoError(t, pqarrow.WriteTable(tbl, fo, tbl.NumRows(), nil, pqarrow.DefaultWriterProps()))
-
 		got := scanIDs(t, newDeletedRowGroupsScan(t), []FileScanTask{{
 			File:        data,
-			DeleteFiles: []iceberg.DataFile{newPosDeleteFile(t, deletePath, int64(len(deletes)), 1024)},
+			DeleteFiles: []iceberg.DataFile{writePositionDeletes(t, path, deletes)},
 		}})
 
 		want := slices.DeleteFunc(positionRange(0, 40), func(p int64) bool { return slices.Contains(deletes, p) })
@@ -202,39 +211,44 @@ func BenchmarkArrowScanFullyDeletedRowGroups(b *testing.B) {
 		rowCount     = groups * rowsPerGroup
 	)
 	dir := b.TempDir()
-
 	for _, tc := range []struct {
 		name    string
 		deletes []int64
 	}{
 		{name: "most_groups_deleted", deletes: positionRange(0, rowCount-2*rowsPerGroup)},
 		{name: "sparse_deletes", deletes: slices.DeleteFunc(positionRange(0, rowCount), func(p int64) bool { return p%100 != 0 })},
+		{name: "one_group_plus_sparse", deletes: slices.DeleteFunc(positionRange(0, rowCount), func(p int64) bool { return p >= rowsPerGroup && p%100 != 0 })},
 	} {
 		path := filepath.Join(dir, tc.name+".parquet")
 		data := writeGroupedIDParquet(b, path, groups, rowsPerGroup, rowCount)
-		tasks := []FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(b, path, tc.deletes)}}}
 		wantRows := rowCount - len(tc.deletes)
-
-		b.Run(tc.name, func(b *testing.B) {
-			scan := newDeletedRowGroupsScan(b)
-			b.ReportAllocs()
-			for b.Loop() {
-				_, records, err := scan.GetRecords(context.Background(), tasks)
-				if err != nil {
-					b.Fatal(err)
-				}
-				var rows int
-				for rec, err := range records {
-					if err != nil {
-						b.Fatal(err)
-					}
-					rows += int(rec.NumRows())
-					rec.Release()
-				}
-				if rows != wantRows {
-					b.Fatalf("got %d rows, want %d", rows, wantRows)
-				}
-			}
+		b.Run(tc.name+"/dv", func(b *testing.B) {
+			benchmarkScanRows(b, []FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(b, path, tc.deletes)}}}, wantRows)
 		})
+		b.Run(tc.name+"/pos", func(b *testing.B) {
+			benchmarkScanRows(b, []FileScanTask{{File: data, DeleteFiles: []iceberg.DataFile{writePositionDeletes(b, path, tc.deletes)}}}, wantRows)
+		})
+	}
+}
+
+func benchmarkScanRows(b *testing.B, tasks []FileScanTask, wantRows int) {
+	scan := newDeletedRowGroupsScan(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		_, records, err := scan.GetRecords(context.Background(), tasks)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var rows int
+		for rec, err := range records {
+			if err != nil {
+				b.Fatal(err)
+			}
+			rows += int(rec.NumRows())
+			rec.Release()
+		}
+		if rows != wantRows {
+			b.Fatalf("got %d rows, want %d", rows, wantRows)
+		}
 	}
 }
