@@ -539,6 +539,7 @@ func BenchmarkCollectPosDeletePositionsBitmap(b *testing.B) {
 		numChunks int
 		position  func(i int) int64
 	}{
+		{name: "rows=8/sorted", numRows: 8, numChunks: 1, position: func(i int) int64 { return int64(i) }},
 		{name: "rows=1K/sorted", numRows: 1_000, numChunks: 1, position: func(i int) int64 { return int64(i) }},
 		{name: "rows=1M/chunks=16/sorted", numRows: 1_000_000, numChunks: 16, position: func(i int) int64 { return int64(i) }},
 		{name: "rows=1M/chunks=16/duplicate", numRows: 1_000_000, numChunks: 16, position: func(int) int64 { return 0 }},

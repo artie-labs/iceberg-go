@@ -419,7 +419,7 @@ func TestRoaringBitmapSetInt64s(t *testing.T) {
 	for i := range overBuffer {
 		overBuffer[i] = int64(i)
 	}
-	overBuffer[4096] = bucket
+	overBuffer[256] = bucket
 
 	for _, tc := range []struct {
 		name      string

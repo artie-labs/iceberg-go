@@ -64,7 +64,7 @@ func (b *RoaringPositionBitmap) Set(pos uint64) {
 // are sorted, but any order is accepted. A negative position returns an
 // error, and the bitmap may then hold only some of the positions.
 func (b *RoaringPositionBitmap) SetInt64s(positions []int64) error {
-	var buf [4096]uint32
+	var buf [256]uint32
 	var bm *roaring.Bitmap
 	key, n := int64(math.MinInt64), 0
 	for _, pos := range positions {
@@ -92,8 +92,7 @@ func (b *RoaringPositionBitmap) SetInt64s(positions []int64) error {
 }
 
 // SetRange marks every position in [startInclusive, endExclusive), like Java's
-// setRange. An empty or inverted range is a no-op (no mutator on this type
-// panics or reports errors).
+// setRange. An empty or inverted range is a no-op.
 func (b *RoaringPositionBitmap) SetRange(startInclusive, endExclusive uint64) {
 	if startInclusive >= endExclusive {
 		return
