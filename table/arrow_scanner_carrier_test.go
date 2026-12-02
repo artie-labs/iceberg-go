@@ -42,10 +42,10 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 		{
 			name: "struct",
 			typ: iceberg.NewStructType(
-				iceberg.NestedField{ID: 2, Name: "a", Type: iceberg.PrimitiveTypes.Int64},
+				iceberg.NestedField{ID: 2, Name: "a", Type: iceberg.PrimitiveTypes.String},
 				iceberg.NestedField{ID: 3, Name: "b", Type: iceberg.PrimitiveTypes.String},
 			),
-			data:     `[{"payload":null},{"payload":{"a":1,"b":"x"}},{"payload":{"a":null,"b":null}}]`,
+			data:     `[{"n":1,"payload":null},{"n":1,"payload":{"a":"y","b":"x"}},{"n":1,"payload":{"a":null,"b":null}}]`,
 			addPath:  []string{"payload", "c"},
 			selected: "payload.c",
 			check: func(t *testing.T, col arrow.Array) {
@@ -60,7 +60,7 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 				)},
 				iceberg.NestedField{ID: 3, Name: "n", Type: iceberg.PrimitiveTypes.Int64},
 			),
-			data:     `[{"payload":{"inner":null,"n":1}},{"payload":{"inner":{"a":"x"},"n":2}},{"payload":null}]`,
+			data:     `[{"n":1,"payload":{"inner":null,"n":1}},{"n":1,"payload":{"inner":{"a":"x"},"n":2}},{"n":1,"payload":null}]`,
 			addPath:  []string{"payload", "inner", "c"},
 			selected: "payload.inner.c",
 			check: func(t *testing.T, col arrow.Array) {
@@ -75,7 +75,7 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 			typ: iceberg.NewListType(2, iceberg.NewStructType(
 				iceberg.NestedField{ID: 3, Name: "a", Type: iceberg.PrimitiveTypes.Int64},
 			), false),
-			data:     `[{"payload":null},{"payload":[]},{"payload":[null,{"a":1}]}]`,
+			data:     `[{"n":1,"payload":null},{"n":1,"payload":[]},{"n":1,"payload":[null,{"a":1}]}]`,
 			addPath:  []string{"payload", "element", "c"},
 			selected: "payload.element.c",
 			check: func(t *testing.T, col arrow.Array) {
@@ -94,7 +94,9 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			loc := filepath.ToSlash(t.TempDir())
-			sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "payload", Type: tc.typ})
+			sc := iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "payload", Type: tc.typ},
+				iceberg.NestedField{ID: 10, Name: "n", Type: iceberg.PrimitiveTypes.Int64})
 			meta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, loc, nil)
 			require.NoError(t, err)
 			tbl := table.New(table.Identifier{"db", "carrier"}, meta, loc+"/metadata/v1.metadata.json",
