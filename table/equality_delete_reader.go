@@ -28,6 +28,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -622,9 +623,10 @@ type lazyEqualityDeleteFile struct {
 	fieldIDs           []int
 	hasPointerIdentity bool
 
-	once sync.Once
-	set  *equalityDeleteFileSet
-	err  error
+	once   sync.Once
+	loaded atomic.Bool
+	set    *equalityDeleteFileSet
+	err    error
 }
 
 type lazyEqualityDeleteCombination struct {
@@ -753,6 +755,7 @@ func (l *lazyEqualityDeleteLoader) addFieldIDs(idset set[int]) {
 
 func (l *lazyEqualityDeleteLoader) loadFile(ctx context.Context, file *lazyEqualityDeleteFile) (*equalityDeleteFileSet, error) {
 	file.once.Do(func() {
+		defer file.loaded.Store(true)
 		deleteSchema := l.tableSchema
 		if len(l.tableSchemas) > 0 {
 			deleteSchema = schemaForEqualityFields(l.tableSchema, l.tableSchemas, file.fieldIDs)
@@ -837,6 +840,17 @@ func (l *lazyEqualityDeleteLoader) load(ctx context.Context, task FileScanTask) 
 
 		return []*equalityDeleteSet{fileSet.equalityDeleteSet}, nil
 	}
+
+	var pending []func()
+	for _, dataFile := range task.EqualityDeleteFiles {
+		if dataFile.ContentType() != iceberg.EntryContentEqDeletes {
+			continue
+		}
+		if file := l.files[dataFile.FilePath()]; file != nil && !file.loaded.Load() {
+			pending = append(pending, func() { _, _ = l.loadFile(ctx, file) })
+		}
+	}
+	loadDeleteFilesConcurrently(pending)
 
 	files := make([]*equalityDeleteFileSet, 0, len(task.EqualityDeleteFiles))
 	for _, dataFile := range task.EqualityDeleteFiles {

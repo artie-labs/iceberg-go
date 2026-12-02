@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1062,4 +1063,66 @@ func TestNonCompatModeStillSendsChecksums(t *testing.T) {
 		assert.NotEmpty(t, captured.Get("X-Amz-Checksum-Crc32"),
 			"non-compat transfer-manager upload must still send a checksum")
 	})
+}
+
+func TestLoadFSReusesConnections(t *testing.T) {
+	tests := []struct {
+		name         string
+		defaultsMode string
+	}{
+		{name: "legacy defaults mode"},
+		{name: "standard defaults mode", defaultsMode: "standard"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AWS_DEFAULTS_MODE", tt.defaultsMode)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "5")
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				if r.Method == http.MethodGet {
+					_, _ = w.Write([]byte("hello"))
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			props := map[string]string{
+				io.S3EndpointURL:     srv.URL,
+				io.S3Region:          "us-east-1",
+				io.S3AccessKeyID:     "key",
+				io.S3SecretAccessKey: "secret",
+			}
+
+			before := countReadLoops()
+			for range 10 {
+				fs, err := io.LoadFS(t.Context(), props, "s3://bucket/key")
+				require.NoError(t, err)
+
+				f, err := fs.Open(t.Context(), "s3://bucket/key")
+				require.NoError(t, err)
+				data, err := stdio.ReadAll(f)
+				require.NoError(t, err)
+				require.Equal(t, "hello", string(data))
+				require.NoError(t, f.Close())
+
+				if c, ok := fs.(stdio.Closer); ok {
+					require.NoError(t, c.Close())
+				}
+			}
+
+			assert.LessOrEqual(t, countReadLoops()-before, 1)
+		})
+	}
+}
+
+func countReadLoops() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "net/http.(*persistConn).readLoop(")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
 }
