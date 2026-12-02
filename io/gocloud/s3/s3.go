@@ -148,6 +148,13 @@ func newS3BuildableClient() *awshttp.BuildableClient {
 	return awshttp.NewBuildableClient().WithTransportOptions(applyS3TransportTuning)
 }
 
+// defaultS3HTTPClient is used when no HTTP client is configured. It is shared
+// so keep-alive connections are reused across FileIOs instead of each one
+// holding its own idle connections until s3IdleConnTimeout. It is frozen
+// because the SDK clones a BuildableClient's transport for non-legacy
+// defaults modes.
+var defaultS3HTTPClient = newS3BuildableClient().Freeze()
+
 func applyS3TransportTuning(t *http.Transport) {
 	t.MaxIdleConns = s3MaxIdleConns
 	t.MaxIdleConnsPerHost = s3MaxIdleConnsPerHost
@@ -221,11 +228,8 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 		return nil, err
 	}
 
-	// Default HTTP client when not configured: use the SDK buildable client so
-	// proxy, TLS, dial, and HTTP/2 behavior match the usual AWS defaults, with
-	// the S3 transport tuning applied (see applyS3TransportTuning).
 	if awscfg.HTTPClient == nil {
-		awscfg.HTTPClient = newS3BuildableClient()
+		awscfg.HTTPClient = defaultS3HTTPClient
 	}
 
 	if remoteSigningEnabled(props) {
