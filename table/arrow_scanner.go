@@ -199,6 +199,7 @@ type lazyPositionDeleteFile struct {
 	targets  map[string]struct{}
 
 	once    sync.Once
+	loaded  atomic.Bool
 	bitmaps map[string]*dv.RoaringPositionBitmap
 	err     error
 }
@@ -343,6 +344,7 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 	}
 
 	cached.once.Do(func() {
+		defer cached.loaded.Store(true)
 		cached.bitmaps, cached.err = readPositionDeleteBitmapsForPaths(
 			ctx, l.fs, cached.dataFile, cached.targets)
 		if cached.err != nil {
@@ -358,9 +360,43 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 	return cached, nil
 }
 
+// maxConcurrentDeleteFileLoads bounds how many delete files of one task are
+// read at the same time. Scan workers already run in parallel, so keep it small.
+const maxConcurrentDeleteFileLoads = 4
+
+// loadDeleteFilesConcurrently runs the loads of not-yet-loaded delete files and
+// waits for all of them. Each load caches its result and error behind its own
+// sync.Once, so callers then walk the files in order to merge and to return the
+// first error. The caller's context is used as is: a shared cancel would cache
+// context.Canceled in sibling files and hide the real error.
+func loadDeleteFilesConcurrently(loads []func()) {
+	if len(loads) < 2 {
+		return
+	}
+
+	var g errgroup.Group
+	g.SetLimit(maxConcurrentDeleteFileLoads)
+	for _, load := range loads {
+		g.Go(func() error {
+			load()
+
+			return nil
+		})
+	}
+	_ = g.Wait()
+}
+
 func (l *lazyPositionDeleteLoader) buildIndex(
 	ctx context.Context, targetPath string, deletePaths []string,
 ) (*dv.RoaringPositionBitmap, error) {
+	var pending []func()
+	for _, path := range deletePaths {
+		if cached := l.files[path]; cached != nil && !cached.loaded.Load() {
+			pending = append(pending, func() { _, _ = l.loadDeleteFile(ctx, path) })
+		}
+	}
+	loadDeleteFilesConcurrently(pending)
+
 	var bitmap *dv.RoaringPositionBitmap
 	owned := false
 	for _, path := range deletePaths {
@@ -463,6 +499,9 @@ type perFileDVBitmaps = map[string]*dv.RoaringPositionBitmap
 // in the scan-scoped cache so tasks sharing a file do not repeat the read.
 type lazyDeletionVectorLoader struct {
 	fs iceio.IO
+	// directRead skips the Puffin footer checks (dv.ReadDVsDirect). Set it
+	// only for reads whose result is not written back to the table.
+	directRead bool
 
 	byDataFile map[string]*lazyDeletionVectorGroup
 }
@@ -511,7 +550,11 @@ func (l *lazyDeletionVectorLoader) load(ctx context.Context, dataFilePath string
 	}
 
 	group.once.Do(func() {
-		bitmaps, err := dv.ReadDVs(ctx, l.fs, group.files)
+		read := dv.ReadDVs
+		if l.directRead {
+			read = dv.ReadDVsDirect
+		}
+		bitmaps, err := read(ctx, l.fs, group.files)
 		if err != nil {
 			group.err = fmt.Errorf("read deletion vectors from %s: %w", group.puffinPath, err)
 
@@ -1633,6 +1676,7 @@ type arrowScan struct {
 
 	useLargeTypes bool
 	concurrency   int
+	unordered     bool
 
 	// deleteMatcher, when set, narrows the rows a merge-on-read delete scan reports; see WithDeleteRowMatcher.
 	deleteMatcher *deleteRowMatcher
@@ -1883,6 +1927,9 @@ func newRecordSink(out chan<- enumeratedRecord) *recordSink {
 }
 
 func (s *recordSink) reserve(ctx context.Context) error {
+	if s.credits == nil {
+		return nil
+	}
 	if err := s.credits.acquire(ctx); err != nil {
 		return err
 	}
@@ -3240,11 +3287,16 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 			}
 		})
 
+	return iterateRecords(ctx, sequenced, deletesPerFile, cancel, rowLimit, cleanup)
+}
+
+// iterateRecords yields batches in the order they arrive on records.
+func iterateRecords(ctx context.Context, records <-chan enumeratedRecord, deletesPerFile perFilePosDeletes, cancel context.CancelCauseFunc, rowLimit int64, cleanup func()) iter.Seq2[arrow.RecordBatch, error] {
 	totalRowCount := int64(0)
 
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		defer func() {
-			for rec := range sequenced {
+			for rec := range records {
 				rec.credits.release()
 				if rec.Record.Value != nil {
 					rec.Record.Value.Release()
@@ -3267,7 +3319,7 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 				}
 
 				return
-			case enum, ok := <-sequenced:
+			case enum, ok := <-records:
 				if !ok {
 					if err := context.Cause(ctx); err != nil {
 						yield(nil, err)
@@ -3349,7 +3401,10 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 		for range numWorkers {
 			go func() {
 				defer wg.Done()
-				sink := newRecordSink(records)
+				sink := &recordSink{out: records}
+				if !as.unordered {
+					sink = newRecordSink(records)
+				}
 				for {
 					if err := sink.reserve(scanCtx); err != nil {
 						return
@@ -3425,6 +3480,11 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 			}
 		}()
 
+		if as.unordered {
+			iterateRecords(scanCtx, records, nil, cancel, as.rowLimit, cleanup)(yield)
+
+			return
+		}
 		createIteratorWithCleanup(scanCtx, uint(numWorkers), records, nil,
 			cancel, as.rowLimit, cleanup)(yield)
 	}
@@ -3608,6 +3668,7 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	if err != nil {
 		return nil, nil, err
 	}
+	dvLoader.directRead = true
 
 	equalityDeleteLoader, err := newLazyEqualityDeleteLoader(
 		as.fs, invariants.tableSchema, nil, invariants.nameMapping, tasks)
