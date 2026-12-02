@@ -24,6 +24,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -57,6 +58,37 @@ func NewRoaringPositionBitmap() *RoaringPositionBitmap {
 // Set marks a position in the bitmap.
 func (b *RoaringPositionBitmap) Set(pos uint64) {
 	b.bucket(uint32(pos >> 32)).Add(uint32(pos))
+}
+
+// SetInt64s marks every position in positions. It is fastest when positions
+// are sorted, but any order is accepted. A negative position returns an
+// error, and the bitmap may then hold only some of the positions.
+func (b *RoaringPositionBitmap) SetInt64s(positions []int64) error {
+	var buf [4096]uint32
+	var bm *roaring.Bitmap
+	key, n := int64(math.MinInt64), 0
+	for _, pos := range positions {
+		if pos>>32 != key || n == len(buf) {
+			if n > 0 {
+				bm.AddMany(buf[:n])
+				n = 0
+			}
+			if pos>>32 != key {
+				if pos < 0 {
+					return fmt.Errorf("negative pos %d", pos)
+				}
+				key = pos >> 32
+				bm = b.bucket(uint32(key))
+			}
+		}
+		buf[n] = uint32(pos)
+		n++
+	}
+	if n > 0 {
+		bm.AddMany(buf[:n])
+	}
+
+	return nil
 }
 
 // SetRange marks every position in [startInclusive, endExclusive), like Java's

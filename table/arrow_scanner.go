@@ -1039,12 +1039,8 @@ func collectPosDeleteBitmap(positionalDeletes positionDeletes) (*dv.RoaringPosit
 				return nil, fmt.Errorf("%w: null pos in position delete file",
 					iceberg.ErrInvalidSchema)
 			}
-			for _, position := range posArr.Int64Values() {
-				if position < 0 {
-					return nil, fmt.Errorf("%w: negative pos %d in position delete file",
-						iceberg.ErrInvalidSchema, position)
-				}
-				bitmap.Set(uint64(position))
+			if err := bitmap.SetInt64s(posArr.Int64Values()); err != nil {
+				return nil, fmt.Errorf("%w: %w in position delete file", iceberg.ErrInvalidSchema, err)
 			}
 		}
 	}
