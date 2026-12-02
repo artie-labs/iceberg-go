@@ -2338,9 +2338,6 @@ func fieldIndexByID(schema *arrow.Schema, fieldID int) int {
 // cursors fall back to a contiguous counter from zero.
 type rowPositionSource struct {
 	spans []tblutils.RowGroupSpan
-	// fullyDeleted, if set, reports whether a pipeline step drops every row of
-	// a row group, so the reader can skip the group.
-	fullyDeleted func(firstRowPos, numRows int64) bool
 }
 
 func (s *rowPositionSource) cursor() *rowPositionCursor {
@@ -2618,7 +2615,7 @@ func (as *arrowScan) processRecords(
 	posSource *rowPositionSource,
 	sink *recordSink,
 ) error {
-	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, sink, nil)
+	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, nil, sink, nil)
 }
 
 // adjustParquetTaskRange keeps a planned range within the physical file when
@@ -2647,6 +2644,7 @@ func (as *arrowScan) processRecordsWithPlans(
 	columns []int,
 	pipeline []recProcessFn,
 	posSource *rowPositionSource,
+	fullyDeleted func(firstRowPos, numRows int64) bool,
 	sink *recordSink,
 	plans *compiledFileFilterPlans,
 ) (err error) {
@@ -2702,7 +2700,7 @@ func (as *arrowScan) processRecordsWithPlans(
 		}
 		if posSource != nil {
 			tester.Survivors = &posSource.spans
-			tester.FullyDeleted = posSource.fullyDeleted
+			tester.FullyDeleted = fullyDeleted
 		}
 		testRowGroups = tester
 	}
@@ -2920,7 +2918,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		positionSink = as.added.positionSinks[task.Value.File.FilePath()]
 	}
 	stampPos := addedHasPos || addedHasDV || positionSink != nil
-	var posSource *rowPositionSource
+	var (
+		posSource    *rowPositionSource
+		fullyDeleted func(firstRowPos, numRows int64) bool
+	)
 	if synthesizeRowID || applyPosDeletes || hasDV || stampPos || wantRowPos {
 		posSource = &rowPositionSource{}
 	}
@@ -2985,7 +2986,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	if applyPosDeletes {
 		pipeline = append(pipeline,
 			processPositionalDeleteBitmap(ctx, positionalDeleteBitmap, posSource.cursor()))
-		posSource.fullyDeleted = func(first, n int64) bool {
+		fullyDeleted = func(first, n int64) bool {
 			return positionalDeleteBitmap.ContainsAllInRange(uint64(first), uint64(first+n))
 		}
 	}
@@ -2995,7 +2996,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		pipeline = append(pipeline, filterByDeletionVector(ctx, dvBitmap, rowCount, posSource.cursor()))
 		// The DV filter keeps rows past a stale row count, so only groups
 		// inside it can be skipped.
-		posSource.fullyDeleted = func(first, n int64) bool {
+		fullyDeleted = func(first, n int64) bool {
 			return first+n <= rowCount && dvBitmap.ContainsAllInRange(uint64(first), uint64(first+n))
 		}
 	}
@@ -3064,7 +3065,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, fullyDeleted, sink, filterPlans)
 
 	return err
 }
@@ -3162,7 +3163,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, enrichedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, sink, filterPlans)
 
 	return err
 }
