@@ -90,4 +90,4 @@ jobs:
           echo '```'
           benchstat "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" 2>&1 || true
           echo '```'
-        } >> "$GITHUB_STEP_SUMMARY"
+        } | tee -a "$GITHUB_STEP_SUMMARY"
