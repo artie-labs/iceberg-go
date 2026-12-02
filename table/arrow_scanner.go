@@ -199,6 +199,7 @@ type lazyPositionDeleteFile struct {
 	targets  map[string]struct{}
 
 	once    sync.Once
+	loaded  atomic.Bool
 	bitmaps map[string]*dv.RoaringPositionBitmap
 	err     error
 }
@@ -343,6 +344,7 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 	}
 
 	cached.once.Do(func() {
+		defer cached.loaded.Store(true)
 		cached.bitmaps, cached.err = readPositionDeleteBitmapsForPaths(
 			ctx, l.fs, cached.dataFile, cached.targets)
 		if cached.err != nil {
@@ -358,9 +360,43 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 	return cached, nil
 }
 
+// maxConcurrentDeleteFileLoads bounds how many delete files of one task are
+// read at the same time. Scan workers already run in parallel, so keep it small.
+const maxConcurrentDeleteFileLoads = 4
+
+// loadDeleteFilesConcurrently runs the loads of not-yet-loaded delete files and
+// waits for all of them. Each load caches its result and error behind its own
+// sync.Once, so callers then walk the files in order to merge and to return the
+// first error. The caller's context is used as is: a shared cancel would cache
+// context.Canceled in sibling files and hide the real error.
+func loadDeleteFilesConcurrently(loads []func()) {
+	if len(loads) < 2 {
+		return
+	}
+
+	var g errgroup.Group
+	g.SetLimit(maxConcurrentDeleteFileLoads)
+	for _, load := range loads {
+		g.Go(func() error {
+			load()
+
+			return nil
+		})
+	}
+	_ = g.Wait()
+}
+
 func (l *lazyPositionDeleteLoader) buildIndex(
 	ctx context.Context, targetPath string, deletePaths []string,
 ) (*dv.RoaringPositionBitmap, error) {
+	var pending []func()
+	for _, path := range deletePaths {
+		if cached := l.files[path]; cached != nil && !cached.loaded.Load() {
+			pending = append(pending, func() { _, _ = l.loadDeleteFile(ctx, path) })
+		}
+	}
+	loadDeleteFilesConcurrently(pending)
+
 	var bitmap *dv.RoaringPositionBitmap
 	owned := false
 	for _, path := range deletePaths {
