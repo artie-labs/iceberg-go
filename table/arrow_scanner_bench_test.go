@@ -792,3 +792,58 @@ func BenchmarkArrowScanReadTasksResidualBinding(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkArrowScanRowLimit(b *testing.B) {
+	metadata, fs, fullTasks, splitTasks, rowCount := benchmarkSplitParquetScan(b)
+	schema := metadata.CurrentSchema()
+	lastRow, err := iceberg.BindExpr(schema,
+		iceberg.GreaterThanEqual(iceberg.Reference("id"), rowCount-5), true)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		tasks    []FileScanTask
+		filter   iceberg.BooleanExpression
+		limit    int64
+		wantRows int64
+	}{
+		{name: "limit_10/one_task", tasks: fullTasks, filter: iceberg.AlwaysTrue{}, limit: 10, wantRows: 10},
+		{name: "limit_10/row_group_tasks", tasks: splitTasks, filter: iceberg.AlwaysTrue{}, limit: 10, wantRows: 10},
+		{name: "limit_1000/one_task", tasks: fullTasks, filter: iceberg.AlwaysTrue{}, limit: 1000, wantRows: 1000},
+		{name: "limit_10/filter_last_rows", tasks: fullTasks, filter: lastRow, limit: 10, wantRows: 5},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				scan := &arrowScan{
+					fs:              fs,
+					metadata:        metadata,
+					scanSchema:      schema,
+					projectedSchema: schema,
+					boundRowFilter:  tc.filter,
+					caseSensitive:   true,
+					rowLimit:        tc.limit,
+					concurrency:     8,
+				}
+				_, records, err := scan.GetRecords(b.Context(), tc.tasks)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				var rows int64
+				for record, err := range records {
+					if err != nil {
+						b.Fatal(err)
+					}
+					rows += record.NumRows()
+					record.Release()
+				}
+				if rows != tc.wantRows {
+					b.Fatalf("unexpected row count: got %d, want %d", rows, tc.wantRows)
+				}
+			}
+		})
+	}
+}
