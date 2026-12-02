@@ -530,6 +530,49 @@ func BenchmarkCollectPosDeletePositions(b *testing.B) {
 	}
 }
 
+var collectPosDeleteBitmapBenchmarkSink int64
+
+func BenchmarkCollectPosDeletePositionsBitmap(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		numRows   int
+		numChunks int
+		position  func(i int) int64
+	}{
+		{name: "rows=1K/sorted", numRows: 1_000, numChunks: 1, position: func(i int) int64 { return int64(i) }},
+		{name: "rows=1M/chunks=16/sorted", numRows: 1_000_000, numChunks: 16, position: func(i int) int64 { return int64(i) }},
+		{name: "rows=1M/chunks=16/duplicate", numRows: 1_000_000, numChunks: 16, position: func(int) int64 { return 0 }},
+		{name: "rows=1M/chunks=16/shuffled", numRows: 1_000_000, numChunks: 16, position: func(i int) int64 { return int64(i*7919) % 1_000_000 }},
+		{name: "rows=100K/sparse", numRows: 100_000, numChunks: 1, position: func(i int) int64 { return int64(i) << 17 }},
+		{name: "rows=1M/two-buckets", numRows: 1_000_000, numChunks: 4, position: func(i int) int64 { return 1<<32 - 500_000 + int64(i) }},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			values := make([]int64, tc.numRows)
+			for i := range values {
+				values[i] = tc.position(i)
+			}
+			chunks := makeInt64Chunks(memory.DefaultAllocator, values, tc.numChunks)
+			posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, chunks)
+			defer func() {
+				posCol.Release()
+				for _, chunk := range chunks {
+					chunk.Release()
+				}
+			}()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				bitmap, err := collectPosDeleteBitmap(positionDeletes{posCol})
+				if err != nil {
+					b.Fatal(err)
+				}
+				collectPosDeleteBitmapBenchmarkSink = bitmap.Cardinality()
+			}
+		})
+	}
+}
+
 func benchmarkPositionalDeleteSet(numRows int64, survivors ...int64) set[int64] {
 	deletes := make(set[int64], int(numRows))
 	for i := range numRows {
