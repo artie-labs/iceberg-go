@@ -24,6 +24,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
@@ -37,6 +38,7 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 		data     string
 		addPath  []string
 		selected string
+		matcher  bool
 		check    func(t *testing.T, col arrow.Array)
 	}{
 		{
@@ -48,6 +50,7 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 			data:     `[{"n":1,"payload":null},{"n":1,"payload":{"a":"y","b":"x"}},{"n":1,"payload":{"a":null,"b":null}}]`,
 			addPath:  []string{"payload", "c"},
 			selected: "payload.c",
+			matcher:  true,
 			check: func(t *testing.T, col arrow.Array) {
 				require.Equal(t, []bool{true, false, false}, nulls(col))
 			},
@@ -63,6 +66,7 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 			data:     `[{"n":1,"payload":{"inner":null,"n":1}},{"n":1,"payload":{"inner":{"a":"x"},"n":2}},{"n":1,"payload":null}]`,
 			addPath:  []string{"payload", "inner", "c"},
 			selected: "payload.inner.c",
+			matcher:  true,
 			check: func(t *testing.T, col arrow.Array) {
 				require.Equal(t, []bool{false, false, true}, nulls(col))
 				inner := col.(*array.Struct).Field(0)
@@ -89,6 +93,25 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 				require.False(t, list.ListValues().IsNull(int(start)+1))
 			},
 		},
+		{
+			name: "map_value_struct",
+			typ: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.NewStructType(
+				iceberg.NestedField{ID: 4, Name: "a", Type: iceberg.PrimitiveTypes.Int64},
+			), false),
+			data:     `[{"n":1,"payload":null},{"n":1,"payload":[]},{"n":1,"payload":[{"key":"k","value":null},{"key":"k2","value":{"a":1}}]}]`,
+			addPath:  []string{"payload", "value", "c"},
+			selected: "payload.value.c",
+			check: func(t *testing.T, col arrow.Array) {
+				m := col.(*array.Map)
+				require.Equal(t, []bool{true, false, false}, nulls(m))
+				start, end := m.ValueOffsets(1)
+				require.Zero(t, end-start)
+				start, end = m.ValueOffsets(2)
+				require.EqualValues(t, 2, end-start)
+				require.True(t, m.Items().IsNull(int(start)))
+				require.False(t, m.Items().IsNull(int(start)+1))
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,7 +120,8 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 			sc := iceberg.NewSchema(0,
 				iceberg.NestedField{ID: 1, Name: "payload", Type: tc.typ},
 				iceberg.NestedField{ID: 10, Name: "n", Type: iceberg.PrimitiveTypes.Int64})
-			meta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, loc, nil)
+			meta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, loc,
+				iceberg.Properties{table.WriteDeleteModeKey: table.WriteModeMergeOnRead})
 			require.NoError(t, err)
 			tbl := table.New(table.Identifier{"db", "carrier"}, meta, loc+"/metadata/v1.metadata.json",
 				func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, &rowDeltaCatalog{metadata: meta})
@@ -126,6 +150,25 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 				rec.Release()
 			}
 			require.EqualValues(t, 3, rows)
+			if !tc.matcher {
+				return
+			}
+
+			// Merge-on-read delete matchers see the same parent validity.
+			calls := 0
+			matcher := func(_ context.Context, batch arrow.RecordBatch) (*array.Boolean, error) {
+				calls++
+				tc.check(t, batch.Column(0))
+				bldr := array.NewBooleanBuilder(memory.DefaultAllocator)
+				defer bldr.Release()
+				bldr.AppendValues(make([]bool, batch.NumRows()), nil)
+
+				return bldr.NewBooleanArray(), nil
+			}
+			_, err = tbl.Delete(ctx, iceberg.IsNull(iceberg.Reference(tc.selected)), nil,
+				table.WithDeleteRowMatcher([]string{tc.selected}, matcher))
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
 		})
 	}
 }
