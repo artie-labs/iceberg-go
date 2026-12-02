@@ -20,14 +20,12 @@ package internal
 import (
 	"cmp"
 	"context"
-	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	iceio "github.com/artie-labs/iceberg-go/io"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -40,10 +38,11 @@ const (
 
 	// The gap and concurrency match object_store's coalesce defaults.
 	coalesceMaxGap      = 1 << 20
-	coalesceMaxSize     = 8 << 20
 	coalesceConcurrency = 10
+	// Merged requests stay under this size.
+	coalesceMaxSize = 8 << 20
 	// Row groups after the one being read are fetched ahead while their
-	// planned bytes stay under this budget. The next one is always fetched.
+	// planned bytes fit in this budget.
 	coalesceReadAheadBytes = 32 << 20
 )
 
@@ -52,7 +51,6 @@ type byteRange struct{ start, end int64 }
 type coalesceGroup struct {
 	once    sync.Once
 	started atomic.Bool
-	err     error
 	ranges  []byteRange
 	size    int64
 	next    *coalesceGroup
@@ -62,8 +60,8 @@ type coalesceGroup struct {
 // coalescingReader serves the column chunk reads of a planned scan from
 // buffers it fetches one row group at a time. The first read of a planned
 // chunk fetches every planned chunk of that row group, and starts fetching
-// the following row groups in the background. Other reads go to the
-// underlying file.
+// the following row groups in the background. Other reads, and reads whose
+// fetch failed, go to the underlying file.
 type coalescingReader struct {
 	iceio.File
 
@@ -140,16 +138,13 @@ func (r *coalescingReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 
 	var ahead int64
-	for n := g.next; n != nil && ahead < coalesceReadAheadBytes; n = n.next {
+	for n := g.next; n != nil && ahead+n.size <= coalesceReadAheadBytes; n = n.next {
 		ahead += n.size
 		if n.started.CompareAndSwap(false, true) {
 			r.inflight.Go(func() { r.load(n) })
 		}
 	}
 	r.load(g)
-	if g.err != nil {
-		return 0, g.err
-	}
 
 	r.mu.Lock()
 	data, ok := g.chunks[off]
@@ -172,33 +167,31 @@ func (r *coalescingReader) Close() error {
 }
 
 func (r *coalescingReader) load(g *coalesceGroup) {
-	g.once.Do(func() { g.err = r.fetch(g) })
+	g.once.Do(func() { r.fetch(g) })
 }
 
-func (r *coalescingReader) fetch(g *coalesceGroup) error {
+// fetch buffers the planned chunks of g. A failed request leaves its chunks
+// out, so their reads go to the file and report its error.
+func (r *coalescingReader) fetch(g *coalesceGroup) {
 	chunks := make(map[int64][]byte, len(g.ranges))
-	var eg errgroup.Group
+	var wg sync.WaitGroup
 	for _, m := range mergeRanges(g.ranges) {
-		eg.Go(func() error {
+		wg.Go(func() {
 			r.sem <- struct{}{}
 			defer func() { <-r.sem }()
 			buf := make([]byte, m.end-m.start)
-			if n, err := r.File.ReadAt(buf, m.start); n < len(buf) {
-				return cmp.Or(err, io.ErrUnexpectedEOF)
+			if n, _ := r.File.ReadAt(buf, m.start); n < len(buf) {
+				return
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			for _, part := range m.parts {
 				chunks[part.start] = buf[part.start-m.start : part.end-m.start]
 			}
-
-			return nil
 		})
 	}
-	err := eg.Wait()
+	wg.Wait()
 	g.chunks = chunks
-
-	return err
 }
 
 type mergedRange struct {
