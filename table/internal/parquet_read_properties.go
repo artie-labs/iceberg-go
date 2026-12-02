@@ -51,9 +51,14 @@ func parquetPageLimit(props iceberg.Properties, key string, fallback int64) (int
 	return limit, nil
 }
 
-// ValidateParquetReadProperties rejects invalid explicit page limits before a
+// ValidateParquetReadProperties rejects invalid explicit read options before a
 // scan or delete starts reader goroutines. Parquet page sizes are signed int32.
 func ValidateParquetReadProperties(props iceberg.Properties) error {
+	if raw, ok := props[ParquetCoalesceReadsKey]; ok {
+		if _, err := strconv.ParseBool(raw); err != nil {
+			return fmt.Errorf("%w: %s must be a boolean, got %q", iceberg.ErrInvalidArgument, ParquetCoalesceReadsKey, raw)
+		}
+	}
 	if _, err := parquetPageLimit(props, ParquetMaxCompressedPageSizeBytesKey, ParquetMaxCompressedPageSizeBytesDefault); err != nil {
 		return err
 	}

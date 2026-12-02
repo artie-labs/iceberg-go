@@ -132,6 +132,12 @@ const (
 	ParquetBatchSizeKey     = internal.ParquetBatchSizeKey
 	ParquetBatchSizeDefault = internal.ParquetBatchSizeDefault
 
+	// ParquetCoalesceReadsKey fetches the projected column chunks of each
+	// row group together from non-local files, and fetches the next row groups
+	// ahead of the reader. WithOptions overrides it per scan.
+	ParquetCoalesceReadsKey     = internal.ParquetCoalesceReadsKey
+	ParquetCoalesceReadsDefault = internal.ParquetCoalesceReadsDefault
+
 	ManifestMergeEnabledKey     = "commit.manifest-merge.enabled"
 	ManifestMergeEnabledDefault = false
 
