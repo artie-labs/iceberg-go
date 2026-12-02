@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -630,6 +631,23 @@ func TestReadDVs(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidDeletionVector)
 		assert.ErrorContains(t, err, "manifest referenced_data_file")
 	})
+
+	t.Run("direct read trusts the manifest range", func(t *testing.T) {
+		first := files[0].(*mockDVFile)
+		second := *files[1].(*mockDVFile)
+		second.referencedDataFile = new("s3://bucket/data/wrong.parquet")
+
+		bitmaps, err := ReadDVsDirect(t.Context(), iceio.LocalFS{}, []iceberg.DataFile{first, &second})
+		require.NoError(t, err)
+		assert.Equal(t, int64(5), bitmaps[1].Cardinality())
+	})
+
+	t.Run("direct read past end of file", func(t *testing.T) {
+		offset, size := metas[1].Offset, int64(64<<20)
+		_, err := ReadDVsDirect(t.Context(), iceio.LocalFS{}, []iceberg.DataFile{newDVTestFile(path, 5, &offset, &size)})
+		require.ErrorIs(t, err, ErrInvalidDeletionVector)
+		assert.ErrorContains(t, err, "extends past end of file")
+	})
 }
 
 func TestReadDVsCoalescesAdjacentBlobReads(t *testing.T) {
@@ -670,16 +688,27 @@ func TestReadDVsCoalescesAdjacentBlobReads(t *testing.T) {
 	files[0].(*mockDVFile).referencedDataFile = new("data-002.parquet")
 	files[1].(*mockDVFile).referencedDataFile = new("data-001.parquet")
 
-	fs := &countingReadIO{base: iceio.LocalFS{}}
-	bitmaps, err := ReadDVs(t.Context(), fs, files)
-	require.NoError(t, err)
-	require.Len(t, bitmaps, 2)
-	assert.True(t, bitmaps[0].Contains(2))
-	assert.True(t, bitmaps[1].Contains(1))
-	assert.Equal(t, []readAtCall{{
-		offset: firstOffset,
-		length: int(firstSize + secondSize),
-	}}, blobReadCalls(fs.readCalls, metas))
+	blobRange := []readAtCall{{offset: firstOffset, length: int(firstSize + secondSize)}}
+
+	t.Run("footer checked", func(t *testing.T) {
+		fs := &countingReadIO{base: iceio.LocalFS{}}
+		bitmaps, err := ReadDVs(t.Context(), fs, files)
+		require.NoError(t, err)
+		require.Len(t, bitmaps, 2)
+		assert.True(t, bitmaps[0].Contains(2))
+		assert.True(t, bitmaps[1].Contains(1))
+		assert.Equal(t, blobRange, blobReadCalls(fs.readCalls, metas))
+	})
+
+	t.Run("direct read skips header and footer", func(t *testing.T) {
+		fs := &countingReadIO{base: iceio.LocalFS{}}
+		bitmaps, err := ReadDVsDirect(t.Context(), fs, files)
+		require.NoError(t, err)
+		require.Len(t, bitmaps, 2)
+		assert.True(t, bitmaps[0].Contains(2))
+		assert.True(t, bitmaps[1].Contains(1))
+		assert.Equal(t, blobRange, fs.readCalls)
+	})
 }
 
 func TestReadDVsDoesNotCoalesceRangesOverSizeLimit(t *testing.T) {
@@ -855,6 +884,23 @@ func TestReadDVInvalidBlobSize(t *testing.T) {
 
 	_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile("s3://bucket/data/dv.puffin", 0, &offset, &negSize))
 	assert.ErrorContains(t, err, "out of valid range")
+}
+
+// Why: a direct read allocates the manifest range before any footer bounds
+// it, so a bad offset must be rejected before any I/O.
+func TestReadDVInvalidContentOffset(t *testing.T) {
+	for name, offset := range map[string]int64{
+		"negative": -1,
+		"overflow": math.MaxInt64 - 8,
+	} {
+		t.Run(name, func(t *testing.T) {
+			size := int64(16)
+			_, err := ReadDVsDirect(t.Context(), failingOpenFS{err: errors.New("opened")},
+				[]iceberg.DataFile{newDVTestFile("dv.puffin", 0, &offset, &size)})
+			require.ErrorIs(t, err, ErrInvalidDeletionVector)
+			assert.ErrorContains(t, err, "invalid content offset")
+		})
+	}
 }
 
 // Why: storage open failures should be wrapped with file-path context by ReadDV.

@@ -194,6 +194,16 @@ type StatIO interface {
 	Stat(ctx context.Context, path string) (fs.FileInfo, error)
 }
 
+// SizedOpenIO is an extension of IO interface for stores that can open a
+// file of known size without a request. Reads still go to the store.
+type SizedOpenIO interface {
+	IO
+
+	// OpenSized opens the named file, trusting size as its length in bytes.
+	// Errors such as a missing file may only surface on the first read.
+	OpenSized(ctx context.Context, name string, size int64) (File, error)
+}
+
 // RenameIO is an extension of IO interface that includes the Rename
 // method for renaming (moving) one file or object. This is atomic on
 // a local filesystem but is not atomic in other implementations like blob stores
