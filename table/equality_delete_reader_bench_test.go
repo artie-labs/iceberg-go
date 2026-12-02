@@ -40,8 +40,17 @@ import (
 )
 
 func BenchmarkReadEqualityDeleteFile(b *testing.B) {
-	for _, numRows := range []int{10_000, 100_000} {
-		b.Run(fmt.Sprintf("rows=%d", numRows), func(b *testing.B) {
+	for _, tc := range []struct{ numRows, dups int }{
+		{numRows: 10_000, dups: 1},
+		{numRows: 100_000, dups: 1},
+		{numRows: 100_000, dups: 4},
+	} {
+		numRows := tc.numRows
+		name := fmt.Sprintf("rows=%d", numRows)
+		if tc.dups > 1 {
+			name += fmt.Sprintf(",dups=%d", tc.dups)
+		}
+		b.Run(name, func(b *testing.B) {
 			tableSchema := iceberg.NewSchema(0,
 				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
 				iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
@@ -60,8 +69,8 @@ func BenchmarkReadEqualityDeleteFile(b *testing.B) {
 			payloadBuilder := builder.Field(2).(*array.StringBuilder)
 			payload := strings.Repeat("payload-", 64)
 			for i := range numRows {
-				idBuilder.Append(int64(i))
-				nameBuilder.Append(fmt.Sprintf("user-%08d", i))
+				idBuilder.Append(int64(i / tc.dups))
+				nameBuilder.Append(fmt.Sprintf("user-%08d", i/tc.dups))
 				payloadBuilder.Append(payload)
 			}
 			rec := builder.NewRecordBatch()
@@ -96,7 +105,14 @@ func BenchmarkReadEqualityDeleteFile(b *testing.B) {
 				name string
 				read func(context.Context, iceio.IO, *iceberg.Schema, iceberg.NameMapping, iceberg.DataFile, []int) (set[string], []string, error)
 			}{
-				{name: "streamed-projection", read: readEqualityDeleteFile},
+				{name: "streamed-projection", read: func(ctx context.Context, fs iceio.IO, schema *iceberg.Schema, nameMapping iceberg.NameMapping, dataFile iceberg.DataFile, fieldIDs []int) (set[string], []string, error) {
+					deleteSet, err := readEqualityDeleteFile(ctx, fs, schema, nameMapping, dataFile, fieldIDs)
+					if err != nil {
+						return nil, nil, err
+					}
+
+					return deleteSet.encodedKeys(), deleteSet.colNames, nil
+				}},
 				{name: "materialized-table", read: readEqualityDeleteFileMaterialized},
 			} {
 				b.Run(benchmark.name, func(b *testing.B) {
@@ -107,8 +123,39 @@ func BenchmarkReadEqualityDeleteFile(b *testing.B) {
 						if err != nil {
 							b.Fatal(err)
 						}
-						if len(keys) != numRows {
-							b.Fatalf("got %d keys, want %d", len(keys), numRows)
+						if len(keys) != numRows/tc.dups {
+							b.Fatalf("got %d keys, want %d", len(keys), numRows/tc.dups)
+						}
+					}
+				})
+			}
+
+			for _, col := range []struct {
+				name    string
+				fieldID int
+			}{{name: "int64-index", fieldID: 1}, {name: "string-index", fieldID: 2}} {
+				b.Run(col.name, func(b *testing.B) {
+					builder, err := iceberg.NewDataFileBuilder(
+						*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+						path, iceberg.ParquetFile, nil, nil, nil, int64(numRows), info.Size())
+					if err != nil {
+						b.Fatal(err)
+					}
+					tasks := []FileScanTask{{EqualityDeleteFiles: []iceberg.DataFile{
+						builder.EqualityFieldIDs([]int{col.fieldID}).Build(),
+					}}}
+					b.ReportAllocs()
+					for b.Loop() {
+						loader, err := newLazyEqualityDeleteLoader(iceio.LocalFS{}, tableSchema, nil, nil, tasks)
+						if err != nil {
+							b.Fatal(err)
+						}
+						sets, err := loader.load(context.Background(), tasks[0])
+						if err != nil {
+							b.Fatal(err)
+						}
+						if sets[0].singleInt64Set(tableSchema) == nil && sets[0].singleBytesSet(tableSchema) == nil {
+							b.Fatal("typed index was not built")
 						}
 					}
 				})
@@ -180,7 +227,7 @@ func BenchmarkLazyEqualityDeleteLoading(b *testing.B) {
 			totalKeys := 0
 			for _, sets := range perTask {
 				for _, deleteSet := range sets {
-					totalKeys += len(deleteSet.keys)
+					totalKeys += deleteSet.size()
 				}
 			}
 			equalityDeleteLoadingBenchmarkSink = totalKeys
@@ -260,7 +307,7 @@ func loadEqualityDeleteTasksConcurrently(
 
 				total := 0
 				for _, deleteSet := range sets {
-					total += len(deleteSet.keys)
+					total += deleteSet.size()
 				}
 				totals <- total
 			}

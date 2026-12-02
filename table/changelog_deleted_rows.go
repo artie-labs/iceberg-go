@@ -327,6 +327,7 @@ func equalityRowsMatched(ctx context.Context, r arrow.RecordBatch, eqDeleteSets 
 		if err != nil {
 			return nil, err
 		}
+		keys := eqDel.encodedKeys()
 
 		for row := range int(r.NumRows()) {
 			if matched[row] {
@@ -336,7 +337,7 @@ func equalityRowsMatched(ctx context.Context, r arrow.RecordBatch, eqDeleteSets 
 			for _, enc := range encoders {
 				enc(&keyBuf, row)
 			}
-			if _, ok := eqDel.keys[bufString(&keyBuf)]; ok {
+			if _, ok := keys[bufString(&keyBuf)]; ok {
 				matched[row] = true
 			}
 		}
