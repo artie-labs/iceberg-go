@@ -75,8 +75,10 @@ const (
 	IOManifestCacheMaxContentLengthDefault = 8 * 1024 * 1024
 
 	// IOManifestEntryCacheMaxEntriesKey enables a per-table cache of decoded
-	// manifest entries for projected scan planning, bounded by the total number
-	// of cached entries. Unset or non-positive values disable the cache.
+	// manifest entries for projected scan planning (ToArrowRecords and
+	// ToArrowTable). It is read from catalog config, not table properties.
+	// The bound is a total entry count, not bytes, and entries do not expire.
+	// Unset or non-positive values disable the cache.
 	IOManifestEntryCacheMaxEntriesKey = "io.manifest.entry-cache.max-entries"
 
 	// These Java-compatible properties are reserved for future task-group

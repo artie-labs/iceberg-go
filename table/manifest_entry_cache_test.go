@@ -19,64 +19,63 @@ package table
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestManifestEntryCache(t *testing.T) {
-	t.Run("repeated planning skips manifest reads", func(t *testing.T) {
-		tbl := newRowLimitPlanningBenchmarkTable(t, 4)
-		baseFS, err := tbl.fsF(context.Background())
-		require.NoError(t, err)
-		fs := &manifestContentCacheBenchmarkIO{IO: baseFS}
-		tbl.fsF = testFSF(fs)
-		tbl.manifestContentCache = nil
-		tbl.manifestEntryCache = newManifestEntryCache(100)
-
-		scan := tbl.Scan(WithMaxConcurrency(1))
-		first, err := scan.planFiles(context.Background(), true)
-		require.NoError(t, err)
-		assert.EqualValues(t, 4, fs.count())
-
-		fs.reset()
-		second, err := scan.planFiles(context.Background(), true)
-		require.NoError(t, err)
-		assert.Zero(t, fs.count())
-		assert.Len(t, second, len(first))
-		for i := range first {
-			assert.Equal(t, first[i].File.FilePath(), second[i].File.FilePath())
+	t.Run("filtered scans with deletes match uncached scans", func(t *testing.T) {
+		ctx := context.Background()
+		tbl := skippedFilesTestTable(t, nil)
+		filters := []iceberg.BooleanExpression{
+			skippedFilesTestFilter,
+			iceberg.NewAnd(
+				iceberg.EqualTo(iceberg.Reference("category"), int32(0)),
+				iceberg.LessThan(iceberg.Reference("id"), int32(15))),
+			iceberg.AlwaysTrue{},
 		}
-	})
-
-	t.Run("concurrent filtered scans match an uncached scan", func(t *testing.T) {
-		tbl := newRowLimitPlanningBenchmarkTable(t, 8)
-		filter := iceberg.GreaterThan(iceberg.Reference("id"), int32(5))
-		want, err := tbl.Scan(WithRowFilter(filter)).planFiles(context.Background(), true)
-		require.NoError(t, err)
+		want := make([][]string, len(filters))
+		for i, filter := range filters {
+			tasks, err := tbl.Scan(WithRowFilter(filter)).planFiles(ctx, true)
+			require.NoError(t, err)
+			want[i] = scanTaskFiles(tasks)
+		}
+		require.Len(t, want[0], 2)
+		require.Len(t, want[1], 2)
+		require.Contains(t, want[1][0], " pos:")
 
 		tbl.manifestEntryCache = newManifestEntryCache(100)
 		var wg sync.WaitGroup
-		results := make([][]FileScanTask, 8)
+		results := make([][]string, 2*len(filters))
 		errs := make([]error, len(results))
 		for i := range results {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				results[i], errs[i] = tbl.Scan(WithRowFilter(filter)).planFiles(context.Background(), true)
-			}()
+			wg.Go(func() {
+				var tasks []FileScanTask
+				tasks, errs[i] = tbl.Scan(WithRowFilter(filters[i%len(filters)])).planFiles(ctx, true)
+				results[i] = scanTaskFiles(tasks)
+			})
 		}
 		wg.Wait()
 		for i, got := range results {
 			require.NoError(t, errs[i])
-			require.Len(t, got, len(want))
-			for j := range want {
-				assert.Equal(t, want[j].File.FilePath(), got[j].File.FilePath())
-				assert.Equal(t, want[j].File.ColumnSizes(), got[j].File.ColumnSizes())
-			}
+			assert.Equal(t, want[i%len(filters)], got)
+		}
+
+		baseFS, err := tbl.fsF(ctx)
+		require.NoError(t, err)
+		tbl.fsF = testFSF(noManifestReadsIO{baseFS})
+		for i, filter := range filters {
+			tasks, err := tbl.Scan(WithRowFilter(filter)).planFiles(ctx, true)
+			require.NoError(t, err)
+			assert.Equal(t, want[i], scanTaskFiles(tasks))
 		}
 	})
 
@@ -109,4 +108,36 @@ func TestManifestEntryCache(t *testing.T) {
 		assert.Nil(t, newManifestEntryCacheForConfig(iceberg.Properties{IOManifestEntryCacheMaxEntriesKey: "0"}))
 		assert.NotNil(t, newManifestEntryCacheForConfig(iceberg.Properties{IOManifestEntryCacheMaxEntriesKey: "10"}))
 	})
+}
+
+// noManifestReadsIO fails every manifest open, so planning only succeeds when
+// the entry cache serves all manifests. Manifest lists stay readable.
+type noManifestReadsIO struct{ iceio.IO }
+
+func (fs noManifestReadsIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	if strings.HasSuffix(name, ".avro") && !strings.Contains(name, "/snap") {
+		return nil, fmt.Errorf("unexpected manifest read: %s", name)
+	}
+
+	return fs.IO.Open(ctx, name)
+}
+
+func scanTaskFiles(tasks []FileScanTask) []string {
+	out := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		s := task.File.FilePath()
+		for _, f := range task.DeleteFiles {
+			s += " pos:" + f.FilePath()
+		}
+		for _, f := range task.EqualityDeleteFiles {
+			s += " eq:" + f.FilePath()
+		}
+		for _, f := range task.DeletionVectorFiles {
+			s += " dv:" + f.FilePath()
+		}
+		out = append(out, s)
+	}
+	slices.Sort(out)
+
+	return out
 }

@@ -119,6 +119,17 @@ func TestLocalScanRejectsDeletionVectorWithoutReferencedDataFile(t *testing.T) {
 					}
 				})
 			}
+			if !tt.wantErr {
+				t.Run("projected entry cache hit", func(t *testing.T) {
+					tbl.manifestEntryCache = newManifestEntryCache(10)
+					_, err := tbl.Scan().planFiles(ctx, true)
+					require.NoError(t, err)
+					tbl.fsF = testFSF(noManifestReadsIO{fs})
+					tasks, err := tbl.Scan().planFiles(ctx, true)
+					require.NoError(t, err)
+					assert.Equal(t, []string{dataPath + " dv:" + dvPath}, scanTaskFiles(tasks))
+				})
+			}
 		})
 	}
 }

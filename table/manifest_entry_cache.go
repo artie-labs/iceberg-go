@@ -91,7 +91,7 @@ func reuseManifestEntryCache(previous, configured *manifestEntryCache) *manifest
 	return configured
 }
 
-// entries returns the manifest's entries, decoding and caching them on a miss.
+// manifestEntries returns the manifest's entries, decoding and caching them on a miss.
 // Callers must treat the returned entries as read-only.
 func (c *manifestEntryCache) manifestEntries(ctx context.Context, fs io.IO, manifest iceberg.ManifestFile,
 	discardDeleted bool, projection iceberg.ManifestEntryProjection,
