@@ -1937,14 +1937,10 @@ func (as *arrowScan) prepareToRead(
 		}
 
 		// A projection containing only missing fields has no physical leaves.
-		// Read the file schema to retain row counts and nested validity; final
-		// logical projection removes these carrier columns again.
+		// Read narrow carrier columns to retain row counts and nested validity;
+		// final logical projection removes them again.
 		if colIndices != nil && len(colIndices) == 0 {
-			fileSchema, err = rdr.Schema()
-			if err != nil {
-				return nil, nil, err
-			}
-			colIndices = nil
+			return carrierProjection(rdr, invariants, as.projectedSchema)
 		}
 
 		iceSchema, err := ArrowSchemaToIcebergWithOptions(fileSchema, ArrowToIcebergOptions{
@@ -2056,6 +2052,86 @@ func (as *arrowScan) projectEqualityDeleteFields(
 	}
 
 	return projectedIDs, nil
+}
+
+// carrierProjection picks one small leaf under each requested nested field
+// that exists in the file, so its validity survives, or one small leaf for
+// the whole file when no requested field exists.
+func carrierProjection(rdr tblutils.FileReader, invariants *arrowScanInvariants, projected *iceberg.Schema) (*iceberg.Schema, []int, error) {
+	fileSchema, err := rdr.Schema()
+	if err != nil {
+		return nil, nil, err
+	}
+	opts := ArrowToIcebergOptions{
+		NameMapping: invariants.nameMapping, TableSchema: invariants.tableSchema,
+		TableProperties: invariants.tableProperties,
+	}
+	physical, err := ArrowSchemaToIcebergWithOptions(fileSchema, opts)
+	if err != nil || physical.NumFields() == 0 {
+		return physical, nil, err
+	}
+
+	ids := set[int]{}
+	for _, field := range projected.Fields() {
+		if physicalField, found := physical.FindFieldByID(field.ID); found {
+			addCarrierLeafIDs(field, physicalField, ids)
+		}
+	}
+	if len(ids) == 0 {
+		return positionDeleteFallbackProjection(rdr, invariants)
+	}
+
+	pruned, indices, err := rdr.PrunedSchema(ids, invariants.nameMapping)
+	if err != nil {
+		return nil, nil, err
+	}
+	schema, err := ArrowSchemaToIcebergWithOptions(pruned, opts)
+
+	return schema, indices, err
+}
+
+func addCarrierLeafIDs(requested, physical iceberg.NestedField, ids set[int]) {
+	switch typ := physical.Type.(type) {
+	case *iceberg.StructType:
+		if req, ok := requested.Type.(*iceberg.StructType); ok {
+			matched := false
+			for _, child := range req.FieldList {
+				for _, physicalChild := range typ.FieldList {
+					if child.ID == physicalChild.ID {
+						addCarrierLeafIDs(child, physicalChild, ids)
+						matched = true
+					}
+				}
+			}
+			if matched {
+				return
+			}
+		}
+		if len(typ.FieldList) == 0 {
+			return
+		}
+		field, found := positionDeleteFallbackNumericField(typ.FieldList)
+		if !found {
+			field = typ.FieldList[0]
+		}
+		collectLeafIDs(field.Type, field.ID, ids)
+	case *iceberg.ListType:
+		if req, ok := requested.Type.(*iceberg.ListType); ok {
+			addCarrierLeafIDs(req.ElementField(), typ.ElementField(), ids)
+
+			return
+		}
+		collectLeafIDs(typ, physical.ID, ids)
+	case *iceberg.MapType:
+		if req, ok := requested.Type.(*iceberg.MapType); ok {
+			addCarrierLeafIDs(req.ValueField(), typ.ValueField(), ids)
+
+			return
+		}
+		collectLeafIDs(typ, physical.ID, ids)
+	default:
+		ids[physical.ID] = struct{}{}
+	}
 }
 
 // positionDeleteFallbackProjection preserves physical row counts when none of
