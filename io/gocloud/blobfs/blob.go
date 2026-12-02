@@ -51,12 +51,19 @@ type blobOpenFile struct {
 }
 
 func (f *blobOpenFile) ReadAt(p []byte, off int64) (n int, err error) {
-	var rdr io.ReadCloser
-	if f.b.newRangeReader != nil {
-		rdr, err = f.b.newRangeReader(f.ctx, f.key, off, int64(len(p)))
-	} else {
-		rdr, err = f.b.NewRangeReader(f.ctx, f.key, off, int64(len(p)), nil)
+	return f.b.readAt(f.ctx, f.key, p, off)
+}
+
+func (bfs *fileIO) rangeReader(ctx context.Context, key string, off, length int64) (io.ReadCloser, error) {
+	if bfs.newRangeReader != nil {
+		return bfs.newRangeReader(ctx, key, off, length)
 	}
+
+	return bfs.NewRangeReader(ctx, key, off, length, nil)
+}
+
+func (bfs *fileIO) readAt(ctx context.Context, key string, p []byte, off int64) (n int, err error) {
+	rdr, err := bfs.rangeReader(ctx, key, off, int64(len(p)))
 	if err != nil {
 		return 0, err
 	}
@@ -64,6 +71,81 @@ func (f *blobOpenFile) ReadAt(p []byte, off int64) (n int, err error) {
 	defer func() { err = errors.Join(err, rdr.Close()) }()
 
 	return io.ReadFull(rdr, p)
+}
+
+// sizedBlobFile is a File whose size is known up front, so opening it sends
+// no request. ReadAt sends range reads; Read opens a stream on first use.
+type sizedBlobFile struct {
+	name, key string
+	size      int64
+	b         *fileIO
+	ctx       context.Context
+
+	off    int64
+	stream io.ReadCloser
+}
+
+func (f *sizedBlobFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.b.readAt(f.ctx, f.key, p, off)
+	if err != nil && gcerrors.Code(err) == gcerrors.NotFound {
+		err = blobErrToFsErr("read", f.name, err)
+	}
+
+	return n, err
+}
+
+func (f *sizedBlobFile) Read(p []byte) (int, error) {
+	if f.off >= f.size {
+		return 0, io.EOF
+	}
+	if f.stream == nil {
+		r, err := f.b.rangeReader(f.ctx, f.key, f.off, -1)
+		if err != nil {
+			return 0, blobErrToFsErr("read", f.name, err)
+		}
+		f.stream = r
+	}
+	n, err := f.stream.Read(p)
+	f.off += int64(n)
+
+	return n, err
+}
+
+func (f *sizedBlobFile) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekStart:
+	case io.SeekCurrent:
+		offset += f.off
+	case io.SeekEnd:
+		offset += f.size
+	default:
+		return 0, fmt.Errorf("blobfs: invalid whence %d", whence)
+	}
+	if offset < 0 {
+		return 0, errors.New("blobfs: negative position")
+	}
+	if offset == f.off {
+		return offset, nil
+	}
+	f.off = offset
+
+	return offset, f.closeStream()
+}
+
+func (f *sizedBlobFile) closeStream() error {
+	if f.stream == nil {
+		return nil
+	}
+	err := f.stream.Close()
+	f.stream = nil
+
+	return err
+}
+
+func (f *sizedBlobFile) Close() error { return f.closeStream() }
+
+func (f *sizedBlobFile) Stat() (fs.FileInfo, error) {
+	return blobFileInfo{name: f.name, size: f.size, mode: fs.ModeIrregular, sys: f.b}, nil
 }
 
 // Functions to implement the `Stat()` function in the `io/fs.File` interface
@@ -212,6 +294,7 @@ type FileIO interface {
 	icebergio.ListableIO
 	icebergio.BulkRemovableIO
 	icebergio.StatIO
+	icebergio.SizedOpenIO
 	icebergio.RenameIO
 	icebergio.RenameNoReplaceIO
 	icebergio.RemoveAllIO
@@ -296,27 +379,42 @@ func directoryName(key string) string {
 	return pathpkg.Base(key)
 }
 
-func (bfs *fileIO) Open(_ context.Context, path string) (icebergio.File, error) {
-	// The returned File is read after Open returns, so its reads stay bound to
-	// the FileIO's lifetime context (bfs.ctx) rather than this per-call ctx.
-	originalPath := path
-	var err error
-	path, err = bfs.preprocess(path)
+func (bfs *fileIO) openKey(path string) (string, error) {
+	key, err := bfs.preprocess(path)
 	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: originalPath, Err: err}
+		return "", &fs.PathError{Op: "open", Path: path, Err: err}
 	}
-	if !fs.ValidPath(path) {
-		return nil, &fs.PathError{Op: "open", Path: originalPath, Err: fs.ErrInvalid}
+	if !fs.ValidPath(key) {
+		return "", &fs.PathError{Op: "open", Path: path, Err: fs.ErrInvalid}
 	}
 
-	key, name := path, pathpkg.Base(path)
+	return key, nil
+}
+
+// Open's and OpenSized's files are read after they return, so their reads stay
+// bound to the FileIO's lifetime context (bfs.ctx) rather than the per-call ctx.
+func (bfs *fileIO) Open(_ context.Context, path string) (icebergio.File, error) {
+	key, err := bfs.openKey(path)
+	if err != nil {
+		return nil, err
+	}
 
 	r, err := bfs.NewReader(bfs.ctx, key, nil)
 	if err != nil {
-		return nil, blobErrToFsErr("open", originalPath, err)
+		return nil, blobErrToFsErr("open", path, err)
 	}
 
-	return &blobOpenFile{Reader: r, name: name, key: key, b: bfs, ctx: bfs.ctx}, nil
+	return &blobOpenFile{Reader: r, name: pathpkg.Base(key), key: key, b: bfs, ctx: bfs.ctx}, nil
+}
+
+// OpenSized opens path without the full-object read that Open starts.
+func (bfs *fileIO) OpenSized(_ context.Context, path string, size int64) (icebergio.File, error) {
+	key, err := bfs.openKey(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return &sizedBlobFile{name: pathpkg.Base(key), key: key, size: size, b: bfs, ctx: bfs.ctx}, nil
 }
 
 func (bfs *fileIO) Remove(ctx context.Context, name string) error {

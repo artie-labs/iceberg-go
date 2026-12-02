@@ -375,6 +375,18 @@ func (p *prefixScopedIO) Open(ctx context.Context, name string) (iceio.File, err
 	return fs.Open(ctx, name)
 }
 
+func (p *prefixScopedIO) OpenSized(ctx context.Context, name string, size int64) (iceio.File, error) {
+	fs, err := p.filesystemFor(name)
+	if err != nil {
+		return nil, err
+	}
+	if sfs, ok := fs.(iceio.SizedOpenIO); ok {
+		return sfs.OpenSized(ctx, name, size)
+	}
+
+	return fs.Open(ctx, name)
+}
+
 func (p *prefixScopedIO) Remove(ctx context.Context, name string) error {
 	fs, err := p.filesystemFor(name)
 	if err != nil {
