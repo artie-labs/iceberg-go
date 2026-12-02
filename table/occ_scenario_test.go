@@ -249,7 +249,7 @@ func (s *OCCScenarioTestSuite) TestManifestListInheritedAfterConflict() {
 	s.Require().NotNil(finalSnap, "committed table must have a current snapshot")
 
 	fio := iceio.LocalFS{}
-	manifests, err := finalSnap.Manifests(fio)
+	manifests, err := finalSnap.Manifests(s.T().Context(), fio)
 	s.Require().NoError(err, "must be able to read manifest list from disk")
 	s.Require().Len(manifests, 2,
 		"expected 2 manifests (Writer A + Writer B); got %d — "+
@@ -350,7 +350,7 @@ func (s *OCCScenarioTestSuite) TestV3RowLineageCorrectAfterOCCRetry() {
 
 	// Step 4: Validate manifest-level first_row_id is persisted correctly.
 	fio := iceio.LocalFS{}
-	manifests, err := finalSnap.Manifests(fio)
+	manifests, err := finalSnap.Manifests(s.T().Context(), fio)
 	s.Require().NoError(err)
 	s.Require().Len(manifests, 2,
 		"expected 2 manifests (Writer A + inherited Writer B)")
@@ -447,7 +447,7 @@ func (s *OCCScenarioTestSuite) TestV3MergeAppendRowLineageAfterOCCRetry() {
 
 	// Step 4: All data manifests in the final snapshot must have first_row_id set.
 	fio := iceio.LocalFS{}
-	manifests, err := finalSnap.Manifests(fio)
+	manifests, err := finalSnap.Manifests(s.T().Context(), fio)
 	s.Require().NoError(err)
 	for i, mf := range manifests {
 		if mf.ManifestContent() == iceberg.ManifestContentData {
@@ -497,7 +497,7 @@ func (s *OCCScenarioTestSuite) TestReplaceFilesNoResurrectionAfterConflict() {
 		`[{"id":1,"val":"a"},{"id":2,"val":"b"},{"id":3,"val":"c"}]`)
 
 	tx := baseTbl.NewTransaction()
-	s.Require().NoError(tx.AddFiles(s.ctx, []string{file0Path}, nil, false))
+	s.Require().NoError(tx.AddDataFilesByPath(s.ctx, []string{file0Path}, nil, false))
 	_, err = tx.Commit(s.ctx)
 	s.Require().NoError(err)
 	metaBase := cat.current
@@ -511,7 +511,7 @@ func (s *OCCScenarioTestSuite) TestReplaceFilesNoResurrectionAfterConflict() {
 	writeParquetFile(s.T(), peerPath, arrowSc, `[{"id":4,"val":"d"}]`)
 
 	ptx := peerTbl.NewTransaction()
-	s.Require().NoError(ptx.AddFiles(s.ctx, []string{peerPath}, nil, false))
+	s.Require().NoError(ptx.AddDataFilesByPath(s.ctx, []string{peerPath}, nil, false))
 	_, err = ptx.Commit(s.ctx)
 	s.Require().NoError(err)
 	metaPeer := peerCat.current
@@ -589,7 +589,7 @@ func (s *OCCScenarioTestSuite) TestReplaceFilesNoResurrectionAfterTwoConflicts()
 		`[{"id":1,"val":"a"},{"id":2,"val":"b"},{"id":3,"val":"c"}]`)
 
 	tx := baseTbl.NewTransaction()
-	s.Require().NoError(tx.AddFiles(s.ctx, []string{file0Path}, nil, false))
+	s.Require().NoError(tx.AddDataFilesByPath(s.ctx, []string{file0Path}, nil, false))
 	_, err = tx.Commit(s.ctx)
 	s.Require().NoError(err)
 	metaBase := cat.current
@@ -607,7 +607,7 @@ func (s *OCCScenarioTestSuite) TestReplaceFilesNoResurrectionAfterTwoConflicts()
 		peer++
 
 		ptx := peerTbl.NewTransaction()
-		s.Require().NoError(ptx.AddFiles(s.ctx, []string{peerPath}, nil, false))
+		s.Require().NoError(ptx.AddDataFilesByPath(s.ctx, []string{peerPath}, nil, false))
 		_, err := ptx.Commit(s.ctx)
 		s.Require().NoError(err)
 
@@ -655,7 +655,7 @@ func (s *OCCScenarioTestSuite) TestReplaceFilesNoResurrectionAfterTwoConflicts()
 // referenced by snap's manifest list.
 func (s *OCCScenarioTestSuite) liveDataFilePaths(snap *table.Snapshot) []string {
 	fio := iceio.LocalFS{}
-	manifests, err := snap.Manifests(fio)
+	manifests, err := snap.Manifests(s.T().Context(), fio)
 	s.Require().NoError(err)
 
 	var paths []string
@@ -663,7 +663,7 @@ func (s *OCCScenarioTestSuite) liveDataFilePaths(snap *table.Snapshot) []string 
 		if mf.ManifestContent() != iceberg.ManifestContentData {
 			continue
 		}
-		for e, err := range mf.Entries(fio, false) {
+		for e, err := range mf.Entries(s.T().Context(), fio, false) {
 			s.Require().NoError(err)
 			if e.Status() == iceberg.EntryStatusDELETED {
 				continue

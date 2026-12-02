@@ -70,20 +70,12 @@ func DecimalNode(precision, scale int) avro.SchemaNode {
 	}
 }
 
-func DecimalSchema(precision, scale int) *avro.Schema {
-	return mustSchema(DecimalNode(precision, scale))
-}
-
 func FixedNode(size int) avro.SchemaNode {
 	return avro.SchemaNode{
 		Type: atype.Fixed,
 		Name: fmt.Sprintf("fixed_%d", size),
 		Size: size,
 	}
-}
-
-func FixedSchema(size int) *avro.Schema {
-	return mustSchema(FixedNode(size))
 }
 
 // Schema nodes for reuse in composition.
@@ -313,6 +305,8 @@ func init() {
 				NullableNode(avro.SchemaNode{Type: "array", Items: &IntNode, Props: map[string]any{"element-id": 136}}),
 				135, withDoc("field ids used to determine row equality in equality delete files")),
 			fieldNode("sort_order_id", NullableNode(IntNode), 140, withDoc("Sort order ID")),
+			fieldNode("referenced_data_file", NullableNode(StringNode), 143,
+				withDoc("Fully qualified location of a data file that all deletes reference")),
 		},
 	})
 

@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/adlsauth"
+	"github.com/artie-labs/iceberg-go/internal/remotesigning"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"golang.org/x/sync/semaphore"
 )
@@ -80,13 +82,18 @@ var credentialExpiryKeys = []string{
 	keyExpirationTime,
 }
 
+// isCredentialExpiryKey reports whether key is one parseCredentialExpiry reads.
+func isCredentialExpiryKey(key string) bool {
+	return slices.Contains(credentialExpiryKeys, key) ||
+		key == keyAdlsSasExpiresAtMs ||
+		strings.HasPrefix(key, keyAdlsSasExpiresAtMs+".")
+}
+
 func parseCredentialExpiry(config iceberg.Properties) (time.Time, bool) {
 	var earliest time.Time
 	found := false
 	for key, value := range config {
-		if !slices.Contains(credentialExpiryKeys, key) &&
-			key != keyAdlsSasExpiresAtMs &&
-			!strings.HasPrefix(key, keyAdlsSasExpiresAtMs+".") {
+		if !isCredentialExpiryKey(key) {
 			continue
 		}
 
@@ -104,17 +111,28 @@ func parseCredentialExpiry(config iceberg.Properties) (time.Time, bool) {
 }
 
 type vendedCredentialRefresher struct {
+	ioRegistry *iceio.Registry
 	// Use a weighted semaphore with a single unit to use as an exclusive lock
 	// but cancellation (via context) is supported. This is important as we do IO
 	// while holding this lock and we want to allow others to cancel during acquisition.
-	mu        *semaphore.Weighted
-	cachedIO  iceio.IO
+	mu       *semaphore.Weighted
+	cachedIO iceio.IO
+	// ioCancel ends the context cachedIO was opened with. That context is the
+	// refresher's own, detached from the caller that triggered the load, and
+	// close is what cancels it. An IO superseded on renewal is left open with
+	// its context alive, since callers that loaded it may still be using it.
+	ioCancel  context.CancelFunc
 	expiresAt time.Time
 	issuedAt  time.Time
 
 	identifier []string
 	location   string
 	props      iceberg.Properties
+	// vended is the credential config resolved for location at table load. The
+	// first IO's expiry is read from it alone, and each renewal's from the
+	// credential that renewal fetched. props also carries catalog and table
+	// config, whose expiries belong to other credentials or to an earlier vend.
+	vended iceberg.Properties
 	// credentials is populated only for scan-plan IO. Unlike table-load
 	// credentials, which are already resolved against the metadata location,
 	// plan credentials must be selected against every file path opened later.
@@ -144,6 +162,7 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 	}
 
 	var config iceberg.Properties
+	vended := v.vended
 	switch {
 	case v.cachedIO == nil:
 		config = v.props
@@ -168,34 +187,68 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 		}
 
 		config = maps.Clone(v.props)
-		maps.Copy(config, freshCreds)
+		mergeVendedCredentials(config, freshCreds, v.location)
+		vended = freshCreds
 	}
+
+	// The IO is cached and shared by every later caller, so it must not
+	// inherit this caller's cancellation: a filesystem may keep the context it
+	// is opened with (blobfs does, so every gocloud backend), and a cached IO
+	// built on a per-operation context would fail every later operation with
+	// context.Canceled once that context is done. The refresher owns the IO's
+	// lifetime instead, through ioCancel. fetchCreds above still honours ctx.
+	//
+	// WithoutCancel keeps ctx's values, and the IO depends on them: the S3
+	// factory takes its base AWS config from utils.GetAWSConfig(ctx), so do
+	// not replace this with context.Background(). The flip side is that the
+	// first caller's request-scoped values stay attached to the shared IO.
+	ioCtx, ioCancel := context.WithCancel(context.WithoutCancel(ctx))
+
+	var (
+		newIO     iceio.IO
+		expiresAt time.Time
+		issuedAt  = v.issuedAt
+	)
 
 	if len(v.credentials) > 0 {
-		prefixIO := newPrefixScopedIO(ctx, v.props, v.credentials)
+		prefixIO := newPrefixScopedIO(ioCtx, v.props, v.credentials)
 		prefixIO.nowFunc = v.now
-		v.cachedIO = prefixIO
+		prefixIO.ioRegistry = v.ioRegistry
+		newIO = prefixIO
 		// Expiry is enforced by prefixScopedIO against only the credential
 		// selected for each object location.
-		v.expiresAt = time.Time{}
+	} else {
+		loaded, err := loadRegistryFS(ioCtx, v.ioRegistry, config, v.location)
+		if err != nil {
+			ioCancel()
 
-		return v.cachedIO, nil
-	}
+			if v.cachedIO == nil {
+				return nil, err
+			}
 
-	newIO, err := iceio.LoadFS(ctx, config, v.location)
-	if err != nil {
-		if v.cachedIO == nil {
-			return nil, err
+			return nil, fmt.Errorf("load filesystem with refreshed credentials for %s: %w", v.location, err)
 		}
 
-		return nil, fmt.Errorf("load filesystem with refreshed credentials for %s: %w", v.location, err)
+		newIO = loaded
+		expiresAt = v.expiresAtFrom(config, vended)
+		issuedAt = v.now()
 	}
 
-	v.cachedIO = newIO
-	v.expiresAt = v.expiresAtFromConfig(config)
-	v.issuedAt = v.now()
+	v.replaceIO(newIO, ioCancel)
+	v.expiresAt = expiresAt
+	v.issuedAt = issuedAt
 
 	return v.cachedIO, nil
+}
+
+// replaceIO installs io as the cached IO. The superseded IO is left open:
+// callers that loaded it earlier may still be using it, and its credentials
+// remain valid until their own expiry. Its cancel is dropped without being
+// called on purpose: cancelling it would end the context those callers'
+// operations still run on. The detached context has no parent to deregister
+// from, so it is collected with the IO.
+func (v *vendedCredentialRefresher) replaceIO(io iceio.IO, cancel context.CancelFunc) {
+	v.cachedIO, v.ioCancel = io, cancel
 }
 
 func (v *vendedCredentialRefresher) expiredError(at time.Time) error {
@@ -239,18 +292,25 @@ func (v *vendedCredentialRefresher) refreshBuffer() time.Duration {
 	return buffer
 }
 
-func (v *vendedCredentialRefresher) expiresAtFromConfig(config iceberg.Properties) time.Time {
+// expiresAtFrom returns when the IO built from config expires. A refreshable
+// IO takes the expiry of vended, the credential it was built with, or the
+// default TTL without one: config's other expiries belong to other credentials
+// or an earlier vend, and an already-passed one would refetch on every load.
+func (v *vendedCredentialRefresher) expiresAtFrom(config, vended iceberg.Properties) time.Time {
 	if len(v.credentials) > 0 {
 		return time.Time{}
 	}
 
-	if exp, ok := parseCredentialExpiry(config); ok {
+	// No re-fetch to trigger, so the fallback TTL doesn't apply: without an
+	// expiry in config, never expires.
+	if v.fetchCreds == nil {
+		exp, _ := parseCredentialExpiry(config)
+
 		return exp
 	}
 
-	// No re-fetch to trigger, so the fallback TTL doesn't apply: never expires.
-	if v.fetchCreds == nil {
-		return time.Time{}
+	if exp, ok := parseCredentialExpiry(vended); ok {
+		return exp
 	}
 
 	return v.now().Add(defaultVendedCredentialsTTL)
@@ -263,13 +323,19 @@ func (v *vendedCredentialRefresher) close() error {
 	}
 	defer v.mu.Release(1)
 
-	closer, ok := v.cachedIO.(interface{ Close() error })
-	v.cachedIO = nil
-	if ok {
-		return closer.Close()
+	cachedIO, cancel := v.cachedIO, v.ioCancel
+	v.cachedIO, v.ioCancel = nil, nil
+
+	var err error
+	if cachedIO != nil {
+		err = closeOptionalIO(cachedIO)
 	}
 
-	return nil
+	if cancel != nil {
+		cancel()
+	}
+
+	return err
 }
 
 // prefixScopedIO selects a plan credential using the actual object location
@@ -277,6 +343,7 @@ func (v *vendedCredentialRefresher) close() error {
 // files in different storage prefixes, so resolving credentials once at plan
 // creation would be incorrect.
 type prefixScopedIO struct {
+	ioRegistry  *iceio.Registry
 	ctx         context.Context
 	baseProps   iceberg.Properties
 	credentials []StorageCredential
@@ -287,6 +354,9 @@ type prefixScopedIO struct {
 	nowFunc     func() time.Time
 }
 
+// newPrefixScopedIO keeps ctx as given and opens every filesystem with it, so
+// ctx bounds their lifetime. It does no detaching of its own: loadFS hands it
+// the refresher-owned context, which close cancels.
 func newPrefixScopedIO(ctx context.Context, baseProps iceberg.Properties, credentials []StorageCredential) *prefixScopedIO {
 	return &prefixScopedIO{
 		ctx:         ctx,
@@ -296,22 +366,22 @@ func newPrefixScopedIO(ctx context.Context, baseProps iceberg.Properties, creden
 	}
 }
 
-func (p *prefixScopedIO) Open(name string) (iceio.File, error) {
+func (p *prefixScopedIO) Open(ctx context.Context, name string) (iceio.File, error) {
 	fs, err := p.filesystemFor(name)
 	if err != nil {
 		return nil, err
 	}
 
-	return fs.Open(name)
+	return fs.Open(ctx, name)
 }
 
-func (p *prefixScopedIO) Remove(name string) error {
+func (p *prefixScopedIO) Remove(ctx context.Context, name string) error {
 	fs, err := p.filesystemFor(name)
 	if err != nil {
 		return err
 	}
 
-	return fs.Remove(name)
+	return fs.Remove(ctx, name)
 }
 
 func (p *prefixScopedIO) filesystemFor(name string) (iceio.IO, error) {
@@ -342,7 +412,7 @@ func (p *prefixScopedIO) filesystemFor(name string) (iceio.IO, error) {
 
 	props := p.propertiesForLocation(name)
 
-	fs, err := iceio.LoadFS(p.ctx, props, name)
+	fs, err := loadRegistryFS(p.ctx, p.ioRegistry, props, name)
 	if err != nil {
 		return nil, err
 	}
@@ -386,47 +456,46 @@ func (p *prefixScopedIO) propertiesForLocation(name string) iceberg.Properties {
 	props := make(iceberg.Properties, len(p.baseProps))
 	maps.Copy(props, p.baseProps)
 	if credentialIndex >= 0 {
-		credentialConfig := p.credentials[credentialIndex].Config
-		clearOverriddenCredentialProperties(props, credentialConfig)
-		maps.Copy(props, credentialConfig)
+		mergeVendedCredentials(props, p.credentials[credentialIndex].Config, name)
 	}
 
 	return props
 }
 
-// clearOverriddenCredentialProperties prevents a matched credential from being
-// combined with optional fields from another credential. In particular, an S3
-// access/secret pair without a session token must not inherit a stale token
-// from the table or catalog configuration.
-func clearOverriddenCredentialProperties(props, credentialConfig iceberg.Properties) {
-	_, hasS3AccessKey := credentialConfig[iceio.S3AccessKeyID]
-	_, hasS3SecretKey := credentialConfig[iceio.S3SecretAccessKey]
-	_, hasS3SessionToken := credentialConfig[iceio.S3SessionToken]
-	if hasS3AccessKey || hasS3SecretKey || hasS3SessionToken {
-		delete(props, iceio.S3AccessKeyID)
-		delete(props, iceio.S3SecretAccessKey)
-		delete(props, iceio.S3SessionToken)
-		delete(props, keyS3TokenExpiresAtMs)
+// mergeVendedCredentials layers vended storage credential properties over
+// config, the properties an IO for location is built from. Every site that
+// merges storage credentials goes through here. Properties the credential
+// does not vend are kept, so user and catalog config fill in around it.
+//
+// Two cases also remove properties:
+//
+//   - A vended S3 access key drops the base session token and its expiry. An
+//     STS session token only works with the key pair it was issued with, so a
+//     token left from the base config would get the read a 403. A token and
+//     expiry vended with the key are copied back in below.
+//   - A nonempty adls.token drops the credentials the Azure FileIO selects
+//     ahead of the token, which would shadow it and get the read a 403; see
+//     adlsauth.ClearTokenShadowingCredentials. config is always a copy built
+//     for one IO, and the Azure FileIO serves only location's storage account,
+//     so the removals cannot reach another account's IO. This keys on a
+//     nonempty value rather than presence: the Azure FileIO skips an empty
+//     adls.token, so clearing for one would discard working credentials.
+func mergeVendedCredentials(config, credentialConfig iceberg.Properties, location string) {
+	if _, ok := credentialConfig[iceio.S3AccessKeyID]; ok {
+		delete(config, iceio.S3SessionToken)
+		delete(config, keyS3TokenExpiresAtMs)
 	}
 
-	_, hasGCSOAuthToken := credentialConfig[iceio.GCSOAuthToken]
-	_, hasGCSOAuthExpiry := credentialConfig[iceio.GCSOAuthExpiresAt]
-	if hasGCSOAuthToken || hasGCSOAuthExpiry {
-		delete(props, iceio.GCSOAuthToken)
-		delete(props, iceio.GCSOAuthExpiresAt)
-	}
-
-	for key := range credentialConfig {
-		switch {
-		case strings.HasPrefix(key, iceio.ADLSSasTokenPrefix):
-			suffix := strings.TrimPrefix(key, iceio.ADLSSasTokenPrefix)
-			delete(props, iceio.ADLSSasTokenPrefix+suffix)
-			delete(props, keyAdlsSasExpiresAtMs+"."+suffix)
-		case strings.HasPrefix(key, keyAdlsSasExpiresAtMs+"."):
-			suffix := strings.TrimPrefix(key, keyAdlsSasExpiresAtMs+".")
-			delete(props, iceio.ADLSSasTokenPrefix+suffix)
-			delete(props, keyAdlsSasExpiresAtMs+"."+suffix)
+	if credentialConfig[iceio.ADLSToken] != "" {
+		if acct, ok := adlsauth.AccountFor(location); ok {
+			adlsauth.ClearTokenShadowingCredentials(config, acct)
 		}
+	}
+
+	maps.Copy(config, credentialConfig)
+	// Keep explicit vended signer tokens distinct from ambient catalog auth.
+	if token, ok := credentialConfig[keyOauthToken]; ok {
+		config[remotesigning.TokenProperty] = token
 	}
 }
 
@@ -436,7 +505,14 @@ func scopedFilesystemKey(credentialIndex int, location string) string {
 		return fmt.Sprintf("%d:%s", credentialIndex, location)
 	}
 
-	return fmt.Sprintf("%d:%s://%s", credentialIndex, parsed.Scheme, parsed.Host)
+	// The key must name everything a filesystem is bound to. An Azure IO serves
+	// one container@host authority, and url.URL.Host leaves out the container.
+	authority := parsed.Host
+	if parsed.User != nil {
+		authority = parsed.User.Username() + "@" + authority
+	}
+
+	return fmt.Sprintf("%d:%s://%s", credentialIndex, parsed.Scheme, authority)
 }
 
 func closeOptionalIO(fs iceio.IO) error {
@@ -465,4 +541,25 @@ func (p *prefixScopedIO) Close() error {
 	}
 
 	return closeErr
+}
+
+// loadRegistryFS preserves the global registry when none is configured.
+func loadRegistryFS(ctx context.Context, registry *iceio.Registry, props iceberg.Properties, location string) (iceio.IO, error) {
+	if registry == nil {
+		return iceio.LoadFS(ctx, props, location)
+	}
+
+	return registry.LoadFS(ctx, props, location)
+}
+
+// loadRegistryFSFunc preserves the global registry for lazy loads when none is configured.
+func loadRegistryFSFunc(registry *iceio.Registry, props iceberg.Properties, location string) func(context.Context) (iceio.IO, error) {
+	return func(ctx context.Context) (iceio.IO, error) {
+		fs, err := loadRegistryFS(ctx, registry, props, location)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load metadata file at %s: %w", location, err)
+		}
+
+		return fs, nil
+	}
 }

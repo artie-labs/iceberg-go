@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/puffin"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
@@ -204,7 +205,7 @@ func TestMetadataV1Parsing(t *testing.T) {
 	require.NotNil(t, meta)
 
 	assert.IsType(t, (*metadataV1)(nil), meta)
-	assert.Equal(t, 1, meta.Version())
+	assert.Equal(t, 1, meta.FormatVersion())
 
 	data := meta.(*metadataV1)
 	assert.Equal(t, uuid.MustParse("d20125c8-7284-442c-9aea-15fee620737c"), meta.TableUUID())
@@ -252,7 +253,7 @@ func TestMetadataV2Parsing(t *testing.T) {
 	require.NotNil(t, meta)
 
 	assert.IsType(t, (*metadataV2)(nil), meta)
-	assert.Equal(t, 2, meta.Version())
+	assert.Equal(t, 2, meta.FormatVersion())
 
 	data := meta.(*metadataV2)
 	assert.Equal(t, uuid.MustParse("9c12d441-03fe-4693-9a96-a0705ddf69c1"), data.UUID)
@@ -284,7 +285,7 @@ func TestMetadataV3Parsing(t *testing.T) {
 	require.NotNil(t, meta)
 
 	assert.IsType(t, (*metadataV3)(nil), meta)
-	assert.Equal(t, 3, meta.Version())
+	assert.Equal(t, 3, meta.FormatVersion())
 
 	data := meta.(*metadataV3)
 	assert.Equal(t, uuid.MustParse("9c12d441-03fe-4693-9a96-a0705ddf69c1"), data.UUID)
@@ -672,7 +673,7 @@ func TestMetadataRequiredFields(t *testing.T) {
 func TestMetadataV3ParsesUnknownTransforms(t *testing.T) {
 	j := strings.NewReplacer(
 		`{"name": "x", "transform": "identity", "source-id": 1, "field-id": 1000}`,
-		`{"name": "x", "transform": "custom_transform[42]", "source-id": 1, "field-id": 1000}`,
+		`{"name": "x", "transform": "custom_transform[42]", "source-ids": [1, 2], "field-id": 1000}`,
 		`{"transform": "bucket[4]", "source-id": 3, "direction": "desc", "null-order": "nulls-last"}`,
 		`{"transform": "custom_sort[7]", "source-id": 3, "direction": "desc", "null-order": "nulls-last"}`,
 	).Replace(ExampleTableMetadataV3)
@@ -685,6 +686,7 @@ func TestMetadataV3ParsesUnknownTransforms(t *testing.T) {
 	_, ok := pf.Transform.(iceberg.UnknownTransform)
 	assert.True(t, ok, "unknown partition transform should load")
 	assert.Equal(t, "custom_transform[42]", pf.Transform.String())
+	assert.Equal(t, []int{1, 2}, pf.SourceIDs)
 
 	sf := meta.SortOrder().Field(1)
 	_, ok = sf.Transform.(iceberg.UnknownTransform)
@@ -696,7 +698,37 @@ func TestMetadataV3ParsesUnknownTransforms(t *testing.T) {
 	out, err := json.Marshal(meta)
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "custom_transform[42]")
+	assert.Contains(t, string(out), `"source-ids":[1,2]`)
 	assert.Contains(t, string(out), "custom_sort[7]")
+
+	reparsed, err := ParseMetadataBytes(out)
+	require.NoError(t, err)
+	reparsedSpec := reparsed.PartitionSpec()
+	assert.Equal(t, []int{1, 2}, reparsedSpec.Field(0).SourceIDs)
+}
+
+func TestMetadataV3RoundTripsMultipleSourcesForBuiltInTransform(t *testing.T) {
+	data := strings.Replace(
+		ExampleTableMetadataV3,
+		`{"name": "x", "transform": "identity", "source-id": 1, "field-id": 1000}`,
+		`{"name": "x", "transform": "bucket[16]", "source-ids": [1, 2], "field-id": 1000}`,
+		1,
+	)
+	require.NotEqual(t, ExampleTableMetadataV3, data)
+
+	meta, err := ParseMetadataBytes([]byte(data))
+	require.NoError(t, err)
+	partitionSpec := meta.PartitionSpec()
+	assert.Equal(t, []int{1, 2}, partitionSpec.Field(0).SourceIDs)
+
+	encoded, err := json.Marshal(meta)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"source-ids":[1,2]`)
+
+	reparsed, err := ParseMetadataBytes(encoded)
+	require.NoError(t, err)
+	reparsedSpec := reparsed.PartitionSpec()
+	assert.Equal(t, []int{1, 2}, reparsedSpec.Field(0).SourceIDs)
 }
 
 func TestMetadataEqualsIncludesStatistics(t *testing.T) {
@@ -750,7 +782,7 @@ func TestMetadataV3Builder(t *testing.T) {
 	metadata, err := builder.Build()
 	require.NoError(t, err)
 
-	assert.Equal(t, 3, metadata.Version())
+	assert.Equal(t, 3, metadata.FormatVersion())
 	assert.Equal(t, int64(0), metadata.NextRowID())
 }
 
@@ -1168,14 +1200,14 @@ func TestNewMetadataFromOrdinalNumberedRequest(t *testing.T) {
 			gotSpec := meta.PartitionSpec()
 			require.Equal(t, len(tt.wantSourceIDs), gotSpec.NumFields())
 			for i, wantSourceID := range tt.wantSourceIDs {
-				assert.Equal(t, wantSourceID, gotSpec.Field(i).SourceID())
+				assert.Equal(t, wantSourceID, gotSpec.Field(i).FirstSourceID())
 				assert.Equal(t, tt.wantNames[i], gotSpec.Field(i).Name)
 			}
 
 			// The sort order references the first column, so it remaps to 1.
 			require.Equal(t, 1, meta.SortOrder().Len())
 			for _, field := range meta.SortOrder().Fields() {
-				assert.Equal(t, wantSortID, field.SourceID())
+				assert.Equal(t, wantSortID, field.FirstSourceID())
 			}
 
 			// Written metadata carries bound IDs only, so it parses back as
@@ -1186,7 +1218,7 @@ func TestNewMetadataFromOrdinalNumberedRequest(t *testing.T) {
 			require.NoError(t, err)
 			reparsedSpec := reparsed.PartitionSpec()
 			for i, wantSourceID := range tt.wantSourceIDs {
-				assert.Equal(t, wantSourceID, reparsedSpec.Field(i).SourceID())
+				assert.Equal(t, wantSourceID, reparsedSpec.Field(i).FirstSourceID())
 			}
 		})
 	}
@@ -1475,15 +1507,36 @@ func TestV2RefCreation(t *testing.T) {
 	maxRefAge := int64(10000000)
 	assert.Equal(t, map[string]SnapshotRef{
 		"main": {
-			SnapshotID:      3055729675574597004,
-			SnapshotRefType: BranchRef,
+			SnapshotID: 3055729675574597004,
+			Type:       BranchRef,
 		},
 		"test": {
-			SnapshotID:      3051729675574597004,
-			SnapshotRefType: TagRef,
-			MaxRefAgeMs:     &maxRefAge,
+			SnapshotID:  3051729675574597004,
+			Type:        TagRef,
+			MaxRefAgeMs: &maxRefAge,
 		},
 	}, meta.SnapshotRefs)
+}
+
+func TestParseMetadataRejectsMainTag(t *testing.T) {
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(ExampleTableMetadataV2), &fields))
+
+	var refs map[string]SnapshotRef
+	require.NoError(t, json.Unmarshal(fields["refs"], &refs))
+	main := refs[MainBranch]
+	main.Type = TagRef
+	refs[MainBranch] = main
+
+	refsJSON, err := json.Marshal(refs)
+	require.NoError(t, err)
+	fields["refs"] = refsJSON
+	metadataJSON, err := json.Marshal(fields)
+	require.NoError(t, err)
+
+	_, err = ParseMetadataBytes(metadataJSON)
+	require.ErrorIs(t, err, ErrInvalidMetadata)
+	require.ErrorContains(t, err, "main snapshot ref must be a branch")
 }
 
 func TestV1WriteMetadataToV2(t *testing.T) {
@@ -1725,7 +1778,7 @@ func TestMetadataV1Serialize(t *testing.T) {
 					KeyMetadata:           nil,
 					BlobMetadata: []BlobMetadata{
 						{
-							Type:           BlobTypeApacheDatasketchesThetaV1,
+							Type:           puffin.BlobTypeDataSketchesTheta,
 							SnapshotID:     1234567890,
 							SequenceNumber: 1,
 							Fields:         []int32{1, 2},
@@ -1817,7 +1870,7 @@ func TestMetadataV2Serialize(t *testing.T) {
 					FileFooterSizeInBytes: 1024,
 					BlobMetadata: []BlobMetadata{
 						{
-							Type:           BlobTypeDeletionVectorV1,
+							Type:           puffin.BlobTypeDeletionVector,
 							SnapshotID:     9876543210,
 							SequenceNumber: 5,
 							Fields:         []int32{1},
@@ -2093,7 +2146,7 @@ func TestTableMetadataV1PartitionSpecsWithoutDefaultId(t *testing.T) {
 	// Deserialize the JSON - this should succeed by inferring default_spec_id as the max spec ID
 	meta, err := getTestTableMetadata("TableMetadataV1PartitionSpecsWithoutDefaultId.json")
 	require.NoError(t, err)
-	require.Equal(t, meta.Version(), 1)
+	require.Equal(t, meta.FormatVersion(), 1)
 	require.Equal(t, meta.TableUUID(), uuid.MustParse("d20125c8-7284-442c-9aea-15fee620737c"))
 	require.Equal(t, meta.DefaultPartitionSpec(), 2)
 	require.Equal(t, len(meta.PartitionSpecs()), 2)
@@ -2102,7 +2155,7 @@ func TestTableMetadataV1PartitionSpecsWithoutDefaultId(t *testing.T) {
 	require.Equal(t, spec.NumFields(), 1)
 	require.Equal(t, spec.Field(0).Name, "y")
 	require.Equal(t, spec.Field(0).Transform, iceberg.IdentityTransform{})
-	require.Equal(t, spec.Field(0).SourceID(), 2)
+	require.Equal(t, spec.Field(0).FirstSourceID(), 2)
 }
 
 func TestTableMetadataV2MissingPartitionSpecs(t *testing.T) {
@@ -2132,7 +2185,7 @@ func TestDefaultPartitionSpec(t *testing.T) {
 func TestTableMetadataV1SchemasWithoutCurrentId(t *testing.T) {
 	meta, err := getTestTableMetadata("TableMetadataV1SchemasWithoutCurrentId.json")
 	require.NoError(t, err)
-	require.Equal(t, meta.(*metadataV1).Version(), 1)
+	require.Equal(t, meta.(*metadataV1).FormatVersion(), 1)
 	require.Equal(t, meta.TableUUID(), uuid.MustParse("d20125c8-7284-442c-9aea-15fee620737c"))
 	schema := meta.CurrentSchema()
 	require.Equal(t, len(schema.Fields()), 3)
@@ -2249,7 +2302,7 @@ func TestTableDataV2NoSnapshots(t *testing.T) {
             "default-sort-order-id": 0
         }`
 	schema := iceberg.NewSchema(1, iceberg.NestedField{
-		Type:     iceberg.FixedTypeOf(1),
+		Type:     iceberg.MustFixedTypeOf(1),
 		ID:       1,
 		Name:     "struct_name",
 		Required: true,
@@ -2726,7 +2779,7 @@ func TestV3PartitionStatisticsRoundTrip(t *testing.T) {
 
 	meta, err := ParseMetadataBytes(raw)
 	require.NoError(t, err)
-	require.Equal(t, 3, meta.Version())
+	require.Equal(t, 3, meta.FormatVersion())
 
 	partStats := slices.Collect(meta.PartitionStatistics())
 	require.Len(t, partStats, 2)

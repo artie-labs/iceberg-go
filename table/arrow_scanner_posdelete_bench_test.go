@@ -112,7 +112,7 @@ func benchmarkPositionDeleteFileWithPaths(b *testing.B, numPaths, rowsPerPath in
 
 	deletePath := "mem://bucket/deletes/file-path-filter-benchmark.parquet"
 	memFS := iceio.NewMemFS()
-	fw, err := memFS.Create(deletePath)
+	fw, err := memFS.Create(context.Background(), deletePath)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func benchmarkPositionDeleteFile(b *testing.B, numRows int) (*iceio.MemFS, icebe
 
 	deletePath := "mem://bucket/deletes/benchmark.parquet"
 	memFS := iceio.NewMemFS()
-	fw, err := memFS.Create(deletePath)
+	fw, err := memFS.Create(context.Background(), deletePath)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func readDeletesBefore(ctx context.Context, fs iceio.IO, dataFile iceberg.DataFi
 	}
 	defer tbl.Release()
 
-	filePathIndex, posIndex, err := positionDeleteColumnIndices(tbl.Schema())
+	filePathIndex, posIndex, err := tblutils.PositionDeleteColumnIndices(tbl.Schema())
 	if err != nil {
 		return nil, err
 	}
@@ -372,7 +372,7 @@ func groupPosDeletesByFilePathBefore(ctx context.Context, filePathCol, posCol *a
 	unique.Release()
 	defer uniquePaths.Release()
 
-	paths, err := filePathValues(uniquePaths)
+	paths, err := tblutils.FilePathValues(uniquePaths)
 	if err != nil {
 		return nil, err
 	}

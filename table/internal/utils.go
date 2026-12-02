@@ -171,21 +171,6 @@ func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
 	return decimal128.New(hi, uint64(lo)), nil
 }
 
-func PartitionRecordValue(field iceberg.PartitionField, val iceberg.Literal, schema *iceberg.Schema) (iceberg.Optional[iceberg.Literal], error) {
-	var ret iceberg.Optional[iceberg.Literal]
-	if val == nil {
-		return ret, nil
-	}
-
-	f, ok := schema.FindFieldByIDRef(field.SourceID(), iceberginternal.SchemaRef{})
-	if !ok {
-		return ret, fmt.Errorf("%w: could not find source field in schema for %s",
-			iceberg.ErrInvalidSchema, field.String())
-	}
-
-	return partitionRecordValue(val, f.Type)
-}
-
 func partitionRecordValue(val iceberg.Literal, sourceType iceberg.Type) (iceberg.Optional[iceberg.Literal], error) {
 	var ret iceberg.Optional[iceberg.Literal]
 	if val == nil {
@@ -239,7 +224,7 @@ type DataFileStatistics struct {
 }
 
 func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *iceberg.Schema) any {
-	agg, ok := d.ColAggs[field.SourceID()]
+	agg, ok := d.ColAggs[field.FirstSourceID()]
 	if !ok {
 		return nil
 	}
@@ -248,7 +233,7 @@ func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *ic
 		return nil
 	}
 
-	sourceField, ok := sc.FindFieldByIDRef(field.SourceID(), iceberginternal.SchemaRef{})
+	sourceField, ok := sc.FindFieldByIDRef(field.FirstSourceID(), iceberginternal.SchemaRef{})
 	if !ok {
 		panic(fmt.Errorf("%w: could not find source field in schema for %s",
 			iceberg.ErrInvalidSchema, field.String()))
@@ -292,6 +277,8 @@ type DataFileOpts struct {
 	Content         iceberg.ManifestEntryContent
 	FileSize        int64
 	PartitionValues map[int]any
+	// PreserveNullPartitionValues distinguishes an explicit null from an omitted value.
+	PreserveNullPartitionValues bool
 	// SortOrderID claims the file's rows are fully sorted by that order; zero
 	// makes no claim and leaves the field absent.
 	SortOrderID int
@@ -309,18 +296,18 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 	fieldIDToLogicalType := make(map[int]string)
 
 	if !opts.Spec.Equals(*iceberg.UnpartitionedSpec) {
-		fieldIDToPartitionData = make(map[int]any)
+		fieldIDToPartitionData = make(map[int]any, opts.Spec.NumFields())
 		for _, field := range opts.Spec.Fields() {
 			sourceField, sourceFieldFound := opts.Schema.FindFieldByIDRef(
-				field.SourceID(), iceberginternal.SchemaRef{})
-			partitionVal := opts.PartitionValues[field.FieldID]
+				field.FirstSourceID(), iceberginternal.SchemaRef{})
+			partitionVal, supplied := opts.PartitionValues[field.FieldID]
 			switch {
-			case partitionVal != nil:
+			case partitionVal != nil || (supplied && opts.PreserveNullPartitionValues):
 				// prioritizing caller-supplied value.
 				fieldIDToPartitionData[field.FieldID] = partitionVal
 			case field.Transform.PreservesOrder() && sourceFieldFound:
 				fieldIDToPartitionData[field.FieldID] = d.partitionValueWithSourceType(
-					field, d.ColAggs[field.SourceID()], sourceField.Type)
+					field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
 			case field.Transform.PreservesOrder():
 				// Preserve the existing error path for an invalid schema. This branch
 				// is not part of the valid hot path because sourceFieldFound is false.
@@ -636,8 +623,8 @@ func TruncateUpperBoundBinary(val []byte, trunc int) []byte {
 
 	result := slices.Clone(val[:trunc])
 
-	for i := len(result) - 1; i >= 0; i-- {
-		if result[i] < 255 {
+	for i, v := range slices.Backward(result) {
+		if v < 255 {
 			result[i]++
 
 			return result[:i+1]
@@ -648,6 +635,18 @@ func TruncateUpperBoundBinary(val []byte, trunc int) []byte {
 }
 
 func MapExec[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn func(T) (S, error)) iter.Seq2[S, error] {
+	return mapExec(ctx, nWorkers, slice, fn, nil, false)
+}
+
+// MapExecWithDiscard calls discard for queued inputs that no worker consumed.
+// Inputs passed to fn belong to fn, including when fn returns an error.
+// Completed results are delivered even after cancellation so callers can clean up.
+// Callers must consume the iterator to the end to receive every completed result.
+func MapExecWithDiscard[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn func(T) (S, error), discard func(T)) iter.Seq2[S, error] {
+	return mapExec(ctx, nWorkers, slice, fn, discard, true)
+}
+
+func mapExec[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn func(T) (S, error), discard func(T), keepResults bool) iter.Seq2[S, error] {
 	if nWorkers <= 0 {
 		nWorkers = runtime.GOMAXPROCS(0)
 	}
@@ -663,10 +662,19 @@ func MapExec[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn 
 				if err != nil {
 					return err
 				}
-				select {
-				case out <- result:
-				case <-ctx.Done():
-					return context.Cause(ctx)
+				if keepResults {
+					// The consumer drains out even when it stops early. Keep every
+					// completed result available for cleanup after cancellation.
+					out <- result
+					if ctx.Err() != nil {
+						return context.Cause(ctx)
+					}
+				} else {
+					select {
+					case out <- result:
+					case <-ctx.Done():
+						return context.Cause(ctx)
+					}
 				}
 			}
 
@@ -679,6 +687,11 @@ func MapExec[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn 
 		defer func() {
 			close(ch)
 			err = g.Wait()
+			if discard != nil {
+				for v := range ch {
+					discard(v)
+				}
+			}
 			close(out)
 		}()
 

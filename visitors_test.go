@@ -410,7 +410,7 @@ func TestTranslateColumnNamesMissingFieldInitialDefault(t *testing.T) {
 		{
 			name: "matching fixed metadata default",
 			field: iceberg.NestedField{
-				ID: 2, Name: "missing_col", Type: iceberg.FixedTypeOf(3),
+				ID: 2, Name: "missing_col", Type: iceberg.MustFixedTypeOf(3),
 				InitialDefault: "010203",
 			},
 			expr:     iceberg.EqualTo(ref, []byte{1, 2, 3}),
@@ -428,7 +428,7 @@ func TestTranslateColumnNamesMissingFieldInitialDefault(t *testing.T) {
 		{
 			name: "matching native byte default",
 			field: iceberg.NestedField{
-				ID: 2, Name: "missing_col", Type: iceberg.FixedTypeOf(3),
+				ID: 2, Name: "missing_col", Type: iceberg.MustFixedTypeOf(3),
 				InitialDefault: []byte{1, 2, 3},
 			},
 			expr:     iceberg.EqualTo(ref, []byte{1, 2, 3}),
@@ -482,7 +482,7 @@ func TestTranslateColumnNamesMissingFieldInitialDefault(t *testing.T) {
 		{
 			name: "matching decimal metadata default",
 			field: iceberg.NestedField{
-				ID: 2, Name: "missing_col", Type: iceberg.DecimalTypeOf(9, 2),
+				ID: 2, Name: "missing_col", Type: iceberg.MustDecimalTypeOf(9, 2),
 				InitialDefault: "12.34",
 			},
 			expr:     iceberg.EqualTo(ref, "12.34"),
@@ -556,24 +556,40 @@ func TestTranslateColumnNamesInitialDefaultErrorContext(t *testing.T) {
 	require.ErrorContains(t, err, "invalid hex")
 }
 
+// The {"type":"literal","value":...} wrapper belongs to the expression grammar
+// only. A field default uses the spec's single-value JSON, which has no wrapper,
+// so a wrapped default is malformed and must not be read as its inner value.
+func TestTranslateColumnNamesRejectsWrappedInitialDefault(t *testing.T) {
+	field := iceberg.NestedField{
+		ID: 2, Name: "missing_col", Type: iceberg.PrimitiveTypes.Int32,
+		InitialDefault: map[string]any{"type": "literal", "value": float64(42)},
+	}
+	bound, err := iceberg.BindExpr(
+		iceberg.NewSchema(1, field),
+		iceberg.EqualTo(iceberg.Reference("missing_col"), int32(42)),
+		true,
+	)
+	require.NoError(t, err)
+
+	_, err = iceberg.TranslateColumnNames(bound, iceberg.NewSchema(1))
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	require.ErrorContains(t, err, `initial-default for column "missing_col" (id 2)`)
+}
+
 func TestTranslateColumnNamesNestedInitialDefaultDoesNotAssumeParentPresent(t *testing.T) {
 	currentSchema := iceberg.NewSchema(1, iceberg.NestedField{
-		ID: 1, Name: "location", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 2, Name: "city", Type: iceberg.PrimitiveTypes.String},
-				{
-					ID: 3, Name: "country", Type: iceberg.PrimitiveTypes.String,
-					InitialDefault: "US",
-				},
+		ID: 1, Name: "location", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 2, Name: "city", Type: iceberg.PrimitiveTypes.String},
+			iceberg.NestedField{
+				ID: 3, Name: "country", Type: iceberg.PrimitiveTypes.String,
+				InitialDefault: "US",
 			},
-		},
+		),
 	})
 	fileSchema := iceberg.NewSchema(0, iceberg.NestedField{
-		ID: 1, Name: "location", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 2, Name: "city", Type: iceberg.PrimitiveTypes.String},
-			},
-		},
+		ID: 1, Name: "location", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 2, Name: "city", Type: iceberg.PrimitiveTypes.String},
+		),
 	})
 
 	for _, expr := range []struct {
@@ -600,6 +616,46 @@ func TestTranslateColumnNamesNestedInitialDefaultDoesNotAssumeParentPresent(t *t
 			require.NoError(t, err)
 			require.False(t, translated.Equals(expr.invalidFold),
 				"a nested default is not constant when its parent can be null")
+		})
+	}
+}
+
+// TestTranslateColumnNamesMissingColumnIsNull checks that a predicate over a
+// column absent from the file, with no initial default, folds as it would for
+// a stored null: IsNull and NotNaN match, every other predicate does not.
+func TestTranslateColumnNamesMissingColumnIsNull(t *testing.T) {
+	currentSchema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Float64},
+		iceberg.NestedField{ID: 3, Name: "payload", Type: iceberg.VariantType{}},
+	)
+	fileSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	x := iceberg.Reference("x")
+	extracted := iceberg.Extract("payload", "$.v", iceberg.PrimitiveTypes.Float64)
+
+	for _, tt := range []struct {
+		name     string
+		expr     iceberg.BooleanExpression
+		expected iceberg.BooleanExpression
+	}{
+		{"is null", iceberg.IsNull(x), iceberg.AlwaysTrue{}},
+		{"not null", iceberg.NotNull(x), iceberg.AlwaysFalse{}},
+		{"is nan", iceberg.IsNaN(x), iceberg.AlwaysFalse{}},
+		{"not nan", iceberg.NotNaN(x), iceberg.AlwaysTrue{}},
+		{"equal", iceberg.EqualTo(x, 1.0), iceberg.AlwaysFalse{}},
+		{"variant is null", iceberg.IsNull(extracted), iceberg.AlwaysTrue{}},
+		{"variant is nan", iceberg.IsNaN(extracted), iceberg.AlwaysFalse{}},
+		{"variant not nan", iceberg.NotNaN(extracted), iceberg.AlwaysTrue{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bound, err := iceberg.BindExpr(currentSchema, tt.expr, true)
+			require.NoError(t, err)
+
+			translated, err := iceberg.TranslateColumnNames(bound, fileSchema)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, translated)
 		})
 	}
 }
@@ -783,37 +839,25 @@ var testSchema = iceberg.NewSchema(1,
 	},
 	iceberg.NestedField{
 		ID: 16, Name: "s1",
-		Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{{
-				ID: 17, Name: "s2", Required: true,
-				Type: &iceberg.StructType{
-					FieldList: []iceberg.NestedField{{
-						ID: 18, Name: "s3", Required: true,
-						Type: &iceberg.StructType{
-							FieldList: []iceberg.NestedField{{
-								ID: 19, Name: "s4", Required: true,
-								Type: &iceberg.StructType{
-									FieldList: []iceberg.NestedField{{
-										ID: 20, Name: "i", Required: true,
-										Type: iceberg.PrimitiveTypes.Int32,
-									}},
-								},
-							}},
-						},
-					}},
-				},
-			}},
-		},
+		Type: iceberg.NewStructType(iceberg.NestedField{
+			ID: 17, Name: "s2", Required: true,
+			Type: iceberg.NewStructType(iceberg.NestedField{
+				ID: 18, Name: "s3", Required: true,
+				Type: iceberg.NewStructType(iceberg.NestedField{
+					ID: 19, Name: "s4", Required: true,
+					Type: iceberg.NewStructType(iceberg.NestedField{
+						ID: 20, Name: "i", Required: true,
+						Type: iceberg.PrimitiveTypes.Int32,
+					}),
+				}),
+			}),
+		}),
 	},
-	iceberg.NestedField{ID: 21, Name: "s5", Type: &iceberg.StructType{
-		FieldList: []iceberg.NestedField{{
-			ID: 22, Name: "s6", Required: true, Type: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{{
-					ID: 23, Name: "f", Required: true, Type: iceberg.PrimitiveTypes.Float32,
-				}},
-			},
-		}},
-	}},
+	iceberg.NestedField{ID: 21, Name: "s5", Type: iceberg.NewStructType(iceberg.NestedField{
+		ID: 22, Name: "s6", Required: true, Type: iceberg.NewStructType(iceberg.NestedField{
+			ID: 23, Name: "f", Required: true, Type: iceberg.PrimitiveTypes.Float32,
+		}),
+	})},
 	iceberg.NestedField{ID: 24, Name: "s", Type: iceberg.PrimitiveTypes.String})
 
 func TestExprEvaluator(t *testing.T) {
@@ -1033,11 +1077,11 @@ func TestEvaluatorCmpTypes(t *testing.T) {
 		iceberg.NestedField{ID: 6, Name: "f", Type: iceberg.PrimitiveTypes.Date},
 		iceberg.NestedField{ID: 7, Name: "g", Type: iceberg.PrimitiveTypes.Time},
 		iceberg.NestedField{ID: 8, Name: "h", Type: iceberg.PrimitiveTypes.Timestamp},
-		iceberg.NestedField{ID: 9, Name: "i", Type: iceberg.DecimalTypeOf(9, 2)},
+		iceberg.NestedField{ID: 9, Name: "i", Type: iceberg.MustDecimalTypeOf(9, 2)},
 		iceberg.NestedField{ID: 10, Name: "j", Type: iceberg.PrimitiveTypes.String},
 		iceberg.NestedField{ID: 11, Name: "k", Type: iceberg.PrimitiveTypes.Binary},
 		iceberg.NestedField{ID: 12, Name: "l", Type: iceberg.PrimitiveTypes.UUID},
-		iceberg.NestedField{ID: 13, Name: "m", Type: iceberg.FixedTypeOf(5)},
+		iceberg.NestedField{ID: 13, Name: "m", Type: iceberg.MustFixedTypeOf(5)},
 		iceberg.NestedField{ID: 14, Name: "n", Type: iceberg.PrimitiveTypes.TimestampNs},
 		iceberg.NestedField{ID: 15, Name: "o", Type: iceberg.PrimitiveTypes.TimestampTzNs})
 
@@ -1183,6 +1227,65 @@ func TestRewriteNot(t *testing.T) {
 	}
 }
 
+// NaN fails both x < 5 and x >= 5, so a negated ordering comparison must keep
+// matching NaN: https://github.com/apache/iceberg-go/issues/2131
+func TestRewriteNotKeepsNaN(t *testing.T) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Float64},
+		iceberg.NestedField{ID: 2, Name: "f", Type: iceberg.PrimitiveTypes.Float32},
+		iceberg.NestedField{ID: 3, Name: "i", Type: iceberg.PrimitiveTypes.Int32},
+	)
+	x, f, i := iceberg.Reference("x"), iceberg.Reference("f"), iceberg.Reference("i")
+
+	tests := []struct {
+		name           string
+		expr, expected iceberg.BooleanExpression
+	}{
+		{"less than", iceberg.NewNot(iceberg.LessThan(x, 5.0)), iceberg.NewOr(iceberg.GreaterThanEqual(x, 5.0), iceberg.IsNaN(x))},
+		{"less than or equal", iceberg.NewNot(iceberg.LessThanEqual(x, 5.0)), iceberg.NewOr(iceberg.GreaterThan(x, 5.0), iceberg.IsNaN(x))},
+		{"greater than", iceberg.NewNot(iceberg.GreaterThan(f, float32(5))), iceberg.NewOr(iceberg.LessThanEqual(f, float32(5)), iceberg.IsNaN(f))},
+		{"greater than or equal", iceberg.NewNot(iceberg.GreaterThanEqual(x, 5.0)), iceberg.NewOr(iceberg.LessThan(x, 5.0), iceberg.IsNaN(x))},
+		{"equal", iceberg.NewNot(iceberg.EqualTo(x, 5.0)), iceberg.NotEqualTo(x, 5.0)},
+		{"is nan", iceberg.NewNot(iceberg.IsNaN(x)), iceberg.NotNaN(x)},
+		{"integer", iceberg.NewNot(iceberg.LessThan(i, int32(5))), iceberg.GreaterThanEqual(i, int32(5))},
+		{
+			"not and",
+			iceberg.NewNot(iceberg.NewAnd(iceberg.GreaterThan(x, 0.0), iceberg.LessThan(i, int32(5)))),
+			iceberg.NewOr(iceberg.NewOr(iceberg.LessThanEqual(x, 0.0), iceberg.IsNaN(x)), iceberg.GreaterThanEqual(i, int32(5))),
+		},
+		{
+			"not or",
+			iceberg.NewNot(iceberg.NewOr(iceberg.LessThan(x, 0.0), iceberg.GreaterThan(x, 5.0))),
+			iceberg.NewAnd(
+				iceberg.NewOr(iceberg.GreaterThanEqual(x, 0.0), iceberg.IsNaN(x)),
+				iceberg.NewOr(iceberg.LessThanEqual(x, 5.0), iceberg.IsNaN(x))),
+		},
+	}
+
+	for _, tt := range tests {
+		expected, err := iceberg.BindExpr(schema, tt.expected, true)
+		require.NoError(t, err)
+
+		t.Run("unbound/"+tt.name, func(t *testing.T) {
+			// the unbound rewrite has no type, so an integer term gets an
+			// is_nan branch that binding then drops
+			out, err := iceberg.RewriteNotExpr(tt.expr)
+			require.NoError(t, err)
+			bound, err := iceberg.BindExpr(schema, out, true)
+			require.NoError(t, err)
+			assert.True(t, bound.Equals(expected), "got %s", bound)
+		})
+
+		t.Run("bound/"+tt.name, func(t *testing.T) {
+			bound, err := iceberg.BindExpr(schema, tt.expr, true)
+			require.NoError(t, err)
+			out, err := iceberg.RewriteNotExpr(bound)
+			require.NoError(t, err)
+			assert.True(t, out.Equals(expected), "got %s", out)
+		})
+	}
+}
+
 func TestSanitizeExpression(t *testing.T) {
 	// A literal predicate must keep its column and operation but never leak the
 	// literal a user scanned with.
@@ -1239,5 +1342,32 @@ func TestSanitizeExpression(t *testing.T) {
 		got, err := iceberg.SanitizeExpression(c)
 		require.NoError(t, err)
 		assert.True(t, got.Equals(c))
+	}
+}
+
+func TestEvaluatorSignedZeroPredicates(t *testing.T) {
+	for _, typ := range []iceberg.Type{iceberg.PrimitiveTypes.Float32, iceberg.PrimitiveTypes.Float64} {
+		schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "x", Type: typ})
+		var values []iceberg.Literal
+		var rows []iceberg.StructLike
+		if typ.Equals(iceberg.PrimitiveTypes.Float32) {
+			values = []iceberg.Literal{iceberg.Float32Literal(0), iceberg.Float32Literal(math.Float32frombits(1 << 31))}
+			rows = []iceberg.StructLike{rowOf(float32(0)), rowOf(math.Float32frombits(1 << 31))}
+		} else {
+			values = []iceberg.Literal{iceberg.Float64Literal(0), iceberg.Float64Literal(math.Copysign(0, -1))}
+			rows = []iceberg.StructLike{rowOf(float64(0)), rowOf(math.Copysign(0, -1))}
+		}
+		for _, literal := range values {
+			for _, op := range []iceberg.Operation{iceberg.OpEQ, iceberg.OpNEQ, iceberg.OpLT, iceberg.OpLTEQ, iceberg.OpGT, iceberg.OpGTEQ} {
+				evaluator, err := iceberg.ExpressionEvaluator(schema, iceberg.LiteralPredicate(op, iceberg.Reference("x"), literal), true)
+				require.NoError(t, err)
+				for _, row := range rows {
+					matches, err := evaluator(row)
+					require.NoError(t, err)
+					expected := op == iceberg.OpEQ || op == iceberg.OpLTEQ || op == iceberg.OpGTEQ
+					require.Equal(t, expected, matches, "%s %s", typ, op)
+				}
+			}
+		}
 	}
 }

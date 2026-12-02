@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -263,7 +264,7 @@ func (convertToIceberg) Schema(_ *arrow.Schema, result iceberg.NestedField) iceb
 
 func (convertToIceberg) Struct(_ *arrow.StructType, results []iceberg.NestedField) iceberg.NestedField {
 	return iceberg.NestedField{
-		Type: &iceberg.StructType{FieldList: results},
+		Type: iceberg.NewStructType(results...),
 	}
 }
 
@@ -286,11 +287,7 @@ func (c convertToIceberg) List(dt arrow.ListLikeType, elemResult iceberg.NestedF
 	elemID := c.fieldID(elemField)
 
 	return iceberg.NestedField{
-		Type: &iceberg.ListType{
-			ElementID:       elemID,
-			Element:         elemResult.Type,
-			ElementRequired: !elemField.Nullable,
-		},
+		Type: iceberg.NewListType(elemID, elemResult.Type, !elemField.Nullable),
 	}
 }
 
@@ -299,13 +296,7 @@ func (c convertToIceberg) Map(m *arrow.MapType, keyResult, valueResult iceberg.N
 	keyID, valID := c.fieldID(keyField), c.fieldID(valField)
 
 	return iceberg.NestedField{
-		Type: &iceberg.MapType{
-			KeyID:         keyID,
-			KeyType:       keyResult.Type,
-			ValueID:       valID,
-			ValueType:     valueResult.Type,
-			ValueRequired: !valField.Nullable,
-		},
+		Type: iceberg.NewMapType(keyID, keyResult.Type, valID, valueResult.Type, !valField.Nullable),
 	}
 }
 
@@ -393,7 +384,7 @@ func (c convertToIceberg) Primitive(dt arrow.DataType) (result iceberg.NestedFie
 		result.Type = iceberg.PrimitiveTypes.Float64
 	case *arrow.Decimal32Type, *arrow.Decimal64Type, *arrow.Decimal128Type:
 		dec := dt.(arrow.DecimalType)
-		result.Type = iceberg.DecimalTypeOf(int(dec.GetPrecision()), int(dec.GetScale()))
+		result.Type = iceberg.MustDecimalTypeOf(int(dec.GetPrecision()), int(dec.GetScale()))
 	case *arrow.StringType, *arrow.LargeStringType:
 		result.Type = iceberg.PrimitiveTypes.String
 	case *arrow.BinaryType, *arrow.LargeBinaryType:
@@ -431,7 +422,7 @@ func (c convertToIceberg) Primitive(dt arrow.DataType) (result iceberg.NestedFie
 			panic(fmt.Errorf("%w: unsupported arrow type for conversion - %s", iceberg.ErrInvalidSchema, dt))
 		}
 	case *arrow.FixedSizeBinaryType:
-		result.Type = iceberg.FixedTypeOf(dt.ByteWidth)
+		result.Type = iceberg.MustFixedTypeOf(dt.ByteWidth)
 	case arrow.ExtensionType:
 		switch dt.ExtensionName() {
 		case "arrow.uuid":
@@ -480,7 +471,7 @@ func ArrowTypeToIceberg(dt arrow.DataType, downcastNsTimestamp bool) (iceberg.Ty
 		return nil, err
 	}
 
-	return out.Type.(*iceberg.StructType).FieldList[0].Type, nil
+	return out.Type.(*iceberg.StructType).Field(0).Type, nil
 }
 
 func ArrowSchemaToIceberg(sc *arrow.Schema, downcastNsTimestamp bool, nameMapping iceberg.NameMapping) (*iceberg.Schema, error) {
@@ -525,7 +516,7 @@ func ArrowSchemaToIcebergWithOptions(sc *arrow.Schema, opts ArrowToIcebergOption
 			return nil, err
 		}
 
-		return iceberg.NewSchema(0, out.Type.(*iceberg.StructType).FieldList...), nil
+		return iceberg.NewSchema(0, out.Type.(*iceberg.StructType).Fields()...), nil
 	case opts.NameMapping != nil:
 		schemaWithoutIDs, err := arrowToSchemaWithoutIDs(sc, opts.DowncastNsTimestamp)
 		if err != nil {
@@ -557,7 +548,7 @@ func arrowToSchemaWithoutIDs(sc *arrow.Schema, downcastNsTimestamp bool) (*icebe
 		return nil, err
 	}
 
-	schemaWithoutIDs := iceberg.NewSchema(0, withoutIDs.Type.(*iceberg.StructType).FieldList...)
+	schemaWithoutIDs := iceberg.NewSchema(0, withoutIDs.Type.(*iceberg.StructType).Fields()...)
 
 	return schemaWithoutIDs, nil
 }
@@ -662,7 +653,8 @@ func (c convertToArrow) Map(m iceberg.MapType, keyResult, valResult arrow.Field)
 }
 
 func (c convertToArrow) Primitive(iceberg.PrimitiveType) arrow.Field { panic("shouldn't be called") }
-func (c convertToArrow) Variant(iceberg.VariantType) arrow.Field     { panic("shouldn't be called") }
+
+func (c convertToArrow) Variant(iceberg.VariantType) arrow.Field { panic("shouldn't be called") }
 
 func (c convertToArrow) VisitFixed(f iceberg.FixedType) arrow.Field {
 	return arrow.Field{Type: &arrow.FixedSizeBinaryType{ByteWidth: f.Len()}}
@@ -1267,9 +1259,9 @@ func (a *arrowProjectionVisitor) Struct(st iceberg.StructType, structArr arrow.A
 		return nil
 	}
 
-	fieldArrs := make([]arrow.Array, len(st.FieldList))
-	fields := make([]arrow.Field, len(st.FieldList))
-	for i, field := range st.FieldList {
+	fieldArrs := make([]arrow.Array, st.NumFields())
+	fields := make([]arrow.Field, st.NumFields())
+	for i, field := range st.Fields() {
 		arr := fieldResults[i]
 		if arr != nil {
 			if ownsChildResult(arr) {
@@ -1404,7 +1396,7 @@ func (a *arrowProjectionVisitor) Map(m iceberg.MapType, mapArray, keyResult, val
 	keyField := a.constructField(m.KeyField(), keys.DataType())
 	valField := a.constructField(m.ValueField(), vals.DataType())
 
-	mapType := arrow.MapOfWithMetadata(keyField.Type, keyField.Metadata, valField.Type, valField.Metadata)
+	mapType := arrow.MapOfFields(keyField, valField)
 	childData := array.NewData(mapType.Elem(), arr.Data().Children()[0].Len(), []*memory.Buffer{nil},
 		[]arrow.ArrayData{keys.Data(), vals.Data()}, 0, 0)
 	defer childData.Release()
@@ -1519,16 +1511,6 @@ func checkSchemaCompat(requested, provided *iceberg.Schema) error {
 	_, compat := iceberg.PreOrderVisit(requested, sc)
 
 	return compat
-}
-
-func checkArrowSchemaCompat(requested *iceberg.Schema, provided *arrow.Schema, downcastNanoToMicro bool) error {
-	mapping := requested.NameMapping()
-	providedSchema, err := ArrowSchemaToIceberg(provided, downcastNanoToMicro, mapping)
-	if err != nil {
-		return err
-	}
-
-	return checkSchemaCompat(requested, providedSchema)
 }
 
 func checkArrowSchemaCompatWithProperties(requested *iceberg.Schema, provided *arrow.Schema, downcastNanoToMicro bool, props iceberg.Properties) error {
@@ -1741,7 +1723,7 @@ func statsPlanFieldCount(field iceberg.NestedField) int {
 	switch typ := field.Type.(type) {
 	case *iceberg.StructType:
 		count := 0
-		for _, nestedField := range typ.FieldList {
+		for _, nestedField := range typ.Fields() {
 			count += statsPlanFieldCount(nestedField)
 		}
 
@@ -1758,7 +1740,7 @@ func statsPlanFieldCount(field iceberg.NestedField) int {
 func collectStatsPlanField(visitor *arrowStatsCollector, result map[int]tblutils.StatisticsCollector, field iceberg.NestedField, isNested bool) {
 	switch typ := field.Type.(type) {
 	case *iceberg.StructType:
-		for _, nestedField := range typ.FieldList {
+		for _, nestedField := range typ.Fields() {
 			collectStatsPlanField(visitor, result, nestedField, true)
 		}
 	case *iceberg.ListType:
@@ -1852,7 +1834,7 @@ func computeStatsPlan(sc *iceberg.Schema, props iceberg.Properties) (result map[
 	return result, nil
 }
 
-func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilder, filePaths []string, concurrency int) (_ []iceberg.DataFile, err error) {
+func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilder, filePaths []string, concurrency int, partitionValuesByPath map[string]map[int]any) (_ []iceberg.DataFile, err error) {
 	partitionSpec, err := meta.CurrentSpec()
 	if err != nil || partitionSpec == nil {
 		return nil, fmt.Errorf("%w: cannot add files without a current spec", err)
@@ -1880,10 +1862,10 @@ func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilde
 				}
 			}()
 
-			// Pass 0 so AddFiles does not claim sort_order_id on files
+			// Pass 0 so AddDataFilesByPath does not claim sort_order_id on files
 			// it did not write (#1184). Callers that know the file's
 			// sort layout use FileToDataFile with an explicit id.
-			dataFiles[i] = fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, 0, meta.props)
+			dataFiles[i] = fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, 0, meta.props, partitionValuesByPath[filePath])
 
 			return nil
 		})
@@ -1896,6 +1878,160 @@ func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilde
 	return dataFiles, nil
 }
 
+// FileToDataFileOption configures the conversion of an existing Parquet file.
+type FileToDataFileOption func(*fileToDataFileConfig)
+
+type fileToDataFileConfig struct {
+	partitionValues map[int]any
+}
+
+// WithFilePartitionValues supplies the partition tuple of an existing data file,
+// keyed by partition field ID (not source column ID). This is required for
+// transforms such as bucket[N], which cannot be inferred from Parquet statistics.
+// For a spec containing a bucket transform, all non-void fields must be supplied.
+// Each supplied value must match the transform's result type. A nil value
+// explicitly represents a null partition. Values for order-preserving
+// transforms are checked against Parquet bounds when available. Callers remain
+// responsible for ensuring that all rows agree with the partition values.
+func WithFilePartitionValues(values map[int]any) FileToDataFileOption {
+	partitionValues := cloneFilePartitionTuple(values)
+
+	return func(cfg *fileToDataFileConfig) {
+		cfg.partitionValues = partitionValues
+	}
+}
+
+// cloneFilePartitionTuple prevents the caller from changing partition values
+// while concurrently imported Parquet files are being inspected.
+func cloneFilePartitionTuple(values map[int]any) map[int]any {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[int]any, len(values))
+	for id, value := range values {
+		if raw, ok := value.([]byte); ok {
+			value = bytes.Clone(raw)
+		}
+		cloned[id] = value
+	}
+
+	return cloned
+}
+
+func validateFileBucketValue(field iceberg.PartitionField, value any, numBuckets int) error {
+	if value == nil {
+		return nil
+	}
+
+	bucket, ok := value.(int32)
+	if !ok || bucket < 0 || int64(bucket) >= int64(numBuckets) {
+		return fmt.Errorf("%w: partition field %q (id %d) requires an int32 bucket in [0, %d), got %v (%T)",
+			iceberg.ErrInvalidArgument, field.Name, field.FieldID, numBuckets, value, value)
+	}
+
+	return nil
+}
+
+func validFilePartitionValueType(typ iceberg.Type, value any) bool {
+	switch t := typ.(type) {
+	case iceberg.BooleanType:
+		_, ok := value.(bool)
+
+		return ok
+	case iceberg.Int32Type:
+		_, ok := value.(int32)
+
+		return ok
+	case iceberg.Int64Type:
+		_, ok := value.(int64)
+
+		return ok
+	case iceberg.Float32Type:
+		_, ok := value.(float32)
+
+		return ok
+	case iceberg.Float64Type:
+		_, ok := value.(float64)
+
+		return ok
+	case iceberg.StringType:
+		_, ok := value.(string)
+
+		return ok
+	case iceberg.BinaryType:
+		_, ok := value.([]byte)
+
+		return ok
+	case iceberg.FixedType:
+		v, ok := value.([]byte)
+
+		return ok && len(v) == t.Len()
+	case iceberg.DateType:
+		_, ok := value.(iceberg.Date)
+
+		return ok
+	case iceberg.TimeType:
+		_, ok := value.(iceberg.Time)
+
+		return ok
+	case iceberg.TimestampType, iceberg.TimestampTzType:
+		_, ok := value.(iceberg.Timestamp)
+
+		return ok
+	case iceberg.TimestampNsType, iceberg.TimestampTzNsType:
+		_, ok := value.(iceberg.TimestampNano)
+
+		return ok
+	case iceberg.UUIDType:
+		_, ok := value.(uuid.UUID)
+
+		return ok
+	case iceberg.DecimalType:
+		v, ok := value.(iceberg.Decimal)
+
+		return ok && v.Scale == t.Scale() && v.Val.FitsInPrecision(int32(t.Precision()))
+	default:
+		return false
+	}
+}
+
+func validateFilePartitionValues(schema *iceberg.Schema, spec iceberg.PartitionSpec, values map[int]any) error {
+	if err := validatePartitionValues(spec, values); err != nil {
+		return fmt.Errorf("%w: %v", iceberg.ErrInvalidArgument, err)
+	}
+
+	for _, field := range spec.Fields() {
+		value, supplied := values[field.FieldID]
+		if !supplied {
+			continue
+		}
+
+		switch transform := field.Transform.(type) {
+		case iceberg.BucketTransform:
+			if err := validateFileBucketValue(field, value, transform.NumBuckets); err != nil {
+				return err
+			}
+		case iceberg.VoidTransform:
+			if value != nil {
+				return fmt.Errorf("%w: void partition field %q (id %d) must be null",
+					iceberg.ErrInvalidArgument, field.Name, field.FieldID)
+			}
+		}
+		if value != nil {
+			source, ok := schema.FindFieldByID(field.FirstSourceID())
+			if !ok {
+				return fmt.Errorf("%w: source field for partition %q not found", iceberg.ErrInvalidSchema, field.Name)
+			}
+			resultType := field.Transform.ResultType(source.Type)
+			if !validFilePartitionValueType(resultType, value) {
+				return fmt.Errorf("%w: partition field %q expects %s, got %T", iceberg.ErrInvalidArgument, field.Name, resultType, value)
+			}
+		}
+	}
+
+	return nil
+}
+
 // FileToDataFile builds a DataFile for an existing parquet file at
 // filePath, reading its footer to populate record count, file size,
 // column sizes, value/null counts and lower/upper bounds, and to infer
@@ -1904,7 +2040,13 @@ func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilde
 // footers can convey the file's sort layout (spec data-file field
 // sort_order_id); pass 0 to make no claim. Panics from the unexported
 // conversion are recovered into an error.
-func FileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, currentSchema *iceberg.Schema, currentSpec iceberg.PartitionSpec, sortOrderID int, props iceberg.Properties) (df iceberg.DataFile, err error) {
+func FileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, currentSchema *iceberg.Schema, currentSpec iceberg.PartitionSpec, sortOrderID int, props iceberg.Properties) (iceberg.DataFile, error) {
+	return FileToDataFileWithOptions(ctx, fileIO, filePath, currentSchema, currentSpec, sortOrderID, props)
+}
+
+// FileToDataFileWithOptions builds a DataFile like FileToDataFile, with options
+// to supply partition values that cannot be inferred from Parquet statistics.
+func FileToDataFileWithOptions(ctx context.Context, fileIO iceio.IO, filePath string, currentSchema *iceberg.Schema, currentSpec iceberg.PartitionSpec, sortOrderID int, props iceberg.Properties, opts ...FileToDataFileOption) (df iceberg.DataFile, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			switch e := r.(type) {
@@ -1916,10 +2058,32 @@ func FileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, curre
 		}
 	}()
 
-	return fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, sortOrderID, props), nil
+	cfg := fileToDataFileConfig{}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	return fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, sortOrderID, props, cfg.partitionValues), nil
 }
 
-func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, currentSchema *iceberg.Schema, currentSpec iceberg.PartitionSpec, sortOrderID int, props iceberg.Properties) iceberg.DataFile {
+func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, currentSchema *iceberg.Schema, currentSpec iceberg.PartitionSpec, sortOrderID int, props iceberg.Properties, supplied map[int]any) iceberg.DataFile {
+	// Explicit partition tuples must not bypass the Iceberg requirement that
+	// writers reject unknown partition transforms.
+	if err := checkNoUnknownTransform(&currentSpec); err != nil {
+		panic(err)
+	}
+	for _, field := range currentSpec.Fields() {
+		if len(field.SourceIDs) > 1 {
+			panic(fmt.Errorf("%w: cannot write partition transform %s with multiple source fields", iceberg.ErrInvalidTransform, field.Transform))
+		}
+		if err := checkPartitionSource(field, currentSchema); err != nil {
+			panic(err)
+		}
+	}
+	if err := validateFilePartitionValues(currentSchema, currentSpec, supplied); err != nil {
+		panic(err)
+	}
+
 	format := tblutils.FormatFromFileName(filePath)
 	rdr := must(format.Open(ctx, fileIO, filePath))
 	defer rdr.Close()
@@ -1944,29 +2108,59 @@ func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, curre
 		arrSchema,
 	)
 
-	partitionValues := make(map[int]any)
-	if !currentSpec.Equals(*iceberg.UnpartitionedSpec) {
-		for _, field := range currentSpec.Fields() {
-			if !field.Transform.PreservesOrder() {
-				panic(fmt.Errorf("cannot infer partition value from parquet metadata for a non-linear partition field: %s with transform %s", field.Name, field.Transform))
+	// For bucket specs, require the complete tuple instead of combining caller
+	// values with footer inference, which cannot prove null partition values.
+	hasBucket := false
+	for _, field := range currentSpec.Fields() {
+		switch field.Transform.(type) {
+		case iceberg.BucketTransform:
+			hasBucket = true
+		}
+	}
+	partitionValues := make(map[int]any, currentSpec.NumFields())
+	for _, field := range currentSpec.Fields() {
+		if value, ok := supplied[field.FieldID]; ok {
+			if field.Transform.PreservesOrder() {
+				// Keep the same lower/upper bound checks as the inference path.
+				inferred := statistics.PartitionValue(field, currentSchema)
+				if inferred != nil && !reflect.DeepEqual(value, inferred) {
+					panic(fmt.Errorf("%w: supplied partition value for field %q (id %d) does not match Parquet bounds: got %v, expected %v",
+						iceberg.ErrInvalidArgument, field.Name, field.FieldID, value, inferred))
+				}
 			}
+			partitionValues[field.FieldID] = value
 
-			partitionVal := statistics.PartitionValue(field, currentSchema)
-			if partitionVal != nil {
-				partitionValues[field.FieldID] = partitionVal
-			}
+			continue
+		}
+		switch field.Transform.(type) {
+		case iceberg.VoidTransform:
+			// Iceberg v1 uses void transforms to drop a partition field
+			// without changing its field ID or position.
+			partitionValues[field.FieldID] = nil
+
+			continue
+		}
+		if hasBucket || !field.Transform.PreservesOrder() {
+			panic(fmt.Errorf("%w: cannot infer partition field %q (id %d) with transform %s; supply WithFilePartitionValues",
+				iceberg.ErrInvalidArgument, field.Name, field.FieldID, field.Transform))
+		}
+
+		partitionVal := statistics.PartitionValue(field, currentSchema)
+		if partitionVal != nil {
+			partitionValues[field.FieldID] = partitionVal
 		}
 	}
 
 	return statistics.ToDataFile(tblutils.DataFileOpts{
-		Schema:          currentSchema,
-		Spec:            currentSpec,
-		Path:            filePath,
-		Format:          iceberg.ParquetFile,
-		Content:         iceberg.EntryContentData,
-		FileSize:        rdr.SourceFileSize(),
-		PartitionValues: partitionValues,
-		SortOrderID:     sortOrderID,
+		Schema:                      currentSchema,
+		Spec:                        currentSpec,
+		Path:                        filePath,
+		Format:                      iceberg.ParquetFile,
+		Content:                     iceberg.EntryContentData,
+		FileSize:                    rdr.SourceFileSize(),
+		PartitionValues:             partitionValues,
+		PreserveNullPartitionValues: true,
+		SortOrderID:                 sortOrderID,
 	})
 }
 
@@ -1976,42 +2170,6 @@ func recordNBytes(rec arrow.RecordBatch) (total int64) {
 	}
 
 	return total
-}
-
-// binPackRecords stops at the first error from itr and stores it in errp.
-// Callers must report *errp after the write finishes (see withReadErr).
-func binPackRecords(itr iter.Seq2[arrow.RecordBatch, error], recordLookback int, targetFileSize int64, errp *error) iter.Seq[[]arrow.RecordBatch] {
-	return internal.PackingIterator(func(yield func(arrow.RecordBatch) bool) {
-		for rec, err := range itr {
-			if err != nil {
-				*errp = err
-
-				return
-			}
-
-			rec.Retain()
-			if !yield(rec) {
-				rec.Release()
-
-				return
-			}
-		}
-	}, targetFileSize, recordLookback, recordNBytes, false)
-}
-
-// withReadErr yields *errp after files, so a read error fails the write instead of being dropped.
-// files must close only after the task iterator that sets *errp has returned.
-func withReadErr(files iter.Seq2[iceberg.DataFile, error], errp *error) iter.Seq2[iceberg.DataFile, error] {
-	return func(yield func(iceberg.DataFile, error) bool) {
-		for f, err := range files {
-			if !yield(f, err) {
-				return
-			}
-		}
-		if *errp != nil {
-			yield(nil, *errp)
-		}
-	}
 }
 
 type recordWritingArgs struct {
@@ -2029,12 +2187,35 @@ type recordWritingArgs struct {
 	// rollingDataWriterQueueCapacity).
 	recordBatchBufferSize int
 	// existingDVs maps a data file path to the positions already deleted from
-	// it: its current deletion vector plus any legacy Parquet position deletes
-	// from before a v2 to v3 upgrade. On the v3 DV write path a file's seed is
-	// folded into its new DV only once the file gets a position not already in
-	// the seed, so a file with nothing new gets no DV and the caller keeps its
-	// existing deletes; otherwise the caller removes what the new DV replaces.
+	// it: its current deletion vector or its folded v2 position deletes. On
+	// the v3 DV write path a file's seed is folded into its new DV only once
+	// the file gets a position not already in the seed, so a file with nothing
+	// new gets no DV and the caller keeps its existing deletes.
 	existingDVs map[string]*dv.RoaringPositionBitmap
+}
+
+func checkPartitionSourceType(field iceberg.PartitionField, sourceType iceberg.Type) error {
+	if err := iceberg.ValidatePartitionTransformSourceType(field.Transform, sourceType); err != nil {
+		return fmt.Errorf("%w: %v", iceberg.ErrInvalidTransform, err)
+	}
+
+	return nil
+}
+
+func checkPartitionSource(field iceberg.PartitionField, schema *iceberg.Schema) error {
+	sourceID := field.FirstSourceID()
+	sourceType, ok := schema.FindTypeByID(sourceID)
+	if !ok {
+		switch field.Transform.(type) {
+		case iceberg.VoidTransform, *iceberg.VoidTransform:
+			// A void partition field may refer to a column dropped from the schema.
+			return nil
+		default:
+			return fmt.Errorf("%w: partition source field %d not found in schema", iceberg.ErrInvalidSchema, sourceID)
+		}
+	}
+
+	return checkPartitionSourceType(field, sourceType)
 }
 
 // checkNoUnknownTransform rejects writes against a spec containing an unknown
@@ -2155,7 +2336,7 @@ func unpartitionedWrite(ctx context.Context, factory *writerFactory, records ite
 		defer close(outputCh)
 		defer factory.stopCount()
 
-		writer := factory.newRollingDataWriter(writerCtx, "", nil, outputCh)
+		writer := factory.newRollingDataWriter(writerCtx, "", nil, outputCh, factory.currentSpec)
 		for rec, err := range records {
 			if err != nil {
 				errCh <- err
@@ -2242,7 +2423,7 @@ func positionDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 	// does not expose a property to opt out. The DV path threads each data
 	// file's spec id and partition record through DVWriter so partitioned
 	// outputs carry the correct manifest-entry partition.
-	if latestMetadata.Version() >= 3 {
+	if latestMetadata.FormatVersion() >= 3 {
 		return positionDeleteRecordsToDataFilesDV(ctx, rootLocation, args, latestMetadata, partitionContextByFilePath)
 	}
 
@@ -2251,43 +2432,26 @@ func positionDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 		args.writeUUID = &u
 	}
 
-	targetFileSize := int64(meta.props.GetInt(WriteTargetFileSizeBytesKey,
-		WriteTargetFileSizeBytesDefault))
+	targetFileSize := int64(meta.props.GetInt(WriteDeleteTargetFileSizeBytesKey,
+		WriteDeleteTargetFileSizeBytesDefault))
 
-	if latestMetadata.PartitionSpec().IsUnpartitioned() {
+	currentSpec := latestMetadata.PartitionSpec()
+	// The unpartitioned writer stamps the current spec on every file, so it is
+	// safe only when every target file was written under that spec.
+	useUnpartitionedWriter := currentSpec.IsUnpartitioned()
+	for _, partition := range partitionContextByFilePath {
+		if int(partition.specID) != currentSpec.ID() {
+			useUnpartitionedWriter = false
+
+			break
+		}
+	}
+	if useUnpartitionedWriter {
 		cw := newConcurrentDataFileWriter(func(rootLocation string, fs iceio.WriteFileIO, meta *MetadataBuilder, props iceberg.Properties, opts ...dataFileWriterOption) (dataFileWriter, error) {
 			return newPositionDeleteWriter(rootLocation, fs, meta, props, opts...)
 		}, withSchemaSanitization(false))
-		var readErr error
-		// The counter is pulled only once tasks is ranged: writeFiles can fail without ranging it, and a pull started
-		// up front would then never be stopped.
-		tasks := func(yield func(WriteTask) bool) {
-			nextCount, stopCount := iter.Pull(args.counter)
-			defer stopCount()
 
-			fileCount := 0
-			for batch := range binPackRecords(args.itr, defaultBinPackLookback, targetFileSize, &readErr) {
-				cnt, _ := nextCount()
-				fileCount++
-				t := WriteTask{
-					Uuid:        *args.writeUUID,
-					ID:          cnt,
-					PartitionID: iceberg.UnpartitionedSpec.ID(),
-					FileCount:   fileCount,
-					Schema:      iceberg.PositionalDeleteSchema,
-					Batches:     batch,
-				}
-				if !yield(t) {
-					for _, b := range t.Batches {
-						b.Release()
-					}
-
-					return
-				}
-			}
-		}
-
-		return withReadErr(cw.writeFiles(ctx, rootLocation, args.fs, meta, meta.props, nil, tasks), &readErr)
+		return cw.writeDeleteRecords(ctx, rootLocation, meta, iceberg.PositionalDeleteSchema, args, targetFileSize)
 	}
 	factory, err := newWriterFactory(rootLocation, args, meta, iceberg.PositionalDeleteSchema, targetFileSize,
 		withContentType(iceberg.EntryContentPosDeletes),
@@ -2297,9 +2461,8 @@ func positionDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 	}
 
 	partitionWriter := newPositionDeletePartitionedFanoutWriter(latestMetadata, partitionContextByFilePath, args.itr, factory)
-	workers := config.EnvConfig.MaxWorkers
 
-	return partitionWriter.Write(ctx, workers)
+	return partitionWriter.Write(ctx)
 }
 
 // positionDeleteRecordsToDataFilesDV produces deletion-vector Puffin output
@@ -2317,15 +2480,12 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 		})
 
 		// args.existingDVs holds, per data file, every position already deleted:
-		// its current DV and any legacy Parquet position deletes from before a
-		// v2 to v3 upgrade. The scan skips positions already present in args.existingDVs
-		// before running delete filters or matchers, and the check below still guards
-		// any direct caller that feeds pre-deleted positions. A file's seed is loaded into the
-		// writer on its first position not already in the seed, so the merged
-		// DV keeps the earlier deletes (dropping them would resurrect those
-		// rows), and a file with nothing new gets no DV: the caller then keeps
-		// its existing deletes instead of superseding them. The spec allows at
-		// most one DV per data file.
+		// its current DV and any v2 position deletes folded in after an upgrade.
+		// The scan that produced args.itr may re-report those positions. A
+		// file's seed is loaded on its first position not already in it, so
+		// the merged DV keeps the earlier deletes, and a file with nothing new
+		// gets no DV: the caller then keeps its existing deletes. The spec
+		// allows at most one DV per data file.
 		hasEntries := false
 		loaded := make(map[string]struct{}, len(args.existingDVs))
 		for batch, err := range args.itr {
@@ -2574,15 +2734,6 @@ func (c convertToIceberg) geoArrowCRSToIcebergCRS(meta geoarrow.Metadata) (strin
 	}
 
 	return projJSONCRSFromTable(fieldID, meta.CRS, c.tableSchema, c.tableProperties)
-}
-
-func geoArrowMetadataToIcebergType(meta geoarrow.Metadata) (iceberg.Type, error) {
-	crs, err := geoArrowCRSToIcebergCRS(meta)
-	if err != nil {
-		return nil, err
-	}
-
-	return geoArrowMetadataToIcebergTypeWithCRS(meta, crs)
 }
 
 func geoArrowMetadataToIcebergTypeWithCRS(meta geoarrow.Metadata, crs string) (iceberg.Type, error) {

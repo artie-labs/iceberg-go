@@ -87,7 +87,7 @@ func TestGlueRoundTripOracle(t *testing.T) {
 	}
 	props[iceio.S3Region] = cfg.Region
 	g.client = glue.NewFromConfig(cfg)
-	cat, err := gluecat.NewCatalog(gluecat.WithAwsConfig(cfg), gluecat.WithAwsProperties(gluecat.AwsProperties(props)))
+	cat, err := gluecat.NewCatalog(gluecat.WithAWSConfig(cfg), gluecat.WithAWSProperties(gluecat.AWSProperties(props)))
 	if err != nil {
 		t.Fatal(err)
 	}

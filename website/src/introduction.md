@@ -21,7 +21,7 @@
 
 Apache Iceberg Go is a Go-native implementation of [Apache Iceberg](https://iceberg.apache.org/), the open table format for analytic datasets. Read and write Iceberg tables from Go services and tooling without a JVM.
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/apache/iceberg-go.svg)](https://pkg.go.dev/github.com/apache/iceberg-go)
+[![Go Reference](https://pkg.go.dev/badge/github.com/artie-labs/iceberg-go.svg)](https://pkg.go.dev/github.com/artie-labs/iceberg-go)
 
 ## Where to start
 

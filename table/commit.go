@@ -18,6 +18,7 @@
 package table
 
 import (
+	"cmp"
 	"errors"
 	"slices"
 )
@@ -66,11 +67,13 @@ func (t *Transaction) TableCommit() (TableCommit, error) {
 		return TableCommit{}, err
 	}
 
-	if t.committed {
-		return TableCommit{}, errors.New("transaction has already been committed")
+	if err := t.checkUsable(); err != nil {
+		return TableCommit{}, err
 	}
-	if t.aborted {
-		return TableCommit{}, errors.New("transaction has been aborted")
+	// TableCommit sends the transaction's original requirements and updates,
+	// which may be stale after a failed commit. Only Commit refreshes them.
+	if t.failedCommits > 0 {
+		return TableCommit{}, errors.New("a previous commit of this transaction failed, call Commit to resume it")
 	}
 
 	if len(meta.updates) == 0 {
@@ -85,6 +88,7 @@ func (t *Transaction) TableCommit() (TableCommit, error) {
 	// their updates stage no ref requirement. The helper returns a fresh
 	// slice, so appending here cannot touch t.reqs.
 	reqs := append(transactionRequirements(t.reqs, t.branch, t.tbl.metadata), AssertTableUUID(meta.uuid))
+	reqs = append(reqs, expirationAssertions(t.tbl.metadata, cmp.Or(t.branch, MainBranch), stagedWalkedRefs(t.expirations), reqs)...)
 
 	updates := make([]Update, len(meta.updates))
 	copy(updates, meta.updates)

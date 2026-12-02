@@ -154,7 +154,7 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 		counter:   internal.Counter(0),
 	}
 
-	dataFiles, err := equalityDeleteRecordsToDataFiles(ctx, t.tbl.Location(), meta, deleteSchema, equalityFieldIDs, args)
+	dataFiles, err := equalityDeleteRecordsToDataFiles(ctx, meta.loc, meta, deleteSchema, equalityFieldIDs, args)
 	if err != nil {
 		return nil, err
 	}
@@ -240,8 +240,8 @@ func equalityDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 		args.writeUUID = &u
 	}
 
-	targetFileSize := int64(meta.props.GetInt(WriteTargetFileSizeBytesKey,
-		WriteTargetFileSizeBytesDefault))
+	targetFileSize := int64(meta.props.GetInt(WriteDeleteTargetFileSizeBytesKey,
+		WriteDeleteTargetFileSizeBytesDefault))
 
 	latestMetadata, err := meta.Build()
 	if err != nil {
@@ -275,30 +275,7 @@ func equalityDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 	cw := newConcurrentDataFileWriter(newEqualityDeleteWriterMaker(deleteSchema, equalityFieldIDs),
 		withSchemaSanitization(false))
 
-	nextCount, stopCount := iter.Pull(args.counter)
-	var readErr error
-	tasks := func(yield func(WriteTask) bool) {
-		defer stopCount()
-
-		fileCount := 0
-		for batch := range binPackRecords(args.itr, defaultBinPackLookback, targetFileSize, &readErr) {
-			cnt, _ := nextCount()
-			fileCount++
-			t := WriteTask{
-				Uuid:        *args.writeUUID,
-				ID:          cnt,
-				PartitionID: iceberg.UnpartitionedSpec.ID(),
-				FileCount:   fileCount,
-				Schema:      deleteSchema,
-				Batches:     batch,
-			}
-			if !yield(t) {
-				return
-			}
-		}
-	}
-
-	return withReadErr(cw.writeFiles(ctx, rootLocation, args.fs, meta, meta.props, nil, tasks), &readErr), nil
+	return cw.writeDeleteRecords(ctx, rootLocation, meta, deleteSchema, args, targetFileSize), nil
 }
 
 // equalityDeleteWriteSchema returns a schema containing the union of equality
@@ -320,14 +297,14 @@ func equalityDeleteWriteSchema(tableSchema *iceberg.Schema, equalityFieldIDs []i
 
 	// Partition source columns not already in the equality key.
 	for _, f := range spec.Fields() {
-		if _, ok := seen[f.SourceID()]; ok {
+		if _, ok := seen[f.FirstSourceID()]; ok {
 			continue
 		}
-		name, ok := tableSchema.FindColumnName(f.SourceID())
+		name, ok := tableSchema.FindColumnName(f.FirstSourceID())
 		if !ok {
-			return nil, fmt.Errorf("%w: partition source field ID %d not found in table schema", iceberg.ErrInvalidSchema, f.SourceID())
+			return nil, fmt.Errorf("%w: partition source field ID %d not found in table schema", iceberg.ErrInvalidSchema, f.FirstSourceID())
 		}
-		seen[f.SourceID()] = struct{}{}
+		seen[f.FirstSourceID()] = struct{}{}
 		names = append(names, name)
 	}
 

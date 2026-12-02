@@ -19,23 +19,22 @@ package view
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net/url"
 	"slices"
+	"time"
 
 	"github.com/artie-labs/iceberg-go"
-	"github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 )
 
 type View struct {
 	identifier       table.Identifier
 	metadata         Metadata
 	metadataLocation string
+	// labels is transient catalog enrichment from the load response; nil when
+	// the catalog returned none. It is excluded from Equals.
+	labels *iceberg.Labels
 }
 
 func (t View) Equals(other View) bool {
@@ -54,12 +53,42 @@ func (t View) Location() string                 { return t.metadata.Location() }
 func (t View) Versions() []*Version             { return t.metadata.Versions() }
 func (t View) Schemas() map[int]*iceberg.Schema { return t.metadata.SchemasByID() }
 
-func New(ident table.Identifier, meta Metadata, metadataLocation string) *View {
-	return &View{
+// Labels returns the catalog-provided labels from the load response, or nil if
+// the catalog returned none. Labels are transient enrichment, not view state.
+// The returned pointer aliases the view's labels and must be treated as
+// read-only; mutating it affects the shared view value.
+func (t View) Labels() *iceberg.Labels { return t.labels }
+
+// Option configures a [View] at construction.
+type Option func(*View)
+
+// noopViewOption is the shared no-op [Option], returned when an option has
+// nothing to apply (e.g. WithLabels(nil)). It mirrors noopTableOption.
+func noopViewOption(*View) {}
+
+// WithLabels attaches catalog-provided labels from a load response to the view.
+// A nil value is ignored, leaving the view's labels nil.
+func WithLabels(l *iceberg.Labels) Option {
+	if l == nil {
+		return noopViewOption
+	}
+
+	return func(v *View) {
+		v.labels = l
+	}
+}
+
+func New(ident table.Identifier, meta Metadata, metadataLocation string, opts ...Option) *View {
+	v := &View{
 		identifier:       slices.Clone(ident),
 		metadata:         meta,
 		metadataLocation: metadataLocation,
 	}
+	for _, opt := range opts {
+		opt(v)
+	}
+
+	return v
 }
 
 func NewFromLocation(
@@ -75,7 +104,7 @@ func NewFromLocation(
 		return nil, err
 	}
 	if rf, ok := fsys.(io.ReadFileIO); ok {
-		data, err := rf.ReadFile(metalocation)
+		data, err := rf.ReadFile(ctx, metalocation)
 		if err != nil {
 			return nil, err
 		}
@@ -84,7 +113,7 @@ func NewFromLocation(
 			return nil, err
 		}
 	} else {
-		f, err := fsys.Open(metalocation)
+		f, err := fsys.Open(ctx, metalocation)
 		if err != nil {
 			return nil, err
 		}
@@ -104,64 +133,85 @@ func NewFromLocation(
 //
 // Note: This function only supports creating new views with format version 1.
 // It does not support updating existing view metadata.
+// representation holds both SQL text and its dialect.
+// WithIORegistry selects the FileIO registry for the metadata write.
+// props configures FileIO and is also persisted in the view metadata. Use
+// CreateViewWithIOProperties to keep storage credentials out of view metadata.
 func CreateView(
 	ctx context.Context,
 	catalogName string,
 	viewIdent table.Identifier,
 	schema *iceberg.Schema,
-	viewSQL string,
+	representation Representation,
 	defaultNS table.Identifier,
 	loc string,
 	props iceberg.Properties,
+	opts ...MetadataIOOption,
 ) (*View, error) {
-	return createView(ctx, catalogName, viewIdent, schema, viewSQL, defaultNS, loc, props, props)
+	return CreateViewWithIOProperties(ctx, catalogName, viewIdent, schema, representation, defaultNS, loc, props, props, opts...)
 }
 
 // CreateViewWithIOProperties creates a view using ioProps to configure the
 // filesystem and metadataProps as the properties persisted in view metadata.
+// representation holds both SQL text and its dialect. WithIORegistry optionally
+// selects the registry used by the write without changing persisted metadata.
 func CreateViewWithIOProperties(
 	ctx context.Context,
 	catalogName string,
 	viewIdent table.Identifier,
 	schema *iceberg.Schema,
-	viewSQL string,
+	representation Representation,
 	defaultNS table.Identifier,
 	loc string,
 	ioProps iceberg.Properties,
 	metadataProps iceberg.Properties,
+	opts ...MetadataIOOption,
 ) (*View, error) {
-	return createView(ctx, catalogName, viewIdent, schema, viewSQL, defaultNS, loc, ioProps, metadataProps)
-}
-
-func createView(
-	ctx context.Context,
-	catalogName string,
-	viewIdent table.Identifier,
-	schema *iceberg.Schema,
-	viewSQL string,
-	defaultNS table.Identifier,
-	loc string,
-	ioProps iceberg.Properties,
-	metadataProps iceberg.Properties,
-) (*View, error) {
-	versionId := int64(1)
-
-	builder, err := NewMetadataBuilder()
-	if err != nil {
-		return nil, err
-	}
-
 	viewVersion, err := NewVersionFromSQL(
-		versionId,
+		InitialVersionID,
 		schema.ID,
-		viewSQL,
+		representation,
 		defaultNS,
 		WithDefaultViewCatalog(catalogName),
 	)
 	if err != nil {
 		return nil, err
 	}
-	viewMD, err := builder.
+
+	return CreateViewFromVersion(ctx, viewIdent, schema, viewVersion, loc, ioProps, metadataProps, opts...)
+}
+
+// CreateViewFromVersion creates a view whose first version is version, kept as
+// given apart from its IDs. A nil default namespace defaults to the view's
+// namespace, a nil summary to the engine name, and a zero timestamp to now.
+// WithIORegistry affects only filesystem resolution for the metadata write.
+func CreateViewFromVersion(
+	ctx context.Context,
+	viewIdent table.Identifier,
+	schema *iceberg.Schema,
+	version *Version,
+	loc string,
+	ioProps iceberg.Properties,
+	metadataProps iceberg.Properties,
+	opts ...MetadataIOOption,
+) (*View, error) {
+	if version == nil {
+		return nil, fmt.Errorf("%w: view version is required", ErrInvalidViewMetadata)
+	}
+
+	viewVersion := version.Clone()
+	viewVersion.VersionID = InitialVersionID
+	if viewVersion.DefaultNamespace == nil && len(viewIdent) > 0 {
+		viewVersion.DefaultNamespace = slices.Clone(viewIdent[:len(viewIdent)-1])
+	}
+	if viewVersion.Summary == nil {
+		viewVersion.Summary = VersionSummary{viewEngineProperty: defaultViewEngine}
+	}
+	if viewVersion.TimestampMS == 0 {
+		viewVersion.TimestampMS = time.Now().UnixMilli()
+	}
+
+	viewMD, err := NewMetadataBuilder().
 		SetLoc(loc).
 		SetCurrentVersion(
 			viewVersion,
@@ -173,43 +223,10 @@ func createView(
 		return nil, err
 	}
 
-	metadataLocation, err := url.JoinPath(loc, "metadata", "view-"+uuid.New().String()+".metadata.json")
+	metadataLocation, _, err := WriteMetadata(ctx, viewMD.Metadata, ioProps, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build view metadata location: %w", err)
-	}
-
-	viewMetadataBytes, err := json.Marshal(viewMD)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal view metadata: %w", err)
-	}
-
-	fs, err := io.LoadFS(ctx, ioProps, metadataLocation)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load filesystem for view metadata: %w", err)
-	}
-
-	wfs, ok := fs.(io.WriteFileIO)
-	if !ok {
-		return nil, errors.New("filesystem IO does not support writing")
-	}
-
-	if err := writeViewMetadata(wfs, metadataLocation, viewMetadataBytes); err != nil {
 		return nil, err
 	}
 
 	return New(viewIdent, viewMD, metadataLocation), nil
-}
-
-func writeViewMetadata(wfs io.WriteFileIO, metadataLocation string, data []byte) (err error) {
-	out, err := wfs.Create(metadataLocation)
-	if err != nil {
-		return fmt.Errorf("failed to create view metadata file: %w", err)
-	}
-	defer internal.CheckedClose(out, &err)
-
-	if _, err := out.Write(data); err != nil {
-		return fmt.Errorf("failed to write view metadata: %w", err)
-	}
-
-	return nil
 }

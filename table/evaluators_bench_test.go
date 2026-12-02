@@ -41,7 +41,7 @@ func BenchmarkManifestEvaluatorBuiltInPartitions(b *testing.B) {
 				summaries := manifestEvaluatorBenchmarkSummaries(fieldCount)
 				manifests := make([]iceberg.ManifestFile, manifestCount)
 				for i := range manifests {
-					manifests[i] = iceberg.NewManifestFile(
+					manifests[i] = iceberg.NewManifestBuilder(
 						2, fmt.Sprintf("manifest-%d.avro", i), 0, int32(spec.ID()), 1,
 					).Partitions(summaries).Build()
 				}
@@ -63,6 +63,65 @@ func BenchmarkManifestEvaluatorBuiltInPartitions(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkManifestEvaluatorPrunesExcludedSingleValue(b *testing.B) {
+	schema := iceberg.NewSchema(1, iceberg.NestedField{
+		ID: 1, Name: "value", Type: iceberg.PrimitiveTypes.Int32, Required: true,
+	})
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000,
+		Name: "value", Transform: iceberg.IdentityTransform{},
+	})
+	value := iceberg.Int32Literal(7)
+	bound, err := value.MarshalBinary()
+	if err != nil {
+		b.Fatal(err)
+	}
+	manifests := make([]iceberg.ManifestFile, 1_000)
+	for i := range manifests {
+		manifests[i] = iceberg.NewManifestBuilder(
+			2, fmt.Sprintf("manifest-%d.avro", i), 0, int32(spec.ID()), 1,
+		).Partitions([]iceberg.FieldSummary{{
+			ContainsNull: false,
+			LowerBound:   &bound,
+			UpperBound:   &bound,
+		}}).Build()
+	}
+
+	for _, tc := range []struct {
+		name   string
+		filter iceberg.BooleanExpression
+	}{
+		{"not_equal", iceberg.NotEqualTo(iceberg.Reference("value"), int32(7))},
+		{"not_in", iceberg.NotIn(iceberg.Reference("value"), int32(5), int32(7))},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			eval, err := newManifestEvaluator(spec, schema, tc.filter, true)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			kept := 0
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				kept = 0
+				for _, manifest := range manifests {
+					matches, err := eval(manifest)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if matches {
+						kept++
+					}
+				}
+				manifestEvaluatorBenchmarkSink = kept
+			}
+			b.ReportMetric(float64(len(manifests)), "manifests/op")
+			b.ReportMetric(float64(len(manifests)-kept), "pruned/op")
+		})
 	}
 }
 
@@ -118,4 +177,45 @@ func manifestEvaluatorBenchmarkSummaries(fieldCount int) []iceberg.FieldSummary 
 	}
 
 	return summaries
+}
+
+func BenchmarkInclusiveMetricsUnfiltered(b *testing.B) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	lower, err := iceberg.NewLiteral(int64(0)).MarshalBinary()
+	if err != nil {
+		b.Fatal(err)
+	}
+	upper, err := iceberg.NewLiteral(int64(100)).MarshalBinary()
+	if err != nil {
+		b.Fatal(err)
+	}
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "mem://metrics.parquet", iceberg.ParquetFile, nil, nil, nil, 100, 1024)
+	if err != nil {
+		b.Fatal(err)
+	}
+	file := builder.ValueCounts(map[int]int64{1: 100}).NullValueCounts(map[int]int64{1: 0}).LowerBoundValues(map[int][]byte{1: lower}).UpperBoundValues(map[int][]byte{1: upper}).Build()
+	for _, tc := range []struct {
+		name string
+		expr iceberg.BooleanExpression
+	}{
+		{"always_true", iceberg.AlwaysTrue{}},
+		{"real_predicate", iceberg.GreaterThan(iceberg.Reference("id"), int64(10))},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			eval, err := newInclusiveMetricsEvaluator(schema, tc.expr, true, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				match, err := eval(file)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if !match {
+					b.Fatal("expected matching file")
+				}
+			}
+		})
+	}
 }

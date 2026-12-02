@@ -45,9 +45,8 @@ type BooleanExprVisitor[T any] interface {
 // methods for visiting bound expressions, because we do casting of literals
 // during binding you can assume that the BoundTerm and the Literal passed
 // to a method have the same type. Sets passed to VisitIn and VisitNotIn are
-// detached when dispatched through VisitBoundPredicate. The internal
-// VisitBoundPredicateRef path may pass borrowed sets to trusted built-in
-// visitors, which must not call Add or mutate their literal values.
+// detached when dispatched through VisitBoundPredicate, so a visitor may
+// modify them without affecting the predicate.
 type BoundBooleanExprVisitor[T any] interface {
 	BooleanExprVisitor[T]
 
@@ -82,9 +81,8 @@ type BoundGeospatialExprVisitor[T any] interface {
 	VisitBBoxNotIntersects(BoundTerm, BoundingBox) T
 }
 
-// boundSetExtremaExprVisitor is consulted only by the borrowed
-// VisitBoundPredicateRef path. The table package's manifest evaluator is
-// currently the only implementation.
+// boundSetExtremaExprVisitor lets trusted evaluators prune an IN predicate
+// from its precomputed minimum and maximum literals.
 type boundSetExtremaExprVisitor[T any] interface {
 	VisitInWithExtrema(BoundTerm, Set[Literal], Literal, Literal) T
 }
@@ -193,17 +191,18 @@ func visitEvaluator(e BooleanExpression, visitor BooleanExprVisitor[bool]) bool 
 // panics with an error wrapping ErrNotImplemented. When reached through VisitExpr
 // that panic is recovered into a returned error; a caller invoking this directly
 // must implement the extension or recover the panic itself.
-// Set predicates are dispatched with detached literal sets. Trusted built-in
-// visitors that need the zero-copy path can use [VisitBoundPredicateRef].
+// Set predicates are dispatched with detached literal sets.
 func VisitBoundPredicate[T any](e BoundPredicate, visitor BoundBooleanExprVisitor[T]) T {
-	return visitBoundPredicate(e, visitor, false)
+	_, trusted := visitor.(trustedBoundSetVisitor)
+
+	return visitBoundPredicate(e, visitor, trusted)
 }
 
-// VisitBoundPredicateRef is the zero-copy dispatch path for trusted visitors
-// inside this module. It is gated by an internal token so external visitors
-// use VisitBoundPredicate and receive a detached set.
-func VisitBoundPredicateRef[T any](e BoundPredicate, visitor BoundBooleanExprVisitor[T], _ internal.BoundPredicateRef) T {
-	return visitBoundPredicate(e, visitor, true)
+// trustedBoundSetVisitor is implemented only inside this module, since
+// outside code cannot name internal.BoundPredicateRef. Such visitors get the
+// predicate's own sets and VisitInWithExtrema, and must not modify the sets.
+type trustedBoundSetVisitor interface {
+	BorrowBoundSets(internal.BoundPredicateRef)
 }
 
 func visitBoundPredicate[T any](e BoundPredicate, visitor BoundBooleanExprVisitor[T], borrowed bool) T {
@@ -453,6 +452,20 @@ func typedCmp[T LiteralType](st StructLike, term BoundTerm, lit Literal) int {
 	return nullsFirstCmp(rhs.Comparator(), v, l)
 }
 
+// Ordinary predicates use the same signed-zero equality as Arrow row filters.
+func typedFloatCmp[T float32 | float64](st StructLike, term BoundTerm, lit Literal) int {
+	rhs := lit.(TypedLiteral[T])
+	compare := rhs.Comparator()
+
+	return nullsFirstCmp(func(a, b T) int {
+		if a == 0 && b == 0 {
+			return 0
+		}
+
+		return compare(a, b)
+	}, typedTermEval[T](st, term), Optional[T]{Valid: true, Val: rhs.Value()})
+}
+
 func doCmp(st StructLike, term BoundTerm, lit Literal) int {
 	// we already properly casted and converted everything during binding
 	// so we can type assert based on the term type
@@ -464,9 +477,9 @@ func doCmp(st StructLike, term BoundTerm, lit Literal) int {
 	case Int64Type:
 		return typedCmp[int64](st, term, lit)
 	case Float32Type:
-		return typedCmp[float32](st, term, lit)
+		return typedFloatCmp[float32](st, term, lit)
 	case Float64Type:
-		return typedCmp[float64](st, term, lit)
+		return typedFloatCmp[float64](st, term, lit)
 	case DateType:
 		return typedCmp[Date](st, term, lit)
 	case TimeType:
@@ -497,20 +510,23 @@ func (e *exprEvaluator) VisitNotEqual(term BoundTerm, lit Literal) bool {
 	return doCmp(e.st, term, lit) != 0
 }
 
+// The ordering comparisons are false for a NaN value, following IEEE 754 as
+// the Arrow row filter does. doCmp alone uses a total order for floating point.
+
 func (e *exprEvaluator) VisitGreater(term BoundTerm, lit Literal) bool {
-	return doCmp(e.st, term, lit) > 0
+	return !e.VisitIsNan(term) && doCmp(e.st, term, lit) > 0
 }
 
 func (e *exprEvaluator) VisitGreaterEqual(term BoundTerm, lit Literal) bool {
-	return doCmp(e.st, term, lit) >= 0
+	return !e.VisitIsNan(term) && doCmp(e.st, term, lit) >= 0
 }
 
 func (e *exprEvaluator) VisitLess(term BoundTerm, lit Literal) bool {
-	return doCmp(e.st, term, lit) < 0
+	return !e.VisitIsNan(term) && doCmp(e.st, term, lit) < 0
 }
 
 func (e *exprEvaluator) VisitLessEqual(term BoundTerm, lit Literal) bool {
-	return doCmp(e.st, term, lit) <= 0
+	return !e.VisitIsNan(term) && doCmp(e.st, term, lit) <= 0
 }
 
 func (e *exprEvaluator) VisitStartsWith(term BoundTerm, lit Literal) bool {
@@ -564,7 +580,11 @@ var _ BoundGeospatialExprVisitor[bool] = (*exprEvaluator)(nil)
 // RewriteNotExpr rewrites a boolean expression to remove "Not" nodes from the expression
 // tree. This is because Projections assume there are no "not" nodes.
 //
-// Not nodes will be replaced with simply calling `Negate` on the child in the tree.
+// Not nodes are replaced by negating the child in the tree. A negated ordering
+// comparison also matches NaN, so NOT(x < 5) becomes x >= 5 OR is_nan(x): NaN
+// fails both x < 5 and x >= 5, and the result must hold for the same rows as
+// the NOT it replaces. That follows IEEE 754 comparison, as a scan's row
+// filter and ExpressionEvaluator do.
 func RewriteNotExpr(expr BooleanExpression) (BooleanExpression, error) {
 	return VisitExpr(expr, rewriteNotVisitor{})
 }
@@ -574,7 +594,49 @@ type rewriteNotVisitor struct{}
 func (rewriteNotVisitor) VisitTrue() BooleanExpression  { return AlwaysTrue{} }
 func (rewriteNotVisitor) VisitFalse() BooleanExpression { return AlwaysFalse{} }
 func (rewriteNotVisitor) VisitNot(child BooleanExpression) BooleanExpression {
-	return child.Negate()
+	return negateKeepingNaN(child)
+}
+
+// negateKeepingNaN negates expr, which contains no Not nodes, adding an is_nan
+// branch to every negated ordering comparison on a floating-point term. And
+// and Or recurse here rather than through Negate, which would drop the branch
+// for their children.
+func negateKeepingNaN(expr BooleanExpression) BooleanExpression {
+	switch e := expr.(type) {
+	case AndExpr:
+		return NewOr(negateKeepingNaN(e.left), negateKeepingNaN(e.right))
+	case OrExpr:
+		return NewAnd(negateKeepingNaN(e.left), negateKeepingNaN(e.right))
+	case UnboundPredicate:
+		if isOrderingOp(e.Op()) {
+			// IsNaN binds to AlwaysFalse for a term that isn't floating point.
+			return NewOr(e.Negate(), IsNaN(e.Term()))
+		}
+	case BoundPredicate:
+		if isOrderingOp(e.Op()) && isFloatingPoint(e.Term().Type()) {
+			return NewOr(e.Negate(), createBoundUnaryPredicate(OpIsNan, e.Term()))
+		}
+	}
+
+	return expr.Negate()
+}
+
+func isOrderingOp(op Operation) bool {
+	switch op {
+	case OpLT, OpLTEQ, OpGT, OpGTEQ:
+		return true
+	}
+
+	return false
+}
+
+func isFloatingPoint(typ Type) bool {
+	switch typ.(type) {
+	case Float32Type, Float64Type:
+		return true
+	}
+
+	return false
 }
 
 func (rewriteNotVisitor) VisitAnd(left, right BooleanExpression) BooleanExpression {
@@ -645,7 +707,8 @@ func (expressionFieldIDs) VisitBound(pred BoundPredicate) map[int]struct{} {
 
 // TranslateColumnNames converts the names of columns in an expression by looking up
 // the field IDs in the file schema. If columns don't exist they are replaced with
-// AlwaysFalse or AlwaysTrue depending on the operator.
+// AlwaysFalse or AlwaysTrue depending on the operator and, for a predicate that
+// is NULL for a null value, on whether it is under NOT.
 func TranslateColumnNames(expr BooleanExpression, fileSchema *Schema) (BooleanExpression, error) {
 	res, extracts, err := TranslateColumnNamesForScan(expr, fileSchema)
 	if err != nil {
@@ -679,7 +742,46 @@ func TranslateColumnNamesForScan(expr BooleanExpression, fileSchema *Schema) (Bo
 		return nil, nil, err
 	}
 
-	return res, tr.columns, nil
+	return resolveNullColumns(res, false), tr.columns, nil
+}
+
+// nullColumn stands for a predicate over a column that is null for every row
+// of a file, which is NULL rather than false. resolveNullColumns replaces it
+// before translation returns, and it must not escape TranslateColumnNamesForScan:
+// Op reports OpFalse, which is only right where no NOT applies.
+type nullColumn struct{}
+
+func (nullColumn) String() string            { return "NullColumn()" }
+func (nullColumn) Op() Operation             { return OpFalse }
+func (nullColumn) Negate() BooleanExpression { return nullColumn{} }
+func (nullColumn) Equals(other BooleanExpression) bool {
+	_, ok := other.(nullColumn)
+
+	return ok
+}
+
+// resolveNullColumns replaces each nullColumn so that the expression is true
+// for exactly the rows it is true for under three-valued logic, as the row
+// filter evaluates a stored null. AND and OR are monotone, so a NULL can be
+// read as false under an even number of NOTs and as true under an odd number:
+// NOT(x = 5) must stay NULL, not become true.
+func resolveNullColumns(expr BooleanExpression, negated bool) BooleanExpression {
+	switch e := expr.(type) {
+	case nullColumn:
+		if negated {
+			return AlwaysTrue{}
+		}
+
+		return AlwaysFalse{}
+	case NotExpr:
+		return NewNot(resolveNullColumns(e.child, !negated))
+	case AndExpr:
+		return NewAnd(resolveNullColumns(e.left, negated), resolveNullColumns(e.right, negated))
+	case OrExpr:
+		return NewOr(resolveNullColumns(e.left, negated), resolveNullColumns(e.right, negated))
+	}
+
+	return expr
 }
 
 type scanTranslator struct {
@@ -712,6 +814,20 @@ func (*scanTranslator) VisitOr(left, right BooleanExpression) BooleanExpression 
 
 func (*scanTranslator) VisitUnbound(pred UnboundPredicate) BooleanExpression {
 	panic(fmt.Errorf("%w: expected bound predicate, got: %s", ErrInvalidArgument, pred.Term()))
+}
+
+// nullColumnResult folds a predicate over a column that is null for every row
+// of a file. IsNull and NotNaN match a null, as they do for a stored null in
+// the row filter, and NotNull and IsNaN don't. Every other predicate is NULL.
+func nullColumnResult(op Operation) BooleanExpression {
+	switch op {
+	case OpIsNull, OpNotNan:
+		return AlwaysTrue{}
+	case OpNotNull, OpIsNan:
+		return AlwaysFalse{}
+	default:
+		return nullColumn{}
+	}
 }
 
 func (t *scanTranslator) extractRef(ext BoundExtract) Reference {
@@ -802,14 +918,10 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 	var ref Reference
 	if ext, ok := pred.Term().(BoundExtract); ok {
 		// If the variant column is absent from this file, the extracted path is null
-		// for every row: IsNull matches, everything else cannot. Handle it here rather
-		// than fabricating an all-null derived column downstream.
+		// for every row. Handle it here rather than fabricating an all-null derived
+		// column downstream.
 		if _, found := t.fileSchema.FindColumnName(ext.Ref().Field().ID); !found {
-			if pred.Op() == OpIsNull {
-				return AlwaysTrue{}
-			}
-
-			return AlwaysFalse{}
+			return nullColumnResult(pred.Op())
 		}
 		ref = t.extractRef(ext)
 	} else {
@@ -822,11 +934,7 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 			// its default is not a file-wide constant. Preserve the existing
 			// missing-column behavior until translation has row-level parent state.
 			if field.InitialDefault == nil || len(pred.Ref().PosPath()) > 1 {
-				if pred.Op() == OpIsNull {
-					return AlwaysTrue{}
-				}
-
-				return AlwaysFalse{}
+				return nullColumnResult(pred.Op())
 			}
 			// The spec requires geo defaults to be null, but fail open for metadata
 			// written by non-conforming V3 writers rather than aborting the scan.

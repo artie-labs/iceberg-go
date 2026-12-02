@@ -23,7 +23,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +35,7 @@ import (
 )
 
 func TestOauth2AuthManager_AuthHeader_StaticToken(t *testing.T) {
-	manager := &Oauth2AuthManager{
+	manager := &OAuth2AuthManager{
 		tokenSource: oauth2.StaticTokenSource(&oauth2.Token{
 			AccessToken: "static_token",
 			TokenType:   "Bearer",
@@ -75,7 +78,7 @@ func TestOauth2AuthManager_AuthHeader_FetchToken_Success(t *testing.T) {
 	}
 
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, server.Client())
-	manager := &Oauth2AuthManager{
+	manager := &OAuth2AuthManager{
 		tokenSource: cfg.TokenSource(ctx),
 	}
 
@@ -107,7 +110,7 @@ func TestOauth2AuthManager_AuthHeader_FetchToken_ErrorResponse(t *testing.T) {
 	}
 
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, server.Client())
-	manager := &Oauth2AuthManager{
+	manager := &OAuth2AuthManager{
 		tokenSource: cfg.TokenSource(ctx),
 	}
 
@@ -116,4 +119,152 @@ func TestOauth2AuthManager_AuthHeader_FetchToken_ErrorResponse(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrOAuthError), "error should wrap ErrOAuthError")
 	assert.Contains(t, err.Error(), "invalid_client")
 	assert.Contains(t, err.Error(), "Invalid client credentials")
+}
+
+func TestOauth2AuthManager_AuthHeaderWithContext_CallerDeadline(t *testing.T) {
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	// The token endpoint stalls until the test ends. Nothing cancels the refresh
+	// request itself, so the release must come before server.Close waits on it.
+	release := make(chan struct{})
+	defer close(release)
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	})
+
+	cfg := &clientcredentials.Config{
+		ClientID:     "client",
+		ClientSecret: "secret",
+		TokenURL:     server.URL + "/oauth/token",
+		AuthStyle:    oauth2.AuthStyleInParams,
+	}
+
+	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient, server.Client())
+	manager := &OAuth2AuthManager{
+		tokenSource: cfg.TokenSource(tokenCtx),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := manager.AuthHeaderWithContext(ctx)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// blockingTokenSource counts Token calls and holds each until released.
+type blockingTokenSource struct {
+	calls   atomic.Int32
+	release chan struct{}
+}
+
+func (s *blockingTokenSource) Token() (*oauth2.Token, error) {
+	s.calls.Add(1)
+	<-s.release
+
+	return &oauth2.Token{AccessToken: "shared_token", TokenType: "Bearer"}, nil
+}
+
+func TestOauth2AuthManager_AuthHeaderWithContext_SharesRefresh(t *testing.T) {
+	source := &blockingTokenSource{release: make(chan struct{})}
+	manager := &OAuth2AuthManager{tokenSource: source}
+
+	// Concurrent callers give up before the refresh completes.
+	var callers sync.WaitGroup
+	for range 5 {
+		callers.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_, _, err := manager.AuthHeaderWithContext(ctx)
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+	callers.Wait()
+	assert.EqualValues(t, 1, source.calls.Load(), "waiting callers must share one refresh")
+
+	// The shared refresh completes in the background and serves later callers.
+	close(source.release)
+	key, value, err := manager.AuthHeader()
+	require.NoError(t, err)
+	assert.Equal(t, "Authorization", key)
+	assert.Equal(t, "Bearer shared_token", value)
+}
+
+// sequenceTokenSource returns its tokens in order, repeating the last one, and
+// counts Token calls.
+type sequenceTokenSource struct {
+	tokens []*oauth2.Token
+	err    error
+	calls  atomic.Int32
+}
+
+func (s *sequenceTokenSource) Token() (*oauth2.Token, error) {
+	n := int(s.calls.Add(1))
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	return s.tokens[min(n, len(s.tokens))-1], nil
+}
+
+func TestNewOauth2AuthManager_ReusesValidToken(t *testing.T) {
+	// An empty TokenType defaults to Bearer, as oauth2.Token.Type does.
+	source := &sequenceTokenSource{tokens: []*oauth2.Token{
+		{AccessToken: "a", Expiry: time.Now().Add(time.Hour)},
+	}}
+	manager := NewOAuth2AuthManager(source)
+
+	for range 3 {
+		key, value, err := manager.AuthHeader()
+		require.NoError(t, err)
+		assert.Equal(t, "Authorization", key)
+		assert.Equal(t, "Bearer a", value)
+	}
+	assert.EqualValues(t, 1, source.calls.Load(), "a valid token must be reused, not refetched per request")
+}
+
+func TestNewOauth2AuthManager_RefreshesExpiredToken(t *testing.T) {
+	source := &sequenceTokenSource{tokens: []*oauth2.Token{
+		{AccessToken: "a", TokenType: "Bearer", Expiry: time.Now().Add(-time.Minute)},
+		{AccessToken: "b", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+	}}
+	manager := NewOAuth2AuthManager(source)
+
+	for _, want := range []string{"Bearer a", "Bearer b", "Bearer b"} {
+		_, value, err := manager.AuthHeaderWithContext(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, want, value)
+	}
+	assert.EqualValues(t, 2, source.calls.Load())
+}
+
+func TestNewOauth2AuthManager_RetrieveErrorIsOAuthError(t *testing.T) {
+	manager := NewOAuth2AuthManager(&sequenceTokenSource{err: &oauth2.RetrieveError{
+		ErrorCode:        "invalid_grant",
+		ErrorDescription: "Token has been expired or revoked.",
+	}})
+
+	_, _, err := manager.AuthHeader()
+	require.ErrorIs(t, err, ErrOAuthError)
+	assert.Contains(t, err.Error(), "invalid_grant")
+	assert.Contains(t, err.Error(), "Token has been expired or revoked.")
+}
+
+func TestNewOauth2AuthManager_CanceledContextSkipsSource(t *testing.T) {
+	source := &sequenceTokenSource{tokens: []*oauth2.Token{{AccessToken: "a"}}}
+	manager := NewOAuth2AuthManager(source)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := manager.AuthHeaderWithContext(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, source.calls.Load(), "a canceled caller must not trigger a refresh")
+}
+
+func TestNewOauth2AuthManager_NilSourcePanics(t *testing.T) {
+	assert.PanicsWithValue(t, "rest: NewOAuth2AuthManager called with a nil oauth2.TokenSource", func() {
+		NewOAuth2AuthManager(nil)
+	})
 }

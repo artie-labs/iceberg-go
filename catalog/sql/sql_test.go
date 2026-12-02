@@ -18,6 +18,7 @@
 package sql_test
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -27,14 +28,16 @@ import (
 	"io"
 	"maps"
 	"math/rand/v2"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -47,6 +50,7 @@ import (
 	_ "github.com/artie-labs/iceberg-go/io/gocloud"
 	"github.com/artie-labs/iceberg-go/metrics"
 	"github.com/artie-labs/iceberg-go/table"
+	"github.com/artie-labs/iceberg-go/view"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,7 +59,7 @@ import (
 )
 
 var tableSchemaNested = iceberg.NewSchemaWithIdentifiers(1,
-	[]int{1},
+	[]int{2},
 	iceberg.NestedField{
 		ID: 1, Name: "foo", Type: iceberg.PrimitiveTypes.String, Required: false,
 	},
@@ -66,48 +70,27 @@ var tableSchemaNested = iceberg.NewSchemaWithIdentifiers(1,
 		ID: 3, Name: "baz", Type: iceberg.PrimitiveTypes.Bool, Required: false,
 	},
 	iceberg.NestedField{
-		ID: 4, Name: "qux", Required: true, Type: &iceberg.ListType{
-			ElementID: 5, Element: iceberg.PrimitiveTypes.String, ElementRequired: true,
-		},
+		ID: 4, Name: "qux", Required: true, Type: iceberg.NewListType(5, iceberg.PrimitiveTypes.String, true),
 	},
 	iceberg.NestedField{
 		ID: 6, Name: "quux",
-		Type: &iceberg.MapType{
-			KeyID:   7,
-			KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 8,
-			ValueType: &iceberg.MapType{
-				KeyID:         9,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       10,
-				ValueType:     iceberg.PrimitiveTypes.Int32,
-				ValueRequired: true,
-			},
-			ValueRequired: true,
-		},
+		Type:     iceberg.NewMapType(7, iceberg.PrimitiveTypes.String, 8, iceberg.NewMapType(9, iceberg.PrimitiveTypes.String, 10, iceberg.PrimitiveTypes.Int32, true), true),
 		Required: true,
 	},
 	iceberg.NestedField{
-		ID: 11, Name: "location", Type: &iceberg.ListType{
-			ElementID: 12, Element: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 13, Name: "latitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
-					{ID: 14, Name: "longitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
-				},
-			},
-			ElementRequired: true,
-		},
+		ID: 11, Name: "location", Type: iceberg.NewListType(12, iceberg.NewStructType(
+			iceberg.NestedField{ID: 13, Name: "latitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
+			iceberg.NestedField{ID: 14, Name: "longitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
+		), true),
 		Required: true,
 	},
 	iceberg.NestedField{
 		ID:   15,
 		Name: "person",
-		Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 16, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
-				{ID: 17, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-			},
-		},
+		Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 16, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+			iceberg.NestedField{ID: 17, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		),
 		Required: false,
 	},
 )
@@ -134,8 +117,34 @@ func TestNewCatalogInvalidDialect(t *testing.T) {
 	assert.NoError(t, err)
 	defer sqldb.Close()
 
-	_, err = sqlcat.NewCatalog("default", sqldb, "foobar", nil)
+	_, err = sqlcat.NewCatalog(context.Background(), "default", sqldb, "foobar", nil)
 	assert.ErrorContains(t, err, "unsupported sql dialect")
+}
+
+func TestNewCatalogCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, initTables := range []string{"true", "false"} {
+		t.Run("init_catalog_tables="+initTables, func(t *testing.T) {
+			sqldb, err := sql.Open(sqliteshim.ShimName, ":memory:")
+			require.NoError(t, err)
+			defer sqldb.Close()
+
+			_, err = sqlcat.NewCatalog(ctx, "default", sqldb, sqlcat.SQLite, iceberg.Properties{
+				"init_catalog_tables": initTables,
+			})
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+	}
+
+	_, err := catalog.Load(ctx, "sql", iceberg.Properties{
+		sqlcat.DriverKey:  sqliteshim.ShimName,
+		sqlcat.DialectKey: string(sqlcat.SQLite),
+		"uri":             ":memory:",
+		"type":            "sql",
+	})
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func randomString(n int) string {
@@ -193,8 +202,18 @@ func (s *SqliteCatalogTestSuite) SetupTest() {
 	s.Require().NoError(err)
 }
 
+// catalogUri returns the file-backed SQLite DSN the whole suite shares, with a
+// busy timeout on every pooled connection; mattn and modernc both read
+// _busy_timeout. Catalog write transactions take the write lock before they
+// read, so a contended writer waits up to the timeout.
 func (s *SqliteCatalogTestSuite) catalogUri() string {
-	return "file://" + filepath.Join(s.warehouse, "sql-catalog.db")
+	return s.catalogURIWithBusyTimeout(5 * time.Second)
+}
+
+// catalogURIWithBusyTimeout returns the suite's DSN with another busy timeout.
+func (s *SqliteCatalogTestSuite) catalogURIWithBusyTimeout(timeout time.Duration) string {
+	return "file://" + filepath.Join(s.warehouse, "sql-catalog.db") +
+		"?_busy_timeout=" + strconv.FormatInt(timeout.Milliseconds(), 10)
 }
 
 func (s *SqliteCatalogTestSuite) confirmNoTables(db *sql.DB) {
@@ -637,7 +656,7 @@ func (s *SqliteCatalogTestSuite) TestV0SchemaViewOperationsUnsupported() {
 	})
 	viewID := []string{nsName, tableName()}
 
-	err := cat.CreateView(ctx, viewID, schema, "SELECT 1", nil)
+	err := createTestView(ctx, cat, viewID, schema, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
 	s.ErrorContains(err, "V0", "CreateView must be rejected on a V0 catalog")
 
 	_, err = cat.LoadView(ctx, viewID)
@@ -700,7 +719,7 @@ func (s *SqliteCatalogTestSuite) TestGenuineV0RowSurvivesMigrationForCommitAndRe
 		var got sql.NullString
 		qErr := sqldb.QueryRow(
 			`SELECT iceberg_type FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ? AND table_name = ?`,
-			"default", nsStr, catalog.TableNameFromIdent(tblID),
+			"default", nsStr, catalog.ObjectNameFromIdent(tblID),
 		).Scan(&got)
 		s.Require().NoError(qErr)
 
@@ -725,7 +744,7 @@ func (s *SqliteCatalogTestSuite) TestGenuineV0RowSurvivesMigrationForCommitAndRe
 	_, err = sqldb.Exec(
 		`UPDATE iceberg_tables SET iceberg_type = NULL `+
 			`WHERE catalog_name = ? AND table_namespace = ? AND table_name = ?`,
-		"default", nsStr, catalog.TableNameFromIdent(tblID),
+		"default", nsStr, catalog.ObjectNameFromIdent(tblID),
 	)
 	s.Require().NoError(err)
 
@@ -992,7 +1011,7 @@ func (s *SqliteCatalogTestSuite) TestCreateV1Table() {
 
 		s.FileExists(strings.TrimPrefix(tbl.MetadataLocation(), "file://"))
 		s.Equal(0, tbl.SortOrder().OrderID())
-		s.Equal(1, tbl.Metadata().Version())
+		s.Equal(1, tbl.Metadata().FormatVersion())
 		s.True(tbl.Spec().Equals(*iceberg.UnpartitionedSpec))
 		s.NoError(tt.cat.DropTable(context.Background(), tt.tblID))
 	}
@@ -1067,7 +1086,7 @@ func (s *SqliteCatalogTestSuite) TestCreateTableWithGivenLocation() {
 
 	for _, tt := range tests {
 		ns := catalog.NamespaceFromIdent(tt.tblID)
-		tblName := catalog.TableNameFromIdent(tt.tblID)
+		tblName := catalog.ObjectNameFromIdent(tt.tblID)
 
 		location := fmt.Sprintf("file://%s/%s.db/%s-given",
 			s.warehouse, tt.cat.Name(), tblName)
@@ -1199,30 +1218,233 @@ func (s *SqliteCatalogTestSuite) TestListNamespaces() {
 		s.Require().NoError(cat.CreateNamespace(ctx, ns1, nil))
 		s.Require().NoError(cat.CreateNamespace(ctx, ns2, nil))
 
+		// The root lists first levels only, so ns2 appears as its first level.
 		nslist, err := cat.ListNamespaces(ctx, nil)
 		s.Require().NoError(err)
-		s.Len(nslist, 2)
-		s.Contains(nslist, ns1)
-		s.Contains(nslist, ns2)
+		s.ElementsMatch([]table.Identifier{ns1, ns2[:1]}, nslist)
 
 		ns, err := cat.ListNamespaces(ctx, ns1)
 		s.Require().NoError(err)
-		s.Len(ns, 1)
-		s.Equal(ns1, ns[0])
+		s.Empty(ns)
 
 		ns, err = cat.ListNamespaces(ctx, ns2)
 		s.Require().NoError(err)
-		s.Len(ns, 1)
-		s.Equal(ns2, ns[0])
+		s.Empty(ns)
 
 		_, err = cat.ListNamespaces(ctx, table.Identifier{"does_not_exist"})
 		s.ErrorIs(err, catalog.ErrNoSuchNamespace)
 
-		ns, err = cat.ListNamespaces(ctx, nil)
+		// A parent created only through its child is listed, and exists for
+		// every read, so the hierarchy can be walked from the root.
+		implied := table.Identifier{databaseName()}
+		impliedChild := append(slices.Clone(implied), "child")
+		s.Require().NoError(cat.CreateNamespace(ctx, impliedChild, nil))
+
+		nslist, err = cat.ListNamespaces(ctx, nil)
 		s.Require().NoError(err)
-		s.Len(ns, 2)
-		s.Equal(ns1, ns[0])
-		s.Equal(ns2, ns[1])
+		s.Contains(nslist, implied)
+		ns, err = cat.ListNamespaces(ctx, implied)
+		s.Require().NoError(err)
+		s.Equal([]table.Identifier{impliedChild}, ns)
+		ns, err = cat.ListNamespaces(ctx, impliedChild)
+		s.Require().NoError(err)
+		s.Empty(ns)
+
+		exists, err := cat.CheckNamespaceExists(ctx, implied)
+		s.Require().NoError(err)
+		s.True(exists)
+		exists, err = cat.CheckNamespaceExists(ctx, nil)
+		s.Require().NoError(err)
+		s.False(exists)
+		props, err := cat.LoadNamespaceProperties(ctx, implied)
+		s.Require().NoError(err)
+		s.Empty(props)
+		for _, err := range cat.ListTables(ctx, implied) {
+			s.Require().NoError(err)
+		}
+		for _, err := range cat.ListViews(ctx, implied) {
+			s.Require().NoError(err)
+		}
+		s.ErrorIs(cat.DropNamespace(ctx, implied), catalog.ErrNamespaceNotEmpty)
+
+		// Creating the parent itself still succeeds.
+		s.Require().NoError(cat.CreateNamespace(ctx, implied, nil))
+		s.ErrorIs(cat.CreateNamespace(ctx, implied, nil), catalog.ErrNamespaceAlreadyExists)
+	}
+}
+
+func (s *SqliteCatalogTestSuite) TestCreateInNamespaceWithOnlyChildren() {
+	for _, cat := range []*sqlcat.Catalog{s.getCatalogMemory(), s.getCatalogSqlite()} {
+		ctx := context.Background()
+		schema := iceberg.NewSchema(1, iceberg.NestedField{
+			ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
+		})
+
+		// Each operation gets its own namespace that has only a child and no
+		// row of its own, so one operation's table row cannot satisfy another
+		// operation's existence check.
+		childrenOnly := func() table.Identifier {
+			ns := table.Identifier{databaseName()}
+			s.Require().NoError(cat.CreateNamespace(ctx, append(slices.Clone(ns), "child"), nil))
+
+			exists, err := cat.CheckNamespaceExists(ctx, ns)
+			s.Require().NoError(err)
+			s.Require().True(exists)
+
+			return ns
+		}
+
+		// CheckNamespaceExists is true, so tables and views can be created
+		// there, and a table can be renamed into it.
+		createNS := childrenOnly()
+		_, err := cat.CreateTable(ctx, append(slices.Clone(createNS), tableName()), tableSchemaNested)
+		s.Require().NoError(err)
+
+		renameNS := childrenOnly()
+		other := table.Identifier{databaseName()}
+		s.Require().NoError(cat.CreateNamespace(ctx, other, nil))
+		moved := append(slices.Clone(renameNS), tableName())
+		_, err = cat.CreateTable(ctx, append(slices.Clone(other), tableName()), tableSchemaNested)
+		s.Require().NoError(err)
+		for id, err := range cat.ListTables(ctx, other) {
+			s.Require().NoError(err)
+			_, err = cat.RenameTable(ctx, id, moved)
+			s.Require().NoError(err)
+		}
+
+		viewNS := childrenOnly()
+		createdView := append(slices.Clone(viewNS), tableName())
+		s.Require().NoError(createTestView(ctx, cat, createdView, schema,
+			view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil))
+
+		renameViewNS := childrenOnly()
+		movedView := append(slices.Clone(renameViewNS), tableName())
+		_, err = cat.RenameView(ctx, createdView, movedView)
+		s.Require().NoError(err)
+
+		commitNS := childrenOnly()
+		_, _, err = cat.CommitTable(ctx, append(slices.Clone(commitNS), tableName()),
+			[]table.Requirement{table.AssertCreate()}, []table.Update{
+				table.NewSetLocationUpdate("file:///tmp/warehouse/" + strings.Join(commitNS, "/")),
+			})
+		s.Require().NoError(err)
+
+		// A namespace with neither a row nor children still does not exist.
+		missing := table.Identifier{databaseName()}
+		_, err = cat.CreateTable(ctx, append(slices.Clone(missing), tableName()), tableSchemaNested)
+		s.ErrorIs(err, catalog.ErrNoSuchNamespace)
+		_, err = cat.RenameTable(ctx, moved, append(slices.Clone(missing), tableName()))
+		s.ErrorIs(err, catalog.ErrNoSuchNamespace)
+		s.ErrorIs(createTestView(ctx, cat, append(slices.Clone(missing), tableName()), schema,
+			view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil), catalog.ErrNoSuchNamespace)
+		_, err = cat.RenameView(ctx, movedView, append(slices.Clone(missing), tableName()))
+		s.ErrorIs(err, catalog.ErrNoSuchNamespace)
+		_, _, err = cat.CommitTable(ctx, append(slices.Clone(missing), tableName()),
+			[]table.Requirement{table.AssertCreate()}, []table.Update{
+				table.NewSetLocationUpdate("file:///tmp/warehouse/" + strings.Join(missing, "/")),
+			})
+		s.ErrorIs(err, catalog.ErrNoSuchNamespace)
+	}
+}
+
+func (s *SqliteCatalogTestSuite) TestDropNamespaceWithChildOnlyInTableRow() {
+	cat := s.getCatalogSqlite()
+	ctx := context.Background()
+	parent := table.Identifier{databaseName()}
+	child := append(slices.Clone(parent), "child")
+	s.Require().NoError(cat.CreateNamespace(ctx, parent, nil))
+	s.Require().NoError(cat.CreateNamespace(ctx, child, nil))
+	_, err := cat.CreateTable(ctx, append(slices.Clone(child), tableName()), tableSchemaNested)
+	s.Require().NoError(err)
+
+	// Leave the child only in iceberg_tables, as catalogs without
+	// namespace property rows do.
+	sqldb := s.getDB()
+	defer sqldb.Close()
+	_, err = sqldb.Exec(`DELETE FROM iceberg_namespace_properties WHERE catalog_name = ? AND namespace = ?`,
+		cat.Name(), strings.Join(child, "."))
+	s.Require().NoError(err)
+
+	children, err := cat.ListNamespaces(ctx, parent)
+	s.Require().NoError(err)
+	s.Equal([]table.Identifier{child}, children)
+	s.ErrorIs(cat.DropNamespace(ctx, parent), catalog.ErrNamespaceNotEmpty)
+}
+
+func (s *SqliteCatalogTestSuite) TestDropNamespaceWithDottedChild() {
+	for _, cat := range []*sqlcat.Catalog{s.getCatalogMemory(), s.getCatalogSqlite()} {
+		ctx := context.Background()
+		parent := table.Identifier{databaseName()}
+		// The dotted level forces the JSON-encoded storage key.
+		child := append(slices.Clone(parent), "x.y")
+		s.Require().NoError(cat.CreateNamespace(ctx, parent, nil))
+		s.Require().NoError(cat.CreateNamespace(ctx, child, nil))
+
+		children, err := cat.ListNamespaces(ctx, parent)
+		s.Require().NoError(err)
+		s.Equal([]table.Identifier{child}, children)
+		s.ErrorIs(cat.DropNamespace(ctx, parent), catalog.ErrNamespaceNotEmpty)
+
+		s.Require().NoError(cat.DropNamespace(ctx, child))
+		s.Require().NoError(cat.DropNamespace(ctx, parent))
+	}
+}
+
+func (s *SqliteCatalogTestSuite) TestNamespaceLevelsCompareCase() {
+	for _, cat := range []*sqlcat.Catalog{s.getCatalogMemory(), s.getCatalogSqlite()} {
+		ctx := context.Background()
+		lower := table.Identifier{databaseName()}
+		// SQLite's LIKE ignores ASCII case, so the query alone would treat
+		// this as a child of lower.
+		upperChild := table.Identifier{strings.ToUpper(lower[0]), "eu"}
+		s.Require().NoError(cat.CreateNamespace(ctx, lower, nil))
+		s.Require().NoError(cat.CreateNamespace(ctx, upperChild, nil))
+
+		root, err := cat.ListNamespaces(ctx, nil)
+		s.Require().NoError(err)
+		s.ElementsMatch([]table.Identifier{lower, upperChild[:1]}, root)
+		children, err := cat.ListNamespaces(ctx, lower)
+		s.Require().NoError(err)
+		s.Empty(children)
+		s.ErrorIs(cat.DropNamespace(ctx, upperChild[:1]), catalog.ErrNamespaceNotEmpty)
+		s.Require().NoError(cat.DropNamespace(ctx, lower))
+
+		exists, err := cat.CheckNamespaceExists(ctx, lower)
+		s.Require().NoError(err)
+		s.False(exists)
+		exists, err = cat.CheckNamespaceExists(ctx, upperChild[:1])
+		s.Require().NoError(err)
+		s.True(exists)
+	}
+}
+
+func (s *SqliteCatalogTestSuite) TestNestedNamespaces() {
+	catalogs := []*sqlcat.Catalog{s.getCatalogMemory(), s.getCatalogSqlite()}
+
+	for _, cat := range catalogs {
+		ctx := context.Background()
+		parent := table.Identifier{databaseName()}
+		child := append(slices.Clone(parent), "child")
+		grandchild := append(slices.Clone(child), "grandchild")
+		for _, ns := range []table.Identifier{parent, child, grandchild} {
+			s.Require().NoError(cat.CreateNamespace(ctx, ns, nil))
+		}
+
+		root, err := cat.ListNamespaces(ctx, nil)
+		s.Require().NoError(err)
+		s.Equal([]table.Identifier{parent}, root)
+		children, err := cat.ListNamespaces(ctx, parent)
+		s.Require().NoError(err)
+		s.Equal([]table.Identifier{child}, children)
+		children, err = cat.ListNamespaces(ctx, child)
+		s.Require().NoError(err)
+		s.Equal([]table.Identifier{grandchild}, children)
+
+		s.ErrorIs(cat.DropNamespace(ctx, parent), catalog.ErrNamespaceNotEmpty)
+		s.ErrorIs(cat.DropNamespace(ctx, child), catalog.ErrNamespaceNotEmpty)
+		for _, ns := range []table.Identifier{grandchild, child, parent} {
+			s.Require().NoError(cat.DropNamespace(ctx, ns))
+		}
 	}
 }
 
@@ -1241,19 +1463,21 @@ func (s *SqliteCatalogTestSuite) TestDottedNamespaceComponentsRemainDistinct() {
 		s.Require().NoError(cat.CreateNamespace(ctx, dottedChild, nil))
 		s.Require().NoError(cat.CreateNamespace(ctx, hierarchicalChild, nil))
 
+		// "company_.<tag>" is one level of dotted, but only a prefix of
+		// hierarchical's first two levels, so the root lists both separately.
 		namespaces, err := cat.ListNamespaces(ctx, nil)
 		s.Require().NoError(err)
-		s.Contains(namespaces, dotted)
-		s.Contains(namespaces, hierarchical)
-		s.Contains(namespaces, dottedChild)
-		s.Contains(namespaces, hierarchicalChild)
+		s.Contains(namespaces, dotted[:1])
+		s.Contains(namespaces, hierarchical[:1])
+		s.NotContains(namespaces, dotted)
+		s.NotContains(namespaces, hierarchical)
 
 		dottedNamespaces, err := cat.ListNamespaces(ctx, dotted)
 		s.Require().NoError(err)
-		s.ElementsMatch([]table.Identifier{dotted, dottedChild}, dottedNamespaces)
+		s.ElementsMatch([]table.Identifier{dottedChild}, dottedNamespaces)
 		hierarchicalNamespaces, err := cat.ListNamespaces(ctx, hierarchical)
 		s.Require().NoError(err)
-		s.ElementsMatch([]table.Identifier{hierarchical, hierarchicalChild}, hierarchicalNamespaces)
+		s.ElementsMatch([]table.Identifier{hierarchicalChild}, hierarchicalNamespaces)
 
 		dottedProps, err := cat.LoadNamespaceProperties(ctx, dotted)
 		s.Require().NoError(err)
@@ -1317,7 +1541,7 @@ func (s *SqliteCatalogTestSuite) TestDottedNamespaceUsesOwnLocationProperties() 
 		s.Equal(location+"/orders", createdTable.Location())
 
 		viewIdent := append(slices.Clone(namespace), "orders_view")
-		s.Require().NoError(cat.CreateView(ctx, viewIdent, tableSchemaNested, "SELECT * FROM orders", nil))
+		s.Require().NoError(createTestView(ctx, cat, viewIdent, tableSchemaNested, view.Representation{SQL: "SELECT * FROM orders", Dialect: "spark"}, nil))
 		createdView, err := cat.LoadView(ctx, viewIdent)
 		s.Require().NoError(err)
 		s.Equal(location+"/orders_view", createdView.Location())
@@ -1351,7 +1575,7 @@ func (s *SqliteCatalogTestSuite) TestLegacyNamespaceEncodingPrefixRemainsReadabl
 	s.True(exists)
 	children, err := cat.ListNamespaces(ctx, legacyIdent)
 	s.Require().NoError(err)
-	s.Contains(children, legacyIdent)
+	s.Empty(children)
 	props, err := cat.LoadNamespaceProperties(ctx, legacyIdent)
 	s.Require().NoError(err)
 	s.Equal("legacy", props["owner"])
@@ -1389,7 +1613,7 @@ func (s *SqliteCatalogTestSuite) TestListNamespacesEscapesLikeWildcards() {
 
 		namespaces, err := cat.ListNamespaces(ctx, parent)
 		s.Require().NoError(err)
-		s.ElementsMatch([]table.Identifier{parent, child}, namespaces)
+		s.ElementsMatch([]table.Identifier{child}, namespaces)
 
 		s.Require().NoError(cat.DropNamespace(ctx, child))
 		s.Require().NoError(cat.DropNamespace(ctx, parent))
@@ -1495,6 +1719,803 @@ func (s *SqliteCatalogTestSuite) TestDropTableNotExist() {
 	}
 }
 
+// stageStringRow stages one row for the string field "foo" on tx.
+func (s *SqliteCatalogTestSuite) stageStringRow(ctx context.Context, tx *table.Transaction, value string) {
+	arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "foo", Type: arrow.BinaryTypes.String}}, nil)
+	bldr := array.NewStringBuilder(memory.DefaultAllocator)
+	defer bldr.Release()
+	bldr.Append(value)
+	arr := bldr.NewArray()
+	defer arr.Release()
+	rec := array.NewRecordBatch(arrowSchema, []arrow.Array{arr}, 1)
+	defer rec.Release()
+	arrTable := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
+	defer arrTable.Release()
+
+	s.Require().NoError(tx.AppendTable(ctx, arrTable, 1024, nil))
+}
+
+// appendStringRow commits one row to branch, creating the branch from
+// main's head if it does not exist.
+func (s *SqliteCatalogTestSuite) appendStringRow(ctx context.Context, tbl *table.Table, branch, value string) *table.Table {
+	tx, err := tbl.NewTransactionOnBranch(branch)
+	s.Require().NoError(err)
+	s.stageStringRow(ctx, tx, value)
+	out, err := tx.Commit(ctx)
+	s.Require().NoError(err)
+
+	return out
+}
+
+// createRetryingStringTable creates a single-column string table that
+// retries conflicting commits numRetries times with millisecond waits,
+// then appends one row per value.
+func (s *SqliteCatalogTestSuite) createRetryingStringTable(ctx context.Context, cat *sqlcat.Catalog, numRetries string, values ...string) table.Identifier {
+	return s.createStringTable(ctx, cat, iceberg.Properties{table.CommitNumRetriesKey: numRetries}, values...)
+}
+
+func (s *SqliteCatalogTestSuite) createStringTable(ctx context.Context, cat *sqlcat.Catalog, props iceberg.Properties, values ...string) table.Identifier {
+	schema := iceberg.NewSchema(1, iceberg.NestedField{
+		ID: 1, Name: "foo", Type: iceberg.PrimitiveTypes.String, Required: true,
+	})
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+
+	all := iceberg.Properties{
+		table.CommitMinRetryWaitMsKey: "1",
+		table.CommitMaxRetryWaitMsKey: "2",
+	}
+	maps.Copy(all, props)
+	tbl, err := cat.CreateTable(ctx, tblID, schema, catalog.WithProperties(all))
+	s.Require().NoError(err)
+	for _, v := range values {
+		tbl = s.appendStringRow(ctx, tbl, table.MainBranch, v)
+	}
+
+	return tblID
+}
+
+// storedStringValues returns the "foo" values in the scan opts select.
+func (s *SqliteCatalogTestSuite) storedStringValues(ctx context.Context, tbl *table.Table, opts ...table.ScanOption) []string {
+	rows, err := tbl.Scan(opts...).ToArrowTable(ctx)
+	s.Require().NoError(err)
+	defer rows.Release()
+
+	var values []string
+	for i := range int(rows.NumCols()) {
+		if rows.Schema().Field(i).Name != "foo" {
+			continue
+		}
+		for _, chunk := range rows.Column(i).Data().Chunks() {
+			for j := range chunk.Len() {
+				values = append(values, chunk.ValueStr(j))
+			}
+		}
+	}
+
+	return values
+}
+
+func (s *SqliteCatalogTestSuite) TestStaleAppendRetriesRequirementFailure() {
+	ctx := context.Background()
+	tests := []struct {
+		name       string
+		numRetries string
+	}{
+		{"retries enabled", "2"},
+		{"retries disabled", "0"},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			cat := s.getCatalogSqlite()
+			defer cat.Close()
+			tblID := s.createRetryingStringTable(ctx, cat, tt.numRetries, "seed")
+
+			peer, err := cat.LoadTable(ctx, tblID)
+			s.Require().NoError(err)
+			stale, err := cat.LoadTable(ctx, tblID)
+			s.Require().NoError(err)
+
+			s.appendStringRow(ctx, peer, table.MainBranch, "peer")
+
+			tx := stale.NewTransaction()
+			s.stageStringRow(ctx, tx, "stale")
+			_, err = tx.Commit(ctx)
+			if tt.numRetries == "0" {
+				s.Require().ErrorIs(err, table.ErrCommitFailed)
+				s.Require().NotErrorIs(err, table.ErrTransactionUnusable)
+				s.Contains(err.Error(), "has changed")
+
+				// The re-commit refreshes and rebases like the next retry.
+				_, err = tx.Commit(ctx)
+			}
+			s.Require().NoError(err)
+
+			current, err := cat.LoadTable(ctx, tblID)
+			s.Require().NoError(err)
+			s.Len(current.Metadata().Snapshots(), 3)
+			s.ElementsMatch([]string{"seed", "peer", "stale"}, s.storedStringValues(ctx, current))
+		})
+	}
+}
+
+// A peer append on another branch takes the staged snapshot's sequence number
+// or first-row-id.
+func (s *SqliteCatalogTestSuite) TestStaleAppendRetriesAfterPeerOnAnotherBranch() {
+	ctx := context.Background()
+	tests := []struct {
+		name          string
+		formatVersion int
+		numRetries    string
+		// The v3 cases seed nothing, so the staged snapshot has no parent and
+		// only the first-row-id check rejects it.
+		seed     []string
+		conflict string
+	}{
+		{"sequence number, retries enabled", 2, "2", []string{"seed"}, ""},
+		{"sequence number, retries disabled", 2, "0", []string{"seed"}, "must be > than last sequence number"},
+		{"first-row-id, retries enabled", 3, "2", nil, ""},
+		{"first-row-id, retries disabled", 3, "0", nil, "first-row-id 0 is behind table next-row-id 1"},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			cat := s.getCatalogSqlite()
+			defer cat.Close()
+			tblID := s.createRetryingStringTable(ctx, cat, tt.numRetries)
+			tbl, err := cat.LoadTable(ctx, tblID)
+			s.Require().NoError(err)
+			upgrade := tbl.NewTransaction()
+			s.Require().NoError(upgrade.UpgradeFormatVersion(tt.formatVersion))
+			tbl, err = upgrade.Commit(ctx)
+			s.Require().NoError(err)
+			for _, v := range tt.seed {
+				tbl = s.appendStringRow(ctx, tbl, table.MainBranch, v)
+			}
+			mainHead := tbl.Metadata().CurrentSnapshot()
+
+			peer := s.appendStringRow(ctx, tbl, "other", "peer")
+			peerHead := peer.Metadata().SnapshotByName("other").SnapshotID
+
+			tx := tbl.NewTransaction()
+			s.stageStringRow(ctx, tx, "stale")
+			_, err = tx.Commit(ctx)
+			if tt.numRetries == "0" {
+				s.Require().ErrorIs(err, table.ErrCommitFailed)
+				s.Require().NotErrorIs(err, table.ErrTransactionUnusable)
+				s.Contains(err.Error(), tt.conflict)
+
+				_, err = tx.Commit(ctx)
+			}
+			s.Require().NoError(err)
+
+			current, err := cat.LoadTable(ctx, tblID)
+			s.Require().NoError(err)
+			s.ElementsMatch(append(slices.Clone(tt.seed), "stale"), s.storedStringValues(ctx, current))
+			if mainHead == nil {
+				s.Nil(current.Metadata().CurrentSnapshot().ParentSnapshotID)
+			} else {
+				s.Equal(mainHead.SnapshotID, *current.Metadata().CurrentSnapshot().ParentSnapshotID)
+			}
+			s.Equal(peerHead, current.Metadata().SnapshotByName("other").SnapshotID)
+		})
+	}
+}
+
+func (s *SqliteCatalogTestSuite) addStringColumn(ctx context.Context, tbl *table.Table, name string) *table.Transaction {
+	tx := tbl.NewTransaction()
+	s.Require().NoError(tx.UpdateSchema(true, false).
+		AddColumn([]string{name}, iceberg.PrimitiveTypes.String, "", false, nil).
+		Commit())
+
+	return tx
+}
+
+func (s *SqliteCatalogTestSuite) TestStaleSchemaUpdateIsRefusedOnRecommit() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.createRetryingStringTable(ctx, cat, "0", "seed")
+
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	tx := s.addStringColumn(ctx, stale, "stale")
+
+	peer, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	_, err = s.addStringColumn(ctx, peer, "peer").Commit(ctx)
+	s.Require().NoError(err)
+	peerMeta, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+	s.Require().NotErrorIs(err, table.ErrTransactionUnusable)
+
+	// The re-commit's refresh shows the schema requirement can never hold,
+	// so it stops before the catalog.
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrTransactionUnusable)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+	s.EqualError(err, "transaction cannot be committed again: requirement no longer holds after refresh: "+
+		"Requirement failed: current schema id has changed: expected 0, found 1")
+
+	current, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(peerMeta.MetadataLocation(), current.MetadataLocation(), "nothing may be committed")
+}
+
+// The peer's add and drop leave the schema ID unchanged, so only
+// last-assigned-field-id stops the stale writer from reusing field ID 2.
+func (s *SqliteCatalogTestSuite) TestStaleSchemaUpdateDoesNotReuseDroppedFieldID() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.createStringTable(ctx, cat, nil)
+
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	tx := s.addStringColumn(ctx, stale, "x")
+
+	peer, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	peer, err = s.addStringColumn(ctx, peer, "y").Commit(ctx)
+	s.Require().NoError(err)
+
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "foo", Type: arrow.BinaryTypes.String},
+		{Name: "y", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrowSchema,
+		strings.NewReader(`[{"foo": "seed", "y": "42"}]`))
+	s.Require().NoError(err)
+	defer rec.Release()
+	arrTable := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
+	defer arrTable.Release()
+	appendTx := peer.NewTransaction()
+	s.Require().NoError(appendTx.AppendTable(ctx, arrTable, 1024, nil))
+	peer, err = appendTx.Commit(ctx)
+	s.Require().NoError(err)
+
+	dropTx := peer.NewTransaction()
+	s.Require().NoError(dropTx.UpdateSchema(true, false).DeleteColumn([]string{"y"}).Commit())
+	peer, err = dropTx.Commit(ctx)
+	s.Require().NoError(err)
+	s.Require().Equal(stale.Metadata().CurrentSchema().ID, peer.Metadata().CurrentSchema().ID)
+	s.Require().Equal(2, peer.Metadata().LastColumnID())
+
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+
+	current, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Require().Equal(peer.MetadataLocation(), current.MetadataLocation(), "nothing may be committed")
+}
+
+func (s *SqliteCatalogTestSuite) TestRejectedUpdateResumesThenEndsWhenReplayCannotApply() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+	schema := iceberg.NewSchema(1, iceberg.NestedField{
+		ID: 1, Name: "foo", Type: iceberg.PrimitiveTypes.String, Required: true,
+	})
+	stale, err := cat.CreateTable(ctx, tblID, schema, catalog.WithProperties(iceberg.Properties{
+		table.PropertyFormatVersion: "1",
+	}))
+	s.Require().NoError(err)
+
+	tx := stale.NewTransaction()
+	s.Require().NoError(tx.UpgradeFormatVersion(2))
+
+	peer := stale.NewTransaction()
+	s.Require().NoError(peer.UpgradeFormatVersion(3))
+	peerTbl, err := peer.Commit(ctx)
+	s.Require().NoError(err)
+
+	// The catalog's metadata builder refuses to downgrade the peer's table.
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrCommitRejected)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidArgument)
+	s.Require().NotErrorIs(err, table.ErrTransactionUnusable)
+
+	current, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(peerTbl.MetadataLocation(), current.MetadataLocation(), "nothing may be committed")
+
+	// The resume replays the upgrade against the peer's v3 table, where it
+	// can never apply.
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrTransactionUnusable)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidArgument)
+	s.Require().NotErrorIs(err, table.ErrCommitFailed)
+
+	current, err = cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(peerTbl.MetadataLocation(), current.MetadataLocation(), "nothing may be committed")
+
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrTransactionUnusable)
+}
+
+func (s *SqliteCatalogTestSuite) TestCatalogUpdateFailureAfterMetadataWriteEndsTransaction() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+	tbl, err := cat.CreateTable(ctx, tblID, tableSchemaNested)
+	s.Require().NoError(err)
+
+	sqlDB := s.getDB()
+	defer sqlDB.Close()
+	_, err = sqlDB.Exec(`
+		CREATE TRIGGER fail_catalog_update
+		BEFORE UPDATE ON iceberg_tables
+		BEGIN
+			SELECT RAISE(FAIL, 'forced update failure');
+		END
+	`)
+	s.Require().NoError(err)
+
+	tx := tbl.NewTransaction()
+	s.Require().NoError(tx.SetProperties(iceberg.Properties{"key": "value"}))
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorContains(err, "forced update failure")
+	s.Require().NotErrorIs(err, table.ErrCommitRejected)
+	s.Require().NotErrorIs(err, table.ErrCommitFailed)
+
+	_, err = tx.Commit(ctx)
+	s.Require().EqualError(err, "transaction has already been committed")
+}
+
+func (s *SqliteCatalogTestSuite) TestConflictClearedBeforeRecommitLands() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.createRetryingStringTable(ctx, cat, "0", "seed")
+
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	seedHead := stale.Metadata().CurrentSnapshot().SnapshotID
+	tx := stale.NewTransaction()
+	s.stageStringRow(ctx, tx, "writer")
+
+	peer, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	peer = s.appendStringRow(ctx, peer, table.MainBranch, "peer")
+
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+	s.Require().NotErrorIs(err, table.ErrTransactionUnusable)
+
+	// The peer rolls main back, so the branch the writer read is current again.
+	rollback := peer.NewTransaction()
+	s.Require().NoError(rollback.RollbackToSnapshot(seedHead))
+	_, err = rollback.Commit(ctx)
+	s.Require().NoError(err)
+
+	committed, err := tx.Commit(ctx)
+	s.Require().NoError(err)
+	s.Equal(seedHead, *committed.CurrentSnapshot().ParentSnapshotID)
+	s.ElementsMatch([]string{"seed", "writer"}, s.storedStringValues(ctx, committed))
+}
+
+// A delete staged before a peer appended a matching row is rejected by
+// the serializable validator on the re-commit, and every later attempt
+// would be rejected the same way.
+func (s *SqliteCatalogTestSuite) TestStaleDeleteRejectedByValidatorIsUnusable() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.createRetryingStringTable(ctx, cat, "0", "seed", "peer")
+
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	tx := stale.NewTransaction()
+	s.Require().NoError(tx.Delete(ctx, iceberg.EqualTo(iceberg.Reference("foo"), "peer"), nil))
+
+	peer, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	peer = s.appendStringRow(ctx, peer, table.MainBranch, "peer")
+
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+	s.Require().NotErrorIs(err, table.ErrTransactionUnusable)
+
+	_, err = tx.Commit(ctx)
+	s.Require().ErrorIs(err, table.ErrTransactionUnusable)
+	s.Require().ErrorIs(err, table.ErrConflictingDataFiles)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+	s.True(strings.HasPrefix(err.Error(), fmt.Sprintf("transaction cannot be committed again: validation conflict: "+
+		"commit failed, refresh and try again: concurrent data files added: snapshot %d added data file ",
+		peer.CurrentSnapshot().SnapshotID)), err.Error())
+	s.True(strings.HasSuffix(err.Error(), " matching filter Equal(term=Reference(name='foo'), literal=peer)"), err.Error())
+
+	current, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(peer.MetadataLocation(), current.MetadataLocation(), "nothing may be committed")
+}
+
+func (s *SqliteCatalogTestSuite) retryWithNewTransactions(ctx context.Context, cat *sqlcat.Catalog, tblID table.Identifier,
+	maxPasses int, stage func(pass int, tbl *table.Table) *table.Transaction,
+) []error {
+	var errs []error
+	for pass := 1; pass <= maxPasses; pass++ {
+		tbl, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		_, err = stage(pass, tbl).Commit(ctx)
+		errs = append(errs, err)
+		if !errors.Is(err, table.ErrCommitFailed) {
+			break
+		}
+	}
+
+	return errs
+}
+
+// A failure that matches ErrCommitFailed is one a new transaction built from
+// a reloaded table may get past, and one that does not match ends the loop.
+// Tables retry once, so the first pass refreshes and fails its terminal check.
+func (s *SqliteCatalogTestSuite) TestRetryLoopOnCommitFailedWithNewTransactions() {
+	ctx := context.Background()
+	const maxPasses = 3
+
+	s.Run("validator conflict lands on the next pass", func() {
+		cat := s.getCatalogSqlite()
+		defer cat.Close()
+		tblID := s.createRetryingStringTable(ctx, cat, "1", "seed", "peer")
+
+		errs := s.retryWithNewTransactions(ctx, cat, tblID, maxPasses, func(pass int, tbl *table.Table) *table.Transaction {
+			tx := tbl.NewTransaction()
+			s.Require().NoError(tx.Delete(ctx, iceberg.EqualTo(iceberg.Reference("foo"), "peer"), nil))
+			if pass == 1 {
+				s.appendStringRow(ctx, tbl, table.MainBranch, "peer")
+			}
+
+			return tx
+		})
+		s.Require().Len(errs, 2)
+		s.ErrorIs(errs[0], table.ErrTransactionUnusable)
+		s.ErrorIs(errs[0], table.ErrConflictingDataFiles)
+		s.NoError(errs[1])
+
+		current, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		s.ElementsMatch([]string{"seed"}, s.storedStringValues(ctx, current))
+	})
+
+	s.Run("stale requirement lands on the next pass", func() {
+		cat := s.getCatalogSqlite()
+		defer cat.Close()
+		tblID := s.createRetryingStringTable(ctx, cat, "1", "seed")
+
+		errs := s.retryWithNewTransactions(ctx, cat, tblID, maxPasses, func(pass int, tbl *table.Table) *table.Transaction {
+			tx := s.addStringColumn(ctx, tbl, "writer")
+			if pass == 1 {
+				_, err := s.addStringColumn(ctx, tbl, "peer").Commit(ctx)
+				s.Require().NoError(err)
+			}
+
+			return tx
+		})
+		s.Require().Len(errs, 2)
+		s.ErrorIs(errs[0], table.ErrTransactionUnusable)
+		s.Contains(errs[0].Error(), "current schema id has changed")
+		s.NoError(errs[1])
+
+		current, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		for _, name := range []string{"peer", "writer"} {
+			_, ok := current.Schema().FindFieldByName(name)
+			s.Truef(ok, "column %s", name)
+		}
+	})
+
+	s.Run("diverged base stops after one pass", func() {
+		cat := s.getCatalogSqlite()
+		defer cat.Close()
+		tblID := s.createRetryingStringTable(ctx, cat, "1", "seed", "second")
+
+		errs := s.retryWithNewTransactions(ctx, cat, tblID, maxPasses, func(pass int, tbl *table.Table) *table.Transaction {
+			tx := tbl.NewTransaction()
+			s.Require().NoError(tx.Delete(ctx, iceberg.EqualTo(iceberg.Reference("foo"), "seed"), nil))
+			if pass == 1 {
+				parent := tbl.Metadata().CurrentSnapshot().ParentSnapshotID
+				s.Require().NotNil(parent)
+				rollback := tbl.NewTransaction()
+				s.Require().NoError(rollback.RollbackToSnapshot(*parent))
+				_, err := rollback.Commit(ctx)
+				s.Require().NoError(err)
+			}
+
+			return tx
+		})
+		s.Require().Len(errs, 1, "a failure that does not match ErrCommitFailed must end the loop")
+		s.ErrorIs(errs[0], table.ErrTransactionUnusable)
+		s.ErrorIs(errs[0], table.ErrCommitDiverged)
+		s.NotErrorIs(errs[0], table.ErrCommitFailed)
+
+		current, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		s.ElementsMatch([]string{"seed"}, s.storedStringValues(ctx, current))
+	})
+}
+
+// An ExpireSnapshots call with nothing to expire must not stop the
+// transaction's append from rebasing onto a peer's append.
+func (s *SqliteCatalogTestSuite) TestStaleAppendWithNoOpExpireRetriesAfterPeerAppend() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.createRetryingStringTable(ctx, cat, "2", "seed")
+
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	tx := stale.NewTransaction()
+	s.stageStringRow(ctx, tx, "stale")
+	s.Require().NoError(tx.ExpireSnapshots())
+
+	peer, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	peer = s.appendStringRow(ctx, peer, table.MainBranch, "peer")
+	peerHead := peer.Metadata().CurrentSnapshot().SnapshotID
+
+	_, err = tx.Commit(ctx)
+	s.Require().NoError(err)
+
+	current, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Len(current.Metadata().Snapshots(), 3)
+	parent := current.Metadata().CurrentSnapshot().ParentSnapshotID
+	s.Require().NotNil(parent)
+	s.Equal(peerHead, *parent)
+}
+
+// A rollback staged before a peer advanced the branch must not be
+// replayed against the new head, which would drop the peer's append.
+func (s *SqliteCatalogTestSuite) TestStaleRollbackFailsAfterPeerAppend() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.createRetryingStringTable(ctx, cat, "2", "seed", "second")
+
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	first := stale.Metadata().CurrentSnapshot().ParentSnapshotID
+	s.Require().NotNil(first)
+
+	peer, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	peer = s.appendStringRow(ctx, peer, table.MainBranch, "peer")
+	peerHead := peer.Metadata().CurrentSnapshot().SnapshotID
+
+	tx := stale.NewTransaction()
+	s.Require().NoError(tx.RollbackToSnapshot(*first))
+	_, err = tx.Commit(ctx)
+	s.Require().Error(err)
+	s.ErrorIs(err, table.ErrCommitFailed)
+
+	current, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(peerHead, current.Metadata().CurrentSnapshot().SnapshotID)
+	s.Len(current.Metadata().Snapshots(), 3)
+}
+
+func (s *SqliteCatalogTestSuite) TestStaleExpireSnapshotsReplansAfterPeerRollback() {
+	s.inBubble(func() {
+		ctx := context.Background()
+		cat := s.getCatalogSqlite()
+		defer cat.Close()
+		tblID := s.createStringTable(ctx, cat, bubbleTableProps, "s1", "s2", "s3", "s4")
+
+		stale, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		ids := snapshotIDsBySequence(stale.Metadata())
+		s.Require().Len(ids, 4)
+
+		peer, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		peerTx := peer.NewTransaction()
+		s.Require().NoError(peerTx.RollbackToSnapshot(ids[1]))
+		_, err = peerTx.Commit(ctx)
+		s.Require().NoError(err)
+		time.Sleep(time.Millisecond)
+
+		tx := stale.NewTransaction()
+		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(3), table.WithOlderThan(0), table.WithPostCommit(false)))
+		_, err = tx.Commit(ctx)
+		s.Require().NoError(err)
+
+		current, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		s.Equal(ids[1], current.Metadata().CurrentSnapshot().SnapshotID)
+		s.Equal(ids[:2], snapshotIDsBySequence(current.Metadata()))
+		s.ElementsMatch([]string{"s1", "s2"}, s.storedStringValues(ctx, current))
+	})
+}
+
+// A rollback of a branch the transaction staged must not be replayed
+// against a branch a peer created meanwhile, which would point the
+// peer's branch back at main and drop its append.
+func (s *SqliteCatalogTestSuite) TestStaleRollbackOfStagedBranchFailsAfterPeerCreatesIt() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	defer cat.Close()
+	tblID := s.createRetryingStringTable(ctx, cat, "2", "seed", "second")
+
+	stale, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	mainHead := stale.Metadata().CurrentSnapshot().SnapshotID
+
+	tx, err := stale.NewTransactionOnBranch("feature")
+	s.Require().NoError(err)
+	s.stageStringRow(ctx, tx, "stale")
+	s.Require().NoError(tx.RollbackToSnapshot(mainHead))
+
+	peer, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	peer = s.appendStringRow(ctx, peer, "feature", "peer")
+	peerHead := peer.Metadata().SnapshotByName("feature").SnapshotID
+
+	_, err = tx.Commit(ctx)
+	s.Require().Error(err)
+	s.ErrorIs(err, table.ErrCommitFailed)
+
+	current, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(peerHead, current.Metadata().SnapshotByName("feature").SnapshotID)
+	s.Equal(mainHead, current.Metadata().CurrentSnapshot().SnapshotID)
+	s.Len(current.Metadata().Snapshots(), 3)
+}
+
+func (s *SqliteCatalogTestSuite) TestStaleExpireWithStagedBranchReplansAfterPeerCreatesIt() {
+	s.inBubble(func() {
+		ctx := context.Background()
+		cat := s.getCatalogSqlite()
+		defer cat.Close()
+		tblID := s.createStringTable(ctx, cat, bubbleTableProps, "seed", "second")
+
+		stale, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		mainHead := stale.Metadata().CurrentSnapshot().SnapshotID
+
+		peer, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		peer = s.appendStringRow(ctx, peer, "feature", "peer")
+		peerHead := peer.Metadata().SnapshotByName("feature").SnapshotID
+		time.Sleep(time.Millisecond)
+
+		tx, err := stale.NewTransactionOnBranch("feature")
+		s.Require().NoError(err)
+		s.stageStringRow(ctx, tx, "stale")
+		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(1), table.WithOlderThan(0), table.WithPostCommit(false)))
+		_, err = tx.Commit(ctx)
+		s.Require().NoError(err)
+
+		current, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		feature := current.Metadata().SnapshotByName("feature")
+		s.Require().NotNil(feature)
+		s.Require().NotNil(feature.ParentSnapshotID)
+		s.Equal(peerHead, *feature.ParentSnapshotID)
+		s.Equal([]int64{mainHead, feature.SnapshotID}, snapshotIDsBySequence(current.Metadata()))
+		s.ElementsMatch([]string{"seed", "second", "peer", "stale"},
+			s.storedStringValues(ctx, current, table.WithSnapshotID(feature.SnapshotID)))
+		s.ElementsMatch([]string{"seed", "second"}, s.storedStringValues(ctx, current))
+	})
+}
+
+// A millisecond sleep makes earlier snapshots older than the expiry cutoff.
+// Use bubbleTableProps for tables created inside the bubble.
+func (s *SqliteCatalogTestSuite) inBubble(f func()) {
+	outer := s.T()
+	synctest.Test(outer, func(t *testing.T) {
+		s.SetT(t)
+		defer s.SetT(outer)
+		f()
+	})
+}
+
+// bubbleTableProps avoid zstd, whose shared decoder in arrow-go belongs to
+// the first bubble that uses it.
+var bubbleTableProps = iceberg.Properties{
+	table.CommitNumRetriesKey:   "2",
+	table.ParquetCompressionKey: "snappy",
+}
+
+func snapshotIDsBySequence(meta table.Metadata) []int64 {
+	snaps := slices.SortedFunc(slices.Values(meta.Snapshots()), func(a, b table.Snapshot) int {
+		return cmp.Compare(a.SequenceNumber, b.SequenceNumber)
+	})
+	ids := make([]int64, len(snaps))
+	for i, snap := range snaps {
+		ids[i] = snap.SnapshotID
+	}
+
+	return ids
+}
+
+func (s *SqliteCatalogTestSuite) TestStaleAppendAndExpireReplansAfterPeerRollback() {
+	s.inBubble(func() {
+		ctx := context.Background()
+		cat := s.getCatalogSqlite()
+		defer cat.Close()
+		tblID := s.createStringTable(ctx, cat, bubbleTableProps, "s1", "s2", "s3", "s4")
+		stale, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		ids := snapshotIDsBySequence(stale.Metadata())
+		time.Sleep(time.Millisecond)
+
+		tx := stale.NewTransaction()
+		s.stageStringRow(ctx, tx, "a")
+		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(3), table.WithOlderThan(0)))
+
+		peer, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		peerTx := peer.NewTransaction()
+		s.Require().NoError(peerTx.RollbackToSnapshot(ids[1]))
+		_, err = peerTx.Commit(ctx)
+		s.Require().NoError(err)
+
+		_, err = tx.Commit(ctx)
+		s.Require().NoError(err)
+
+		current, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		got := snapshotIDsBySequence(current.Metadata())
+		s.Require().Len(got, 3)
+		s.Equal(ids[:2], got[:2])
+		head := current.Metadata().CurrentSnapshot()
+		s.Equal(got[2], head.SnapshotID)
+		s.Require().NotNil(head.ParentSnapshotID)
+		s.Equal(ids[1], *head.ParentSnapshotID)
+		s.ElementsMatch([]string{"s1", "s2", "a"}, s.storedStringValues(ctx, current))
+		s.ElementsMatch([]string{"s1", "s2"}, s.storedStringValues(ctx, current, table.WithSnapshotID(ids[1])))
+		s.ElementsMatch([]string{"s1"}, s.storedStringValues(ctx, current, table.WithSnapshotID(ids[0])))
+	})
+}
+
+func (s *SqliteCatalogTestSuite) TestStaleExpireSnapshotsKeepsBranchPeerCreated() {
+	s.inBubble(func() {
+		ctx := context.Background()
+		cat := s.getCatalogSqlite()
+		defer cat.Close()
+		tblID := s.createStringTable(ctx, cat, bubbleTableProps, "s1", "s2", "s3")
+		stale, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		ids := snapshotIDsBySequence(stale.Metadata())
+		time.Sleep(time.Millisecond)
+
+		tx := stale.NewTransaction()
+		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(1), table.WithOlderThan(0)))
+
+		// Creating an unread ref causes no conflict, so append to force a retry.
+		_, _, err = cat.CommitTable(ctx, tblID, nil, []table.Update{
+			table.NewSetSnapshotRefUpdate("keep", ids[0], table.BranchRef, 0, 0, 0),
+		})
+		s.Require().NoError(err)
+		peer, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		peer = s.appendStringRow(ctx, peer, table.MainBranch, "p")
+		p := peer.Metadata().CurrentSnapshot().SnapshotID
+
+		_, err = tx.Commit(ctx)
+		s.Require().NoError(err)
+
+		current, err := cat.LoadTable(ctx, tblID)
+		s.Require().NoError(err)
+		s.Equal([]int64{ids[0], p}, snapshotIDsBySequence(current.Metadata()))
+		keep := current.Metadata().SnapshotByName("keep")
+		s.Require().NotNil(keep)
+		s.Equal(ids[0], keep.SnapshotID)
+		s.ElementsMatch([]string{"s1", "s2", "s3", "p"}, s.storedStringValues(ctx, current))
+		s.ElementsMatch([]string{"s1"}, s.storedStringValues(ctx, current, table.WithSnapshotID(ids[0])))
+	})
+}
+
 func (s *SqliteCatalogTestSuite) TestPurgeTable() {
 	tests := []struct {
 		cat   *sqlcat.Catalog
@@ -1564,11 +2585,7 @@ func (s *SqliteCatalogTestSuite) TestPurgeTable() {
 		s.Require().NoError(err)
 		s.Require().NoError(os.WriteFile(metaLoc, newMetaBytes, 0o644))
 
-		// Assert that the catalog implements PurgeableTable
-		purger, ok := any(tt.cat).(catalog.PurgeableTable)
-		s.Require().True(ok, "catalog must implement PurgeableTable")
-
-		s.NoError(purger.PurgeTable(context.Background(), tt.tblID))
+		s.NoError(tt.cat.PurgeTable(context.Background(), tt.tblID))
 
 		// The table catalog entry should be gone
 		_, err = tt.cat.LoadTable(context.Background(), tt.tblID)
@@ -1639,10 +2656,7 @@ func (s *SqliteCatalogTestSuite) TestPurgeTableGCDisabled() {
 		metaLoc := strings.TrimPrefix(tbl.MetadataLocation(), "file://")
 		s.FileExists(metaLoc)
 
-		purger, ok := any(tt.cat).(catalog.PurgeableTable)
-		s.Require().True(ok, "catalog must implement PurgeableTable")
-
-		s.NoError(purger.PurgeTable(context.Background(), tt.tblID))
+		s.NoError(tt.cat.PurgeTable(context.Background(), tt.tblID))
 
 		// The table catalog entry should be gone
 		_, err = tt.cat.LoadTable(context.Background(), tt.tblID)
@@ -1824,8 +2838,7 @@ func (s *SqliteCatalogTestSuite) TestCreateaNamespaceWithCommentAndLocation() {
 		s.Require().NoError(tt.cat.CreateNamespace(ctx, tt.namespace, testProps))
 		loadedList, err := tt.cat.ListNamespaces(ctx, nil)
 		s.Require().NoError(err)
-		s.Len(loadedList, 1)
-		s.Equal(tt.namespace, loadedList[0])
+		s.Equal([]table.Identifier{tt.namespace[:1]}, loadedList)
 
 		props, err := tt.cat.LoadNamespaceProperties(ctx, tt.namespace)
 		s.Require().NoError(err)
@@ -1851,8 +2864,7 @@ func (s *SqliteCatalogTestSuite) TestDropNamespace() {
 
 		nslist, err := tt.cat.ListNamespaces(ctx, nil)
 		s.Require().NoError(err)
-		s.Len(nslist, 1)
-		s.Equal(ns, nslist[0])
+		s.Equal([]table.Identifier{ns[:1]}, nslist)
 
 		_, err = tt.cat.CreateTable(ctx, tt.tblID, tableSchemaNested)
 		s.Require().NoError(err)
@@ -1880,7 +2892,7 @@ func (s *SqliteCatalogTestSuite) TestDropNamespaceRejectsViewOnlyNamespace() {
 	})
 
 	s.Require().NoError(cat.CreateNamespace(ctx, namespace, nil))
-	s.Require().NoError(cat.CreateView(ctx, viewID, schema, viewSQL, nil))
+	s.Require().NoError(createTestView(ctx, cat, viewID, schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, nil))
 
 	err := cat.DropNamespace(ctx, namespace)
 	s.ErrorIs(err, catalog.ErrNamespaceNotEmpty)
@@ -1933,10 +2945,11 @@ func (s *SqliteCatalogTestSuite) TestCreateNamespaceConcurrent() {
 	// gets ErrNamespaceAlreadyExists, not the driver's duplicate-key error.
 	const writers = 8
 
-	// A busy timeout so the writers queue on the sqlite lock instead of failing
-	// with SQLITE_BUSY, which is a different contention problem to this one.
+	// The shared catalogUri() DSN carries a busy timeout, so the writers queue
+	// on the sqlite lock instead of failing with SQLITE_BUSY, which is a
+	// different contention problem to this one.
 	loaded, err := catalog.Load(context.Background(), "default", iceberg.Properties{
-		"uri":             s.catalogUri() + "?_pragma=" + url.QueryEscape("busy_timeout(10000)"),
+		"uri":             s.catalogUri(),
 		sqlcat.DriverKey:  sqliteshim.ShimName,
 		sqlcat.DialectKey: string(sqlcat.SQLite),
 		"type":            "sql",
@@ -1953,12 +2966,10 @@ func (s *SqliteCatalogTestSuite) TestCreateNamespaceConcurrent() {
 
 	var wg sync.WaitGroup
 	for range writers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			errs <- cat.CreateNamespace(ctx, namespace, nil)
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -2169,7 +3180,7 @@ func (s *SqliteCatalogTestSuite) newAbortCatalog(mode insertFailure) (*sqlcat.Ca
 
 	// Postgres dialect so the savepoint-backed recovery path runs; the driver
 	// above emulates Postgres aborting the tx over an sqlite base.
-	cat, err := sqlcat.NewCatalog("default", sqldb, sqlcat.Postgres, iceberg.Properties{"warehouse": "file://" + s.warehouse})
+	cat, err := sqlcat.NewCatalog(context.Background(), "default", sqldb, sqlcat.Postgres, iceberg.Properties{"warehouse": "file://" + s.warehouse})
 	s.Require().NoError(err)
 
 	return cat, drv
@@ -2258,7 +3269,7 @@ func (s *SqliteCatalogTestSuite) newDupCatalog() (*sqlcat.Catalog, *dupInsertDri
 
 	// SQLite dialect so the non-Postgres recovery branch (plain insert + re-check)
 	// runs; the driver rolls back only the failing statement, so no savepoint.
-	cat, err := sqlcat.NewCatalog("default", sqldb, sqlcat.SQLite, iceberg.Properties{"warehouse": "file://" + s.warehouse})
+	cat, err := sqlcat.NewCatalog(context.Background(), "default", sqldb, sqlcat.SQLite, iceberg.Properties{"warehouse": "file://" + s.warehouse})
 	s.Require().NoError(err)
 
 	return cat, drv
@@ -2525,7 +3536,7 @@ func (s *SqliteCatalogTestSuite) TestCommitTable() {
 		s.EqualValues(0, tbl.Metadata().CurrentSchema().ID)
 
 		tx := tbl.NewTransaction()
-		s.Require().NoError(tx.AddFiles(ctx, []string{pqfile}, nil, false))
+		s.Require().NoError(tx.AddDataFilesByPath(ctx, []string{pqfile}, nil, false))
 		updated, err := tx.Commit(ctx)
 		s.Require().NoError(err)
 
@@ -2536,6 +3547,30 @@ func (s *SqliteCatalogTestSuite) TestCommitTable() {
 		s.Equal(originalMetadataLocation, logs[0].MetadataFile)
 		s.Equal(originalLastUpdated, logs[0].TimestampMs)
 	}
+}
+
+func (s *SqliteCatalogTestSuite) TestCommitTableRejectsDuplicateFieldIDs() {
+	// A schema with two fields at ID 0 would be written and then fail to load,
+	// so the commit must fail and leave the table unchanged.
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+
+	tbl, err := cat.CreateTable(ctx, tblID, tableSchemaNested)
+	s.Require().NoError(err)
+
+	dup := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	_, _, err = cat.CommitTable(ctx, tblID, nil, []table.Update{table.NewAddSchemaUpdate(dup)})
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+	s.ErrorContains(err, "multiple fields for id 0: a and b")
+
+	loaded, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(tbl.MetadataLocation(), loaded.MetadataLocation())
+	s.Len(loaded.Metadata().Schemas(), 1)
 }
 
 func (s *SqliteCatalogTestSuite) TestCommitTableWithStatisticsUpdate() {
@@ -2605,90 +3640,6 @@ func (s *SqliteCatalogTestSuite) TestCommitTableValidatesRequirementsForMissingT
 	s.Require().NoError(err)
 }
 
-func (s *SqliteCatalogTestSuite) TestCommitFromStaleHandleIsRetryableConflict() {
-	ctx := context.Background()
-	cat := s.getCatalogSqlite()
-	tblID := s.randomTableIdentifier()
-	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
-	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
-	winner, err := cat.CreateTable(ctx, tblID, schema)
-	s.Require().NoError(err)
-	stale, err := cat.LoadTable(ctx, tblID)
-	s.Require().NoError(err)
-
-	arrSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
-	s.Require().NoError(err)
-	rows, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{`[{"id": 1}]`})
-	s.Require().NoError(err)
-	defer rows.Release()
-
-	_, err = winner.AppendTable(ctx, rows, 1024, nil)
-	s.Require().NoError(err)
-
-	tx := stale.NewTransaction()
-	s.Require().NoError(tx.AppendTable(ctx, rows, 1024, nil))
-	_, err = tx.Commit(ctx)
-	s.Require().ErrorIs(err, table.ErrCommitFailed)
-	s.Contains(err.Error(), "requirement failed")
-
-	s.Require().NoError(tx.CleanupStagedFiles(ctx))
-	dataFiles, err := filepath.Glob(filepath.Join(strings.TrimPrefix(winner.Location(), "file://"), "data", "*.parquet"))
-	s.Require().NoError(err)
-	s.Len(dataFiles, 1, "the losing commit's data file must be cleaned up")
-}
-
-// A stale handle that already saw a snapshot fails "branch main has changed": with no retries the commit fails cleanly,
-// and with retries it refreshes and replays on top of the winner.
-func (s *SqliteCatalogTestSuite) TestCommitFromStaleHandleWithSnapshot() {
-	for _, retries := range []string{"0", "1"} {
-		s.Run("retries="+retries, func() {
-			ctx := context.Background()
-			cat := s.getCatalogSqlite()
-			tblID := s.randomTableIdentifier()
-			s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
-			schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
-			winner, err := cat.CreateTable(ctx, tblID, schema, catalog.WithProperties(iceberg.Properties{table.CommitNumRetriesKey: retries}))
-			s.Require().NoError(err)
-
-			arrSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
-			s.Require().NoError(err)
-			rows, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{`[{"id": 1}]`})
-			s.Require().NoError(err)
-			defer rows.Release()
-
-			winner, err = winner.AppendTable(ctx, rows, 1024, nil)
-			s.Require().NoError(err)
-			stale, err := cat.LoadTable(ctx, tblID)
-			s.Require().NoError(err)
-			_, err = winner.AppendTable(ctx, rows, 1024, nil)
-			s.Require().NoError(err)
-
-			tx := stale.NewTransaction()
-			s.Require().NoError(tx.AppendTable(ctx, rows, 1024, nil))
-			_, err = tx.Commit(ctx)
-			dataDir := filepath.Join(strings.TrimPrefix(winner.Location(), "file://"), "data", "*.parquet")
-			if retries == "0" {
-				s.Require().ErrorIs(err, table.ErrCommitFailed)
-				s.Contains(err.Error(), "has changed")
-				s.Require().NoError(tx.CleanupStagedFiles(ctx))
-				dataFiles, err := filepath.Glob(dataDir)
-				s.Require().NoError(err)
-				s.Len(dataFiles, 2, "the losing commit's data file must be cleaned up")
-
-				return
-			}
-			s.Require().NoError(err)
-			reloaded, err := cat.LoadTable(ctx, tblID)
-			s.Require().NoError(err)
-			s.Len(reloaded.Metadata().Snapshots(), 3)
-			got, err := reloaded.Scan().ToArrowTable(ctx)
-			s.Require().NoError(err)
-			defer got.Release()
-			s.EqualValues(3, got.NumRows())
-		})
-	}
-}
-
 func (s *SqliteCatalogTestSuite) TestCreateView() {
 	db := s.getCatalogSqlite()
 	s.Require().NoError(db.CreateSQLTables(context.Background()))
@@ -2703,8 +3654,8 @@ func (s *SqliteCatalogTestSuite) TestCreateView() {
 	schema := iceberg.NewSchema(1, iceberg.NestedField{
 		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
 	})
-	s.Require().NoError(db.CreateView(context.Background(), []string{nsName, viewName}, schema, viewSQL, nil))
-	s.Require().NoError(db.CreateView(context.Background(), append(nestedNamespace, viewName), schema, viewSQL, nil))
+	s.Require().NoError(createTestView(context.Background(), db, []string{nsName, viewName}, schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, nil))
+	s.Require().NoError(createTestView(context.Background(), db, append(nestedNamespace, viewName), schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, nil))
 
 	exists, err := db.CheckViewExists(context.Background(), []string{nsName, viewName})
 	s.Require().NoError(err)
@@ -2717,6 +3668,29 @@ func (s *SqliteCatalogTestSuite) TestCreateView() {
 		foundNested = true
 	}
 	s.True(foundNested)
+}
+
+func (s *SqliteCatalogTestSuite) TestCreateViewRejectsDuplicateFieldIDs() {
+	// A view schema with two fields at ID 0 would be written and then fail to
+	// load, so CreateView must fail and not create the view.
+	ctx := context.Background()
+	db := s.getCatalogSqlite()
+	s.Require().NoError(db.CreateSQLTables(ctx))
+
+	nsName := databaseName()
+	viewID := table.Identifier{nsName, tableName()}
+	s.Require().NoError(db.CreateNamespace(ctx, []string{nsName}, nil))
+
+	dup := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	err := createTestView(ctx, db, viewID, dup, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+	s.ErrorContains(err, "multiple fields for id 0: a and b")
+
+	exists, err := db.CheckViewExists(ctx, viewID)
+	s.Require().NoError(err)
+	s.False(exists)
 }
 
 func TestViewOperationsRejectInvalidIdentifiers(t *testing.T) {
@@ -2750,7 +3724,7 @@ func TestViewOperationsRejectInvalidIdentifiers(t *testing.T) {
 
 	for _, test := range invalid {
 		t.Run(test.name, func(t *testing.T) {
-			err := cat.CreateView(context.Background(), test.identifier, nil, "", nil)
+			err := createTestView(context.Background(), cat, test.identifier, nil, view.Representation{SQL: "", Dialect: "spark"}, nil)
 			assert.ErrorIs(t, err, catalog.ErrNoSuchView)
 
 			_, err = cat.CheckViewExists(context.Background(), test.identifier)
@@ -2781,7 +3755,7 @@ func (s *SqliteCatalogTestSuite) TestCreateTableConflictsWithView() {
 	db := s.getCatalogSqlite()
 	identifier := s.randomTableIdentifier()
 	s.Require().NoError(db.CreateNamespace(ctx, catalog.NamespaceFromIdent(identifier), nil))
-	s.Require().NoError(db.CreateView(ctx, identifier, tableSchemaNested, "SELECT 1", nil))
+	s.Require().NoError(createTestView(ctx, db, identifier, tableSchemaNested, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil))
 
 	metadataDir := filepath.Join(s.warehouse, identifier[0]+".db", identifier[1], "metadata")
 	before, err := os.ReadDir(metadataDir)
@@ -2807,7 +3781,7 @@ func (s *SqliteCatalogTestSuite) TestCreateViewConflictsWithTable() {
 	before, err := os.ReadDir(metadataDir)
 	s.Require().NoError(err)
 
-	err = db.CreateView(ctx, identifier, tableSchemaNested, "SELECT 1", nil)
+	err = createTestView(ctx, db, identifier, tableSchemaNested, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
 	s.ErrorIs(err, catalog.ErrTableAlreadyExists)
 
 	after, err := os.ReadDir(metadataDir)
@@ -2839,7 +3813,7 @@ func (s *SqliteCatalogTestSuite) TestConcurrentTableViewCollisionReturnsCatalogS
 	}()
 	go func() {
 		<-start
-		err := db.CreateView(ctx, identifier, tableSchemaNested, "SELECT 1", nil)
+		err := createTestView(ctx, db, identifier, tableSchemaNested, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
 		results <- createResult{objectType: sqlcat.ViewType, err: err}
 	}()
 	close(start)
@@ -2856,6 +3830,192 @@ func (s *SqliteCatalogTestSuite) TestConcurrentTableViewCollisionReturnsCatalogS
 	} else {
 		s.ErrorIs(second.err, catalog.ErrViewAlreadyExists)
 	}
+}
+
+// TestConcurrentTableViewCollisionUnderLockContention pins the lock-retry budget in
+// retrySerializableWriteTx. SQLite serializes writers and reports a lock conflict on
+// upgrade immediately, without consulting the busy handler, so the losing create only
+// observes the catalog-level collision once the winner commits. Holding the write lock
+// for longer than the retry budget used to surface SQLITE_BUSY to the caller instead of
+// ErrTableAlreadyExists/ErrViewAlreadyExists.
+func (s *SqliteCatalogTestSuite) TestConcurrentTableViewCollisionUnderLockContention() {
+	// Longer than the former 30ms budget. Attempts fire at 0/10/30/70/150/310ms,
+	// so a 50ms hold is contended through attempt 3 (70ms) and leaves attempts 4
+	// and 5 for the loser to observe the committed winner; the hold would have to
+	// drift past 150ms before the collision could land on the last attempt.
+	const holdWriteLockFor = 50 * time.Millisecond
+
+	ctx := context.Background()
+	sqlDB := s.getDB()
+	_, err := sqlDB.Exec("PRAGMA journal_mode=WAL")
+	s.Require().NoError(err)
+	_, err = sqlDB.Exec("CREATE TABLE IF NOT EXISTS lock_holder(x)")
+	s.Require().NoError(err)
+	s.Require().NoError(sqlDB.Close())
+
+	db := s.getCatalogSqlite()
+	identifier := s.randomTableIdentifier()
+	s.Require().NoError(db.CreateNamespace(ctx, catalog.NamespaceFromIdent(identifier), nil))
+
+	// Hold the database-wide write lock so both creates begin while contended.
+	holder := s.getDB()
+	tx, err := holder.BeginTx(ctx, nil)
+	s.Require().NoError(err)
+	_, err = tx.ExecContext(ctx, "INSERT INTO lock_holder VALUES (1)")
+	s.Require().NoError(err)
+
+	released := make(chan struct{})
+	time.AfterFunc(holdWriteLockFor, func() {
+		_ = tx.Rollback()
+		_ = holder.Close()
+		close(released)
+	})
+
+	type createResult struct {
+		objectType string
+		err        error
+	}
+	start := make(chan struct{})
+	results := make(chan createResult, 2)
+	go func() {
+		<-start
+		_, err := db.CreateTable(ctx, identifier, tableSchemaNested)
+		results <- createResult{objectType: sqlcat.TableType, err: err}
+	}()
+	go func() {
+		<-start
+		err := createTestView(ctx, db, identifier, tableSchemaNested, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
+		results <- createResult{objectType: sqlcat.ViewType, err: err}
+	}()
+	close(start)
+
+	first, second := <-results, <-results
+	<-released
+
+	s.Require().NotEqual(first.err == nil, second.err == nil,
+		"expected exactly one concurrent create to succeed; table/view results: %v / %v", first.err, second.err)
+	if first.err != nil {
+		first, second = second, first
+	}
+	s.Require().NoError(first.err)
+	if first.objectType == sqlcat.TableType {
+		s.ErrorIs(second.err, catalog.ErrTableAlreadyExists)
+	} else {
+		s.ErrorIs(second.err, catalog.ErrViewAlreadyExists)
+	}
+}
+
+// TestCreateWaitsOnBusyTimeoutWhileWriteLockHeld pins that SQLite write transactions
+// queue on the DSN's busy_timeout. A write transaction that reads before it writes
+// cannot wait for the write lock: SQLite skips the busy handler for that upgrade and
+// returns SQLITE_BUSY at once. The lock is held for longer than the whole lock-retry
+// budget in retrySerializableWriteTx, so only a create that waits on busy_timeout can
+// succeed.
+func (s *SqliteCatalogTestSuite) TestCreateWaitsOnBusyTimeoutWhileWriteLockHeld() {
+	const holdWriteLockFor = 500 * time.Millisecond
+
+	tests := []struct {
+		name   string
+		create func(context.Context, *sqlcat.Catalog, table.Identifier) error
+	}{
+		{
+			name: "table",
+			create: func(ctx context.Context, cat *sqlcat.Catalog, identifier table.Identifier) error {
+				_, err := cat.CreateTable(ctx, identifier, tableSchemaNested)
+
+				return err
+			},
+		},
+		{
+			name: "view",
+			create: func(ctx context.Context, cat *sqlcat.Catalog, identifier table.Identifier) error {
+				return createTestView(ctx, cat, identifier, tableSchemaNested, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			ctx := context.Background()
+			sqlDB := s.getDB()
+			_, err := sqlDB.Exec("PRAGMA journal_mode=WAL")
+			s.Require().NoError(err)
+			_, err = sqlDB.Exec("CREATE TABLE IF NOT EXISTS lock_holder(x)")
+			s.Require().NoError(err)
+			s.Require().NoError(sqlDB.Close())
+
+			cat, err := catalog.Load(ctx, "default", iceberg.Properties{
+				"uri":             s.catalogURIWithBusyTimeout(5 * time.Second),
+				sqlcat.DriverKey:  sqliteshim.ShimName,
+				sqlcat.DialectKey: string(sqlcat.SQLite),
+				"type":            "sql",
+				"warehouse":       "file://" + s.warehouse,
+			})
+			s.Require().NoError(err)
+			db := cat.(*sqlcat.Catalog)
+			identifier := s.randomTableIdentifier()
+			s.Require().NoError(db.CreateNamespace(ctx, catalog.NamespaceFromIdent(identifier), nil))
+
+			holder := s.getDB()
+			tx, err := holder.BeginTx(ctx, nil)
+			s.Require().NoError(err)
+			_, err = tx.ExecContext(ctx, "INSERT INTO lock_holder VALUES (1)")
+			s.Require().NoError(err)
+
+			released := make(chan struct{})
+			time.AfterFunc(holdWriteLockFor, func() {
+				_ = tx.Rollback()
+				_ = holder.Close()
+				close(released)
+			})
+
+			s.Require().NoError(tt.create(ctx, db, identifier))
+			<-released
+		})
+	}
+}
+
+// TestCreateFailsAfterOneBusyTimeoutWhileWriteLockHeld pins that a write lock SQLite
+// did not grant within busy_timeout is returned, not retried: retrying would wait
+// busy_timeout once per attempt in retrySerializableWriteTx.
+func (s *SqliteCatalogTestSuite) TestCreateFailsAfterOneBusyTimeoutWhileWriteLockHeld() {
+	const busyTimeout = 500 * time.Millisecond
+
+	ctx := context.Background()
+	sqlDB := s.getDB()
+	_, err := sqlDB.Exec("PRAGMA journal_mode=WAL")
+	s.Require().NoError(err)
+	_, err = sqlDB.Exec("CREATE TABLE IF NOT EXISTS lock_holder(x)")
+	s.Require().NoError(err)
+	s.Require().NoError(sqlDB.Close())
+
+	cat, err := catalog.Load(ctx, "default", iceberg.Properties{
+		"uri":             s.catalogURIWithBusyTimeout(busyTimeout),
+		sqlcat.DriverKey:  sqliteshim.ShimName,
+		sqlcat.DialectKey: string(sqlcat.SQLite),
+		"type":            "sql",
+		"warehouse":       "file://" + s.warehouse,
+	})
+	s.Require().NoError(err)
+	db := cat.(*sqlcat.Catalog)
+	identifier := s.randomTableIdentifier()
+	s.Require().NoError(db.CreateNamespace(ctx, catalog.NamespaceFromIdent(identifier), nil))
+
+	holder := s.getDB()
+	defer holder.Close()
+	tx, err := holder.BeginTx(ctx, nil)
+	s.Require().NoError(err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, "INSERT INTO lock_holder VALUES (1)")
+	s.Require().NoError(err)
+
+	start := time.Now()
+	_, err = db.CreateTable(ctx, identifier, tableSchemaNested)
+	elapsed := time.Since(start)
+
+	s.Require().ErrorContains(err, "within busy_timeout")
+	// One wait is busy_timeout; a retried one would be six of them plus backoff.
+	s.Less(elapsed, 3*busyTimeout, "create waited %v", elapsed)
 }
 
 func (s *SqliteCatalogTestSuite) TestCreateRemovesMetadataIfCatalogInsertFails() {
@@ -2888,7 +4048,7 @@ func (s *SqliteCatalogTestSuite) TestCreateRemovesMetadataIfCatalogInsertFails()
 		{
 			name: "view",
 			create: func(identifier table.Identifier) error {
-				return db.CreateView(ctx, identifier, tableSchemaNested, "SELECT 1", nil)
+				return createTestView(ctx, db, identifier, tableSchemaNested, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
 			},
 		},
 	}
@@ -2919,7 +4079,7 @@ func (s *SqliteCatalogTestSuite) TestDropView() {
 	schema := iceberg.NewSchema(1, iceberg.NestedField{
 		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
 	})
-	s.Require().NoError(db.CreateView(context.Background(), []string{nsName, viewName}, schema, viewSQL, nil))
+	s.Require().NoError(createTestView(context.Background(), db, []string{nsName, viewName}, schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, nil))
 
 	exists, err := db.CheckViewExists(context.Background(), []string{nsName, viewName})
 	s.Require().NoError(err)
@@ -2966,6 +4126,45 @@ func (s *SqliteCatalogTestSuite) TestDropViewRemovesLegacyInvalidView() {
 	s.Zero(count)
 }
 
+func (s *SqliteCatalogTestSuite) TestDropViewWithDuplicateFieldIDs() {
+	// Older releases could write a view whose schema has two fields at ID 0.
+	// Such a view no longer loads, but DropView must still remove it, so it
+	// can be recreated.
+	ctx := context.Background()
+	db := s.getCatalogSqlite()
+	s.Require().NoError(db.CreateSQLTables(ctx))
+
+	nsName := databaseName()
+	viewID := table.Identifier{nsName, tableName()}
+	s.Require().NoError(db.CreateNamespace(ctx, []string{nsName}, nil))
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	version := &view.Version{Representations: []view.Representation{
+		view.NewRepresentation(view.Representation{SQL: "SELECT 1", Dialect: "spark"}),
+	}}
+	created, err := db.CreateView(ctx, viewID, version, sc)
+	s.Require().NoError(err)
+
+	// Rewrite the metadata file so both fields have ID 0.
+	path := strings.TrimPrefix(created.MetadataLocation(), "file://")
+	data, err := os.ReadFile(path)
+	s.Require().NoError(err)
+	bad := strings.Replace(string(data), `"id":1,"name":"a"`, `"id":0,"name":"a"`, 1)
+	bad = strings.Replace(bad, `"id":2,"name":"b"`, `"id":0,"name":"b"`, 1)
+	s.Require().NotEqual(string(data), bad)
+	s.Require().NoError(os.WriteFile(path, []byte(bad), 0o644))
+
+	_, err = db.LoadView(ctx, viewID)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+
+	s.Require().NoError(db.DropView(ctx, viewID))
+	exists, err := db.CheckViewExists(ctx, viewID)
+	s.Require().NoError(err)
+	s.False(exists)
+}
+
 func (s *SqliteCatalogTestSuite) TestDropViewWithInvalidMetadataLocation() {
 	db := s.getCatalogSqlite()
 	s.Require().NoError(db.CreateSQLTables(context.Background()))
@@ -2978,7 +4177,7 @@ func (s *SqliteCatalogTestSuite) TestDropViewWithInvalidMetadataLocation() {
 	schema := iceberg.NewSchema(1, iceberg.NestedField{
 		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
 	})
-	s.Require().NoError(db.CreateView(context.Background(), []string{nsName, viewName}, schema, viewSQL, nil))
+	s.Require().NoError(createTestView(context.Background(), db, []string{nsName, viewName}, schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, nil))
 
 	// Manually update the metadata location to a URL with an unsupported scheme
 	// This will cause io.LoadFS to fail with "IO for file '...' not implemented"
@@ -3014,7 +4213,7 @@ func (s *SqliteCatalogTestSuite) TestCheckViewExists() {
 	schema := iceberg.NewSchema(1, iceberg.NestedField{
 		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
 	})
-	s.Require().NoError(db.CreateView(context.Background(), []string{nsName, viewName}, schema, viewSQL, nil))
+	s.Require().NoError(createTestView(context.Background(), db, []string{nsName, viewName}, schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, nil))
 
 	exists, err = db.CheckViewExists(context.Background(), []string{nsName, viewName})
 	s.Require().NoError(err)
@@ -3034,7 +4233,7 @@ func (s *SqliteCatalogTestSuite) TestListViews() {
 		schema := iceberg.NewSchema(1, iceberg.NestedField{
 			ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
 		})
-		s.Require().NoError(db.CreateView(context.Background(), []string{nsName, viewName}, schema, viewSQL, nil))
+		s.Require().NoError(createTestView(context.Background(), db, []string{nsName, viewName}, schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, nil))
 	}
 
 	var foundViews []table.Identifier
@@ -3088,12 +4287,12 @@ func (s *SqliteCatalogTestSuite) TestLoadView() {
 		"comment": "Test view",
 		"owner":   "test-user",
 	}
-	s.Require().NoError(db.CreateView(context.Background(), []string{nsName, viewName}, schema, viewSQL, props))
+	s.Require().NoError(createTestView(context.Background(), db, []string{nsName, viewName}, schema, view.Representation{SQL: viewSQL, Dialect: "spark"}, props))
 
 	viewInfo, err := db.LoadView(context.Background(), []string{nsName, viewName})
 	s.Require().NoError(err)
 
-	s.Equal(1, viewInfo.FormatVersion())
+	s.Equal(1, viewInfo.Metadata().FormatVersion())
 	s.Contains(viewInfo.Properties(), "comment")
 	s.Equal("Test view", viewInfo.Properties()["comment"])
 
@@ -3104,4 +4303,65 @@ func (s *SqliteCatalogTestSuite) TestLoadView() {
 
 func TestSqlCatalog(t *testing.T) {
 	suite.Run(t, new(SqliteCatalogTestSuite))
+}
+
+func createTestView(ctx context.Context, cat *sqlcat.Catalog, identifier table.Identifier, schema *iceberg.Schema, representation view.Representation, props iceberg.Properties) error {
+	version := &view.Version{Representations: []view.Representation{view.NewRepresentation(representation)}}
+	_, err := cat.CreateView(ctx, identifier, version, schema, catalog.WithViewProperties(props))
+
+	return err
+}
+
+func (s *SqliteCatalogTestSuite) TestViewCatalogVersionAndOptions() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	id := table.Identifier{databaseName(), "view"}
+	s.Require().NoError(cat.CreateNamespace(ctx, id[:1], nil))
+	version, err := view.NewVersion(7, 1, []view.Representation{
+		view.NewRepresentation(view.Representation{SQL: "SELECT 1", Dialect: "spark"}),
+		view.NewRepresentation(view.Representation{SQL: "SELECT 2", Dialect: "trino"}),
+	}, table.Identifier{"other"}, view.WithDefaultViewCatalog("prod"), view.WithVersionSummary(view.VersionSummary{"engine-version": "1"}), view.WithTimestampMS(123456))
+	s.Require().NoError(err)
+	location := "file://" + filepath.Join(s.warehouse, "custom-view")
+	props := iceberg.Properties{"comment": "hello"}
+	var views catalog.ViewCatalog = cat
+	created, err := views.CreateView(ctx, id, version, tableSchemaNested, catalog.WithViewLocation(location+"/"), catalog.WithViewProperties(props))
+	s.Require().NoError(err)
+	s.Equal(location, created.Location())
+	s.Equal(id, created.Identifier())
+	loaded, err := views.LoadView(ctx, id)
+	s.Require().NoError(err)
+	s.Equal(created.MetadataLocation(), loaded.MetadataLocation())
+	s.Equal(props, loaded.Properties())
+	got := loaded.CurrentVersion()
+	s.Equal(version.Representations, got.Representations)
+	s.Equal(version.DefaultNamespace, got.DefaultNamespace)
+	s.Equal(version.DefaultCatalog, got.DefaultCatalog)
+	s.Equal(version.Summary, got.Summary)
+	s.Equal(version.TimestampMS, got.TimestampMS)
+	s.Equal(int64(7), version.VersionID)
+	s.Equal(int64(view.InitialVersionID), got.VersionID)
+	_, err = views.CreateView(ctx, table.Identifier{id[0], "nil_version"}, nil, tableSchemaNested)
+	s.ErrorIs(err, view.ErrInvalidViewMetadata)
+}
+
+func (s *SqliteCatalogTestSuite) TestCreateViewDefaultsCatalogWithoutMutatingVersion() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	identifier := table.Identifier{databaseName(), "view"}
+	s.Require().NoError(cat.CreateNamespace(ctx, identifier[:1], nil))
+
+	version := &view.Version{
+		Representations: []view.Representation{
+			view.NewRepresentation(view.Representation{SQL: "SELECT 1", Dialect: "spark"}),
+		},
+	}
+	created, err := cat.CreateView(ctx, identifier, version, tableSchemaNested)
+	s.Require().NoError(err)
+	s.Equal(cat.Name(), created.CurrentVersion().DefaultCatalog)
+	s.Empty(version.DefaultCatalog)
+
+	loaded, err := cat.LoadView(ctx, identifier)
+	s.Require().NoError(err)
+	s.Equal(cat.Name(), loaded.CurrentVersion().DefaultCatalog)
 }

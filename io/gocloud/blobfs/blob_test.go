@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -176,7 +177,7 @@ func TestBlobFileIOOpenMissingReturnsPathError(t *testing.T) {
 	fileIO := testBlobFileIO(context.Background(), "my-bucket", bucket)
 	name := "s3://my-bucket/missing.parquet"
 
-	_, err := fileIO.Open(name)
+	_, err := fileIO.Open(context.Background(), name)
 	require.ErrorIs(t, err, fs.ErrNotExist)
 
 	var pathErr *fs.PathError
@@ -193,7 +194,7 @@ func TestBlobFileIOOpenPreprocessErrorRetainsOriginalPath(t *testing.T) {
 	fileIO := testBlobFileIO(context.Background(), "my-bucket", bucket)
 	name := "s3://other-bucket/file.parquet"
 
-	_, err := fileIO.Open(name)
+	_, err := fileIO.Open(context.Background(), name)
 	require.Error(t, err)
 
 	var pathErr *fs.PathError
@@ -202,13 +203,279 @@ func TestBlobFileIOOpenPreprocessErrorRetainsOriginalPath(t *testing.T) {
 	assert.Equal(t, name, pathErr.Path)
 }
 
-func testBlobFileIO(ctx context.Context, bucketName string, bucket *blob.Bucket, allowedSchemes ...string) *FileIO {
+func TestBlobFileIOWriteOperationsUseOperationContext(t *testing.T) {
+	t.Parallel()
+
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+	fileIO := testBlobFileIO(lifetimeCtx, "my-bucket", bucket)
+	cancelLifetime()
+
+	ctx := context.Background()
+	content := []byte("written with operation context")
+	require.NoError(t, fileIO.WriteFile(ctx, "s3://my-bucket/write-file", content))
+
+	writer, err := fileIO.Create(ctx, "s3://my-bucket/create-file")
+	require.NoError(t, err)
+	_, err = writer.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	require.NoError(t, fileIO.MkdirAll(ctx, "s3://my-bucket/mkdir/all"))
+
+	for _, key := range []string{"write-file", "create-file"} {
+		got, err := bucket.ReadAll(ctx, key)
+		require.NoError(t, err)
+		assert.Equal(t, content, got)
+	}
+	for _, key := range []string{"mkdir/", "mkdir/all/"} {
+		exists, err := bucket.Exists(ctx, key)
+		require.NoError(t, err)
+		assert.True(t, exists, "%s should exist", key)
+	}
+}
+
+type writeContextKey struct{}
+
+type writeContextBucket struct {
+	driver.Bucket
+	writeContexts []context.Context
+}
+
+func (b *writeContextBucket) NewTypedWriter(ctx context.Context, _ string, _ string, _ *driver.WriterOptions) (driver.Writer, error) {
+	b.writeContexts = append(b.writeContexts, ctx)
+
+	return discardDriverWriter{}, nil
+}
+
+func (*writeContextBucket) Close() error { return nil }
+
+type discardDriverWriter struct{}
+
+func (discardDriverWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (discardDriverWriter) Close() error                { return nil }
+
+func TestBlobFileIOWriteFilePassesOperationContext(t *testing.T) {
+	driverBucket := &writeContextBucket{}
+	bucket := blob.NewBucket(driverBucket)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+	lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+	fileIO := New(lifetimeCtx, bucket, DefaultObjectLocationExtractor("my-bucket"))
+	cancelLifetime()
+
+	operationCtx := context.WithValue(context.Background(), writeContextKey{}, "operation")
+	require.NoError(t, fileIO.WriteFile(operationCtx, "s3://my-bucket/write-file", []byte("content")))
+	require.Len(t, driverBucket.writeContexts, 1)
+	assert.Equal(t, "operation", driverBucket.writeContexts[0].Value(writeContextKey{}))
+}
+
+func TestBlobFileIOMkdirAllPassesOperationContext(t *testing.T) {
+	driverBucket := &writeContextBucket{}
+	bucket := blob.NewBucket(driverBucket)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+	lifetimeCtx := context.WithValue(context.Background(), writeContextKey{}, "lifetime")
+	fileIO := New(lifetimeCtx, bucket, DefaultObjectLocationExtractor("my-bucket"))
+	operationCtx := context.WithValue(context.Background(), writeContextKey{}, "operation")
+
+	require.NoError(t, fileIO.MkdirAll(operationCtx, "s3://my-bucket/mkdir/all"))
+	require.Len(t, driverBucket.writeContexts, 2, "MkdirAll writes one marker for each path component")
+	for _, ctx := range driverBucket.writeContexts {
+		assert.Equal(t, "operation", ctx.Value(writeContextKey{}))
+	}
+}
+
+type statContextKey struct{}
+
+type contextAwareAttributesBucket struct {
+	driver.Bucket
+	attributesCtx chan context.Context
+}
+
+func (b *contextAwareAttributesBucket) ErrorCode(error) gcerrors.ErrorCode { return gcerrors.Unknown }
+
+func (b *contextAwareAttributesBucket) Attributes(ctx context.Context, _ string) (*driver.Attributes, error) {
+	b.attributesCtx <- ctx
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return &driver.Attributes{Size: 1}, nil
+}
+
+func (b *contextAwareAttributesBucket) Close() error { return nil }
+
+func TestBlobFileIOStatUsesOperationContext(t *testing.T) {
+	driverBucket := &contextAwareAttributesBucket{attributesCtx: make(chan context.Context, 1)}
+	bucket := blob.NewBucket(driverBucket)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+	lifetimeCtx := context.WithValue(context.Background(), statContextKey{}, "lifetime")
+	fileIO := New(lifetimeCtx, bucket, DefaultObjectLocationExtractor("my-bucket"))
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), statContextKey{}, "operation"))
+	cancel()
+
+	_, err := fileIO.Stat(ctx, "s3://my-bucket/data/file.parquet")
+	assert.ErrorIs(t, err, context.Canceled)
+
+	gotCtx := <-driverBucket.attributesCtx
+	assert.Equal(t, "operation", gotCtx.Value(statContextKey{}))
+}
+
+type statListContextBucket struct {
+	driver.Bucket
+	listCtx   context.Context
+	deleteCtx []context.Context
+}
+
+func (*statListContextBucket) ErrorCode(err error) gcerrors.ErrorCode {
+	if errors.Is(err, fs.ErrNotExist) {
+		return gcerrors.NotFound
+	}
+
+	return gcerrors.Unknown
+}
+
+func (*statListContextBucket) Attributes(context.Context, string) (*driver.Attributes, error) {
+	return nil, fs.ErrNotExist
+}
+
+func (b *statListContextBucket) ListPaged(ctx context.Context, _ *driver.ListOptions) (*driver.ListPage, error) {
+	b.listCtx = ctx
+
+	return &driver.ListPage{
+		Objects: []*driver.ListObject{{Key: "data/child.parquet"}},
+	}, nil
+}
+
+func (b *statListContextBucket) Delete(ctx context.Context, _ string, _ *driver.DeleteOptions) error {
+	b.deleteCtx = append(b.deleteCtx, ctx)
+
+	return nil
+}
+
+func (*statListContextBucket) Close() error { return nil }
+
+func TestBlobFileIOStatDirectoryListingUsesOperationContext(t *testing.T) {
+	driverBucket := &statListContextBucket{}
+	bucket := blob.NewBucket(driverBucket)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+	lifetimeCtx, cancelLifetime := context.WithCancel(context.WithValue(context.Background(), statContextKey{}, "lifetime"))
+	fileIO := New(lifetimeCtx, bucket, DefaultObjectLocationExtractor("my-bucket"))
+	cancelLifetime()
+	operationCtx := context.WithValue(context.Background(), statContextKey{}, "operation")
+
+	info, err := fileIO.Stat(operationCtx, "s3://my-bucket/data")
+	require.NoError(t, err)
+	require.True(t, info.IsDir())
+	require.NotNil(t, driverBucket.listCtx)
+	assert.Equal(t, "operation", driverBucket.listCtx.Value(statContextKey{}))
+}
+
+type readFileContextKey struct{}
+
+type contextAwareRangeReaderBucket struct {
+	driver.Bucket
+	readerCtx chan context.Context
+}
+
+func (b *contextAwareRangeReaderBucket) ErrorCode(error) gcerrors.ErrorCode { return gcerrors.Unknown }
+
+func (b *contextAwareRangeReaderBucket) NewRangeReader(
+	ctx context.Context,
+	_ string,
+	_, _ int64,
+	_ *driver.ReaderOptions,
+) (driver.Reader, error) {
+	b.readerCtx <- ctx
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return contextAwareBlobReader{ReadCloser: io.NopCloser(strings.NewReader("metadata"))}, nil
+}
+
+func (b *contextAwareRangeReaderBucket) Close() error { return nil }
+
+type contextAwareBlobReader struct{ io.ReadCloser }
+
+func (contextAwareBlobReader) Attributes() *driver.ReaderAttributes {
+	return &driver.ReaderAttributes{}
+}
+func (contextAwareBlobReader) As(any) bool { return false }
+
+func TestBlobFileIOReadFileUsesOperationContext(t *testing.T) {
+	driverBucket := &contextAwareRangeReaderBucket{readerCtx: make(chan context.Context, 2)}
+	bucket := blob.NewBucket(driverBucket)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+	fileIO := New(lifetimeCtx, bucket, DefaultObjectLocationExtractor("my-bucket"))
+	cancelLifetime()
+
+	ctx := context.WithValue(context.Background(), readFileContextKey{}, "operation")
+	ctx, cancelOperation := context.WithTimeout(ctx, time.Hour)
+	defer cancelOperation()
+	content, err := fileIO.ReadFile(ctx, "s3://my-bucket/data/file.parquet")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("metadata"), content)
+	readCtx := <-driverBucket.readerCtx
+	assert.Equal(t, "operation", readCtx.Value(readFileContextKey{}))
+	wantDeadline, ok := ctx.Deadline()
+	require.True(t, ok)
+	gotDeadline, ok := readCtx.Deadline()
+	require.True(t, ok)
+	assert.Equal(t, wantDeadline, gotDeadline)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = fileIO.ReadFile(canceledCtx, "s3://my-bucket/data/file.parquet")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, (<-driverBucket.readerCtx).Err(), context.Canceled)
+}
+
+func TestBlobFileIOWriteFileHonorsOperationCancellation(t *testing.T) {
+	t.Parallel()
+
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	fileIO := testBlobFileIO(context.Background(), "my-bucket", bucket)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := fileIO.WriteFile(ctx, "s3://my-bucket/canceled", []byte("content"))
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestBlobFileIOCreateHonorsOperationCancellation(t *testing.T) {
+	t.Parallel()
+
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	fileIO := testBlobFileIO(context.Background(), "my-bucket", bucket)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	writer, err := fileIO.Create(ctx, "s3://my-bucket/canceled")
+	if err == nil {
+		_, writeErr := writer.Write([]byte("content"))
+		closeErr := writer.Close()
+		err = errors.Join(writeErr, closeErr)
+	}
+	assert.ErrorIs(t, err, context.Canceled)
+	exists, err := bucket.Exists(context.Background(), "canceled")
+	require.NoError(t, err)
+	assert.False(t, exists)
+}
+
+func testBlobFileIO(ctx context.Context, bucketName string, bucket *blob.Bucket, allowedSchemes ...string) *fileIO {
 	if len(allowedSchemes) == 0 {
 		allowedSchemes = schemes.S3
 	}
 	extractor := DefaultObjectLocationExtractor(bucketName, allowedSchemes...)
 
-	return &FileIO{
+	return &fileIO{
 		Bucket:        bucket,
 		extractObject: extractor,
 		ctx:           ctx,
@@ -268,7 +535,7 @@ func TestBlobFileIORejectsUnsupportedObjectPaths(t *testing.T) {
 			bfs := testBlobFileIO(ctx, "test-bucket", bucket, tt.allowedSchemes...)
 			require.NoError(t, bucket.WriteAll(ctx, tt.oldKey, []byte("sentinel"), nil))
 
-			err := bfs.WriteFile(tt.path, []byte("content"))
+			err := bfs.WriteFile(context.Background(), tt.path, []byte("content"))
 			require.ErrorContains(t, err, tt.wantErrText)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -279,25 +546,6 @@ func TestBlobFileIORejectsUnsupportedObjectPaths(t *testing.T) {
 			assert.Equal(t, []byte("sentinel"), got)
 		})
 	}
-}
-
-func TestNewWriterExistsError(t *testing.T) {
-	ctx := context.Background()
-
-	bucket := memblob.OpenBucket(nil)
-
-	bfs := &FileIO{
-		Bucket:        bucket,
-		extractObject: identityObjectLocation,
-		ctx:           ctx,
-	}
-	require.NoError(t, bucket.Close())
-
-	_, err := bfs.NewWriter(ctx, "test-file", false, nil)
-
-	var pathErr *fs.PathError
-	require.ErrorAs(t, err, &pathErr, "error should be a PathError wrapping the Exists failure")
-	require.Equal(t, "new writer", pathErr.Op)
 }
 
 type trackingReadCloser struct {
@@ -354,7 +602,7 @@ func TestReadAtResourceCleanup(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var lastReaderClosed bool
-			bfs := &FileIO{
+			bfs := &fileIO{
 				Bucket:        bucket,
 				extractObject: identityObjectLocation,
 				ctx:           ctx,
@@ -369,7 +617,7 @@ func TestReadAtResourceCleanup(t *testing.T) {
 				},
 			}
 
-			file, err := bfs.Open("test-file")
+			file, err := bfs.Open(context.Background(), "test-file")
 			require.NoError(t, err)
 			defer file.Close()
 
@@ -411,7 +659,7 @@ func TestBlobFileIOWalkDir(t *testing.T) {
 
 	var walked []string
 	var sawRoot bool
-	err := bfs.WalkDir("s3://test-bucket/", func(path string, d fs.DirEntry, err error) error {
+	err := bfs.WalkDir(context.Background(), "s3://test-bucket/", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -439,6 +687,66 @@ func TestBlobFileIOWalkDir(t *testing.T) {
 	assert.True(t, sawRoot)
 }
 
+type walkContextKey struct{}
+
+type contextAwareListBucket struct {
+	driver.Bucket
+	listCtx chan context.Context
+	release chan struct{}
+}
+
+func (b *contextAwareListBucket) ErrorCode(error) gcerrors.ErrorCode { return gcerrors.Unknown }
+
+func (b *contextAwareListBucket) ListPaged(ctx context.Context, _ *driver.ListOptions) (*driver.ListPage, error) {
+	b.listCtx <- ctx
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.release:
+		return nil, context.Canceled
+	}
+}
+
+func (b *contextAwareListBucket) Close() error { return nil }
+
+func TestBlobFileIOWalkDirPassesOperationContextToListing(t *testing.T) {
+	driverBucket := &contextAwareListBucket{
+		listCtx: make(chan context.Context, 1),
+		release: make(chan struct{}),
+	}
+	bucket := blob.NewBucket(driverBucket)
+	defer bucket.Close()
+	defer close(driverBucket.release)
+
+	const contextValue = "walk operation"
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), walkContextKey{}, contextValue))
+	defer cancel()
+	bfs := New(context.Background(), bucket, DefaultObjectLocationExtractor("test-bucket"))
+
+	walkErr := make(chan error, 1)
+	go func() {
+		walkErr <- bfs.WalkDir(ctx, "s3://test-bucket/", func(string, fs.DirEntry, error) error {
+			return nil
+		})
+	}()
+
+	var listCtx context.Context
+	select {
+	case listCtx = <-driverBucket.listCtx:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WalkDir did not start the bucket listing")
+	}
+	assert.Equal(t, contextValue, listCtx.Value(walkContextKey{}))
+
+	cancel()
+	select {
+	case err := <-walkErr:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("WalkDir did not cancel the bucket listing")
+	}
+}
+
 func TestBlobFileIOWalkDirRejectsMalformedAuthorityURI(t *testing.T) {
 	ctx := context.Background()
 
@@ -447,7 +755,7 @@ func TestBlobFileIOWalkDirRejectsMalformedAuthorityURI(t *testing.T) {
 
 	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
 
-	err := bfs.WalkDir("s3://test-bucket?prefix=data", func(string, fs.DirEntry, error) error {
+	err := bfs.WalkDir(context.Background(), "s3://test-bucket?prefix=data", func(string, fs.DirEntry, error) error {
 		t.Fatal("WalkDir callback should not be called")
 
 		return nil
@@ -477,7 +785,7 @@ func TestBlobFileIOWalkDirRejectsWrongBucket(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			bfs := testBlobFileIO(ctx, "test-bucket", bucket, tt.allowedSchemes...)
-			err := bfs.WalkDir(tt.root, func(string, fs.DirEntry, error) error {
+			err := bfs.WalkDir(context.Background(), tt.root, func(string, fs.DirEntry, error) error {
 				t.Fatal("WalkDir callback should not be called")
 
 				return nil
@@ -500,7 +808,7 @@ func TestBlobFileIOWalkDirRelativeRootReturnsBareKeys(t *testing.T) {
 	bfs := testBlobFileIO(ctx, "mybucket", bucket)
 
 	var walked []string
-	err := bfs.WalkDir("data", func(path string, d fs.DirEntry, err error) error {
+	err := bfs.WalkDir(context.Background(), "data", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -531,7 +839,7 @@ func TestBlobFileIOWalkDirSubPath(t *testing.T) {
 	bfs := testBlobFileIO(ctx, "mybucket", bucket)
 
 	var walked []string
-	err := bfs.WalkDir("s3://mybucket/data", func(path string, d fs.DirEntry, err error) error {
+	err := bfs.WalkDir(context.Background(), "s3://mybucket/data", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -551,6 +859,51 @@ func TestBlobFileIOWalkDirSubPath(t *testing.T) {
 	assert.ElementsMatch(t, expected, walked)
 }
 
+func TestBlobFileIOWalkDirHierarchicalNamespace(t *testing.T) {
+	ctx := context.Background()
+
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	// ADLS Gen2 hierarchical namespaces store each directory as a 0-byte
+	// blob named after it, with no trailing slash.
+	for _, k := range []string{"tbl", "tbl/data", "tbl/metadata"} {
+		require.NoError(t, bucket.WriteAll(ctx, k, nil, nil))
+	}
+	require.NoError(t, bucket.WriteAll(ctx, "tbl/data/a.parquet", []byte("a"), nil))
+	require.NoError(t, bucket.WriteAll(ctx, "tbl/metadata/v1.metadata.json", []byte("b"), nil))
+	require.NoError(t, bucket.WriteAll(ctx, "tbl/empty.txt", nil, nil))
+
+	bfs := testBlobFileIO(ctx, "mybucket", bucket)
+
+	var dirs, files []string
+	err := bfs.WalkDir(context.Background(), "s3://mybucket/tbl", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			dirs = append(dirs, path)
+		} else {
+			files = append(files, path)
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{
+		"s3://mybucket/tbl",
+		"s3://mybucket/tbl/data",
+		"s3://mybucket/tbl/metadata",
+	}, dirs)
+	assert.Equal(t, []string{
+		"s3://mybucket/tbl/data/a.parquet",
+		"s3://mybucket/tbl/empty.txt",
+		"s3://mybucket/tbl/metadata/v1.metadata.json",
+	}, files)
+}
+
 func TestBlobFileIORawQueryFragmentRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
@@ -560,9 +913,9 @@ func TestBlobFileIORawQueryFragmentRoundTrip(t *testing.T) {
 	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
 	location := "s3://test-bucket/path/to/file.parquet?param=value#fragment"
 	content := []byte("data")
-	require.NoError(t, bfs.WriteFile(location, content))
+	require.NoError(t, bfs.WriteFile(context.Background(), location, content))
 
-	file, err := bfs.Open(location)
+	file, err := bfs.Open(context.Background(), location)
 	require.NoError(t, err)
 	defer file.Close()
 
@@ -631,7 +984,7 @@ func TestBlobFileIORemoveMissingFileReturnsNotExist(t *testing.T) {
 	extractor := DefaultObjectLocationExtractor("test-bucket")
 	bfs := New(ctx, bucket, extractor)
 
-	err := bfs.Remove("s3://test-bucket/data/nonexistent.parquet")
+	err := bfs.Remove(context.Background(), "s3://test-bucket/data/nonexistent.parquet")
 	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
@@ -683,7 +1036,7 @@ func (b *trackingDeleteBucket) Copy(context.Context, string, string, *driver.Cop
 	return errTrackingDeleteUnsupported
 }
 
-func (b *trackingDeleteBucket) Delete(ctx context.Context, _ string) error {
+func (b *trackingDeleteBucket) Delete(ctx context.Context, _ string, _ *driver.DeleteOptions) error {
 	b.mu.Lock()
 	b.inFlight++
 	if b.inFlight > b.maxInFlight {
@@ -726,7 +1079,7 @@ func TestBlobFileIODeleteFilesIsConcurrentAndBounded(t *testing.T) {
 	bucket := blob.NewBucket(tracker)
 	defer bucket.Close()
 
-	bfs := &FileIO{
+	bfs := &fileIO{
 		Bucket:        bucket,
 		extractObject: DefaultObjectLocationExtractor("test-bucket"),
 		ctx:           context.Background(),
@@ -783,22 +1136,22 @@ func TestBlobFileIOStat(t *testing.T) {
 
 	bfs := New(ctx, bucket, DefaultObjectLocationExtractor("test-bucket"))
 
-	fileInfo, err := bfs.Stat("s3://test-bucket/data/file.parquet")
+	fileInfo, err := bfs.Stat(ctx, "s3://test-bucket/data/file.parquet")
 	require.NoError(t, err)
 	assert.Equal(t, "file.parquet", fileInfo.Name())
 	assert.Equal(t, int64(len("content")), fileInfo.Size())
 	assert.False(t, fileInfo.IsDir())
 
-	dirInfo, err := bfs.Stat("s3://test-bucket/data")
+	dirInfo, err := bfs.Stat(ctx, "s3://test-bucket/data")
 	require.NoError(t, err)
 	assert.Equal(t, "data", dirInfo.Name())
 	assert.True(t, dirInfo.IsDir())
 
-	require.NoError(t, bfs.MkdirAll("s3://test-bucket/foo"))
-	markerInfoWithSlash, err := bfs.Stat("s3://test-bucket/foo/")
+	require.NoError(t, bfs.MkdirAll(ctx, "s3://test-bucket/foo"))
+	markerInfoWithSlash, err := bfs.Stat(ctx, "s3://test-bucket/foo/")
 	require.NoError(t, err)
 	assert.Equal(t, "foo", markerInfoWithSlash.Name())
-	markerInfoWithoutSlash, err := bfs.Stat("s3://test-bucket/foo")
+	markerInfoWithoutSlash, err := bfs.Stat(ctx, "s3://test-bucket/foo")
 	require.NoError(t, err)
 	assert.Equal(t, "foo", markerInfoWithoutSlash.Name())
 	// The trailing slash in the path should not affect the
@@ -806,8 +1159,229 @@ func TestBlobFileIOStat(t *testing.T) {
 	assert.True(t, markerInfoWithSlash.IsDir())
 	assert.True(t, markerInfoWithoutSlash.IsDir())
 
-	_, err = bfs.Stat("s3://test-bucket/missing")
+	_, err = bfs.Stat(ctx, "s3://test-bucket/missing")
 	require.ErrorIs(t, err, fs.ErrNotExist)
+}
+
+func TestBlobFileIORename(t *testing.T) {
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	require.NoError(t, bucket.WriteAll(ctx, "data/source.parquet", []byte("source"), nil))
+	require.NoError(t, bucket.WriteAll(ctx, "data/destination.parquet", []byte("old destination"), nil))
+	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+	require.NoError(t, bfs.Rename(ctx, "s3://test-bucket/data/source.parquet", "s3://test-bucket/data/destination.parquet"))
+
+	data, err := bucket.ReadAll(ctx, "data/destination.parquet")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("source"), data)
+	exists, err := bucket.Exists(ctx, "data/source.parquet")
+	require.NoError(t, err)
+	assert.False(t, exists)
+}
+
+func TestBlobFileIORenameUsesOperationContext(t *testing.T) {
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+	require.NoError(t, bucket.WriteAll(ctx, "data/source.parquet", []byte("source"), nil))
+	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+	opCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err := bfs.Rename(opCtx, "s3://test-bucket/data/source.parquet", "s3://test-bucket/data/destination.parquet")
+	require.ErrorIs(t, err, context.Canceled)
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "Rename", pathErr.Op)
+	assert.Equal(t, "s3://test-bucket/data/source.parquet", pathErr.Path)
+	exists, err := bucket.Exists(ctx, "data/source.parquet")
+	require.NoError(t, err)
+	assert.True(t, exists)
+}
+
+type cancelAfterCopyBucket struct {
+	driver.Bucket
+	cancel                     context.CancelFunc
+	copyCtx                    context.Context
+	deleteCtx                  context.Context
+	srcKey, dstKey, deletedKey string
+}
+
+func (b *cancelAfterCopyBucket) ErrorCode(err error) gcerrors.ErrorCode {
+	if errors.Is(err, fs.ErrNotExist) {
+		return gcerrors.NotFound
+	}
+
+	return gcerrors.Unknown
+}
+
+func (b *cancelAfterCopyBucket) Attributes(context.Context, string) (*driver.Attributes, error) {
+	return nil, fs.ErrNotExist
+}
+
+func (b *cancelAfterCopyBucket) ListPaged(context.Context, *driver.ListOptions) (*driver.ListPage, error) {
+	return &driver.ListPage{}, nil
+}
+
+func (b *cancelAfterCopyBucket) Copy(ctx context.Context, dstKey, srcKey string, _ *driver.CopyOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.copyCtx = ctx
+	b.srcKey, b.dstKey = srcKey, dstKey
+	b.cancel()
+
+	return nil
+}
+
+func (b *cancelAfterCopyBucket) Delete(ctx context.Context, key string, _ *driver.DeleteOptions) error {
+	b.deleteCtx = ctx
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.deletedKey = key
+
+	return nil
+}
+
+func (b *cancelAfterCopyBucket) Close() error { return nil }
+
+func TestBlobFileIORenameFinishesAfterCopyWhenCanceled(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		rename func(*fileIO, context.Context, string, string) error
+	}{
+		{name: "Rename", rename: (*fileIO).Rename},
+		{name: "RenameNoReplace", rename: (*fileIO).RenameNoReplace},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			type renameContextKey struct{}
+			const contextValue = "rename operation"
+			opCtx, cancel := context.WithCancel(context.WithValue(context.Background(), renameContextKey{}, contextValue))
+			defer cancel()
+
+			testDriver := &cancelAfterCopyBucket{cancel: cancel}
+			bucket := blob.NewBucket(testDriver)
+			t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+			bfs := testBlobFileIO(context.Background(), "test-bucket", bucket)
+
+			require.NoError(t, tt.rename(bfs, opCtx, "s3://test-bucket/data/source.parquet", "s3://test-bucket/data/destination.parquet"))
+			require.ErrorIs(t, opCtx.Err(), context.Canceled)
+			assert.Equal(t, "data/source.parquet", testDriver.srcKey)
+			assert.Equal(t, "data/destination.parquet", testDriver.dstKey)
+			assert.Equal(t, "data/source.parquet", testDriver.deletedKey)
+			require.NotNil(t, testDriver.copyCtx)
+			require.NotNil(t, testDriver.deleteCtx)
+			assert.ErrorIs(t, testDriver.copyCtx.Err(), context.Canceled)
+			assert.NoError(t, testDriver.deleteCtx.Err())
+			assert.Nil(t, testDriver.deleteCtx.Done())
+			assert.Equal(t, contextValue, testDriver.deleteCtx.Value(renameContextKey{}))
+		})
+	}
+}
+
+func TestBlobFileIORenameNoReplace(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		targetKey    string
+		targetPath   string
+		existingKey  string
+		existingData []byte
+		moved        bool
+		wantErr      error
+	}{
+		{
+			name:       "moves when destination is missing",
+			targetKey:  "data/destination.parquet",
+			targetPath: "s3://test-bucket/data/destination.parquet",
+			moved:      true,
+		},
+		{
+			name:         "keeps existing destination file",
+			targetKey:    "data/destination.parquet",
+			targetPath:   "s3://test-bucket/data/destination.parquet",
+			existingKey:  "data/destination.parquet",
+			existingData: []byte("existing"),
+			wantErr:      fs.ErrExist,
+		},
+		{
+			name:         "treats implicit directory as existing",
+			targetKey:    "data/destination/child.parquet",
+			targetPath:   "s3://test-bucket/data/destination",
+			existingKey:  "data/destination/child.parquet",
+			existingData: []byte("child"),
+			wantErr:      fs.ErrExist,
+		},
+		{
+			name:        "treats directory marker as existing",
+			targetKey:   "data/destination/",
+			targetPath:  "s3://test-bucket/data/destination",
+			existingKey: "data/destination/",
+			wantErr:     fs.ErrExist,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			bucket := memblob.OpenBucket(nil)
+			defer bucket.Close()
+			require.NoError(t, bucket.WriteAll(ctx, "data/source.parquet", []byte("source"), nil))
+			if tt.existingKey != "" {
+				require.NoError(t, bucket.WriteAll(ctx, tt.existingKey, tt.existingData, nil))
+			}
+			bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+			err := bfs.RenameNoReplace(ctx, "s3://test-bucket/data/source.parquet", tt.targetPath)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			sourceExists, err := bucket.Exists(ctx, "data/source.parquet")
+			require.NoError(t, err)
+			assert.Equal(t, !tt.moved, sourceExists)
+			if tt.moved {
+				data, err := bucket.ReadAll(ctx, tt.targetKey)
+				require.NoError(t, err)
+				assert.Equal(t, []byte("source"), data)
+			} else if tt.existingData != nil {
+				data, err := bucket.ReadAll(ctx, tt.existingKey)
+				require.NoError(t, err)
+				assert.Equal(t, tt.existingData, data)
+			} else {
+				exists, err := bucket.Exists(ctx, tt.existingKey)
+				require.NoError(t, err)
+				assert.True(t, exists)
+			}
+		})
+	}
+}
+
+func TestBlobFileIORenameNoReplaceUsesOperationContext(t *testing.T) {
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+	require.NoError(t, bucket.WriteAll(ctx, "data/source.parquet", []byte("source"), nil))
+	require.NoError(t, bucket.WriteAll(ctx, "data/destination.parquet", []byte("existing"), nil))
+	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+	opCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err := bfs.RenameNoReplace(opCtx, "s3://test-bucket/data/source.parquet", "s3://test-bucket/data/destination.parquet")
+	require.ErrorIs(t, err, context.Canceled)
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "RenameNoReplace", pathErr.Op)
+	assert.Equal(t, "s3://test-bucket/data/destination.parquet", pathErr.Path)
+	sourceExists, err := bucket.Exists(ctx, "data/source.parquet")
+	require.NoError(t, err)
+	assert.True(t, sourceExists)
+	destination, err := bucket.ReadAll(ctx, "data/destination.parquet")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("existing"), destination)
 }
 
 func TestBlobFileIOMkdirAll(t *testing.T) {
@@ -817,12 +1391,34 @@ func TestBlobFileIOMkdirAll(t *testing.T) {
 
 	bfs := New(ctx, bucket, DefaultObjectLocationExtractor("test-bucket"))
 
-	require.NoError(t, bfs.MkdirAll("s3://test-bucket/a/b/c"))
+	require.NoError(t, bfs.MkdirAll(ctx, "s3://test-bucket/a/b/c"))
 
 	for _, key := range []string{"a/", "a/b/", "a/b/c/"} {
 		exists, err := bucket.Exists(ctx, key)
 		require.NoError(t, err)
 		assert.True(t, exists, "%s should exist", key)
+	}
+	require.NoError(t, bfs.MkdirAll(ctx, "s3://test-bucket/a/b/c"))
+}
+
+func TestBlobFileIOMkdirAllUsesOperationContext(t *testing.T) {
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+	opCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err := bfs.MkdirAll(opCtx, "s3://test-bucket/canceled/nested")
+	require.ErrorIs(t, err, context.Canceled)
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "mkdir", pathErr.Op)
+	assert.Equal(t, "s3://test-bucket/canceled/nested", pathErr.Path)
+	for _, key := range []string{"canceled/", "canceled/nested/"} {
+		exists, err := bucket.Exists(ctx, key)
+		require.NoError(t, err)
+		assert.False(t, exists)
 	}
 }
 
@@ -835,10 +1431,10 @@ func TestBlobFileIOWalkDirSkipsDirectoryMarker(t *testing.T) {
 
 	// MkdirAll leaves only a "warehouse/ns/" marker for an empty namespace.
 	// Walking "warehouse/ns" should not report that marker as a child file.
-	require.NoError(t, bfs.MkdirAll("s3://test-bucket/warehouse/ns"))
+	require.NoError(t, bfs.MkdirAll(ctx, "s3://test-bucket/warehouse/ns"))
 
 	var paths []string
-	require.NoError(t, bfs.WalkDir("s3://test-bucket/warehouse/ns", func(path string, d fs.DirEntry, err error) error {
+	require.NoError(t, bfs.WalkDir(context.Background(), "s3://test-bucket/warehouse/ns", func(path string, d fs.DirEntry, err error) error {
 		require.NoError(t, err)
 		paths = append(paths, path)
 
@@ -846,6 +1442,82 @@ func TestBlobFileIOWalkDirSkipsDirectoryMarker(t *testing.T) {
 	}))
 	// There should be exactly one path reported and no dummy directory markers
 	assert.Equal(t, []string{"s3://test-bucket/warehouse/ns"}, paths)
+}
+
+func TestBlobFileIOWalkDirSkipsSubdirectoryMarkers(t *testing.T) {
+	ctx := context.Background()
+
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	// "tbl/empty/" is a marker with no children, so it is an empty directory.
+	for _, k := range []string{"tbl/", "tbl/data/", "tbl/empty/"} {
+		require.NoError(t, bucket.WriteAll(ctx, k, nil, nil))
+	}
+	require.NoError(t, bucket.WriteAll(ctx, "tbl/data/a.parquet", []byte("a"), nil))
+	require.NoError(t, bucket.WriteAll(ctx, "tbl/metadata/v1.metadata.json", []byte("b"), nil))
+
+	bfs := testBlobFileIO(ctx, "mybucket", bucket)
+
+	var dirs, files []string
+	err := bfs.WalkDir(context.Background(), "s3://mybucket/tbl", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			dirs = append(dirs, path)
+		} else {
+			files = append(files, path)
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{
+		"s3://mybucket/tbl",
+		"s3://mybucket/tbl/data",
+		"s3://mybucket/tbl/empty",
+		"s3://mybucket/tbl/metadata",
+	}, dirs)
+	assert.Equal(t, []string{
+		"s3://mybucket/tbl/data/a.parquet",
+		"s3://mybucket/tbl/metadata/v1.metadata.json",
+	}, files)
+}
+
+// TestBlobFileIOWalkDirTrailingSlashRoot checks that a root written with a
+// trailing slash walks the same paths as the root without one.
+func TestBlobFileIOWalkDirTrailingSlashRoot(t *testing.T) {
+	ctx := context.Background()
+
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	require.NoError(t, bucket.WriteAll(ctx, "tbl/data/a.parquet", []byte("a"), nil))
+	require.NoError(t, bucket.WriteAll(ctx, "tbl/metadata/v1.metadata.json", []byte("b"), nil))
+
+	bfs := testBlobFileIO(ctx, "mybucket", bucket)
+
+	walk := func(root string) []string {
+		var paths []string
+		require.NoError(t, bfs.WalkDir(context.Background(), root, func(path string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			paths = append(paths, path)
+
+			return nil
+		}), root)
+
+		return paths
+	}
+
+	want := walk("s3://mybucket/tbl")
+	require.Len(t, want, 5)
+	assert.Equal(t, want, walk("s3://mybucket/tbl/"))
+	assert.Equal(t, want, walk("s3://mybucket/tbl//"))
 }
 
 func TestBlobFileIORemoveAll(t *testing.T) {
@@ -861,12 +1533,12 @@ func TestBlobFileIORemoveAll(t *testing.T) {
 
 	bfs := New(ctx, bucket, DefaultObjectLocationExtractor("test-bucket"))
 
-	require.NoError(t, bfs.RemoveAll("s3://test-bucket/data/file.parquet"))
+	require.NoError(t, bfs.RemoveAll(ctx, "s3://test-bucket/data/file.parquet"))
 	exists, err := bucket.Exists(ctx, "data/file.parquet")
 	require.NoError(t, err)
 	assert.False(t, exists)
 
-	require.NoError(t, bfs.RemoveAll("s3://test-bucket/warehouse/ns"))
+	require.NoError(t, bfs.RemoveAll(ctx, "s3://test-bucket/warehouse/ns"))
 	for _, key := range []string{
 		"warehouse/ns/",
 		"warehouse/ns/tbl/metadata/v1.metadata.json",
@@ -881,7 +1553,45 @@ func TestBlobFileIORemoveAll(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, exists)
 
-	require.NoError(t, bfs.RemoveAll("s3://test-bucket/missing"))
+	require.NoError(t, bfs.RemoveAll(ctx, "s3://test-bucket/missing"))
+}
+
+func TestBlobFileIORemoveAllHonorsOperationCancellation(t *testing.T) {
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+	require.NoError(t, bucket.WriteAll(ctx, "data/file.parquet", []byte("content"), nil))
+	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+	opCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err := bfs.RemoveAll(opCtx, "s3://test-bucket/data")
+	require.ErrorIs(t, err, context.Canceled)
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "RemoveAll", pathErr.Op)
+	assert.Equal(t, "s3://test-bucket/data", pathErr.Path)
+	exists, err := bucket.Exists(ctx, "data/file.parquet")
+	require.NoError(t, err)
+	assert.True(t, exists)
+}
+
+func TestBlobFileIORemoveAllPassesOperationContext(t *testing.T) {
+	driverBucket := &statListContextBucket{}
+	bucket := blob.NewBucket(driverBucket)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+	lifetimeCtx := context.WithValue(context.Background(), statContextKey{}, "lifetime")
+	fileIO := New(lifetimeCtx, bucket, DefaultObjectLocationExtractor("my-bucket"))
+	operationCtx := context.WithValue(context.Background(), statContextKey{}, "operation")
+
+	require.NoError(t, fileIO.RemoveAll(operationCtx, "s3://my-bucket/data"))
+	require.NotNil(t, driverBucket.listCtx, "RemoveAll should list children with the operation context")
+	assert.Equal(t, "operation", driverBucket.listCtx.Value(statContextKey{}))
+	require.Len(t, driverBucket.deleteCtx, 2, "RemoveAll should delete the path and its listed child")
+	for _, ctx := range driverBucket.deleteCtx {
+		assert.Equal(t, "operation", ctx.Value(statContextKey{}))
+	}
 }
 
 func TestBlobFileIOPreprocessErrorRetainsOriginalPath(t *testing.T) {
@@ -896,10 +1606,10 @@ func TestBlobFileIOPreprocessErrorRetainsOriginalPath(t *testing.T) {
 		op  string
 		run func() error
 	}{
-		{"remove", func() error { return fileIO.Remove(name) }},
-		{"write file", func() error { return fileIO.WriteFile(name, nil) }},
+		{"remove", func() error { return fileIO.Remove(context.Background(), name) }},
+		{"write file", func() error { return fileIO.WriteFile(context.Background(), name, nil) }},
 		{"new writer", func() error {
-			_, err := fileIO.NewWriter(context.Background(), name, true, nil)
+			_, err := fileIO.Create(context.Background(), name)
 
 			return err
 		}},
@@ -922,7 +1632,7 @@ func TestBlobFileIORemoveFallsBackToDirectoryMarker(t *testing.T) {
 	require.NoError(t, bucket.WriteAll(ctx, "ns/tbl/", nil, nil))
 
 	fileIO := testBlobFileIO(ctx, "test-bucket", bucket)
-	require.NoError(t, fileIO.Remove("s3://test-bucket/ns/tbl"))
+	require.NoError(t, fileIO.Remove(context.Background(), "s3://test-bucket/ns/tbl"))
 
 	exists, err := bucket.Exists(ctx, "ns/tbl/")
 	require.NoError(t, err)

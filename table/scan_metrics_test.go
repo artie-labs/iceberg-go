@@ -64,6 +64,8 @@ func TestBuildScanReport(t *testing.T) {
 		dvs:                   1,
 		resultDeleteFiles:     4,
 		totalDeleteFileSize:   512,
+		skippedDataFiles:      7,
+		skippedDeleteFiles:    3,
 	}
 
 	sr := scan.buildScanReport(acc, meta.CurrentSchema(), meta.CurrentSchema(), 5*time.Millisecond)
@@ -91,6 +93,10 @@ func TestBuildScanReport(t *testing.T) {
 	assert.Equal(t, int64(1), m.PositionalDeleteFiles.Value)
 	assert.Equal(t, int64(2), m.EqualityDeleteFiles.Value)
 	assert.Equal(t, int64(1), m.DVs.Value)
+	require.NotNil(t, m.SkippedDataFiles)
+	assert.Equal(t, int64(7), m.SkippedDataFiles.Value)
+	require.NotNil(t, m.SkippedDeleteFiles)
+	assert.Equal(t, int64(3), m.SkippedDeleteFiles.Value)
 
 	require.NotNil(t, m.TotalFileSizeInBytes)
 	assert.Equal(t, metrics.UnitBytes, m.TotalFileSizeInBytes.Unit)
@@ -98,7 +104,6 @@ func TestBuildScanReport(t *testing.T) {
 	assert.Equal(t, int64(512), m.TotalDeleteFileSizeInBytes.Value)
 
 	// Unmeasured metrics are left unset (omitted on the wire).
-	assert.Nil(t, m.SkippedDataFiles)
 	assert.Nil(t, m.IndexedDeleteFiles)
 }
 
@@ -146,12 +151,10 @@ func TestProjectedFieldsNested(t *testing.T) {
 	// + Schema.findColumnName).
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 2, Name: "location", Required: false, Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "lat", Type: iceberg.PrimitiveTypes.Float64, Required: false},
-				{ID: 4, Name: "lon", Type: iceberg.PrimitiveTypes.Float64, Required: false},
-			},
-		}},
+		iceberg.NestedField{ID: 2, Name: "location", Required: false, Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "lat", Type: iceberg.PrimitiveTypes.Float64, Required: false},
+			iceberg.NestedField{ID: 4, Name: "lon", Type: iceberg.PrimitiveTypes.Float64, Required: false},
+		)},
 	)
 	meta, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder,
 		"mem://bucket/tbl", iceberg.Properties{})
@@ -174,8 +177,8 @@ func TestApplyResultDeleteMetrics(t *testing.T) {
 	// the whole Puffin file size, so filesize (the Puffin length) must be ignored.
 	dv := &dvMockDataFile{
 		mockDataFile:       mockDataFile{path: "s3://b/deletes.puffin", filesize: 9999},
-		referencedDataFile: strPtr("s3://b/data-2.parquet"),
-		contentSizeInBytes: int64Ptr(10),
+		referencedDataFile: new("s3://b/data-2.parquet"),
+		contentSizeInBytes: new(int64(10)),
 	}
 
 	// posA applies to both data-file tasks: matching Java's per-task
@@ -216,12 +219,12 @@ func TestApplyResultDeleteMetricsDVsShareOnePuffin(t *testing.T) {
 	dv1 := &dvMockDataFile{
 		mockDataFile:       mockDataFile{path: puffin, filesize: 9999},
 		referencedDataFile: &ref1,
-		contentSizeInBytes: int64Ptr(30),
+		contentSizeInBytes: new(int64(30)),
 	}
 	dv2 := &dvMockDataFile{
 		mockDataFile:       mockDataFile{path: puffin, filesize: 9999},
 		referencedDataFile: &ref2,
-		contentSizeInBytes: int64Ptr(70),
+		contentSizeInBytes: new(int64(70)),
 	}
 
 	tasks := []FileScanTask{
@@ -303,18 +306,18 @@ func TestPlanFilesEmitsReportForRealSnapshot(t *testing.T) {
 
 	df := newTestDataFile(t, spec, "mem://default/table-location/data-1.parquet", nil)
 	entries := []iceberg.ManifestEntry{
-		iceberg.NewManifestEntry(iceberg.EntryStatusADDED, int64Ptr(snapshotID), nil, nil, df),
+		iceberg.NewManifestEntry(iceberg.EntryStatusADDED, new(snapshotID), nil, nil, df),
 	}
 	var manifestBuf bytes.Buffer
 	manifest, err := iceberg.WriteManifest(manifestPath, &manifestBuf, 2, spec, schema, snapshotID, entries)
 	require.NoError(t, err)
-	require.NoError(t, memIO.WriteFile(manifestPath, manifestBuf.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestPath, manifestBuf.Bytes()))
 
 	var listBuf bytes.Buffer
 	seqNum := int64(1)
 	require.NoError(t, iceberg.WriteManifestList(2, &listBuf, snapshotID, nil, &seqNum, 0,
 		[]iceberg.ManifestFile{manifest}))
-	require.NoError(t, memIO.WriteFile(manifestListPath, listBuf.Bytes()))
+	require.NoError(t, memIO.WriteFile(context.Background(), manifestListPath, listBuf.Bytes()))
 
 	snapID := snapshotID
 	txn.meta.snapshotList = []Snapshot{{

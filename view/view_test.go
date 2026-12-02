@@ -23,8 +23,10 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/iomock"
 	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -41,10 +43,10 @@ func TestView(t *testing.T) {
 }
 
 func (t *ViewTestSuite) SetupSuite() {
-	var mockfs internal.MockFS
+	var mockfs iomock.MockFS
 	mockfs.Test(t.T())
 	mockfs.On("Open", "s3://bucket/test/location/uuid.metadata.json").
-		Return(&internal.MockFile{Contents: bytes.NewReader([]byte(exampleViewJSON))}, nil)
+		Return(&iomock.MockFile{Contents: bytes.NewReader([]byte(exampleViewJSON))}, nil)
 	defer mockfs.AssertExpectations(t.T())
 
 	vw, err := NewFromLocation(
@@ -68,14 +70,16 @@ func (t *ViewTestSuite) SetupSuite() {
 }
 
 func (t *ViewTestSuite) TestNewViewFromReadFile() {
-	var mockfsReadFile internal.MockFSReadFile
+	type key struct{}
+	var mockfsReadFile iomock.MockFSReadFile
 	mockfsReadFile.Test(t.T())
 	mockfsReadFile.On("ReadFile", "s3://bucket/test/location/uuid.metadata.json").
 		Return([]byte(exampleViewJSON), nil)
 	defer mockfsReadFile.AssertExpectations(t.T())
 
+	ctx := context.WithValue(t.T().Context(), key{}, "caller")
 	vw2, err := NewFromLocation(
-		t.T().Context(),
+		ctx,
 		[]string{"foo"},
 		"s3://bucket/test/location/uuid.metadata.json",
 		func(ctx context.Context) (iceio.IO, error) {
@@ -84,8 +88,23 @@ func (t *ViewTestSuite) TestNewViewFromReadFile() {
 	)
 	t.Require().NoError(err)
 	t.Require().NotNil(vw2)
+	t.Require().NotNil(mockfsReadFile.ReadFileCtx)
+	t.Equal("caller", mockfsReadFile.ReadFileCtx.Value(key{}))
 
 	t.True(t.view.Equals(*vw2))
+}
+
+func (t *ViewTestSuite) TestEqualsIncludesMetadataProperties() {
+	originalMetadata := t.view.metadata.(*metadata)
+	otherMetadata := *originalMetadata
+	otherMetadata.Props = originalMetadata.Properties()
+	otherMetadata.Props["comment"] = "different comment"
+	otherMetadata.init()
+
+	otherView := *t.view
+	otherView.metadata = &otherMetadata
+
+	t.False(t.view.Equals(otherView))
 }
 
 func (t *ViewTestSuite) TestCreateViewJoinsTrailingSlashMetadataLocation() {
@@ -94,7 +113,7 @@ func (t *ViewTestSuite) TestCreateViewJoinsTrailingSlashMetadataLocation() {
 		"test-catalog",
 		[]string{"ns", "test_view"},
 		newTestSchema(0),
-		"select 1",
+		Representation{SQL: "select 1", Dialect: "spark"},
 		[]string{"ns"},
 		"mem://view-create-location/test-view/",
 		nil,
@@ -110,7 +129,7 @@ func (t *ViewTestSuite) TestCreateViewJoinsTrailingSlashMetadataLocation() {
 
 	fs, err := iceio.LoadFS(t.T().Context(), nil, metadataLocation)
 	t.Require().NoError(err)
-	metadataFile, err := fs.Open(metadataLocation)
+	metadataFile, err := fs.Open(context.Background(), metadataLocation)
 	t.Require().NoError(err)
 	t.Require().NoError(metadataFile.Close())
 }
@@ -120,10 +139,11 @@ func (t *ViewTestSuite) TestLocation() {
 }
 
 func TestCreateViewReturnsMetadataCloseError(t *testing.T) {
-	var mockfs internal.MockFS
+	var mockfs iomock.MockFS
 	mockfs.Test(t)
 	mockfs.On("Create", mock.Anything).
-		Return(&internal.MockFile{Contents: bytes.NewReader(nil), ErrOnClose: true}, nil)
+		Return(&iomock.MockFile{Contents: bytes.NewReader(nil), ErrOnClose: true}, nil)
+	mockfs.On("Remove", mock.Anything).Return(nil).Once()
 	defer mockfs.AssertExpectations(t)
 
 	const scheme = "view-close-error"
@@ -137,13 +157,74 @@ func TestCreateViewReturnsMetadataCloseError(t *testing.T) {
 		"test-catalog",
 		[]string{"ns", "test_view"},
 		newTestSchema(0),
-		"select 1",
+		Representation{SQL: "select 1", Dialect: "spark"},
 		[]string{"ns"},
 		scheme+"://bucket/test-view",
 		nil,
 	)
 	require.EqualError(t, err, "error on close")
 	require.Nil(t, createdView)
+}
+
+func TestCreateViewFromVersionKeepsVersion(t *testing.T) {
+	version, err := NewVersion(7, 3, []Representation{
+		NewRepresentation(Representation{SQL: "SELECT * FROM t", Dialect: "trino"}),
+		NewRepresentation(Representation{SQL: "SELECT * FROM t", Dialect: "spark"}),
+	}, table.Identifier{"other_ns"},
+		WithDefaultViewCatalog("prod"),
+		WithVersionSummary(VersionSummary{"engine-version": "467"}),
+		WithTimestampMS(1234),
+	)
+	require.NoError(t, err)
+
+	created, err := CreateViewFromVersion(t.Context(), table.Identifier{"ns", "v"}, newTestSchema(0), version,
+		"mem://view-from-version/v", nil, iceberg.Properties{"comment": "kept"})
+	require.NoError(t, err)
+
+	fs, err := iceio.LoadFS(t.Context(), nil, created.MetadataLocation())
+	require.NoError(t, err)
+	f, err := fs.Open(t.Context(), created.MetadataLocation())
+	require.NoError(t, err)
+	defer f.Close()
+	md, err := ParseMetadata(f)
+	require.NoError(t, err)
+
+	got := md.CurrentVersion()
+	require.Equal(t, int64(InitialVersionID), got.VersionID)
+	require.Equal(t, md.CurrentSchemaID(), got.SchemaID)
+	require.Equal(t, version.Representations, got.Representations)
+	require.Equal(t, table.Identifier{"other_ns"}, got.DefaultNamespace)
+	require.Equal(t, "prod", got.DefaultCatalog)
+	require.Equal(t, VersionSummary{"engine-name": "iceberg-go", "engine-version": "467"}, got.Summary)
+	require.Equal(t, int64(1234), got.TimestampMS)
+	require.Equal(t, "kept", md.Properties()["comment"])
+	require.Equal(t, int64(7), version.VersionID, "the caller's version is not modified")
+}
+
+func TestCreateViewFromVersionFillsUnsetFields(t *testing.T) {
+	version := &Version{
+		VersionID:       1,
+		Representations: []Representation{NewRepresentation(Representation{SQL: "select 1", Dialect: "spark"})},
+	}
+
+	created, err := CreateViewFromVersion(t.Context(), table.Identifier{"ns", "v"}, newTestSchema(0), version,
+		"mem://view-from-version-defaults/v", nil, nil)
+	require.NoError(t, err)
+
+	got := created.CurrentVersion()
+	require.Equal(t, table.Identifier{"ns"}, got.DefaultNamespace)
+	require.Equal(t, VersionSummary{"engine-name": "iceberg-go"}, got.Summary)
+	require.Positive(t, got.TimestampMS)
+	require.Empty(t, got.DefaultCatalog)
+	require.Nil(t, version.Summary, "the caller's version is not modified")
+	require.Nil(t, version.DefaultNamespace)
+}
+
+func TestCreateViewFromVersionRejectsNilVersion(t *testing.T) {
+	created, err := CreateViewFromVersion(t.Context(), table.Identifier{"ns", "v"}, newTestSchema(0), nil,
+		"mem://view-from-version-nil/v", nil, nil)
+	require.ErrorIs(t, err, ErrInvalidViewMetadata)
+	require.Nil(t, created)
 }
 
 func (t *ViewTestSuite) TestIdentifierReturnsDefensiveCopy() {

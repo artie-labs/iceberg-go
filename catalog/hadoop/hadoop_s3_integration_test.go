@@ -57,7 +57,7 @@ func (s *HadoopS3IntegrationSuite) SetupTest() {
 		// from `make integration-env` or recipe.Start.
 	}
 
-	cat, err := hadoop.NewCatalog("hadoop_s3_test", s.warehouse, s.props)
+	cat, err := hadoop.NewCatalog(s.ctx, "hadoop_s3_test", s.warehouse, s.props)
 	s.Require().NoError(err)
 	s.cat = cat
 }
@@ -77,7 +77,7 @@ func (s *HadoopS3IntegrationSuite) TearDownTest() {
 	}
 
 	if remover, ok := fs.(icebergio.RemoveAllIO); ok {
-		_ = remover.RemoveAll(s.warehouse)
+		_ = remover.RemoveAll(context.Background(), s.warehouse)
 	}
 }
 
@@ -193,15 +193,15 @@ func (s *HadoopS3IntegrationSuite) TestPurgeTableRemovesTableRoot() {
 	s.Require().True(ok)
 
 	dataPath := tbl.Location() + "/data/file.parquet"
-	s.Require().NoError(writeFS.WriteFile(dataPath, []byte("data")))
+	s.Require().NoError(writeFS.WriteFile(context.Background(), dataPath, []byte("data")))
 
 	s.Require().NoError(s.cat.PurgeTable(s.ctx, ident))
 
-	_, err = statFS.Stat(tbl.MetadataLocation())
+	_, err = statFS.Stat(s.ctx, tbl.MetadataLocation())
 	s.ErrorIs(err, fs.ErrNotExist)
-	_, err = statFS.Stat(dataPath)
+	_, err = statFS.Stat(s.ctx, dataPath)
 	s.ErrorIs(err, fs.ErrNotExist)
-	_, err = statFS.Stat(tbl.Location())
+	_, err = statFS.Stat(s.ctx, tbl.Location())
 	s.ErrorIs(err, fs.ErrNotExist)
 
 	exists, err := s.cat.CheckTableExists(s.ctx, ident)

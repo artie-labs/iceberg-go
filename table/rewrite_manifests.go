@@ -136,11 +136,6 @@ type rewriteManifests struct {
 	rewritten []iceberg.ManifestFile
 	added     []iceberg.ManifestFile
 
-	// superseded accumulates merged manifest files written by a rebuild on a
-	// prior OCC attempt that a later attempt replaced. doCommit removes them
-	// after a successful commit so retries don't leak orphaned manifests.
-	superseded []string
-
 	// result is the value returned to the caller. record() rewrites its
 	// fields on every pass, including OCC retries, so the pointer the caller
 	// holds reflects the manifests actually committed, not attempt 0's.
@@ -150,33 +145,18 @@ type rewriteManifests struct {
 func newRewriteManifestsProducer(txn *Transaction, fs iceio.WriteFileIO, props iceberg.Properties, cfg rewriteManifestsCfg) *snapshotProducer {
 	prod := createSnapshotProducer(OpReplace, txn, fs, nil, props)
 	prod.producerImpl = &rewriteManifests{base: prod, cfg: cfg, result: &RewriteManifestsResult{}}
+	// A resumed commit can reuse the manifests the last rebuild merged.
+	prod.written.keepRebuilt = true
 
 	return prod
 }
 
-// supersededManifests returns the merged manifests orphaned across OCC retries,
-// safe to delete once the commit resolves. When the commit never landed
-// (committed is false) the final attempt's manifests are orphaned too — a
-// snapshot that never committed references nothing — so they are appended.
-func (r *rewriteManifests) supersededManifests(committed bool) []string {
-	if committed {
-		return r.superseded
-	}
-
-	paths := slices.Clone(r.superseded)
-	for _, m := range r.added {
-		paths = append(paths, m.FilePath())
-	}
-
-	return paths
-}
-
-func (r *rewriteManifests) parentDependentManifests(_ context.Context, parent *Snapshot) ([]iceberg.ManifestFile, error) {
+func (r *rewriteManifests) parentDependentManifests(ctx context.Context, parent *Snapshot) ([]iceberg.ManifestFile, error) {
 	if parent == nil {
 		return nil, nil
 	}
 
-	return parent.Manifests(r.base.io)
+	return parent.Manifests(ctx, r.base.io)
 }
 
 // rebuildManifests reuses the clustered output when a concurrent commit only
@@ -186,7 +166,7 @@ func (r *rewriteManifests) parentDependentManifests(_ context.Context, parent *S
 // parent's additional manifests need to be inherited.
 func (r *rewriteManifests) rebuildManifests(ctx context.Context, parent *Snapshot, addedContent []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
 	if r.cfg.clusterBy != nil {
-		if reused, ok, err := r.reuseManifests(parent); err != nil {
+		if reused, ok, err := r.reuseManifests(ctx, parent); err != nil {
 			return nil, err
 		} else if ok {
 			return reused, nil
@@ -196,12 +176,12 @@ func (r *rewriteManifests) rebuildManifests(ctx context.Context, parent *Snapsho
 	return r.base.assembleManifests(ctx, parent, addedContent)
 }
 
-func (r *rewriteManifests) reuseManifests(parent *Snapshot) ([]iceberg.ManifestFile, bool, error) {
+func (r *rewriteManifests) reuseManifests(ctx context.Context, parent *Snapshot) ([]iceberg.ManifestFile, bool, error) {
 	if parent == nil || len(r.rewritten) == 0 || len(r.added) == 0 {
 		return nil, false, nil
 	}
 
-	current, err := parent.Manifests(r.base.io)
+	current, err := parent.Manifests(ctx, r.base.io)
 	if err != nil {
 		return nil, false, err
 	}
@@ -242,7 +222,7 @@ func (r *rewriteManifests) reuseManifests(parent *Snapshot) ([]iceberg.ManifestF
 	return result, inserted, nil
 }
 
-func (r *rewriteManifests) processManifests(manifests []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
+func (r *rewriteManifests) processManifests(ctx context.Context, manifests []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
 	var toRewrite, kept []iceberg.ManifestFile
 	for _, m := range manifests {
 		if r.eligible(m) {
@@ -253,6 +233,7 @@ func (r *rewriteManifests) processManifests(manifests []iceberg.ManifestFile) ([
 	}
 
 	mgr := manifestMergeManager{
+		ctx:             ctx,
 		targetSizeBytes: r.cfg.targetSizeBytes,
 		minCountToMerge: 1,    // force a merge regardless of count
 		mergeEnabled:    true, // explicit op ignores commit.manifest-merge.enabled
@@ -270,7 +251,7 @@ func (r *rewriteManifests) processManifests(manifests []iceberg.ManifestFile) ([
 	owned := false
 	defer func() {
 		if !owned {
-			r.deleteWritten(toRewrite, merged)
+			r.deleteWritten(context.WithoutCancel(ctx), toRewrite, merged)
 		}
 	}()
 
@@ -279,7 +260,7 @@ func (r *rewriteManifests) processManifests(manifests []iceberg.ManifestFile) ([
 	// pass is the one that commits, so its counts are the ones that must win.
 	// record also runs the file-count guard, so an error here leaves the
 	// merged files to the defer above for cleanup.
-	if err := r.record(toRewrite, merged, kept); err != nil {
+	if err := r.record(ctx, toRewrite, merged, kept); err != nil {
 		return nil, err
 	}
 	owned = true
@@ -305,7 +286,7 @@ func (r *rewriteManifests) eligible(m iceberg.ManifestFile) bool {
 // deleteWritten removes the manifests mergeManifests newly wrote for this pass.
 // Single-manifest bins pass through with their input path and are left alone;
 // only the merged files (in the output but not the input) are deleted.
-func (r *rewriteManifests) deleteWritten(input, merged []iceberg.ManifestFile) {
+func (r *rewriteManifests) deleteWritten(ctx context.Context, input, merged []iceberg.ManifestFile) {
 	inPaths := make(map[string]struct{}, len(input))
 	for _, m := range input {
 		inPaths[m.FilePath()] = struct{}{}
@@ -314,22 +295,13 @@ func (r *rewriteManifests) deleteWritten(input, merged []iceberg.ManifestFile) {
 		if _, ok := inPaths[m.FilePath()]; ok {
 			continue
 		}
-		if err := r.base.io.Remove(m.FilePath()); err != nil {
+		if err := r.base.io.Remove(ctx, m.FilePath()); err != nil {
 			log.Printf("Warning: failed to delete orphaned merged manifest %s: %v", m.FilePath(), err)
 		}
 	}
 }
 
-func (r *rewriteManifests) record(toRewrite, merged, kept []iceberg.ManifestFile) error {
-	// A prior pass (a superseded OCC attempt) wrote its own merged manifests
-	// that the catalog never referenced. Carry their paths into the
-	// producer's superseded set so commit() can delete them on success;
-	// otherwise every retry leaks a full set of merged .avro files.
-	for _, m := range r.added {
-		r.superseded = append(r.superseded, m.FilePath())
-	}
-	r.added, r.rewritten = nil, nil
-
+func (r *rewriteManifests) record(ctx context.Context, toRewrite, merged, kept []iceberg.ManifestFile) error {
 	inPaths := make(map[string]struct{}, len(toRewrite))
 	for _, m := range toRewrite {
 		inPaths[m.FilePath()] = struct{}{}
@@ -342,14 +314,15 @@ func (r *rewriteManifests) record(toRewrite, merged, kept []iceberg.ManifestFile
 	// Bins of a single manifest pass through unchanged; only the manifests
 	// that actually appear on one side and not the other are added/replaced.
 	// This drives the returned RewriteManifestsResult.
+	var added, rewritten []iceberg.ManifestFile
 	for _, m := range merged {
 		if _, ok := inPaths[m.FilePath()]; !ok {
-			r.added = append(r.added, m)
+			added = append(added, m)
 		}
 	}
 	for _, m := range toRewrite {
 		if _, ok := outPaths[m.FilePath()]; !ok {
-			r.rewritten = append(r.rewritten, m)
+			rewritten = append(rewritten, m)
 		}
 	}
 
@@ -359,17 +332,21 @@ func (r *rewriteManifests) record(toRewrite, merged, kept []iceberg.ManifestFile
 	// rewritten/added diff is equivalent to comparing the full input/output and
 	// avoids re-walking the pass-throughs. The processed count doubles as the
 	// entries-processed summary value.
-	processed, err := manifestActiveFiles(r.base.io, r.rewritten)
+	processed, err := manifestActiveFiles(ctx, r.base.io, rewritten)
 	if err != nil {
 		return err
 	}
-	written, err := manifestActiveFiles(r.base.io, r.added)
+	written, err := manifestActiveFiles(ctx, r.base.io, added)
 	if err != nil {
 		return err
 	}
 	if processed != written {
 		return fmt.Errorf("rewrite manifests changed active file count: %d before, %d after", processed, written)
 	}
+
+	// Publish only after the guard passes. On failure the caller deletes this
+	// pass's merged files, so the producer must keep the previous pass's state.
+	r.added, r.rewritten = added, rewritten
 
 	// Publish into the shared result the caller holds so a retry's counts win.
 	r.result.RewrittenManifests = r.rewritten
@@ -395,13 +372,13 @@ func (r *rewriteManifests) needsValidation() bool           { return false }
 // reading and counting the live entries when a count is absent — V1 manifests
 // don't populate the count fields, so without the fallback the count guard
 // would silently not run on exactly the tables that most need it.
-func manifestActiveFiles(fs iceio.IO, manifests []iceberg.ManifestFile) (int64, error) {
+func manifestActiveFiles(ctx context.Context, fs iceio.IO, manifests []iceberg.ManifestFile) (int64, error) {
 	var total int64
 	for _, m := range manifests {
 		added, existing := m.AddedDataFiles(), m.ExistingDataFiles()
 		if added < 0 || existing < 0 {
 			// discardDeleted drops DELETED entries, leaving added + existing.
-			for _, err := range m.Entries(fs, true) {
+			for _, err := range m.Entries(ctx, fs, true) {
 				if err != nil {
 					return 0, fmt.Errorf("count active files in manifest %s: %w", m.FilePath(), err)
 				}
@@ -497,7 +474,7 @@ func (t *Transaction) RewriteManifests(ctx context.Context, opts ...RewriteManif
 		return impl.result, nil
 	}
 
-	updates, reqs, err := prod.commitManifests(newManifests, addedContent)
+	updates, reqs, err := prod.commitManifests(ctx, newManifests, addedContent)
 	if err != nil {
 		return nil, err
 	}

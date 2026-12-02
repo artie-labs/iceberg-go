@@ -18,27 +18,45 @@
 package glue
 
 import (
+	"github.com/artie-labs/iceberg-go/io"
 	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
-type AwsProperties map[string]string
+type AWSProperties map[string]string
 
 type Option func(*options)
 
-// WithAwsConfig sets the AWS configuration for the catalog.
-func WithAwsConfig(cfg aws.Config) Option {
+// WithName sets the logical name of this Glue catalog.
+func WithName(name string) Option {
+	return func(o *options) {
+		o.name = name
+	}
+}
+
+// WithAWSConfig sets the AWS configuration for the catalog.
+func WithAWSConfig(cfg aws.Config) Option {
 	return func(o *options) {
 		o.awsConfig = cfg
 	}
 }
 
-func WithAwsProperties(props AwsProperties) Option {
+func WithAWSProperties(props AWSProperties) Option {
 	return func(o *options) {
 		o.awsProperties = props
 	}
 }
 
+// WithIORegistry selects the FileIO factories used by this Glue catalog.
+// A nil registry uses the global default. The registry is shared, not copied,
+// so subsequent Register and Unregister calls affect this catalog.
+func WithIORegistry(registry *io.Registry) Option {
+	return func(o *options) { o.ioRegistry = registry }
+}
+
 type options struct {
+	name          string
 	awsConfig     aws.Config
-	awsProperties AwsProperties
+	awsProperties AWSProperties
+
+	ioRegistry *io.Registry
 }

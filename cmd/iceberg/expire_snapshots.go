@@ -31,7 +31,13 @@ import (
 )
 
 func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog, cmd *ExpireSnapshotsCmd) {
-	tbl := loadTable(ctx, output, cat, cmd.TableID)
+	// The preview compares the base and staged snapshot lists, so both
+	// must include history that an ordinary refs-only load can omit.
+	load := cat.LoadTable
+	if loader, ok := cat.(table.FullSnapshotHistoryLoader); ok {
+		load = loader.LoadTableWithFullSnapshotHistory
+	}
+	tbl := loadTableUsing(ctx, output, load, cmd.TableID)
 
 	var opts []table.ExpireSnapshotsOpt
 
@@ -39,7 +45,7 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 		d, err := parseDuration(cmd.OlderThan)
 		if err != nil {
 			output.Error(fmt.Errorf("invalid --older-than: %w", err))
-			os.Exit(1)
+			osExit(1)
 		}
 
 		opts = append(opts, table.WithOlderThan(d))
@@ -52,15 +58,15 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	opts = append(opts, table.WithPostCommit(false))
 
 	tx := tbl.NewTransaction()
-	if err := tx.ExpireSnapshots(opts...); err != nil {
+	if err := tx.ExpireSnapshotsWithContext(ctx, opts...); err != nil {
 		output.Error(fmt.Errorf("expire snapshots failed: %w", err))
-		os.Exit(1)
+		osExit(1)
 	}
 
 	staged, err := tx.StagedTable()
 	if err != nil {
 		output.Error(fmt.Errorf("staging table failed: %w", err))
-		os.Exit(1)
+		osExit(1)
 	}
 
 	expired := diffSnapshots(tbl.Metadata().Snapshots(), staged.Metadata().Snapshots())
@@ -87,7 +93,7 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	prompt := fmt.Sprintf("Expire %d snapshot(s) from %s?", len(expired), tableIDString(tbl))
 	if err := confirmAction(prompt, cmd.Yes); err != nil {
 		output.Error(err)
-		os.Exit(1)
+		osExit(1)
 	}
 
 	realOpts := make([]table.ExpireSnapshotsOpt, 0, len(opts)-1)
@@ -100,14 +106,14 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	}
 
 	realTx := tbl.NewTransaction()
-	if err := realTx.ExpireSnapshots(realOpts...); err != nil {
+	if err := realTx.ExpireSnapshotsWithContext(ctx, realOpts...); err != nil {
 		output.Error(fmt.Errorf("expire snapshots failed: %w", err))
-		os.Exit(1)
+		osExit(1)
 	}
 
 	if _, err := realTx.Commit(ctx); err != nil {
 		output.Error(fmt.Errorf("commit failed: %w", err))
-		os.Exit(1)
+		osExit(1)
 	}
 
 	result.DryRun = false

@@ -18,9 +18,8 @@
 package catalogtest
 
 // This file covers namespaces: the structural lifecycle (create, exists, list,
-// drop) and properties (create with properties, load, set, update, remove).
-// Nested namespaces are deferred to a later slice of #1691, together with the
-// Config.SupportsNestedNamespaces flag that would gate them.
+// drop), nested namespaces when Config.SupportsNestedNamespaces is set, and
+// properties (create with properties, load, set, update, remove).
 //
 // Java splits property writes across SupportsNamespaces.setProperties and
 // removeProperties; the Go catalog has a single UpdateNamespaceProperties
@@ -29,10 +28,12 @@ package catalogtest
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -168,22 +169,147 @@ func testListNamespaces(t *testing.T, cfg Config) {
 	assert.Contains(t, namespaces, second, "remaining namespace should still be listed")
 }
 
-// skipWithoutNamespaceProperties exempts catalogs that cannot store namespace
-// properties from the tests that write them.
-func skipWithoutNamespaceProperties(t *testing.T, cfg Config) {
-	t.Helper()
+// testListNestedNamespaces asserts that listing a namespace returns only its
+// direct children as full identifiers, never deeper descendants, that the
+// children stay out of the top-level listing, and that a dropped child
+// disappears from its parent's listing.
+func testListNestedNamespaces(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat := cfg.NewCatalog(t)
+	parent, _ := newIdentifiers()
+	child1 := append(slices.Clone(parent), "child1")
+	child2 := append(slices.Clone(parent), "child2")
+	grandchild := append(slices.Clone(child1), "grandchild")
 
-	if !cfg.SupportsNamespaceProperties {
-		t.Skip("catalog does not support namespace properties")
-	}
+	require.NoError(t, cat.CreateNamespace(ctx, parent, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, parent) })
+
+	children, err := cat.ListNamespaces(ctx, parent)
+	require.NoError(t, err)
+	assert.Empty(t, children, "a new namespace should have no children")
+
+	require.NoError(t, cat.CreateNamespace(ctx, child1, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, child1) })
+
+	children, err = cat.ListNamespaces(ctx, parent)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []table.Identifier{child1}, children, "listing the parent should return child1")
+
+	require.NoError(t, cat.CreateNamespace(ctx, child2, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, child2) })
+
+	children, err = cat.ListNamespaces(ctx, parent)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []table.Identifier{child1, child2}, children, "listing the parent should return both children")
+
+	require.NoError(t, cat.CreateNamespace(ctx, grandchild, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, grandchild) })
+
+	children, err = cat.ListNamespaces(ctx, parent)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []table.Identifier{child1, child2}, children, "listing the parent should return only its direct children, not the grandchild")
+
+	children, err = cat.ListNamespaces(ctx, child1)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []table.Identifier{grandchild}, children, "listing child1 should return the grandchild")
+
+	top, err := cat.ListNamespaces(ctx, nil)
+	require.NoError(t, err)
+	assert.Contains(t, top, parent, "the parent should be listed at the top level")
+	assert.NotContains(t, top, child1, "a child should not be listed at the top level")
+	assert.NotContains(t, top, child2, "a child should not be listed at the top level")
+	assert.NotContains(t, top, grandchild, "a grandchild should not be listed at the top level")
+
+	require.NoError(t, cat.DropNamespace(ctx, grandchild))
+	require.NoError(t, cat.DropNamespace(ctx, child1))
+
+	children, err = cat.ListNamespaces(ctx, parent)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []table.Identifier{child2}, children, "a dropped child should no longer be listed")
+
+	require.NoError(t, cat.DropNamespace(ctx, child2))
+
+	children, err = cat.ListNamespaces(ctx, parent)
+	require.NoError(t, err)
+	assert.Empty(t, children, "the parent should have no children left")
+}
+
+// testDropNamespaceWithNestedNamespace asserts that a namespace with a child
+// namespace cannot be dropped, that the rejected drop leaves both in place,
+// and that the two can be dropped child first.
+func testDropNamespaceWithNestedNamespace(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat := cfg.NewCatalog(t)
+	parent, _ := newIdentifiers()
+	child := append(slices.Clone(parent), "child")
+
+	require.NoError(t, cat.CreateNamespace(ctx, parent, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, parent) })
+	require.NoError(t, cat.CreateNamespace(ctx, child, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, child) })
+
+	err := cat.DropNamespace(ctx, parent)
+	assert.ErrorIs(t, err, catalog.ErrNamespaceNotEmpty)
+
+	exists, err := cat.CheckNamespaceExists(ctx, parent)
+	require.NoError(t, err)
+	assert.True(t, exists, "the parent should still exist after a rejected drop")
+
+	exists, err = cat.CheckNamespaceExists(ctx, child)
+	require.NoError(t, err)
+	assert.True(t, exists, "the child should still exist after a rejected drop of its parent")
+
+	require.NoError(t, cat.DropNamespace(ctx, child))
+
+	exists, err = cat.CheckNamespaceExists(ctx, child)
+	require.NoError(t, err)
+	assert.False(t, exists, "the child should not exist after drop")
+
+	require.NoError(t, cat.DropNamespace(ctx, parent))
+
+	exists, err = cat.CheckNamespaceExists(ctx, parent)
+	require.NoError(t, err)
+	assert.False(t, exists, "the parent should not exist after drop")
+}
+
+// testNamespacePropertiesNotSupported asserts that a catalog which cannot store
+// namespace properties rejects writing them with iceberg.ErrNotImplemented and
+// that the rejected call changes nothing: creating with properties must not
+// leave a namespace behind, and a rejected update must not alter the
+// properties already loaded for the namespace.
+func testNamespacePropertiesNotSupported(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat := cfg.NewCatalog(t)
+	namespace, _ := newIdentifiers()
+
+	err := cat.CreateNamespace(ctx, namespace, iceberg.Properties{"prop": "val"})
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+
+	exists, err := cat.CheckNamespaceExists(ctx, namespace)
+	require.NoError(t, err)
+	require.False(t, exists, "rejected create should not leave a namespace behind")
+
+	require.NoError(t, cat.CreateNamespace(ctx, namespace, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, namespace) })
+
+	before, err := cat.LoadNamespaceProperties(ctx, namespace)
+	require.NoError(t, err)
+
+	_, err = cat.UpdateNamespaceProperties(ctx, namespace, nil, iceberg.Properties{"prop": "val"})
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+
+	_, err = cat.UpdateNamespaceProperties(ctx, namespace, []string{"location"}, nil)
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+
+	after, err := cat.LoadNamespaceProperties(ctx, namespace)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "rejected updates should leave properties unchanged")
 }
 
 // testCreateNamespaceWithProperties asserts that properties passed to
 // CreateNamespace are readable afterwards. A catalog may add properties of its
 // own, so only the created one is checked.
 func testCreateNamespaceWithProperties(t *testing.T, cfg Config) {
-	skipWithoutNamespaceProperties(t, cfg)
-
 	ctx := context.Background()
 	cat := cfg.NewCatalog(t)
 	namespace, _ := newIdentifiers()
@@ -219,8 +345,6 @@ func testLoadNamespaceProperties(t *testing.T, cfg Config) {
 // testSetNamespaceProperties asserts that properties set on an existing
 // namespace are reported as updated and are readable afterwards.
 func testSetNamespaceProperties(t *testing.T, cfg Config) {
-	skipWithoutNamespaceProperties(t, cfg)
-
 	ctx := context.Background()
 	cat := cfg.NewCatalog(t)
 	namespace, _ := newIdentifiers()
@@ -242,8 +366,6 @@ func testSetNamespaceProperties(t *testing.T, cfg Config) {
 // testUpdateNamespaceProperties asserts that setting a property that already
 // has a value overwrites it.
 func testUpdateNamespaceProperties(t *testing.T, cfg Config) {
-	skipWithoutNamespaceProperties(t, cfg)
-
 	ctx := context.Background()
 	cat := cfg.NewCatalog(t)
 	namespace, _ := newIdentifiers()
@@ -266,8 +388,6 @@ func testUpdateNamespaceProperties(t *testing.T, cfg Config) {
 // testUpdateAndSetNamespaceProperties asserts that a single update may both
 // overwrite an existing property and add a new one.
 func testUpdateAndSetNamespaceProperties(t *testing.T, cfg Config) {
-	skipWithoutNamespaceProperties(t, cfg)
-
 	ctx := context.Background()
 	cat := cfg.NewCatalog(t)
 	namespace, _ := newIdentifiers()
@@ -291,8 +411,6 @@ func testUpdateAndSetNamespaceProperties(t *testing.T, cfg Config) {
 // testRemoveNamespaceProperties asserts that a removed property is gone and
 // that the properties left alone survive.
 func testRemoveNamespaceProperties(t *testing.T, cfg Config) {
-	skipWithoutNamespaceProperties(t, cfg)
-
 	ctx := context.Background()
 	cat := cfg.NewCatalog(t)
 	namespace, _ := newIdentifiers()
@@ -318,8 +436,6 @@ func testRemoveNamespaceProperties(t *testing.T, cfg Config) {
 // testSetNamespacePropertiesNamespaceDoesNotExist asserts that setting
 // properties on a namespace that was never created is an error.
 func testSetNamespacePropertiesNamespaceDoesNotExist(t *testing.T, cfg Config) {
-	skipWithoutNamespaceProperties(t, cfg)
-
 	ctx := context.Background()
 	cat := cfg.NewCatalog(t)
 	namespace, _ := newIdentifiers()
@@ -331,8 +447,6 @@ func testSetNamespacePropertiesNamespaceDoesNotExist(t *testing.T, cfg Config) {
 // testRemoveNamespacePropertiesNamespaceDoesNotExist asserts that removing
 // properties from a namespace that was never created is an error.
 func testRemoveNamespacePropertiesNamespaceDoesNotExist(t *testing.T, cfg Config) {
-	skipWithoutNamespaceProperties(t, cfg)
-
 	ctx := context.Background()
 	cat := cfg.NewCatalog(t)
 	namespace, _ := newIdentifiers()

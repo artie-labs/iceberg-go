@@ -69,6 +69,139 @@ func TestVersionEquals(t *testing.T) {
 	assert.True(t, v1.Equals(v2), fmt.Sprintf("Expected the same SchemaID, Summary, Representation for %v, got %v", v1, v2))
 }
 
+func TestMetadataEqualsIncludesProperties(t *testing.T) {
+	parsed, err := ParseMetadataString(exampleViewJSON)
+	require.NoError(t, err)
+
+	base := parsed.(*metadata)
+	base.Props = iceberg.Properties{
+		"comment":             "daily report",
+		VersionHistorySizeKey: "10",
+	}
+	base.init()
+
+	tests := []struct {
+		name      string
+		props     iceberg.Properties
+		wantEqual bool
+	}{
+		{
+			name:      "same properties",
+			props:     iceberg.Properties{"comment": "daily report", VersionHistorySizeKey: "10"},
+			wantEqual: true,
+		},
+		{
+			name:  "added property",
+			props: iceberg.Properties{"comment": "daily report", VersionHistorySizeKey: "10", "owner": "analytics"},
+		},
+		{
+			name:  "removed property",
+			props: iceberg.Properties{"comment": "daily report"},
+		},
+		{
+			name:  "changed property",
+			props: iceberg.Properties{"comment": "weekly report", VersionHistorySizeKey: "10"},
+		},
+		{
+			name:  "changed version history size",
+			props: iceberg.Properties{"comment": "daily report", VersionHistorySizeKey: "20"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			other := *base
+			other.Props = tt.props
+			other.init()
+
+			assert.Equal(t, tt.wantEqual, base.Equals(&other))
+		})
+	}
+}
+
+func TestNewRepresentationSetsTypeWithoutMutatingInput(t *testing.T) {
+	input := Representation{SQL: "SELECT 1", Dialect: "spark"}
+	repr := NewRepresentation(input)
+	require.Equal(t, Representation{Type: "sql", SQL: "SELECT 1", Dialect: "spark"}, repr)
+	require.Empty(t, input.Type)
+}
+
+// TestRepresentationSQLJSON keeps the on-disk SQL key unchanged after the Go API rename.
+func TestRepresentationSQLJSON(t *testing.T) {
+	repr := NewRepresentation(Representation{SQL: "SELECT 1", Dialect: "spark"})
+	require.Equal(t, "SELECT 1", repr.SQL)
+
+	data, err := json.Marshal(repr)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"sql","sql":"SELECT 1","dialect":"spark"}`, string(data))
+
+	var decoded Representation
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	assert.Equal(t, repr, decoded)
+}
+
+func TestVersionMarshalJSONDefaultNamespace(t *testing.T) {
+	tests := []struct {
+		name      string
+		namespace table.Identifier
+		expected  string
+	}{
+		{name: "missing", namespace: nil, expected: `[]`},
+		{name: "empty", namespace: table.Identifier{}, expected: `[]`},
+		{name: "set", namespace: table.Identifier{"db", "schema"}, expected: `["db","schema"]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			version := &Version{DefaultNamespace: tt.namespace}
+			data, err := json.Marshal(version)
+			require.NoError(t, err)
+
+			var payload map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &payload))
+			assert.JSONEq(t, tt.expected, string(payload["default-namespace"]))
+			assert.Equal(t, tt.namespace, version.DefaultNamespace)
+		})
+	}
+}
+
+func TestMetadataMarshalJSONNormalizesMissingDefaultNamespace(t *testing.T) {
+	version, err := NewVersion(1, 0, []Representation{
+		NewRepresentation(Representation{SQL: "SELECT 1", Dialect: "spark"}),
+	}, nil)
+	require.NoError(t, err)
+
+	md, err := NewMetadata(version, newTestSchema(0), "location", nil)
+	require.NoError(t, err)
+
+	data, err := json.Marshal(md)
+	require.NoError(t, err)
+
+	var payload struct {
+		Versions []struct {
+			DefaultNamespace []string `json:"default-namespace"`
+		} `json:"versions"`
+	}
+	require.NoError(t, json.Unmarshal(data, &payload))
+	require.Len(t, payload.Versions, 1)
+	assert.NotNil(t, payload.Versions[0].DefaultNamespace)
+	assert.Empty(t, payload.Versions[0].DefaultNamespace)
+	assert.Nil(t, version.DefaultNamespace)
+}
+
+func TestNewMetadataRejectsDuplicateFieldIDs(t *testing.T) {
+	// Reading view metadata rejects a schema with duplicate IDs, so the
+	// builder must not write one.
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+
+	md, err := NewMetadata(newTestVersion(1, 0), sc, "location", nil)
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	assert.ErrorContains(t, err, "multiple fields for id 0: a and b")
+	assert.Nil(t, md)
+}
+
 func TestNewMetadata(t *testing.T) {
 	// VersionID of 3 should be overridden by the ViewMD ctor
 	version := newTestVersion(3, LastAddedID,
@@ -141,7 +274,7 @@ func TestUnmarshalViewMetadata(t *testing.T) {
 	assert.Equal(t, 0, md.CurrentVersion().SchemaID)
 	assert.Equal(t, VersionSummary{"summaryProp": "summaryVal"}, md.CurrentVersion().Summary)
 	assert.Equal(t, []VersionLogEntry{{TimestampMS: 1000, VersionID: 1}}, md.VersionLog())
-	assert.Equal(t, []Representation{NewRepresentation("select * from ns.tbl", "trino")}, md.CurrentVersion().Representations)
+	assert.Equal(t, []Representation{NewRepresentation(Representation{SQL: "select * from ns.tbl", Dialect: "trino"})}, md.CurrentVersion().Representations)
 	assert.Equal(t, iceberg.Properties{"prop": "value"}, md.Properties())
 }
 
@@ -152,7 +285,7 @@ func TestMetadataUnmarshalReplacesReceiverState(t *testing.T) {
 	var reduced map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal([]byte(exampleViewJSON), &reduced))
 	delete(reduced, "properties")
-	delete(reduced, "version-log")
+	reduced["version-log"] = json.RawMessage(`[]`)
 	reducedData, err := json.Marshal(reduced)
 	require.NoError(t, err)
 
@@ -339,6 +472,180 @@ func TestParseMetadataRejectsNullAndDuplicateEntries(t *testing.T) {
 			assert.ErrorContains(t, parseErr, tt.errMessage)
 		})
 	}
+}
+
+func metadataJSONWithMutation(t *testing.T, mutate func(map[string]any)) []byte {
+	t.Helper()
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(exampleViewJSON), &doc))
+	mutate(doc)
+
+	encoded, err := json.Marshal(doc)
+	require.NoError(t, err)
+
+	return encoded
+}
+
+func TestMetadataRejectsMissingRequiredJSONFields(t *testing.T) {
+	tests := []struct {
+		path   string
+		object string
+		field  string
+	}{
+		{path: "version-log", object: "metadata", field: "version-log"},
+		{path: "version-log timestamp", object: "version-log", field: "timestamp-ms"},
+		{path: "version-log version ID", object: "version-log", field: "version-id"},
+		{path: "version ID", object: "version", field: "version-id"},
+		{path: "schema ID", object: "version", field: "schema-id"},
+		{path: "timestamp", object: "version", field: "timestamp-ms"},
+		{path: "summary", object: "version", field: "summary"},
+		{path: "representations", object: "version", field: "representations"},
+		{path: "default namespace", object: "version", field: "default-namespace"},
+		{path: "representation type", object: "representation", field: "type"},
+		{path: "representation sql", object: "representation", field: "sql"},
+		{path: "representation dialect", object: "representation", field: "dialect"},
+	}
+
+	for _, tt := range tests {
+		for _, state := range []struct {
+			name    string
+			setNull bool
+		}{
+			{name: "missing"},
+			{name: "null", setNull: true},
+		} {
+			if state.setNull && (tt.field == "summary" || tt.field == "default-namespace") {
+				continue
+			}
+			t.Run(tt.path+"/"+state.name, func(t *testing.T) {
+				encoded := metadataJSONWithMutation(t, func(doc map[string]any) {
+					var object map[string]any
+					switch tt.object {
+					case "metadata":
+						object = doc
+					case "version":
+						object = doc["versions"].([]any)[0].(map[string]any)
+					case "version-log":
+						object = doc["version-log"].([]any)[0].(map[string]any)
+					case "representation":
+						version := doc["versions"].([]any)[0].(map[string]any)
+						object = version["representations"].([]any)[0].(map[string]any)
+					}
+
+					if tt.object == "version" && tt.field == "version-id" {
+						// Match the decoded zero value so the existing reference check passes.
+						doc["current-version-id"] = float64(0)
+					}
+					if state.setNull {
+						object[tt.field] = nil
+					} else {
+						delete(object, tt.field)
+					}
+				})
+
+				_, err := ParseMetadataBytes(encoded)
+				require.ErrorIs(t, err, ErrInvalidViewMetadata)
+			})
+		}
+	}
+}
+
+func TestMetadataAcceptsEmptyRequiredJSONCollections(t *testing.T) {
+	encoded := metadataJSONWithMutation(t, func(doc map[string]any) {
+		doc["version-log"] = []any{}
+		version := doc["versions"].([]any)[0].(map[string]any)
+		version["summary"] = map[string]any{}
+		version["default-namespace"] = []any{}
+	})
+
+	_, err := ParseMetadataBytes(encoded)
+	require.NoError(t, err)
+}
+
+func TestMetadataRoundTripsNilNamespaceAndSummary(t *testing.T) {
+	constructed, err := NewVersionFromSQL(1, 0, Representation{SQL: "select 1", Dialect: "spark"}, nil)
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name    string
+		version *Version
+	}{
+		{name: "new version", version: constructed},
+		{
+			name: "hand-built version",
+			version: &Version{
+				VersionID:       1,
+				SchemaID:        0,
+				TimestampMS:     1000,
+				Representations: []Representation{NewRepresentation(Representation{SQL: "select 1", Dialect: "spark"})},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Nil(t, tt.version.DefaultNamespace)
+			md, err := NewMetadata(tt.version, newTestSchema(0), "location", nil)
+			require.NoError(t, err)
+
+			encoded, err := json.Marshal(md)
+			require.NoError(t, err)
+
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &doc))
+			version := doc["versions"].([]any)[0].(map[string]any)
+			assert.Equal(t, []any{}, version["default-namespace"])
+			if tt.version.Summary == nil {
+				assert.Equal(t, map[string]any{}, version["summary"])
+			}
+
+			parsed, err := ParseMetadataBytes(encoded)
+			require.NoError(t, err)
+			assert.Empty(t, parsed.CurrentVersion().DefaultNamespace)
+		})
+	}
+}
+
+func TestMetadataReadsLegacyNullVersionFields(t *testing.T) {
+	encoded := metadataJSONWithMutation(t, func(doc map[string]any) {
+		version := doc["versions"].([]any)[0].(map[string]any)
+		version["summary"] = nil
+		version["default-namespace"] = nil
+	})
+
+	parsed, err := ParseMetadataBytes(encoded)
+	require.NoError(t, err)
+	canonical, err := json.Marshal(parsed)
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(canonical, &doc))
+	version := doc["versions"].([]any)[0].(map[string]any)
+	assert.Equal(t, map[string]any{}, version["summary"])
+	assert.Equal(t, []any{}, version["default-namespace"])
+	_, err = ParseMetadataBytes(canonical)
+	require.NoError(t, err)
+}
+
+func TestMetadataRejectsNullCurrentVersionID(t *testing.T) {
+	encoded := metadataJSONWithMutation(t, func(doc map[string]any) {
+		doc["current-version-id"] = nil
+		version := doc["versions"].([]any)[0].(map[string]any)
+		version["version-id"] = float64(0)
+	})
+
+	_, err := ParseMetadataBytes(encoded)
+	require.ErrorIs(t, err, ErrInvalidViewMetadata)
+}
+
+func TestMetadataRejectsEmptyRepresentationType(t *testing.T) {
+	encoded := metadataJSONWithMutation(t, func(doc map[string]any) {
+		version := doc["versions"].([]any)[0].(map[string]any)
+		representation := version["representations"].([]any)[0].(map[string]any)
+		representation["type"] = " "
+	})
+
+	_, err := ParseMetadataBytes(encoded)
+	require.ErrorIs(t, err, ErrInvalidViewMetadata)
 }
 
 func TestMissingViewUUID(t *testing.T) {
@@ -581,8 +888,8 @@ func TestUnknownRepresentationTypeInJSON(t *testing.T) {
 		"format-version": 1,
 		"location": "s3://bucket/warehouse/default.db/event_agg",
 		"current-version-id": 1,
-		"versions": [{"version-id": 1, "schema-id": 1, "timestamp-ms": 1234567890, "representations": [
-			{"type": "hive", "sql": "SELECT 1", "dialect": "spark"},
+		"versions": [{"version-id": 1, "schema-id": 1, "timestamp-ms": 1234567890, "summary": {}, "default-namespace": [], "representations": [
+			{"type": "hive"},
 			{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}
 		]}],
 		"schemas": [{"schema-id": 1, "type": "struct", "fields": []}],
@@ -602,7 +909,7 @@ func TestNilFieldsInJSON(t *testing.T) {
 		"format-version": 1,
 		"location": "s3://bucket/warehouse/default.db/event_agg",
 		"current-version-id": 1,
-		"versions": [{"version-id": 1, "schema-id": 1, "timestamp-ms": 1234567890, "representations": [{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}]}],
+		"versions": [{"version-id": 1, "schema-id": 1, "timestamp-ms": 1234567890, "summary": {}, "default-namespace": [], "representations": [{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}]}],
 		"schemas": [{"schema-id": 1, "type": "struct", "fields": []}],
 		"version-log": [{"timestamp-ms": 1234567890, "version-id": 1}]
 	}`
@@ -639,8 +946,8 @@ func TestMultipleVersionsValidation(t *testing.T) {
 		"location": "s3://bucket/warehouse/default.db/event_agg",
 		"current-version-id": 2,
 		"versions": [
-			{"version-id": 1, "schema-id": 1, "timestamp-ms": 1234567890, "representations": [{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}]},
-			{"version-id": 2, "schema-id": 2, "timestamp-ms": 1234567900, "representations": [{"type": "sql", "sql": "SELECT 2", "dialect": "trino"}]}
+			{"version-id": 1, "schema-id": 1, "timestamp-ms": 1234567890, "summary": {}, "default-namespace": [], "representations": [{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}]},
+			{"version-id": 2, "schema-id": 2, "timestamp-ms": 1234567900, "summary": {}, "default-namespace": [], "representations": [{"type": "sql", "sql": "SELECT 2", "dialect": "trino"}]}
 		],
 		"schemas": [
 			{"schema-id": 1, "type": "struct", "fields": [{"id": 1, "name": "x", "required": false, "type": "long"}]},
@@ -675,7 +982,7 @@ func TestMetadataGettersReturnDefensiveCopies(t *testing.T) {
 
 	currentVersion := md.CurrentVersion()
 	currentVersion.Summary["summaryProp"] = "changed"
-	currentVersion.Representations[0].Sql = "select changed"
+	currentVersion.Representations[0].SQL = "select changed"
 	currentVersion.DefaultNamespace[0] = "changed"
 
 	versions := md.Versions()
@@ -700,10 +1007,10 @@ func TestMetadataGettersReturnDefensiveCopies(t *testing.T) {
 
 	assert.Equal(t, int64(1), md.CurrentVersion().VersionID)
 	assert.Equal(t, "summaryVal", md.CurrentVersion().Summary["summaryProp"])
-	assert.Equal(t, "select * from ns.tbl", md.CurrentVersion().Representations[0].Sql)
+	assert.Equal(t, "select * from ns.tbl", md.CurrentVersion().Representations[0].SQL)
 	assert.Equal(t, "accounting", md.CurrentVersion().DefaultNamespace[0])
 	assert.Equal(t, 0, md.CurrentSchema().ID)
-	assert.Equal(t, 0, md.CurrentSchema().IdentifierFieldIDs[0])
+	assert.Equal(t, 1, md.CurrentSchema().IdentifierFieldIDs[0])
 	assert.Equal(t, 0, md.Schemas()[0].ID)
 	assert.Equal(t, 0, md.SchemasByID()[0].ID)
 	assert.Equal(t, int64(1), md.VersionLog()[0].VersionID)
@@ -713,25 +1020,20 @@ func TestMetadataGettersReturnDefensiveCopies(t *testing.T) {
 func TestCloneSchemaCopiesNestedValues(t *testing.T) {
 	schema := iceberg.NewSchemaWithIdentifiers(1, []int{1},
 		iceberg.NestedField{
-			ID: 1, Name: "struct", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{{
+			ID: 1, Name: "struct", Type: iceberg.NewStructType(iceberg.NestedField{
 				ID: 2, Name: "nested", Type: iceberg.PrimitiveTypes.Binary,
 				InitialDefault: []byte{1}, WriteDefault: iceberg.BinaryLiteral{2},
-			}}},
+			}),
 		},
 		iceberg.NestedField{
-			ID: 3, Name: "list", Type: &iceberg.ListType{
-				ElementID: 4, Element: &iceberg.StructType{FieldList: []iceberg.NestedField{{
-					ID: 5, Name: "element", Type: iceberg.PrimitiveTypes.String,
-				}}},
-			},
+			ID: 3, Name: "list", Type: iceberg.NewListType(4, iceberg.NewStructType(iceberg.NestedField{
+				ID: 5, Name: "element", Type: iceberg.PrimitiveTypes.String,
+			}), false),
 		},
 		iceberg.NestedField{
-			ID: 6, Name: "map", Type: &iceberg.MapType{
-				KeyID: 7, KeyType: iceberg.PrimitiveTypes.String, ValueID: 8,
-				ValueType: &iceberg.StructType{FieldList: []iceberg.NestedField{{
-					ID: 9, Name: "value", Type: iceberg.PrimitiveTypes.String,
-				}}},
-			},
+			ID: 6, Name: "map", Type: iceberg.NewMapType(7, iceberg.PrimitiveTypes.String, 8, iceberg.NewStructType(iceberg.NestedField{
+				ID: 9, Name: "value", Type: iceberg.PrimitiveTypes.String,
+			}), false),
 		},
 	)
 
@@ -740,8 +1042,6 @@ func TestCloneSchemaCopiesNestedValues(t *testing.T) {
 	fields := cloned.FieldsRef(iceinternal.SchemaRef{})
 	structField := fields[0].Type.(*iceberg.StructType)
 	structField.FieldList[0].Name = "changed"
-	structField.FieldList[0].InitialDefault.([]byte)[0] = 9
-	structField.FieldList[0].WriteDefault.(iceberg.BinaryLiteral)[0] = 9
 	listField := fields[1].Type.(*iceberg.ListType)
 	listField.Element.(*iceberg.StructType).FieldList[0].Name = "changed"
 	mapField := fields[2].Type.(*iceberg.MapType)
@@ -749,11 +1049,11 @@ func TestCloneSchemaCopiesNestedValues(t *testing.T) {
 
 	assert.Equal(t, []int{1}, schema.IdentifierFieldIDs)
 	originalStruct := schema.Field(0).Type.(*iceberg.StructType)
-	assert.Equal(t, "nested", originalStruct.FieldList[0].Name)
-	assert.Equal(t, []byte{1}, originalStruct.FieldList[0].InitialDefault)
-	assert.Equal(t, iceberg.BinaryLiteral{2}, originalStruct.FieldList[0].WriteDefault)
-	assert.Equal(t, "element", schema.Field(1).Type.(*iceberg.ListType).Element.(*iceberg.StructType).FieldList[0].Name)
-	assert.Equal(t, "value", schema.Field(2).Type.(*iceberg.MapType).ValueType.(*iceberg.StructType).FieldList[0].Name)
+	assert.Equal(t, "nested", originalStruct.Field(0).Name)
+	assert.Equal(t, "01", originalStruct.Field(0).InitialDefault)
+	assert.Equal(t, "02", originalStruct.Field(0).WriteDefault)
+	assert.Equal(t, "element", schema.Field(1).Type.(*iceberg.ListType).Element.(*iceberg.StructType).Field(0).Name)
+	assert.Equal(t, "value", schema.Field(2).Type.(*iceberg.MapType).ValueType.(*iceberg.StructType).Field(0).Name)
 }
 
 var exampleViewJSON = `{
@@ -799,13 +1099,13 @@ var exampleViewJSON = `{
 			"type": "long",
 			"required": true,
 			"doc": "",
-			"initial-default": true,
-			"write-default": true
+			"initial-default": 1,
+			"write-default": 1
 		  }
 		],
 		"schema-id": 0,
 		"identifier-field-ids": [
-		  0
+		  1
 		]
 	  }
 	],

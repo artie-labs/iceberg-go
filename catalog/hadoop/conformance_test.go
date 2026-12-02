@@ -18,6 +18,7 @@
 package hadoop_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go/catalog"
@@ -28,8 +29,9 @@ import (
 
 func TestHadoopCatalogConformance(t *testing.T) {
 	catalogtest.RunCatalogTests(t, catalogtest.Config{
+		SupportsNestedNamespaces: true,
 		NewCatalog: func(t *testing.T) catalog.Catalog {
-			cat, err := hadoop.NewCatalog("test", t.TempDir(), nil)
+			cat, err := hadoop.NewCatalog(context.Background(), "test", t.TempDir(), nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, cat.Close()) })
 

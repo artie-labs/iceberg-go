@@ -83,48 +83,27 @@ var tableSchemaNested = iceberg.NewSchemaWithIdentifiers(1,
 		ID: 3, Name: "baz", Type: iceberg.PrimitiveTypes.Bool, Required: false,
 	},
 	iceberg.NestedField{
-		ID: 4, Name: "qux", Required: true, Type: &iceberg.ListType{
-			ElementID: 5, Element: iceberg.PrimitiveTypes.String, ElementRequired: true,
-		},
+		ID: 4, Name: "qux", Required: true, Type: iceberg.NewListType(5, iceberg.PrimitiveTypes.String, true),
 	},
 	iceberg.NestedField{
 		ID: 6, Name: "quux",
-		Type: &iceberg.MapType{
-			KeyID:   7,
-			KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 8,
-			ValueType: &iceberg.MapType{
-				KeyID:         9,
-				KeyType:       iceberg.PrimitiveTypes.String,
-				ValueID:       10,
-				ValueType:     iceberg.PrimitiveTypes.Int32,
-				ValueRequired: true,
-			},
-			ValueRequired: true,
-		},
+		Type:     iceberg.NewMapType(7, iceberg.PrimitiveTypes.String, 8, iceberg.NewMapType(9, iceberg.PrimitiveTypes.String, 10, iceberg.PrimitiveTypes.Int32, true), true),
 		Required: true,
 	},
 	iceberg.NestedField{
-		ID: 11, Name: "location", Type: &iceberg.ListType{
-			ElementID: 12, Element: &iceberg.StructType{
-				FieldList: []iceberg.NestedField{
-					{ID: 13, Name: "latitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
-					{ID: 14, Name: "longitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
-				},
-			},
-			ElementRequired: true,
-		},
+		ID: 11, Name: "location", Type: iceberg.NewListType(12, iceberg.NewStructType(
+			iceberg.NestedField{ID: 13, Name: "latitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
+			iceberg.NestedField{ID: 14, Name: "longitude", Type: iceberg.PrimitiveTypes.Float32, Required: false},
+		), true),
 		Required: true,
 	},
 	iceberg.NestedField{
 		ID:   15,
 		Name: "person",
-		Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 16, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
-				{ID: 17, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: true},
-			},
-		},
+		Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 16, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+			iceberg.NestedField{ID: 17, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		),
 		Required: false,
 	},
 )
@@ -213,7 +192,7 @@ func (s *RestIntegrationSuite) TestCreateView() {
 	s.True(exists)
 
 	// Create a view
-	viewRepr := view.NewRepresentation(fmt.Sprintf("SELECT * FROM  %s.%s", TestNamespaceIdent, "test-table"), "trino")
+	viewRepr := view.NewRepresentation(view.Representation{SQL: fmt.Sprintf("SELECT * FROM  %s.%s", TestNamespaceIdent, "test-table"), Dialect: "trino"})
 	viewVersion, err := view.NewVersion(1, 1, []view.Representation{viewRepr}, table.Identifier{TestNamespaceIdent})
 	s.Require().NoError(err)
 
@@ -254,7 +233,7 @@ func (s *RestIntegrationSuite) TestUpdateView() {
 	s.True(exists)
 
 	// Create a view
-	viewRepr := view.NewRepresentation(fmt.Sprintf("SELECT * FROM  %s.%s", TestNamespaceIdent, "test-table"), "trino")
+	viewRepr := view.NewRepresentation(view.Representation{SQL: fmt.Sprintf("SELECT * FROM  %s.%s", TestNamespaceIdent, "test-table"), Dialect: "trino"})
 	defaultViewNS := catalog.ToIdentifier(location, TestNamespaceIdent)
 	viewVersion, err := view.NewVersion(1, 1, []view.Representation{viewRepr}, defaultViewNS)
 
@@ -309,7 +288,7 @@ func (s *RestIntegrationSuite) TestRenameView() {
 	fromIdent := catalog.ToIdentifier(TestNamespaceIdent, "test-view")
 	toIdent := catalog.ToIdentifier(TestNamespaceIdent, "renamed-view")
 
-	viewRepr := view.NewRepresentation(fmt.Sprintf("SELECT * FROM %s.%s", TestNamespaceIdent, "test-table"), "trino")
+	viewRepr := view.NewRepresentation(view.Representation{SQL: fmt.Sprintf("SELECT * FROM %s.%s", TestNamespaceIdent, "test-table"), Dialect: "trino"})
 	viewVersion, err := view.NewVersion(1, 1, []view.Representation{viewRepr}, table.Identifier{TestNamespaceIdent})
 	s.Require().NoError(err)
 
@@ -378,14 +357,14 @@ func (s *RestIntegrationSuite) TestWriteCommitTable() {
 	pqfile, err := url.JoinPath(expectedLocation, "data", "test_commit_table_data", "test.parquet")
 	s.Require().NoError(err)
 
-	fw, err := mustFS(s.T(), tbl).(io.WriteFileIO).Create(pqfile)
+	fw, err := mustFS(s.T(), tbl).(io.WriteFileIO).Create(context.Background(), pqfile)
 	s.Require().NoError(err)
 	s.Require().NoError(pqarrow.WriteTable(table, fw, table.NumRows(),
 		nil, pqarrow.DefaultWriterProps()))
-	defer mustFS(s.T(), tbl).Remove(pqfile)
+	defer mustFS(s.T(), tbl).Remove(s.ctx, pqfile)
 
 	txn := tbl.NewTransaction()
-	s.Require().NoError(txn.AddFiles(s.ctx, []string{pqfile}, nil, false))
+	s.Require().NoError(txn.AddDataFilesByPath(s.ctx, []string{pqfile}, nil, false))
 	updated, err := txn.Commit(s.ctx)
 	s.Require().NoError(err)
 
@@ -399,7 +378,7 @@ func (s *RestIntegrationSuite) TestWriteCommitTable() {
 	s.Len(mf, 1)
 	s.EqualValues(1, mf[0].AddedDataFiles())
 	entries := make([]iceberg.ManifestEntry, 0, 1)
-	for entry, err := range mf[0].Entries(mustFS(s.T(), updated), false) {
+	for entry, err := range mf[0].Entries(s.T().Context(), mustFS(s.T(), updated), false) {
 		s.Require().NoError(err)
 		entries = append(entries, entry)
 	}
@@ -425,7 +404,7 @@ func (s *RestIntegrationSuite) writeParquetFile(tbl *table.Table, schema *iceber
 	pqfile, err := url.JoinPath(tbl.Location(), "data", subpath, "test.parquet")
 	s.Require().NoError(err)
 
-	fw, err := mustFS(s.T(), tbl).(io.WriteFileIO).Create(pqfile)
+	fw, err := mustFS(s.T(), tbl).(io.WriteFileIO).Create(context.Background(), pqfile)
 	s.Require().NoError(err)
 	s.Require().NoError(pqarrow.WriteTable(arrowTbl, fw, arrowTbl.NumRows(),
 		nil, pqarrow.DefaultWriterProps()))
@@ -458,17 +437,17 @@ func (s *RestIntegrationSuite) TestMultiTableCommit() {
 
 	// Write a parquet data file for each table.
 	pq1 := s.writeParquetFile(tbl1, tableSchemaSimple, "multi-txn-1")
-	defer mustFS(s.T(), tbl1).Remove(pq1)
+	defer mustFS(s.T(), tbl1).Remove(s.ctx, pq1)
 
 	pq2 := s.writeParquetFile(tbl2, tableSchemaSimple, "multi-txn-2")
-	defer mustFS(s.T(), tbl2).Remove(pq2)
+	defer mustFS(s.T(), tbl2).Remove(s.ctx, pq2)
 
 	// Build transactions that add data files to each table.
 	tx1 := tbl1.NewTransaction()
-	s.Require().NoError(tx1.AddFiles(s.ctx, []string{pq1}, nil, false))
+	s.Require().NoError(tx1.AddDataFilesByPath(s.ctx, []string{pq1}, nil, false))
 
 	tx2 := tbl2.NewTransaction()
-	s.Require().NoError(tx2.AddFiles(s.ctx, []string{pq2}, nil, false))
+	s.Require().NoError(tx2.AddDataFilesByPath(s.ctx, []string{pq2}, nil, false))
 
 	// Commit both atomically via MultiTableTransaction.
 	mtx, err := catalog.NewMultiTableTransaction(s.cat)

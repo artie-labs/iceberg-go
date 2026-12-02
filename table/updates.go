@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 	"strings"
@@ -505,12 +506,8 @@ type addSnapshotUpdate struct {
 	// concurrent writers since the original build.
 	rebuildManifestList func(ctx context.Context, freshMeta Metadata, freshParent *Snapshot, fio io.WriteFileIO, attempt int) (*Snapshot, error)
 
-	// supersededSource, when non-nil, is the producer whose merged manifests a
-	// rebuild on a prior attempt wrote and a later attempt replaced. doCommit
-	// reads its accumulated paths and removes them once the commit resolves.
-	// Distinct from the manifest-LIST orphans rebuildSnapshotUpdates returns:
-	// these are the inner data manifests a rewrite re-merges on every retry.
-	supersededSource supersededAccumulator
+	// written records the manifests the producer wrote for this snapshot.
+	written *writtenManifests
 }
 
 // NewAddSnapshotUpdate creates a new update that adds the given snapshot to the table metadata.
@@ -551,6 +548,18 @@ func NewSetSnapshotRefUpdate(
 	maxRefAgeMs, maxSnapshotAgeMs int64,
 	minSnapshotsToKeep int,
 ) *setSnapshotRefUpdate {
+	// Negative values are supported as omitted options by existing callers.
+	// Normalize them so JSON omitempty does not write invalid retention values.
+	if maxRefAgeMs < 0 {
+		maxRefAgeMs = 0
+	}
+	if maxSnapshotAgeMs < 0 {
+		maxSnapshotAgeMs = 0
+	}
+	if minSnapshotsToKeep < 0 {
+		minSnapshotsToKeep = 0
+	}
+
 	return &setSnapshotRefUpdate{
 		baseUpdate:         baseUpdate{ActionName: UpdateSetSnapshotRef},
 		RefName:            name,
@@ -640,6 +649,16 @@ type removeSnapshotsUpdate struct {
 	baseUpdate
 	SnapshotIDs []int64 `json:"snapshot-ids"`
 	postCommit  bool
+
+	// Includes snapshots and statistics staged before this removal.
+	// Nil falls back to preTable.
+	expired map[int64]*expiredSnapshot
+}
+
+type expiredSnapshot struct {
+	Snapshot
+	// Both statistics and partition-statistics files.
+	statisticsPaths []string
 }
 
 // NewRemoveSnapshotsUpdate creates a new update that removes all snapshots from
@@ -653,11 +672,17 @@ func NewRemoveSnapshotsUpdate(ids []int64, postCommit bool) *removeSnapshotsUpda
 }
 
 func (u *removeSnapshotsUpdate) Apply(builder *MetadataBuilder) error {
-	return builder.RemoveSnapshots(u.SnapshotIDs, u.postCommit)
+	return builder.removeSnapshotsInternal(u)
 }
 
 func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table, postTable *Table) error {
-	if !u.postCommit || postTable == nil || !isGCEnabled(postTable.Properties()) {
+	return deleteExpiredFiles(ctx, preTable, postTable, u)
+}
+
+// Removals can share files. Collect all candidates before deleting any files.
+func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removals ...*removeSnapshotsUpdate) error {
+	cleansUp := func(u *removeSnapshotsUpdate) bool { return u.postCommit }
+	if !slices.ContainsFunc(removals, cleansUp) || postTable == nil || !IsGCEnabled(postTable.Properties()) {
 		return nil
 	}
 
@@ -668,30 +693,16 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 
 	filesToDelete := make(map[string]struct{})
 
-	for _, snapId := range u.SnapshotIDs {
-		snap := preTable.Metadata().SnapshotByID(snapId)
-		if snap == nil {
-			return errors.New("snapshot should never be nil")
+	var expired []*Snapshot
+	for _, u := range removals {
+		if !u.postCommit {
+			continue
 		}
-
-		filesToDelete[snap.ManifestList] = struct{}{}
-	}
-
-	expiredIDs := make(map[int64]struct{}, len(u.SnapshotIDs))
-	for _, id := range u.SnapshotIDs {
-		expiredIDs[id] = struct{}{}
-	}
-
-	for sf := range preTable.Metadata().Statistics() {
-		if _, ok := expiredIDs[sf.SnapshotID]; ok && sf.StatisticsPath != "" {
-			filesToDelete[sf.StatisticsPath] = struct{}{}
+		snaps, err := u.expiredSnapshots(preTable, postTable, filesToDelete)
+		if err != nil {
+			return err
 		}
-	}
-
-	for psf := range preTable.Metadata().PartitionStatistics() {
-		if _, ok := expiredIDs[psf.SnapshotID]; ok && psf.StatisticsPath != "" {
-			filesToDelete[psf.StatisticsPath] = struct{}{}
-		}
+		expired = append(expired, snaps...)
 	}
 
 	// Preload retained manifest lists once so the live-data-file pass below can walk them without re-fetching.
@@ -699,7 +710,7 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 	retainedManifests := make(map[string]struct{})
 	retainedSnapshotManifests := make([]iceberg.ManifestFile, 0, len(retainedSnapshots))
 	for _, snap := range retainedSnapshots {
-		mans, err := snap.Manifests(prefs)
+		mans, err := snap.Manifests(ctx, prefs)
 		if err != nil {
 			return err
 		}
@@ -717,13 +728,8 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 	// snapshots that share manifests by reference.
 	visitedManifests := make(map[string]struct{})
 
-	for _, snapId := range u.SnapshotIDs {
-		snap := preTable.SnapshotByID(snapId)
-		if snap == nil {
-			return fmt.Errorf("missing snapshot %d", snapId)
-		}
-
-		mans, err := snap.Manifests(prefs)
+	for _, snap := range expired {
+		mans, err := snap.Manifests(ctx, prefs)
 		if err != nil {
 			return err
 		}
@@ -741,7 +747,7 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 
 			filesToDelete[manPath] = struct{}{}
 
-			for entry, err := range man.Entries(prefs, false) {
+			for entry, err := range man.Entries(ctx, prefs, false) {
 				if err != nil {
 					return err
 				}
@@ -754,7 +760,7 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 	// including data files carried forward as EXISTING by manifest merges.
 	if len(filesToDelete) > 0 {
 		for _, man := range retainedSnapshotManifests {
-			for entry, err := range man.Entries(prefs, false) {
+			for entry, err := range man.Entries(ctx, prefs, false) {
 				if err != nil {
 					return err
 				}
@@ -803,12 +809,69 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 	var res error
 
 	for _, f := range paths {
-		if err := prefs.Remove(f); err != nil {
+		if err := prefs.Remove(ctx, f); err != nil {
 			res = errors.Join(res, err)
 		}
 	}
 
 	return res
+}
+
+// expiredSnapshots also adds the expired snapshots' manifest lists and
+// statistics paths to files.
+func (u *removeSnapshotsUpdate) expiredSnapshots(preTable, postTable *Table, files map[string]struct{}) ([]*Snapshot, error) {
+	planned := u.expired
+	if planned == nil {
+		pre := preTable.Metadata()
+		planned = captureExpired(u.SnapshotIDs, pre.SnapshotByID, pre.Statistics(), pre.PartitionStatistics())
+	}
+
+	snaps := make([]*Snapshot, 0, len(u.SnapshotIDs))
+	for _, id := range u.SnapshotIDs {
+		if postTable.Metadata().SnapshotByID(id) != nil {
+			continue
+		}
+		snap, ok := planned[id]
+		if !ok {
+			return nil, fmt.Errorf("missing snapshot %d", id)
+		}
+		// V1 snapshots may embed manifests and have no manifest list.
+		// Never pass an empty path to the FileIO removal callback.
+		if snap.ManifestList != "" {
+			files[snap.ManifestList] = struct{}{}
+		}
+		for _, path := range snap.statisticsPaths {
+			files[path] = struct{}{}
+		}
+		snaps = append(snaps, &snap.Snapshot)
+	}
+
+	return snaps, nil
+}
+
+// captureExpired copies values so the result does not keep the source
+// metadata alive. It leaves out IDs that snapshotByID cannot find.
+func captureExpired(ids []int64, snapshotByID func(int64) *Snapshot, stats iter.Seq[StatisticsFile], partitionStats iter.Seq[PartitionStatisticsFile]) map[int64]*expiredSnapshot {
+	expired := make(map[int64]*expiredSnapshot, len(ids))
+	for _, id := range ids {
+		if snap := snapshotByID(id); snap != nil {
+			expired[id] = &expiredSnapshot{Snapshot: cloneSnapshot(*snap)}
+		}
+	}
+
+	addPath := func(id int64, path string) {
+		if snap, ok := expired[id]; ok && path != "" {
+			snap.statisticsPaths = append(snap.statisticsPaths, path)
+		}
+	}
+	for sf := range stats {
+		addPath(sf.SnapshotID, sf.StatisticsPath)
+	}
+	for psf := range partitionStats {
+		addPath(psf.SnapshotID, psf.StatisticsPath)
+	}
+
+	return expired
 }
 
 type removeSnapshotRefUpdate struct {

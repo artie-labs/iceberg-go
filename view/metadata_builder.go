@@ -72,7 +72,8 @@ func (m *MetadataBuildResult) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m.Metadata)
 }
 
-func NewMetadataBuilder() (*MetadataBuilder, error) {
+// NewMetadataBuilder creates a builder for new view metadata.
+func NewMetadataBuilder() *MetadataBuilder {
 	return &MetadataBuilder{
 		formatVersion: DefaultViewFormatVersion,
 		updates:       make([]Update, 0),
@@ -82,7 +83,7 @@ func NewMetadataBuilder() (*MetadataBuilder, error) {
 		props:         make(iceberg.Properties),
 		versionsById:  make(map[int64]*Version),
 		schemasById:   make(map[int]*iceberg.Schema),
-	}, nil
+	}
 }
 
 func MetadataBuilderFromBase(metadata Metadata) (*MetadataBuilder, error) {
@@ -151,15 +152,19 @@ func (b *MetadataBuilder) addVersion(newVersion *Version) (int64, error) {
 		version.VersionID = newVersionID
 	}
 
-	// Check if this version was added in an update already
+	// The version already exists, either in the base metadata or from an
+	// earlier update in this builder. Reuse it instead of adding it again.
 	if _, ok := b.versionsById[newVersionID]; ok {
+		b.lastAddedVersionID = nil
 		for _, upd := range b.updates {
 			if vvu, ok := upd.(*addViewVersionUpdate); ok && vvu.Version.VersionID == newVersionID {
 				b.lastAddedVersionID = &newVersionID
 
-				return newVersionID, nil
+				break
 			}
 		}
+
+		return newVersionID, nil
 	}
 
 	// If the SchemaID of the version is unset (nil), we attach the lastAddedSchemaID to it.
@@ -221,6 +226,12 @@ func (b *MetadataBuilder) AddSchema(schema *iceberg.Schema) *MetadataBuilder {
 }
 
 func (b *MetadataBuilder) addSchema(schema *iceberg.Schema) (int, error) {
+	// The schema is stored with the caller's IDs, and reading metadata rejects
+	// duplicate IDs, including 0 and negatives, so reject them here too.
+	if err := checkUniqueFieldIDs(make(map[int]string), schema.Fields()); err != nil {
+		return 0, err
+	}
+
 	newSchemaID := b.reuseOrCreateNewSchemaID(schema)
 
 	if _, ok := b.schemasById[newSchemaID]; ok {
@@ -239,6 +250,41 @@ func (b *MetadataBuilder) addSchema(schema *iceberg.Schema) (int, error) {
 	b.lastAddedSchemaID = &newSchemaID
 
 	return newSchemaID, nil
+}
+
+// checkUniqueFieldIDs returns an error if two fields share an ID, walking
+// struct, list and map children. Unlike NewSchema, it also checks 0 and
+// negative IDs.
+func checkUniqueFieldIDs(seen map[int]string, fields []iceberg.NestedField) error {
+	for _, f := range fields {
+		if prev, ok := seen[f.ID]; ok {
+			return fmt.Errorf("%w: multiple fields for id %d: %s and %s",
+				iceberg.ErrInvalidSchema, f.ID, prev, f.Name)
+		}
+		seen[f.ID] = f.Name
+
+		var children []iceberg.NestedField
+		switch t := f.Type.(type) {
+		case *iceberg.StructType:
+			if t != nil {
+				children = t.Fields()
+			}
+		case *iceberg.ListType:
+			if t != nil {
+				children = []iceberg.NestedField{t.ElementField()}
+			}
+		case *iceberg.MapType:
+			if t != nil {
+				children = []iceberg.NestedField{t.KeyField(), t.ValueField()}
+			}
+		}
+
+		if err := checkUniqueFieldIDs(seen, children); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (b *MetadataBuilder) RemoveProperties(keys []string) *MetadataBuilder {
@@ -418,7 +464,7 @@ func (b *MetadataBuilder) buildMetadata(retainedVersions []*Version, retainedHis
 		VersionList:           retainedVersions,
 		VersionLogList:        retainedHistory,
 		SchemaList:            b.schemaList,
-		Props:                 b.props,
+		Props:                 maps.Clone(b.props),
 	}
 	md.init()
 
@@ -435,8 +481,11 @@ func (b *MetadataBuilder) Build() (*MetadataBuildResult, error) {
 		return nil, fmt.Errorf("unsupported format version %d", b.formatVersion)
 	}
 
+	// Build may run more than once on the same builder, so the history entry is
+	// appended to a copy. Appending to b.versionLog would add it again on every call.
+	versionLog := slices.Clone(b.versionLog)
 	if b.versionHistoryEntry != nil {
-		b.versionLog = append(b.versionLog, *b.versionHistoryEntry)
+		versionLog = append(versionLog, *b.versionHistoryEntry)
 	}
 
 	// If we had a previous version, check if we allow dropping dialects and if we did drop one
@@ -459,10 +508,10 @@ func (b *MetadataBuilder) Build() (*MetadataBuildResult, error) {
 	if len(b.versionList) > versionsToKeep {
 		retainedVersions = expireVersions(b.versionsById, versionsToKeep, b.versionsById[b.currentVersionID])
 		retainedVersionIDs := internal.ToSet(internal.MapSlice(retainedVersions, func(v *Version) int64 { return v.VersionID }))
-		retainedHistory = updateHistory(b.versionLog, retainedVersionIDs)
+		retainedHistory = updateHistory(versionLog, retainedVersionIDs)
 	} else {
 		retainedVersions = b.versionList
-		retainedHistory = b.versionLog
+		retainedHistory = versionLog
 	}
 
 	md, err := b.buildMetadata(retainedVersions, retainedHistory)

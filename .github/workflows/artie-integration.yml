@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'artie/v0.7.0'
+      - 'artie/v0.8.0'
   pull_request:
     branches:
       - 'artie/**'
@@ -36,7 +36,7 @@ permissions:
 jobs:
   integration-test:
     runs-on: ubuntu-latest
-    # Cache dirs pinned under the workspace; saves are gated to artie/v0.7.0 below.
+    # Cache dirs pinned under the workspace; saves are gated to artie/v0.8.0 below.
     env:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
       GOCACHE: ${{ github.workspace }}/.gocache/build
@@ -54,8 +54,8 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.25
-          # Caching managed explicitly below so saves can be gated to artie/v0.7.0.
+          go-version: '1.26'
+          # Caching managed explicitly below so saves can be gated to main.
           cache: false
 
       - name: Restore Go module and build cache
@@ -86,12 +86,24 @@ jobs:
         run: |
           make integration-test
 
+      # Polaris does not depend on Spark, so the external REST catalog
+      # conformance suite runs on one matrix leg only.
+      - name: Run external REST catalog conformance tests (Apache Polaris)
+        if: ${{ matrix.spark.version == '3.5' }}
+        env:
+          REST_CATALOG_NESTED_NAMESPACES: "true"
+        run: |
+          make integration-setup-polaris
+          make integration-external-rest
+
       - name: Show debug logs
         if: ${{ failure() }}
-        run: docker compose -f internal/recipe/docker-compose.yml logs
+        run: |
+          docker compose -f internal/recipe/docker-compose.yml logs
+          docker logs iceberg-go-polaris || true
 
       - name: Save Go module and build cache
-        if: github.ref == 'refs/heads/artie/v0.7.0'
+        if: github.ref == 'refs/heads/artie/v0.8.0'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

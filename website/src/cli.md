@@ -19,7 +19,7 @@
 
 # CLI
 
-Run `go build ./cmd/iceberg` from the root of this repository to build the CLI executable, alternately you can run `go install github.com/apache/iceberg-go/cmd/iceberg` to install it to the `bin` directory of your `GOPATH`.
+Run `go build ./cmd/iceberg` from the root of this repository to build the CLI executable, alternately you can run `go install github.com/artie-labs/iceberg-go/cmd/iceberg` to install it to the `bin` directory of your `GOPATH`.
 
 The `iceberg` CLI usage is very similar to [pyiceberg CLI](https://py.iceberg.apache.org/cli/). \
 You can pass the catalog URI with the `--uri` argument.
@@ -44,15 +44,16 @@ Catalog connection flags are global and apply to every subcommand:
 
 | Flag | Description |
 | ---- | ----------- |
-| `--catalog` | Catalog type: `rest` (default), `glue`, `hive`, `hadoop`, `sql`. `dynamodb` is recognized but not implemented yet. |
-| `--uri` | Catalog URI (REST/Hive) or SQL DSN |
+| `--catalog` | Catalog type: `rest` (default), `glue`, `hive`, `hadoop`, `sql`, `dynamodb`. |
+| `--uri` | Catalog URI (REST/Hive), SQL DSN, or DynamoDB endpoint override |
 | `--warehouse` | Warehouse location |
+| `--dynamodb-table-name` | DynamoDB backing table name (default `iceberg`) |
 | `--credential` | Credentials for the catalog |
 | `--token` | OAuth token (skips OAuth flow) |
 | `--scope` | OAuth scope (default `catalog`) |
 | `--catalog-name` | Catalog name to load from config file (default `default`) |
 | `--config` | Path to a config file |
-| `--aws-profile` | AWS named profile to use (Glue catalog); overrides `aws-profile` in the config file |
+| `--aws-profile` | AWS named profile to use (Glue/DynamoDB catalogs); overrides `aws-profile` in the config file |
 | `--sql-driver` | `database/sql` driver name for the SQL catalog. The default CLI binary only compiles in `sqliteshim`; other drivers require a custom build. |
 | `--sql-dialect` | SQL dialect for the SQL catalog. The SQL catalog library supports `postgres`, `mysql`, `sqlite`, `mssql`, and `oracle`, but the default CLI binary only ships the `sqlite` dialect via `sqliteshim`. Other dialects need a custom build that blank-imports their `database/sql` drivers. |
 
@@ -116,30 +117,30 @@ Table default.table-1 created successfully
 
 # Describe the newly created table
 ./iceberg describe --catalog rest --uri http://localhost:8181 default.table-1
-Table format version | 2
-Metadata location    | s3://warehouse/default/table-1/metadata/00000-f0ccaadd-d988-482e-99da-3a37870288fe.metadata.json
-Table UUID           | 33fa3fac-e638-4335-a085-343c6d9e7de5
-Last updated         | 1753133512562
-Sort Order           | 1: [
-                     | 1 desc nulls-last
-                     | ]
-Partition Spec       | [
-                     |  1000: foo: identity(1)
-                     | ]
+Table format version │ 2
+Metadata location    │ s3://warehouse/default/table-1/metadata/00000-f0ccaadd-d988-482e-99da-3a37870288fe.metadata.json
+Table UUID           │ 33fa3fac-e638-4335-a085-343c6d9e7de5
+Last updated         │ 1753133512562
+Sort Order           │ 1: [
+                     │ 1 desc nulls-last
+                     │ ]
+Partition Spec       │ [
+                     │  1000: foo: identity(1)
+                     │ ]
 
 Current Schema, id=0
-├──1: foo: optional string
-└──2: bar: required int
+├── 1: foo: optional string
+└── 2: bar: required int
 
-Current Snapshot |
+Current Snapshot │
 
 Snapshots
 
 Properties
-key                             | value
+key                             │ value
 -----------------------------------------
-write.format.default            | parquet
-write.parquet.compression-codec | zstd
+write.format.default            │ parquet
+write.parquet.compression-codec │ zstd
 ```
 
 ## Inspecting tables
@@ -175,6 +176,19 @@ iceberg partition-stats --snapshot-id 7234981023498 my_db.events
 iceberg partition-stats --all my_db.events                    # all snapshots
 ```
 
+### `files` — data files
+
+```shell
+iceberg files my_db.events                              # current snapshot
+iceberg files --history my_db.events                    # all snapshots
+iceberg files --scan-planning-mode remote my_db.events  # from a server-side scan plan
+```
+By default `files` reads the manifest list and manifests itself and prints them as a tree: snapshot, manifest, then each manifest entry.
+
+With `--scan-planning-mode remote` or `auto`, or when a REST catalog sets `scan-planning-mode=server` for the table, `files` plans a scan of the current snapshot instead and lists the data files it returns, each with its delete files. A scan plan carries no manifests, so the tree has no manifest level, and it only shows live files. `--history` needs every snapshot's manifests and fails in this mode, as does `--scan-planning-mode local` on a `server` table.
+
+`compact` plans its input with a table scan, so it follows the catalog's `scan-planning-mode` as well. Every other command reads table metadata directly.
+
 ### `schema --show-defaults`
 
 ```shell
@@ -202,6 +216,9 @@ iceberg expire-snapshots --older-than 7d --dry-run my_db.events
 # Commit, retaining at least 5 snapshots
 iceberg expire-snapshots --older-than 7d --retain-last 5 my_db.events
 ```
+
+For REST catalogs, expiration and `--dry-run` load full snapshot history.
+The catalog's snapshot loading mode still applies to other commands.
 
 ### `clean-orphan-files`
 
@@ -271,6 +288,33 @@ iceberg branch create \
   --min-snapshots-to-keep 10 \
   my_db.events audit-2026-q2
 ```
+
+### `branch fast-forward`
+
+```shell
+iceberg branch fast-forward my_db.events main audit
+```
+
+Advance the target branch to the source branch or tag. The command checks
+ancestry and fails if histories have diverged. If the target does not exist,
+it creates a branch at the source snapshot. The confirmation prompt shows the
+previous and next snapshot IDs, or explicitly says a new branch will be created.
+Use `--yes` to skip confirmation.
+
+### `branch replace`
+
+```shell
+iceberg branch replace my_db.events main 7234981023498
+```
+
+Move an existing branch to any known snapshot, without an ancestry check.
+This can discard the branch's current history from the branch head. The prompt
+shows both the previous and next snapshot IDs. Retention settings are preserved.
+Use `--yes` to skip confirmation.
+
+For both commands, the REST server's `snapshot-loading-mode=refs` setting may omit
+historical snapshots needed for ancestry checks or replacement. The CLI cannot
+override this setting; configure the REST server with `snapshot-loading-mode=all`.
 
 ### `tag create`
 

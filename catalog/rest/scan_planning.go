@@ -29,7 +29,6 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"runtime"
 	"slices"
 	"strconv"
@@ -265,10 +264,21 @@ func (r *Catalog) PlanFiles(ctx context.Context, req table.ScanPlanningRequest) 
 		return table.ScanPlanningResult{}, err
 	}
 
+	baseProps := r.planIOBaseProps(req)
 	result := table.ScanPlanningResult{
 		Tasks: tasks,
-		IO:    planIOFromCredentials(completed.StorageCredentials, req.MetadataLocation, r.planIOBaseProps(req)),
+		IO:    planIOFromCredentials(completed.StorageCredentials, req.MetadataLocation, baseProps, r.ioRegistry),
 	}
+	if result.IO != nil {
+		session, err := r.remoteSigningSession(req.Identifier)
+		if err != nil {
+			cleanup()
+
+			return table.ScanPlanningResult{}, err
+		}
+		result.IO = &remoteSigningPlanIO{PlanIO: result.IO, session: session}
+	}
+
 	if result.IO == nil {
 		// Without plan-scoped credentials, all task materialization is complete
 		// and the plan can be released before the caller reads the files.
@@ -472,12 +482,13 @@ func remoteScanTasks(envelopes []ScanTasks, req table.ScanPlanningRequest) ([]ta
 // for each data or delete file it opens, overlaid on the table's base IO props
 // so vended keys win on collision. With none vended it returns a nil PlanIO,
 // and the scan falls back to the table's own FileIO.
-func planIOFromCredentials(creds []StorageCredential, location string, baseProps iceberg.Properties) table.PlanIO {
+func planIOFromCredentials(creds []StorageCredential, location string, baseProps iceberg.Properties, registry *iceio.Registry) table.PlanIO {
 	if len(creds) == 0 {
 		return nil
 	}
 
 	return &planScopedIO{refresher: &vendedCredentialRefresher{
+		ioRegistry:  registry,
 		mu:          semaphore.NewWeighted(1),
 		location:    location,
 		props:       maps.Clone(baseProps),
@@ -696,9 +707,8 @@ func (r *Catalog) FetchPlanningResult(ctx context.Context, ident table.Identifie
 
 // CancelPlanning cancels a server-side plan. Callers should cancel on context
 // cancellation using a detached context with a short timeout. The spec supports
-// idempotency and access-delegation headers on cancel; this low-level method
-// deliberately defers those until a cancel options type is added, and suppresses
-// the session-default access-delegation header (cancel vends no credentials). A
+// an access-delegation header on cancel; this method suppresses the
+// session-default access-delegation header (cancel vends no credentials). A
 // 404 (already-expired or unknown plan) is not special-cased: cancel is
 // best-effort, so the generic REST error is acceptable.
 func (r *Catalog) CancelPlanning(ctx context.Context, ident table.Identifier, planID string) (err error) {
@@ -715,7 +725,7 @@ func (r *Catalog) CancelPlanning(ctx context.Context, ident table.Identifier, pl
 
 	_, err = doDelete[struct{}](
 		ctx, r.baseURI, path, r.cl, nil,
-		withSuppressedHeaders(headerIcebergAccessDelegation))
+		withSuppressedHeaders(headerIcebergAccessDelegation), r.mutationHeaders())
 
 	return err
 }
@@ -893,8 +903,7 @@ func (r *Catalog) WaitForPlan(ctx context.Context, ident table.Identifier, planI
 // ErrServiceUnavailable preserves compatibility with callers or transports that
 // return the sentinel without the package's concrete errorResponse wrapper.
 func scanPlanPollRetry(err error) (time.Duration, bool) {
-	var restErr errorResponse
-	if errors.As(err, &restErr) {
+	if restErr, ok := errors.AsType[errorResponse](err); ok {
 		switch restErr.statusCode {
 		case http.StatusRequestTimeout,
 			http.StatusTooManyRequests,
@@ -1034,40 +1043,13 @@ func (r *Catalog) abandonPlan(ctx context.Context, ident table.Identifier, planI
 	_ = r.CancelPlanning(cctx, ident, planID)
 }
 
-func (r *Catalog) scanPlanningPath(ep endpoint, ident table.Identifier, extra ...string) ([]string, error) {
-	ns, tbl, err := r.splitIdentForPath(ident)
+func (r *Catalog) scanPlanningPath(ep endpoint, ident table.Identifier, rawExtra ...string) ([]string, error) {
+	identPath, err := r.tableIdentifierPath(ident)
 	if err != nil {
 		return nil, err
 	}
 
-	// extra carries opaque, server-issued path segments (the plan-id). The spec
-	// puts no character restriction on them, and baseURI.JoinPath path.Cleans its
-	// arguments — so an unescaped id containing '/' would split into segments and
-	// a '..'/'.' segment would resolve to a different endpoint (e.g. ".." on the
-	// plan path lands on .../tasks). Escape each as a single literal path segment.
-	params := make([]string, 0, 2+len(extra))
-	params = append(params, ns, tbl)
-	for _, seg := range extra {
-		params = append(params, escapeOpaquePathSegment(seg))
-	}
-
-	return ep.reqPath(params...)
-}
-
-// escapeOpaquePathSegment percent-encodes an opaque string so it survives
-// url.URL.JoinPath as a single literal path segment. url.PathEscape handles '/',
-// '%', spaces, etc., but leaves a pure-dot segment ("." or "..") unescaped, which
-// JoinPath's path.Clean would then resolve as a dot-segment; encode those dots so
-// the segment is preserved verbatim.
-func escapeOpaquePathSegment(s string) string {
-	switch escaped := url.PathEscape(s); escaped {
-	case ".":
-		return "%2E"
-	case "..":
-		return "%2E%2E"
-	default:
-		return escaped
-	}
+	return identPath.objectReqPath(ep, rawExtra...)
 }
 
 func scanPlanningHeaders(idempotencyKey, accessDelegation *string, includeIdempotency bool) (map[string]string, error) {

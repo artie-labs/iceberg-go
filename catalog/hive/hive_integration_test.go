@@ -43,7 +43,6 @@ import (
 //
 // 2. Set the required environment variables:
 //    export TEST_HIVE_URI=thrift://localhost:9083
-//    export TEST_HIVE_DATABASE=test_db
 //    export TEST_TABLE_LOCATION=/tmp/iceberg/warehouse
 //
 // 3. Run the tests:
@@ -55,14 +54,6 @@ func getTestHiveURI() string {
 		return "thrift://localhost:9083"
 	}
 	return uri
-}
-
-func getTestDatabase() string {
-	db := os.Getenv("TEST_HIVE_DATABASE")
-	if db == "" {
-		return "test_iceberg_db"
-	}
-	return db
 }
 
 func getTestTableLocation() string {
@@ -81,7 +72,7 @@ func createTestCatalog(t *testing.T) *Catalog {
 		Warehouse: getTestTableLocation(),
 	}
 
-	cat, err := NewCatalog(props)
+	cat, err := NewCatalog(context.Background(), props)
 	require.NoError(t, err)
 
 	return cat
@@ -454,7 +445,7 @@ func TestHiveIntegrationCreateView(t *testing.T) {
 
 	schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "col", Type: iceberg.PrimitiveTypes.Int32, Required: true})
 	viewSQL := "SELECT 1 AS col"
-	ver, err := view.NewVersionFromSQL(1, 0, viewSQL, table.Identifier{dbName})
+	ver, err := view.NewVersionFromSQL(1, 0, view.Representation{SQL: viewSQL, Dialect: "hive"}, table.Identifier{dbName})
 	assert.NoError(err)
 
 	viewLocation := getTestTableLocation() + "/" + dbName + "/" + viewName
@@ -475,7 +466,8 @@ func TestHiveIntegrationCreateView(t *testing.T) {
 	assert.True(schema.Equals(loaded.CurrentSchema()))
 	assert.Len(loaded.CurrentVersion().Representations, 1)
 	assert.Equal("sql", loaded.CurrentVersion().Representations[0].Type)
-	assert.Equal(viewSQL, loaded.CurrentVersion().Representations[0].Sql)
+	assert.Equal(viewSQL, loaded.CurrentVersion().Representations[0].SQL)
+	assert.Equal("hive", loaded.CurrentVersion().Representations[0].Dialect)
 }
 
 func TestHiveIntegrationCreateViewThenDrop(t *testing.T) {
@@ -494,7 +486,7 @@ func TestHiveIntegrationCreateViewThenDrop(t *testing.T) {
 	defer cat.DropNamespace(context.TODO(), DatabaseIdentifier(dbName))
 
 	schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
-	ver, _ := view.NewVersionFromSQL(1, 0, "SELECT 1 AS id", table.Identifier{dbName})
+	ver, _ := view.NewVersionFromSQL(1, 0, view.Representation{SQL: "SELECT 1 AS id", Dialect: "hive"}, table.Identifier{dbName})
 
 	viewLocation := getTestTableLocation() + "/" + dbName + "/" + viewName
 	_, err = cat.CreateView(context.TODO(), TableIdentifier(dbName, viewName), ver, schema,
@@ -541,7 +533,7 @@ func TestHiveIntegrationCreateView_TableConflict(t *testing.T) {
 	assert.NoError(err)
 	defer cat.DropTable(context.TODO(), TableIdentifier(dbName, tableName))
 
-	ver, _ := view.NewVersionFromSQL(1, 0, "SELECT * FROM t1", table.Identifier{dbName})
+	ver, _ := view.NewVersionFromSQL(1, 0, view.Representation{SQL: "SELECT * FROM t1", Dialect: "hive"}, table.Identifier{dbName})
 	viewLocation := getTestTableLocation() + "/" + dbName + "/" + tableName + "_view"
 	_, err = cat.CreateView(context.TODO(), TableIdentifier(dbName, tableName), ver, schema,
 		catalog.WithViewLocation(viewLocation),
@@ -566,7 +558,7 @@ func TestHiveIntegrationCreateView_ViewConflict(t *testing.T) {
 	defer cat.DropNamespace(context.TODO(), DatabaseIdentifier(dbName))
 
 	schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "col", Type: iceberg.PrimitiveTypes.Int32, Required: true})
-	ver, _ := view.NewVersionFromSQL(1, 0, "SELECT 1 AS col", table.Identifier{dbName})
+	ver, _ := view.NewVersionFromSQL(1, 0, view.Representation{SQL: "SELECT 1 AS col", Dialect: "hive"}, table.Identifier{dbName})
 	viewLocation := getTestTableLocation() + "/" + dbName + "/" + viewName
 
 	_, err = cat.CreateView(context.TODO(), TableIdentifier(dbName, viewName), ver, schema,

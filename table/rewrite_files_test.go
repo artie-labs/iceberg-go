@@ -48,11 +48,15 @@ import (
 // whose AssertRefSnapshotID points at a stale snapshot fails its
 // first attempt and triggers refresh-and-replay. attempts counts
 // CommitTable invocations so tests can prove the retry boundary.
+// beforeCommit, when set, runs once at the start of the next
+// CommitTable, so a test can land a peer commit inside an operation
+// that commits more than once.
 type concurrentTestCatalog struct {
-	metadata table.Metadata
-	location string
-	fsF      table.FSysF
-	attempts atomic.Int32
+	metadata     table.Metadata
+	location     string
+	fsF          table.FSysF
+	attempts     atomic.Int32
+	beforeCommit func()
 }
 
 func (c *concurrentTestCatalog) LoadTable(_ context.Context, ident table.Identifier) (*table.Table, error) {
@@ -61,6 +65,10 @@ func (c *concurrentTestCatalog) LoadTable(_ context.Context, ident table.Identif
 
 func (c *concurrentTestCatalog) CommitTable(_ context.Context, _ table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
 	c.attempts.Add(1)
+	if hook := c.beforeCommit; hook != nil {
+		c.beforeCommit = nil
+		hook()
+	}
 	for _, req := range reqs {
 		if err := req.Validate(c.metadata); err != nil {
 			return nil, "", fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
@@ -268,7 +276,7 @@ func TestRewriteFiles_Commit_SingleShot(t *testing.T) {
 		writeParquetFile(t, dataPath, arrowSc,
 			fmt.Sprintf(`[{"id": %d, "data": "seed"}]`, i+1))
 		seedTx := tbl.NewTransaction()
-		require.NoError(t, seedTx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+		require.NoError(t, seedTx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 		tbl, err = seedTx.Commit(t.Context())
 		require.NoError(t, err)
 	}
@@ -311,7 +319,7 @@ func TestRewriteFiles_PreservesIndependentPositionDeleteSequences(t *testing.T) 
 	writeParquetFile(t, dataPath, arrowSc,
 		`[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}]`)
 	tx := tbl.NewTransaction()
-	require.NoError(t, tx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 	tbl, err = tx.Commit(t.Context())
 	require.NoError(t, err)
 
@@ -327,7 +335,7 @@ func TestRewriteFiles_PreservesIndependentPositionDeleteSequences(t *testing.T) 
 		tbl, err = tx.Commit(t.Context())
 		require.NoError(t, err)
 		oldDeletes = append(oldDeletes, builder)
-		oldSequences = append(oldSequences, currentManifestEntry(t, tbl, path).SequenceNum())
+		oldSequences = append(oldSequences, currentManifestEntry(t, tbl, path).DataSequenceNumber())
 	}
 	require.NotEqual(t, oldSequences[0], oldSequences[1])
 
@@ -349,7 +357,7 @@ func TestRewriteFiles_PreservesIndependentPositionDeleteSequences(t *testing.T) 
 	require.NoError(t, err)
 
 	for i, df := range newDeletes {
-		assert.Equal(t, oldSequences[i], currentManifestEntry(t, tbl, df.FilePath()).SequenceNum())
+		assert.Equal(t, oldSequences[i], currentManifestEntry(t, tbl, df.FilePath()).DataSequenceNumber())
 	}
 	assert.Empty(t, scanIDs(t, tbl),
 		"each replacement must retain the applicability of its corresponding old position delete")
@@ -408,7 +416,7 @@ func TestRewriteFiles_DeleteFile_RoutesByContentType(t *testing.T) {
 	//
 	//   Builder A — DeleteFile(strangerData): if routed correctly, the
 	//   transaction has an empty deleteFilesToRemove slice and falls
-	//   through to ReplaceDataFilesWithDataFiles, which rejects with
+	//   through to ReplaceDataFiles, which rejects with
 	//   "cannot delete files that do not belong to the table". A
 	//   mis-route into deleteFilesToRemove would error with "cannot
 	//   remove delete files that do not belong to the table" instead.
@@ -427,7 +435,7 @@ func TestRewriteFiles_DeleteFile_RoutesByContentType(t *testing.T) {
 	dataPath := tbl.Location() + "/data/seed.parquet"
 	writeParquetFile(t, dataPath, arrowSc, `[{"id": 1, "data": "seed"}]`)
 	seedTx := tbl.NewTransaction()
-	require.NoError(t, seedTx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+	require.NoError(t, seedTx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 	tbl, err = seedTx.Commit(t.Context())
 	require.NoError(t, err)
 
@@ -462,7 +470,7 @@ func TestRewriteFiles_DeleteFile_RoutesByContentType(t *testing.T) {
 // tombstone handling: a rewrite that removes a data file leaves a
 // DELETED manifest entry for its path on the branch head. That entry
 // records a removal — the path is no longer referenced by the table —
-// so a subsequent AddFiles for the same path must not report a false
+// so a subsequent AddDataFilesByPath for the same path must not report a false
 // "already referenced" conflict.
 func TestAddFiles_ReAddsPathDeletedByRewrite(t *testing.T) {
 	tbl := newRewriteTestTable(t)
@@ -472,7 +480,7 @@ func TestAddFiles_ReAddsPathDeletedByRewrite(t *testing.T) {
 	dataPath := tbl.Location() + "/data/seed.parquet"
 	writeParquetFile(t, dataPath, arrowSc, `[{"id": 1, "data": "seed"}]`)
 	seedTx := tbl.NewTransaction()
-	require.NoError(t, seedTx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+	require.NoError(t, seedTx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 	tbl, err = seedTx.Commit(t.Context())
 	require.NoError(t, err)
 
@@ -488,7 +496,7 @@ func TestAddFiles_ReAddsPathDeletedByRewrite(t *testing.T) {
 	require.NoError(t, err)
 
 	readdTx := tbl.NewTransaction()
-	require.NoError(t, readdTx.AddFiles(t.Context(), []string{dataPath}, nil, false),
+	require.NoError(t, readdTx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false),
 		"a path whose only head entry is a DELETED tombstone is not referenced by the table")
 	tbl, err = readdTx.Commit(t.Context())
 	require.NoError(t, err)
@@ -502,7 +510,7 @@ func TestAddFiles_ReAddsPathDeletedByRewrite(t *testing.T) {
 // TestRewriteFiles_RejectsAddsWithoutDataDeletes proves that staging
 // new data files with no data files to delete is rejected up front —
 // otherwise the chain would slip through ReplaceFiles →
-// ReplaceDataFilesWithDataFiles → AddDataFiles (an OpAppend producer)
+// ReplaceDataFiles → AddDataFiles (an OpAppend producer)
 // and silently tag the snapshot append instead of replace, with no
 // rewrite validator registered.
 func TestRewriteFiles_RejectsAddsWithoutDataDeletes(t *testing.T) {
@@ -544,7 +552,7 @@ func TestRewriteFiles_RejectsNilDataFile(t *testing.T) {
 // [Transaction.RewriteDataFiles]: workers run [table.ExecuteCompactionGroup]
 // per group (here inline; in distributed compaction this happens on
 // remote peers and the results travel over the wire), then a single
-// leader transaction stages [table.RewriteFiles.Apply] +
+// leader transaction stages [table.RewriteFiles.ApplyResult] +
 // [table.RewriteFiles.Commit] for one atomic snapshot.
 func TestRewriteFiles_DistributedEquivalence(t *testing.T) {
 	tbl := newRewriteTestTable(t)
@@ -557,7 +565,7 @@ func TestRewriteFiles_DistributedEquivalence(t *testing.T) {
 		writeParquetFile(t, dataPath, arrowSc,
 			fmt.Sprintf(`[{"id": %d, "data": "row-%d"}]`, i+1, i+1))
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 		tbl, err = tx.Commit(t.Context())
 		require.NoError(t, err)
 	}
@@ -631,7 +639,7 @@ func TestRewriteFiles_DropsSafePositionDeletes(t *testing.T) {
 		writeParquetFile(t, dataPath, arrowSc, fmt.Sprintf(
 			`[{"id": %d, "data": "a"}, {"id": %d, "data": "b"}]`, i*2+1, i*2+2))
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 		tbl, err = tx.Commit(t.Context())
 		require.NoError(t, err)
 	}
@@ -735,7 +743,7 @@ func TestRewriteFiles_RejectsConcurrentEqDelete(t *testing.T) {
 		writeParquetFile(t, dataPath, arrowSc,
 			fmt.Sprintf(`[{"id": %d, "data": "row-%d"}]`, i+1, i+1))
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 		tbl, err = tx.Commit(t.Context())
 		require.NoError(t, err)
 	}
@@ -814,7 +822,7 @@ func TestRewriteFiles_RejectsConcurrentDeleteForAddedDVTarget(t *testing.T) {
 	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(oldDelete).Commit(t.Context()))
 	tbl, err = tx.Commit(t.Context())
 	require.NoError(t, err)
-	oldDeleteSequence := currentManifestEntry(t, tbl, oldDelete.FilePath()).SequenceNum()
+	oldDeleteSequence := currentManifestEntry(t, tbl, oldDelete.FilePath()).DataSequenceNumber()
 
 	tx = tbl.NewTransaction()
 	require.NoError(t, tx.UpgradeFormatVersion(3))
@@ -865,7 +873,7 @@ func TestRewriteFiles_RejectsConcurrentPartitionScopedPosDelete(t *testing.T) {
 		writeParquetFile(t, dataPath, arrowSc,
 			fmt.Sprintf(`[{"id": %d, "data": "row-%d"}]`, i+1, i+1))
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 		tbl, err = tx.Commit(t.Context())
 		require.NoError(t, err)
 	}

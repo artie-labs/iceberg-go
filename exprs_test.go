@@ -19,10 +19,12 @@ package iceberg_test
 
 import (
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/google/uuid"
@@ -39,6 +41,42 @@ type containsBoundSetVisitor struct {
 func (v *containsBoundSetVisitor) VisitIn(_ iceberg.BoundTerm, literals iceberg.Set[iceberg.Literal]) []string {
 	v.found = literals.Contains(v.needle)
 	literals.Add(iceberg.NewLiteral("visitor-injected"))
+
+	return nil
+}
+
+// detachedSetVisitor mutates every set it gets and declares
+// VisitInWithExtrema, which must never be called for it.
+type detachedSetVisitor struct {
+	FooBoundExprVisitor
+	sets          []iceberg.Set[iceberg.Literal]
+	lens          []int
+	extremaCalled bool
+}
+
+func (v *detachedSetVisitor) receive(literals iceberg.Set[iceberg.Literal]) []string {
+	v.sets = append(v.sets, literals)
+	v.lens = append(v.lens, literals.Len())
+	for _, lit := range literals.Members() {
+		if b, ok := lit.(iceberg.BinaryLiteral); ok && len(b) > 0 {
+			b[0] = 0
+		}
+	}
+	literals.Add(iceberg.NewLiteral("visitor-injected"))
+
+	return nil
+}
+
+func (v *detachedSetVisitor) VisitIn(_ iceberg.BoundTerm, literals iceberg.Set[iceberg.Literal]) []string {
+	return v.receive(literals)
+}
+
+func (v *detachedSetVisitor) VisitNotIn(_ iceberg.BoundTerm, literals iceberg.Set[iceberg.Literal]) []string {
+	return v.receive(literals)
+}
+
+func (v *detachedSetVisitor) VisitInWithExtrema(_ iceberg.BoundTerm, _ iceberg.Set[iceberg.Literal], _, _ iceberg.Literal) []string {
+	v.extremaCalled = true
 
 	return nil
 }
@@ -250,11 +288,11 @@ func TestRefTypes(t *testing.T) {
 		iceberg.NestedField{ID: 6, Name: "f", Type: iceberg.PrimitiveTypes.Date},
 		iceberg.NestedField{ID: 7, Name: "g", Type: iceberg.PrimitiveTypes.Time},
 		iceberg.NestedField{ID: 8, Name: "h", Type: iceberg.PrimitiveTypes.Timestamp},
-		iceberg.NestedField{ID: 9, Name: "i", Type: iceberg.DecimalTypeOf(9, 2)},
+		iceberg.NestedField{ID: 9, Name: "i", Type: iceberg.MustDecimalTypeOf(9, 2)},
 		iceberg.NestedField{ID: 10, Name: "j", Type: iceberg.PrimitiveTypes.String},
 		iceberg.NestedField{ID: 11, Name: "k", Type: iceberg.PrimitiveTypes.Binary},
 		iceberg.NestedField{ID: 12, Name: "l", Type: iceberg.PrimitiveTypes.UUID},
-		iceberg.NestedField{ID: 13, Name: "m", Type: iceberg.FixedTypeOf(5)},
+		iceberg.NestedField{ID: 13, Name: "m", Type: iceberg.MustFixedTypeOf(5)},
 		iceberg.NestedField{ID: 14, Name: "n", Type: iceberg.VariantType{}},
 		iceberg.NestedField{ID: 15, Name: "o", Type: iceberg.PrimitiveTypes.TimestampNs},
 		iceberg.NestedField{ID: 16, Name: "p", Type: iceberg.PrimitiveTypes.TimestampTzNs})
@@ -333,7 +371,7 @@ func TestRefTypes(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, iceberg.OpEQ, fx.Op())
-			assert.True(t, fx.(iceberg.BoundLiteralPredicate).Literal().Type().Equals(iceberg.FixedTypeOf(5)))
+			assert.True(t, fx.(iceberg.BoundLiteralPredicate).Literal().Type().Equals(iceberg.MustFixedTypeOf(5)))
 		})
 
 		t.Run("uuid", func(t *testing.T) {
@@ -411,9 +449,9 @@ func TestRefTypes(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, iceberg.OpIn, fx.Op())
-			assert.True(t, fx.(iceberg.BoundSetPredicate).Ref().Type().Equals(iceberg.FixedTypeOf(5)))
+			assert.True(t, fx.(iceberg.BoundSetPredicate).Ref().Type().Equals(iceberg.MustFixedTypeOf(5)))
 			for _, v := range fx.(iceberg.BoundSetPredicate).Literals().Members() {
-				assert.True(t, v.Type().Equals(iceberg.FixedTypeOf(5)))
+				assert.True(t, v.Type().Equals(iceberg.MustFixedTypeOf(5)))
 			}
 		})
 
@@ -543,7 +581,7 @@ func TestInNotInSimplifications(t *testing.T) {
 			},
 			{
 				name: "fixed",
-				typ:  iceberg.FixedTypeOf(16),
+				typ:  iceberg.MustFixedTypeOf(16),
 				lits: func(first, second []byte) []iceberg.Literal {
 					return []iceberg.Literal{iceberg.NewLiteral(first), iceberg.NewLiteral(second)}
 				},
@@ -603,6 +641,51 @@ func TestInNotInSimplifications(t *testing.T) {
 		iceberg.VisitBoundPredicate(predicate, visitor)
 		assert.True(t, visitor.found)
 		assert.Equal(t, 2, predicate.(iceberg.BoundSetPredicate).Literals().Len())
+	})
+
+	t.Run("external visitors receive detached sets without extrema", func(t *testing.T) {
+		schema := iceberg.NewSchema(1,
+			iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.PrimitiveTypes.String},
+			iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.Binary},
+		)
+		tests := []struct {
+			name string
+			expr iceberg.BooleanExpression
+		}{
+			{"string in", iceberg.IsIn(iceberg.Reference("s"), "hello", "world")},
+			{"string not in", iceberg.NotIn(iceberg.Reference("s"), "hello", "world")},
+			{"binary in", iceberg.IsIn(iceberg.Reference("b"), []byte("hello"), []byte("world"))},
+			{"binary not in", iceberg.NotIn(iceberg.Reference("b"), []byte("hello"), []byte("world"))},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				bound, err := tt.expr.(iceberg.UnboundPredicate).Bind(schema, true)
+				require.NoError(t, err)
+				predicate := bound.(iceberg.BoundPredicate)
+				// Clone binary literals so the snapshot shares no memory with the predicate.
+				var before []iceberg.Literal
+				for _, lit := range predicate.(iceberg.BoundSetPredicate).Literals().Members() {
+					if b, ok := lit.(iceberg.BinaryLiteral); ok {
+						lit = iceberg.BinaryLiteral(slices.Clone(b))
+					}
+					before = append(before, lit)
+				}
+				visitor := &detachedSetVisitor{}
+
+				iceberg.VisitBoundPredicate(predicate, visitor)
+				iceberg.VisitBoundPredicate(predicate, visitor)
+
+				assert.False(t, visitor.extremaCalled)
+				require.Len(t, visitor.sets, 2)
+				assert.NotEqual(t, reflect.ValueOf(visitor.sets[0]).Pointer(),
+					reflect.ValueOf(visitor.sets[1]).Pointer(),
+					"each visit must receive its own set, not the predicate's")
+				assert.Equal(t, []int{2, 2}, visitor.lens,
+					"an Add in one visit must not reach the next")
+				assert.ElementsMatch(t, before, predicate.(iceberg.BoundSetPredicate).Literals().Members())
+			})
+		}
 	})
 
 	t.Run("bind dedup to eq", func(t *testing.T) {
@@ -847,7 +930,7 @@ func TestToString(t *testing.T) {
 		iceberg.NestedField{ID: 5, Name: "e", Type: iceberg.PrimitiveTypes.Int32},
 		iceberg.NestedField{ID: 6, Name: "f", Type: iceberg.PrimitiveTypes.Int32},
 		iceberg.NestedField{ID: 7, Name: "g", Type: iceberg.PrimitiveTypes.Float32},
-		iceberg.NestedField{ID: 8, Name: "h", Type: iceberg.DecimalTypeOf(8, 4)},
+		iceberg.NestedField{ID: 8, Name: "h", Type: iceberg.MustDecimalTypeOf(8, 4)},
 		iceberg.NestedField{ID: 9, Name: "i", Type: iceberg.PrimitiveTypes.UUID},
 		iceberg.NestedField{ID: 10, Name: "j", Type: iceberg.PrimitiveTypes.Bool},
 		iceberg.NestedField{ID: 11, Name: "k", Type: iceberg.PrimitiveTypes.Bool},
@@ -982,6 +1065,12 @@ func TestBindAboveBelowIntMax(t *testing.T) {
 	ref, ref2 := iceberg.Reference("a"), iceberg.Reference("b")
 	above, below := int64(math.MaxInt32)+1, int64(math.MinInt32)-1
 	above2, below2 := float64(math.MaxFloat32)+1e37, float64(-math.MaxFloat32)-1e37
+	boundFloat32 := func(pred iceberg.UnboundPredicate) iceberg.BooleanExpression {
+		bound, err := pred.Bind(sc, true)
+		require.NoError(t, err)
+
+		return bound
+	}
 
 	tests := []struct {
 		pred iceberg.UnboundPredicate
@@ -1004,14 +1093,19 @@ func TestBindAboveBelowIntMax(t *testing.T) {
 		{iceberg.EqualTo(ref2, below2), iceberg.AlwaysFalse{}},
 		{iceberg.NotEqualTo(ref2, above2), iceberg.AlwaysTrue{}},
 		{iceberg.NotEqualTo(ref2, below2), iceberg.AlwaysTrue{}},
-		{iceberg.LessThan(ref2, above2), iceberg.AlwaysTrue{}},
-		{iceberg.LessThan(ref2, below2), iceberg.AlwaysFalse{}},
-		{iceberg.LessThanEqual(ref2, above2), iceberg.AlwaysTrue{}},
-		{iceberg.LessThanEqual(ref2, below2), iceberg.AlwaysFalse{}},
-		{iceberg.GreaterThan(ref2, above2), iceberg.AlwaysFalse{}},
-		{iceberg.GreaterThan(ref2, below2), iceberg.AlwaysTrue{}},
-		{iceberg.GreaterThanEqual(ref2, above2), iceberg.AlwaysFalse{}},
-		{iceberg.GreaterThanEqual(ref2, below2), iceberg.AlwaysTrue{}},
+		// a float comparison keeps NaN, the infinities and NULL, so it moves
+		// to the largest finite value instead of folding
+		{iceberg.LessThan(ref2, above2), boundFloat32(iceberg.LessThanEqual(ref2, float32(math.MaxFloat32)))},
+		{iceberg.LessThan(ref2, below2), boundFloat32(iceberg.LessThan(ref2, float32(-math.MaxFloat32)))},
+		{iceberg.LessThanEqual(ref2, above2), boundFloat32(iceberg.LessThanEqual(ref2, float32(math.MaxFloat32)))},
+		{iceberg.LessThanEqual(ref2, below2), boundFloat32(iceberg.LessThan(ref2, float32(-math.MaxFloat32)))},
+		{iceberg.GreaterThan(ref2, above2), boundFloat32(iceberg.GreaterThan(ref2, float32(math.MaxFloat32)))},
+		{iceberg.GreaterThan(ref2, below2), boundFloat32(iceberg.GreaterThanEqual(ref2, float32(-math.MaxFloat32)))},
+		{iceberg.GreaterThanEqual(ref2, above2), boundFloat32(iceberg.GreaterThan(ref2, float32(math.MaxFloat32)))},
+		{iceberg.GreaterThanEqual(ref2, below2), boundFloat32(iceberg.GreaterThanEqual(ref2, float32(-math.MaxFloat32)))},
+		// infinity is a float32 value, so it doesn't fold
+		{iceberg.LessThanEqual(ref2, math.Inf(1)), boundFloat32(iceberg.LessThanEqual(ref2, float32(math.Inf(1))))},
+		{iceberg.EqualTo(ref2, math.Inf(-1)), boundFloat32(iceberg.EqualTo(ref2, float32(math.Inf(-1))))},
 	}
 
 	for _, tt := range tests {
@@ -1051,6 +1145,68 @@ func TestBindAboveBelowIntMax(t *testing.T) {
 	})
 }
 
+func TestBindRejectsNaNLiterals(t *testing.T) {
+	dec, err := iceberg.DecimalTypeOf(9, 2)
+	require.NoError(t, err)
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "f32", Type: iceberg.PrimitiveTypes.Float32},
+		iceberg.NestedField{ID: 2, Name: "f64", Type: iceberg.PrimitiveTypes.Float64},
+		iceberg.NestedField{ID: 3, Name: "dec", Type: dec},
+		iceberg.NestedField{ID: 4, Name: "i", Type: iceberg.PrimitiveTypes.Int32},
+	)
+	f32NaN := iceberg.NewLiteral(float32(math.NaN()))
+	f64NaN := iceberg.NewLiteral(math.NaN())
+	one := iceberg.NewLiteral(1.0)
+
+	var exprs []iceberg.BooleanExpression
+	for _, col := range []string{"f32", "f64"} {
+		ref := iceberg.Reference(col)
+		for _, op := range []iceberg.Operation{
+			iceberg.OpEQ, iceberg.OpNEQ, iceberg.OpLT, iceberg.OpLTEQ, iceberg.OpGT, iceberg.OpGTEQ,
+		} {
+			exprs = append(exprs,
+				iceberg.LiteralPredicate(op, ref, f32NaN),
+				iceberg.LiteralPredicate(op, ref, f64NaN))
+		}
+		for _, op := range []iceberg.Operation{iceberg.OpIn, iceberg.OpNotIn} {
+			exprs = append(exprs,
+				iceberg.SetPredicate(op, ref, []iceberg.Literal{one, f64NaN}),
+				iceberg.SetPredicate(op, ref, []iceberg.Literal{one, f32NaN}))
+		}
+		// "NaN" parses to a NaN float only when the literal is converted.
+		exprs = append(exprs,
+			iceberg.EqualTo(ref, "NaN"),
+			iceberg.IsIn(ref, "1", "NaN"),
+			iceberg.NewNot(iceberg.EqualTo(ref, math.NaN())))
+	}
+	// A NaN converted to a decimal would otherwise bind as zero, and to an
+	// int it would fail with a cast error that gives no hint.
+	exprs = append(exprs,
+		iceberg.EqualTo(iceberg.Reference("dec"), math.NaN()),
+		iceberg.IsIn(iceberg.Reference("dec"), 1.0, math.NaN()),
+		iceberg.EqualTo(iceberg.Reference("i"), math.NaN()))
+
+	for _, expr := range exprs {
+		t.Run(expr.String(), func(t *testing.T) {
+			_, err := iceberg.BindExpr(schema, expr, true)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			assert.ErrorContains(t, err, "use IsNaN or NotNaN instead")
+		})
+	}
+
+	t.Run("IsNaN, NotNaN and infinities still bind", func(t *testing.T) {
+		for _, expr := range []iceberg.BooleanExpression{
+			iceberg.IsNaN(iceberg.Reference("f64")),
+			iceberg.NotNaN(iceberg.Reference("f32")),
+			iceberg.EqualTo(iceberg.Reference("f64"), math.Inf(1)),
+			iceberg.IsIn(iceberg.Reference("f32"), float32(math.Inf(-1)), float32(1)),
+		} {
+			_, err := iceberg.BindExpr(schema, expr, true)
+			assert.NoError(t, err, expr.String())
+		}
+	})
+}
+
 func TestBindOutOfRangeDate(t *testing.T) {
 	sc := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Date},
@@ -1083,6 +1239,36 @@ func TestBindOutOfRangeDate(t *testing.T) {
 	}
 }
 
+func TestBindDecimalToIntRespectsScale(t *testing.T) {
+	sc := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "qty", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 2, Name: "total", Type: iceberg.PrimitiveTypes.Int64},
+	)
+
+	fractional := iceberg.Decimal{Val: decimal128.FromI64(1234), Scale: 2} // 12.34
+	whole := iceberg.Decimal{Val: decimal128.FromI64(1200), Scale: 2}      // 12.00
+
+	for _, name := range []string{"qty", "total"} {
+		t.Run(name, func(t *testing.T) {
+			ref := iceberg.Reference(name)
+
+			// Binding 12.34 must not produce qty == 1234, and rounding would
+			// turn qty < 12.34 into qty < 12, so both are rejected.
+			_, err := iceberg.BindExpr(sc, iceberg.EqualTo(ref, fractional), true)
+			require.ErrorIs(t, err, iceberg.ErrBadCast)
+
+			_, err = iceberg.BindExpr(sc, iceberg.LessThan(ref, fractional), true)
+			require.ErrorIs(t, err, iceberg.ErrBadCast)
+
+			bound, err := iceberg.BindExpr(sc, iceberg.EqualTo(ref, whole), true)
+			require.NoError(t, err)
+			want, err := iceberg.BindExpr(sc, iceberg.EqualTo(ref, int64(12)), true)
+			require.NoError(t, err)
+			assert.True(t, want.Equals(bound), "expected %s, got %s", want, bound)
+		})
+	}
+}
+
 func TestVariantBoundLiteralRejectionMessage(t *testing.T) {
 	sc := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "payload", Type: iceberg.VariantType{}, Required: false},
@@ -1098,6 +1284,55 @@ func TestVariantBoundLiteralRejectionMessage(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	assert.ErrorContains(t, err, "ordered predicates are not supported on variant fields")
+}
+
+func TestVariantSetPredicate(t *testing.T) {
+	one := variant.Value(variantLiteralOf(t, int64(1)))
+	two := variant.Value(variantLiteralOf(t, int64(2)))
+	ref := iceberg.Reference("payload")
+
+	t.Run("in", func(t *testing.T) {
+		pred := iceberg.IsIn(ref, one, two, variant.Value(variantLiteralOf(t, int64(1))))
+		require.Implements(t, (*iceberg.UnboundPredicate)(nil), pred)
+		assert.Equal(t, iceberg.OpIn, pred.Op())
+		// The duplicate is a separate buffer, so this only holds if the set dedups by content.
+		assert.True(t, pred.Equals(iceberg.IsIn(ref, one, two)))
+	})
+
+	t.Run("not in", func(t *testing.T) {
+		pred := iceberg.NotIn(ref, one, two)
+		require.Implements(t, (*iceberg.UnboundPredicate)(nil), pred)
+		assert.Equal(t, iceberg.OpNotIn, pred.Op())
+		assert.True(t, pred.Negate().Equals(iceberg.IsIn(ref, one, two)))
+	})
+
+	t.Run("bind to variant column keeps distinct members", func(t *testing.T) {
+		sc := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "payload", Type: iceberg.VariantType{}, Required: false},
+		)
+
+		// Set predicates on variant columns are not supported yet, so binding
+		// falls through to the set-predicate ErrType. That error is only
+		// reachable if the bind-time set still holds both members: had they
+		// collapsed to one, binding would take the single-literal path and
+		// fail with ErrInvalidArgument instead.
+		_, err := iceberg.BindExpr(sc, iceberg.IsIn(ref, one, two), true)
+		require.ErrorIs(t, err, iceberg.ErrType)
+	})
+
+	t.Run("bind to primitive column", func(t *testing.T) {
+		sc := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "payload", Type: iceberg.PrimitiveTypes.Int64, Required: false},
+		)
+
+		bound, err := iceberg.BindExpr(sc, iceberg.IsIn(ref, one, two), true)
+		require.NoError(t, err)
+		require.Implements(t, (*iceberg.BoundSetPredicate)(nil), bound)
+		lits := bound.(iceberg.BoundSetPredicate).Literals()
+		assert.Equal(t, 2, lits.Len())
+		assert.True(t, lits.Contains(iceberg.Int64Literal(1)))
+		assert.True(t, lits.Contains(iceberg.Int64Literal(2)))
+	})
 }
 
 func TestUnknownTransformCannotBindAsPredicate(t *testing.T) {

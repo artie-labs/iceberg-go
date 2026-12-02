@@ -20,7 +20,9 @@ package puffin_test
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"os"
 	"path"
@@ -132,7 +134,7 @@ func TestWriterRejectsOperationsAfterPartialWriteFailure(t *testing.T) {
 			_, err = writer.AddBlob(defaultBlobInput(), []byte("second blob payload"))
 			assert.ErrorIs(t, err, writeErr)
 			assert.ErrorIs(t, writer.Finish(), writeErr)
-			assert.ErrorIs(t, writer.AddProperties(map[string]string{"key": "value"}), writeErr)
+			assert.ErrorIs(t, writer.SetProperties(map[string]string{"key": "value"}), writeErr)
 			assert.ErrorIs(t, writer.ClearProperties(), writeErr)
 			assert.ErrorIs(t, writer.SetCreatedBy("test"), writeErr)
 			assert.Equal(t, callsAfterFailure, output.calls)
@@ -153,7 +155,7 @@ func TestWriterRejectsOperationsAfterShortWrite(t *testing.T) {
 	_, err = writer.AddBlob(defaultBlobInput(), []byte("second blob payload"))
 	assert.ErrorContains(t, err, "short write")
 	assert.ErrorContains(t, writer.Finish(), "short write")
-	assert.ErrorContains(t, writer.AddProperties(map[string]string{"key": "value"}), "short write")
+	assert.ErrorContains(t, writer.SetProperties(map[string]string{"key": "value"}), "short write")
 	assert.ErrorContains(t, writer.ClearProperties(), "short write")
 	assert.ErrorContains(t, writer.SetCreatedBy("test"), "short write")
 	assert.Equal(t, callsAfterFailure, output.calls)
@@ -187,8 +189,79 @@ func fileWithCompressedFooterPayload(t *testing.T, payload []byte) []byte {
 	return fileWithCompressedFooterPayloadWithOptions(t, payload, lz4.SizeOption(uint64(len(payload))))
 }
 
+// fileWithCompressedFooterPayloadWithSize builds a compressed footer whose LZ4
+// frame advertises size as its content size, even when that differs from
+// len(payload). The lz4 writer refuses to finish such a frame, so it writes a
+// valid frame and then rewrites the content-size field in its header.
 func fileWithCompressedFooterPayloadWithSize(t *testing.T, payload []byte, size uint64) []byte {
-	return fileWithCompressedFooterPayloadWithOptions(t, payload, lz4.SizeOption(size))
+	t.Helper()
+
+	frame := compressedLZ4Frame(t, payload, lz4.SizeOption(uint64(len(payload))))
+
+	return fileWithCompressedFooterFrames(withLZ4ContentSize(t, frame, size))
+}
+
+// LZ4 frame header layout with a content size and no dictionary ID: magic (4),
+// FLG (1), BD (1), content size (8, little-endian), header checksum (1).
+const (
+	lz4FrameFLGOffset         = 4
+	lz4FrameContentSizeOffset = 6
+	lz4FrameHeaderChecksumPos = 14
+	lz4FrameContentSizeFlag   = 1 << 3
+	lz4FrameDictIDFlag        = 1 << 0
+)
+
+// withLZ4ContentSize returns a copy of frame with its advertised content size
+// replaced by size and the header checksum recomputed to match.
+func withLZ4ContentSize(t *testing.T, frame []byte, size uint64) []byte {
+	t.Helper()
+
+	require.Greater(t, len(frame), lz4FrameHeaderChecksumPos)
+	flg := frame[lz4FrameFLGOffset]
+	require.NotZero(t, flg&lz4FrameContentSizeFlag, "frame must carry a content size")
+	require.Zero(t, flg&lz4FrameDictIDFlag, "frame must not carry a dictionary ID")
+
+	descriptor := frame[lz4FrameFLGOffset:lz4FrameHeaderChecksumPos]
+	require.Equal(t, frame[lz4FrameHeaderChecksumPos], lz4HeaderChecksum(descriptor),
+		"header checksum of the unmodified frame must match")
+
+	patched := bytes.Clone(frame)
+	binary.LittleEndian.PutUint64(patched[lz4FrameContentSizeOffset:lz4FrameHeaderChecksumPos], size)
+	patched[lz4FrameHeaderChecksumPos] = lz4HeaderChecksum(patched[lz4FrameFLGOffset:lz4FrameHeaderChecksumPos])
+
+	return patched
+}
+
+// lz4HeaderChecksum is the LZ4 frame header checksum: the second byte of the
+// XXH32 (seed 0) of the frame descriptor. Descriptors are at most 15 bytes, so
+// only XXH32's short-input path is needed.
+func lz4HeaderChecksum(descriptor []byte) byte {
+	const (
+		prime1 uint32 = 2654435761
+		prime2 uint32 = 2246822519
+		prime3 uint32 = 3266489917
+		prime4 uint32 = 668265263
+		prime5 uint32 = 374761393
+	)
+	rotl := func(x uint32, r uint) uint32 { return x<<r | x>>(32-r) }
+
+	h := prime5 + uint32(len(descriptor))
+	b := descriptor
+	for ; len(b) >= 4; b = b[4:] {
+		h += binary.LittleEndian.Uint32(b) * prime3
+		h = rotl(h, 17) * prime4
+	}
+	for _, c := range b {
+		h += uint32(c) * prime5
+		h = rotl(h, 11) * prime1
+	}
+	h ^= h >> 15
+	h *= prime2
+	h ^= h >> 13
+	h *= prime3
+	h ^= h >> 16
+
+	return byte(h >> 8)
 }
 
 func fileWithCompressedFooterPayloadNoSize(t *testing.T, payload []byte) []byte {
@@ -242,7 +315,7 @@ func TestRoundTrip(t *testing.T) {
 	blob2Data := []byte("another blob with different content")
 
 	w, buf := newWriter()
-	w.AddProperties(map[string]string{"test-property": "test-value"})
+	w.SetProperties(map[string]string{"test-property": "test-value"})
 
 	meta1, err := w.AddBlob(puffin.BlobMetadataInput{
 		Type:           puffin.BlobTypeDataSketchesTheta,
@@ -326,7 +399,7 @@ func TestAddBlobCopiesMetadataInputs(t *testing.T) {
 
 func TestReaderReturnsMetadataCopies(t *testing.T) {
 	w, buf := newWriter()
-	require.NoError(t, w.AddProperties(map[string]string{"file": "original"}))
+	require.NoError(t, w.SetProperties(map[string]string{"file": "original"}))
 	_, err := w.AddBlob(puffin.BlobMetadataInput{
 		Type:       puffin.BlobTypeDataSketchesTheta,
 		Fields:     []int32{1},
@@ -618,11 +691,28 @@ func TestSetCreatedBy(t *testing.T) {
 	})
 }
 
+// TestSetPropertiesMergesAndOverwrites verifies that property updates are merged
+// rather than replacing the entire footer property map.
+func TestSetPropertiesMergesAndOverwrites(t *testing.T) {
+	w, buf := newWriter()
+	initial := map[string]string{"first": "one", "shared": "old"}
+	require.NoError(t, w.SetProperties(initial))
+	initial["first"] = "changed"
+	require.NoError(t, w.SetProperties(map[string]string{"shared": "new", "second": "two"}))
+	require.NoError(t, w.SetProperties(nil))
+	require.NoError(t, w.Finish())
+
+	props := newReader(t, buf).Properties()
+	assert.Equal(t, "one", props["first"])
+	assert.Equal(t, "new", props["shared"])
+	assert.Equal(t, "two", props["second"])
+}
+
 // TestClearProperties verifies the ClearProperties method.
 // Allows resetting properties before finishing if initial values were wrong.
 func TestClearProperties(t *testing.T) {
 	w, buf := newWriter()
-	w.AddProperties(map[string]string{"key": "value"})
+	w.SetProperties(map[string]string{"key": "value"})
 	require.NoError(t, w.ClearProperties())
 	w.Finish()
 
@@ -637,12 +727,12 @@ func TestClearProperties(t *testing.T) {
 	})
 }
 
-// TestAddPropertiesAfterFinish verifies AddProperties rejects calls after finish.
-// Enforces writer state machine - properties cannot be added after footer is written.
-func TestAddPropertiesAfterFinish(t *testing.T) {
+// TestSetPropertiesAfterFinish verifies SetProperties rejects calls after finish.
+// Enforces writer state machine - properties cannot be changed after footer is written.
+func TestSetPropertiesAfterFinish(t *testing.T) {
 	w, _ := newWriter()
 	w.Finish()
-	assert.ErrorContains(t, w.AddProperties(map[string]string{"k": "v"}), "finalized")
+	assert.ErrorContains(t, w.SetProperties(map[string]string{"k": "v"}), "finalized")
 }
 
 // TestReaderInvalidFile verifies that Reader rejects invalid/corrupt files.
@@ -653,8 +743,11 @@ func TestReaderInvalidFile(t *testing.T) {
 		data    func() []byte
 		wantErr string
 	}{
-		// file too small: Minimum valid puffin file has header magic + footer, rejects truncated files.
-		{"file too small", func() []byte { return []byte("tiny") }, "too small"},
+		// file too small: Minimum valid puffin file has header magic + footer, rejects truncated files
+		// (magic is valid here, so this is a damaged Puffin file, not ErrNotPuffinFile).
+		{"file too small", func() []byte { return []byte("PFA1tiny") }, "too small"},
+		// too small to hold the magic: cannot be identified as Puffin at all.
+		{"too small for magic", func() []byte { return []byte("ti") }, "too small to hold header magic"},
 		// invalid header magic: First 4 bytes must be 'PFA1' to identify puffin format.
 		{"invalid header magic", func() []byte {
 			d := validFile()
@@ -736,6 +829,99 @@ func TestReaderRejectsTrailingFooterData(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReaderRejectsMissingBlobTypes checks footer decoding and validation,
+// including when the malformed blob follows an otherwise valid one.
+func TestReaderRejectsMissingBlobTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		typeJSON string
+		wantErr  string
+	}{
+		{name: "empty", typeJSON: `"type":""`, wantErr: "blob 1: invalid blob type"},
+		{name: "null", typeJSON: `"type":null`, wantErr: "blob 1: blob metadata missing required field type"},
+		{name: "absent", wantErr: "blob 1: blob metadata missing required field type"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			second := `{"fields":[],"snapshot-id":1,"sequence-number":1,"offset":4,"length":0}`
+			if tt.typeJSON != "" {
+				second = `{` + tt.typeJSON + `,"fields":[],"snapshot-id":1,"sequence-number":1,"offset":4,"length":0}`
+			}
+			footer := `{"blobs":[{"type":"vendor-sketch-v1","fields":[],"snapshot-id":1,"sequence-number":1,"offset":4,"length":0},` + second + `]}`
+			_, err := puffin.NewReader(bytes.NewReader(fileWithFooterPayload([]byte(footer))))
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestReaderRejectsMissingRequiredPuffinFields(t *testing.T) {
+	t.Parallel()
+
+	validBlob := map[string]any{
+		"type":            "vendor-stats-v1",
+		"fields":          []int{1},
+		"snapshot-id":     int64(10),
+		"sequence-number": int64(3),
+		"offset":          int64(4),
+		"length":          int64(0),
+	}
+
+	for _, field := range []string{"type", "fields", "snapshot-id", "sequence-number", "offset", "length"} {
+		for _, invalidValue := range []string{"missing", "null"} {
+			t.Run(invalidValue+"/"+field, func(t *testing.T) {
+				t.Parallel()
+
+				blob := make(map[string]any, len(validBlob))
+				maps.Copy(blob, validBlob)
+				if invalidValue == "missing" {
+					delete(blob, field)
+				} else {
+					blob[field] = nil
+				}
+				payload, err := json.Marshal(map[string]any{"blobs": []any{validBlob, blob}})
+				require.NoError(t, err)
+
+				_, err = puffin.NewReader(bytes.NewReader(fileWithFooterPayload(payload)))
+				require.ErrorContains(t, err, "puffin: decode footer JSON: blob 1: blob metadata missing required field "+field)
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "missing blobs", payload: `{}`},
+		{name: "null blobs", payload: `{"blobs":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := puffin.NewReader(bytes.NewReader(fileWithFooterPayload([]byte(tc.payload))))
+			require.ErrorContains(t, err, "puffin: decode footer JSON: footer missing required field blobs")
+		})
+	}
+}
+
+func TestReaderAcceptsExplicitZeroAndEmptyPuffinFields(t *testing.T) {
+	payload := []byte(`{"blobs":[{"type":"vendor-stats-v1","fields":[],"snapshot-id":0,"sequence-number":0,"offset":4,"length":0}],"properties":{"source":"test"}}`)
+	reader, err := puffin.NewReader(bytes.NewReader(fileWithFooterPayload(payload)))
+	require.NoError(t, err)
+
+	blobs := reader.Blobs()
+	require.Len(t, blobs, 1)
+	require.NotNil(t, blobs[0].Fields)
+	require.Empty(t, blobs[0].Fields)
+	require.Zero(t, blobs[0].SnapshotID)
+	require.Zero(t, blobs[0].SequenceNumber)
+	require.Zero(t, blobs[0].Length)
+	require.Equal(t, "test", reader.Properties()["source"])
 }
 
 func TestReaderReadsLZ4CompressedFooter(t *testing.T) {
@@ -893,7 +1079,9 @@ func TestReaderEnforcesFooterSizeLimit(t *testing.T) {
 		payload := []byte(`{"blobs":[]}`)
 		data := fileWithCompressedFooterPayloadWithSize(t, payload, uint64(len(payload)-1))
 		_, err := puffin.NewReader(bytes.NewReader(data))
-		require.ErrorContains(t, err, "decoded size")
+		// lz4 v4.1.31+ verifies the advertised content size itself, so it rejects
+		// the frame before the reader's own decoded-size check runs.
+		require.ErrorIs(t, err, lz4.ErrInvalidContentSize)
 	})
 
 	t.Run("compressed advertised size", func(t *testing.T) {
@@ -963,6 +1151,36 @@ func TestReaderBlobAccess(t *testing.T) {
 			assert.Equal(t, expected, all[i].Data)
 		}
 	})
+}
+
+func TestReadAllBlobsPreservesFooterOrder(t *testing.T) {
+	// Blob metadata may be listed in a different order from the payloads.
+	footer := puffin.Footer{Blobs: []puffin.BlobMetadata{
+		{Type: "third", Fields: []int32{3}, Offset: 15, Length: 5},
+		{Type: "first", Fields: []int32{1}, Offset: 4, Length: 5},
+		{Type: "second", Fields: []int32{2}, Offset: 9, Length: 6},
+	}}
+	payload, err := json.Marshal(footer)
+	require.NoError(t, err)
+	data := append([]byte("PFA1firstsecondthird"), fileWithFooterPayload(payload)[puffin.MagicSize:]...)
+	input := &countingReaderAtSeeker{Reader: bytes.NewReader(data)}
+	r, err := puffin.NewReader(input)
+	require.NoError(t, err)
+	input.reads = nil
+
+	blobs, err := r.ReadAllBlobs()
+	require.NoError(t, err)
+	require.Len(t, blobs, len(footer.Blobs))
+	for i, expected := range []string{"third", "first", "second"} {
+		assert.Equal(t, expected, string(blobs[i].Data))
+		assert.Equal(t, footer.Blobs[i], blobs[i].Metadata)
+	}
+	assert.Equal(t, []readCall{
+		{offset: 4, length: 5},
+		{offset: 9, length: 6},
+		{offset: 15, length: 5},
+	}, input.reads)
+	assert.Equal(t, footer.Blobs, r.Blobs())
 }
 
 // TestReadBlobByMetadataValidation verifies validation of blob metadata.
@@ -1094,20 +1312,29 @@ func TestReadJavaUncompressedMetricData(t *testing.T) {
 	assert.Len(t, blob1.Data, 83)
 }
 
-// TestReadJavaCompressedMetricData verifies our reader correctly rejects
-// the zstd-compressed fixture since compression is not yet supported.
+// TestReadJavaCompressedMetricData verifies that Java-produced zstd blobs
+// decode to the same bytes as the canonical uncompressed Puffin fixture.
 func TestReadJavaCompressedMetricData(t *testing.T) {
-	data := readFixture(t, "sample-metric-data-compressed-zstd.bin")
-	r, err := puffin.NewReader(bytes.NewReader(data))
+	compressed := readFixture(t, "sample-metric-data-compressed-zstd.bin")
+	r, err := puffin.NewReader(bytes.NewReader(compressed))
 	require.NoError(t, err)
 
-	// Metadata should be readable (compression is per-blob, not footer)
+	plain := readFixture(t, "sample-metric-data-uncompressed.bin")
+	uncompressed, err := puffin.NewReader(bytes.NewReader(plain))
+	require.NoError(t, err)
+
 	blobs := r.Blobs()
 	require.Len(t, blobs, 2)
+	for i, meta := range blobs {
+		require.NotNil(t, meta.CompressionCodec)
+		assert.Equal(t, "zstd", *meta.CompressionCodec)
 
-	// But reading blob data should fail due to compression
-	_, err = r.ReadBlob(0)
-	assert.ErrorContains(t, err, "compression")
+		got, err := r.ReadBlob(i)
+		require.NoError(t, err)
+		want, err := uncompressed.ReadBlob(i)
+		require.NoError(t, err)
+		assert.Equal(t, want.Data, got.Data)
+	}
 }
 
 // TestWriterBitIdenticalWithJava verifies that our writer produces

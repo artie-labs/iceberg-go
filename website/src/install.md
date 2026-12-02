@@ -24,7 +24,7 @@ In this quickstart, we’ll glean insights from code segments and learn how to:
 ## Requirements
 
 <div class="warning">
-Go 1.25 or later is required to build.
+Go 1.26 or later is required to build.
 </div>
 
 ## Installation
@@ -35,11 +35,11 @@ If you don't have a go.mod file, create it with `go mod init gin`.
 1. Download and install it:
 
 ```sh
-go get -u github.com/apache/iceberg-go
+go get -u github.com/artie-labs/iceberg-go
 ```
 
 2. Import it in your code:
 
 ```go
-import "github.com/apache/iceberg-go"
+import "github.com/artie-labs/iceberg-go"
 ```

@@ -18,6 +18,7 @@
 package table
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 )
 
 type Operation string
@@ -59,7 +61,7 @@ func ValidOperation(s string) (Operation, error) {
 }
 
 const (
-	operationKey = "operation"
+	operationKey = tblutils.SummaryOperationKey
 
 	addedDataFilesKey         = "added-data-files"
 	addedDeleteFilesKey       = "added-delete-files"
@@ -69,6 +71,7 @@ const (
 	addedPosDeleteFilesKey    = "added-position-delete-files"
 	addedRecordsKey           = "added-records"
 	addedEqDeleteFilesKey     = "added-equality-delete-files"
+	addedDVsKey               = "added-dvs"
 	deletedDataFilesKey       = "deleted-data-files"
 	deletedRecordsKey         = "deleted-records"
 	removedDeleteFilesKey     = "removed-delete-files"
@@ -77,6 +80,7 @@ const (
 	removedFileSizeKey        = "removed-files-size"
 	removedPosDeletesKey      = "removed-position-deletes"
 	removedPosDeleteFilesKey  = "removed-position-delete-files"
+	removedDVsKey             = "removed-dvs"
 	totalEqDeletesKey         = "total-equality-deletes"
 	totalPosDeletesKey        = "total-position-deletes"
 	totalDataFilesKey         = "total-data-files"
@@ -96,6 +100,8 @@ type updateMetrics struct {
 	removedEqDeleteFiles  int64
 	addedPosDeleteFiles   int64
 	removedPosDeleteFiles int64
+	addedDVs              int64
+	removedDVs            int64
 	addedDeleteFiles      int64
 	removedDeleteFiles    int64
 	addedRecords          int64
@@ -106,15 +112,29 @@ type updateMetrics struct {
 	removedEqDeletes      int64
 }
 
+// contentSizeInBytes returns the bytes a file contributes to the table. A DV
+// shares its Puffin file with other DVs, so it counts only its own blob.
+func contentSizeInBytes(df iceberg.DataFile) int64 {
+	if IsDeletionVector(df) && df.ContentSizeInBytes() != nil {
+		return *df.ContentSizeInBytes()
+	}
+
+	return df.FileSizeBytes()
+}
+
 func (m *updateMetrics) addDataFile(df iceberg.DataFile) error {
-	m.addedFileSize += df.FileSizeBytes()
+	m.addedFileSize += contentSizeInBytes(df)
 	switch df.ContentType() {
 	case iceberg.EntryContentData:
 		m.addedDataFiles++
 		m.addedRecords += df.Count()
 	case iceberg.EntryContentPosDeletes:
 		m.addedDeleteFiles++
-		m.addedPosDeleteFiles++
+		if IsDeletionVector(df) {
+			m.addedDVs++
+		} else {
+			m.addedPosDeleteFiles++
+		}
 		m.addedPosDeletes += df.Count()
 	case iceberg.EntryContentEqDeletes:
 		m.addedDeleteFiles++
@@ -128,14 +148,18 @@ func (m *updateMetrics) addDataFile(df iceberg.DataFile) error {
 }
 
 func (m *updateMetrics) removeFile(df iceberg.DataFile) error {
-	m.removedFileSize += df.FileSizeBytes()
+	m.removedFileSize += contentSizeInBytes(df)
 	switch df.ContentType() {
 	case iceberg.EntryContentData:
 		m.removedDataFiles++
 		m.deletedRecords += df.Count()
 	case iceberg.EntryContentPosDeletes:
 		m.removedDeleteFiles++
-		m.removedPosDeleteFiles++
+		if IsDeletionVector(df) {
+			m.removedDVs++
+		} else {
+			m.removedPosDeleteFiles++
+		}
 		m.removedPosDeletes += df.Count()
 	case iceberg.EntryContentEqDeletes:
 		m.removedDeleteFiles++
@@ -164,6 +188,8 @@ func (m *updateMetrics) toProps() iceberg.Properties {
 	setWhenPositive(props, removedEqDeleteFilesKey, m.removedEqDeleteFiles)
 	setWhenPositive(props, addedPosDeleteFilesKey, m.addedPosDeleteFiles)
 	setWhenPositive(props, removedPosDeleteFilesKey, m.removedPosDeleteFiles)
+	setWhenPositive(props, addedDVsKey, m.addedDVs)
+	setWhenPositive(props, removedDVsKey, m.removedDVs)
 	setWhenPositive(props, addedDeleteFilesKey, m.addedDeleteFiles)
 	setWhenPositive(props, removedDeleteFilesKey, m.removedDeleteFiles)
 	setWhenPositive(props, addedRecordsKey, m.addedRecords)
@@ -267,6 +293,7 @@ type Snapshot struct {
 	SchemaID          *int     `json:"schema-id,omitempty"`
 	FirstRowID        *int64   `json:"first-row-id,omitempty"` // V3: Starting row ID for this snapshot
 	AddedRows         *int64   `json:"added-rows,omitempty"`   // V3: Number of rows added by this snapshot
+	KeyID             *string  `json:"key-id,omitempty"`       // V3: Manifest list encryption key ID
 }
 
 func (s *Snapshot) UnmarshalJSON(data []byte) error {
@@ -375,6 +402,10 @@ func (s Snapshot) Equals(other Snapshot) bool {
 	case s.AddedRows == nil && other.AddedRows != nil:
 		fallthrough
 	case s.AddedRows != nil && other.AddedRows == nil:
+		fallthrough
+	case s.KeyID == nil && other.KeyID != nil:
+		fallthrough
+	case s.KeyID != nil && other.KeyID == nil:
 		return false
 	}
 
@@ -383,6 +414,7 @@ func (s Snapshot) Equals(other Snapshot) bool {
 		((s.SchemaID == other.SchemaID) || (*s.SchemaID == *other.SchemaID)) &&
 		((s.FirstRowID == other.FirstRowID) || (*s.FirstRowID == *other.FirstRowID)) &&
 		((s.AddedRows == other.AddedRows) || (*s.AddedRows == *other.AddedRows)) &&
+		((s.KeyID == other.KeyID) || (*s.KeyID == *other.KeyID)) &&
 		s.SequenceNumber == other.SequenceNumber &&
 		s.TimestampMs == other.TimestampMs &&
 		s.ManifestList == other.ManifestList &&
@@ -404,9 +436,9 @@ func (s Snapshot) ValidateRowLineage() error {
 	return nil
 }
 
-func (s Snapshot) Manifests(fio iceio.IO) (_ []iceberg.ManifestFile, err error) {
+func (s Snapshot) Manifests(ctx context.Context, fio iceio.IO) (_ []iceberg.ManifestFile, err error) {
 	if s.ManifestList != "" {
-		f, err := fio.Open(s.ManifestList)
+		f, err := fio.Open(ctx, s.ManifestList)
 		if err != nil {
 			return nil, fmt.Errorf("could not open manifest file: %w", err)
 		}
@@ -417,12 +449,12 @@ func (s Snapshot) Manifests(fio iceio.IO) (_ []iceberg.ManifestFile, err error) 
 	if s.ManifestLocations != nil {
 		manifests := make([]iceberg.ManifestFile, len(s.ManifestLocations))
 		for i, path := range s.ManifestLocations {
-			length, err := embeddedManifestLength(fio, path)
+			length, err := embeddedManifestLength(ctx, fio, path)
 			if err != nil {
 				return nil, err
 			}
 
-			manifests[i] = iceberg.NewManifestFile(1, path, length, 0, s.SnapshotID).
+			manifests[i] = iceberg.NewManifestBuilder(1, path, length, 0, s.SnapshotID).
 				AddedFiles(-1).
 				ExistingFiles(-1).
 				DeletedFiles(-1).
@@ -438,13 +470,13 @@ func (s Snapshot) Manifests(fio iceio.IO) (_ []iceberg.ManifestFile, err error) 
 	return nil, nil
 }
 
-func embeddedManifestLength(fio iceio.IO, path string) (_ int64, err error) {
+func embeddedManifestLength(ctx context.Context, fio iceio.IO, path string) (_ int64, err error) {
 	if fio == nil {
 		return 0, fmt.Errorf("cannot stat embedded manifest %q without IO", path)
 	}
 
 	if statIO, ok := fio.(iceio.StatIO); ok {
-		info, err := statIO.Stat(path)
+		info, err := statIO.Stat(ctx, path)
 		if err != nil {
 			return 0, fmt.Errorf("could not stat embedded manifest %q: %w", path, err)
 		}
@@ -452,7 +484,7 @@ func embeddedManifestLength(fio iceio.IO, path string) (_ int64, err error) {
 		return info.Size(), nil
 	}
 
-	f, err := fio.Open(path)
+	f, err := fio.Open(ctx, path)
 	if err != nil {
 		return 0, fmt.Errorf("could not open embedded manifest %q: %w", path, err)
 	}
@@ -466,9 +498,9 @@ func embeddedManifestLength(fio iceio.IO, path string) (_ int64, err error) {
 	return info.Size(), nil
 }
 
-func (s Snapshot) dataFiles(fio iceio.IO, fileFilter set[iceberg.ManifestEntryContent]) iter.Seq2[iceberg.DataFile, error] {
+func (s Snapshot) dataFiles(ctx context.Context, fio iceio.IO, fileFilter set[iceberg.ManifestEntryContent]) iter.Seq2[iceberg.DataFile, error] {
 	return func(yield func(iceberg.DataFile, error) bool) {
-		manifests, err := s.Manifests(fio)
+		manifests, err := s.Manifests(ctx, fio)
 		if err != nil {
 			yield(nil, err)
 
@@ -480,7 +512,7 @@ func (s Snapshot) dataFiles(fio iceio.IO, fileFilter set[iceberg.ManifestEntryCo
 			// removal, not files reachable from this snapshot. Yielding
 			// them would make existence and duplicate checks treat a
 			// file deleted by this snapshot as still live.
-			for entry, err := range m.Entries(fio, true) {
+			for entry, err := range m.Entries(ctx, fio, true) {
 				if err != nil {
 					yield(nil, err)
 
@@ -510,9 +542,9 @@ func (s Snapshot) dataFiles(fio iceio.IO, fileFilter set[iceberg.ManifestEntryCo
 // manifestContent < 0 yields entries across both data and delete
 // manifests. Set discardDeleted to skip DELETED entries: they are files
 // already removed from the table, not files still in it.
-func (s Snapshot) entries(fio iceio.IO, manifestContent iceberg.ManifestContent, discardDeleted bool) iter.Seq2[iceberg.ManifestEntry, error] {
+func (s Snapshot) entries(ctx context.Context, fio iceio.IO, manifestContent iceberg.ManifestContent, discardDeleted bool) iter.Seq2[iceberg.ManifestEntry, error] {
 	return func(yield func(iceberg.ManifestEntry, error) bool) {
-		manifests, err := s.Manifests(fio)
+		manifests, err := s.Manifests(ctx, fio)
 		if err != nil {
 			yield(nil, err)
 
@@ -524,7 +556,7 @@ func (s Snapshot) entries(fio iceio.IO, manifestContent iceberg.ManifestContent,
 				continue
 			}
 
-			for entry, err := range m.Entries(fio, discardDeleted) {
+			for entry, err := range m.Entries(ctx, fio, discardDeleted) {
 				if err != nil {
 					yield(nil, err)
 
@@ -543,16 +575,64 @@ type MetadataLogEntry struct {
 	TimestampMs  int64  `json:"timestamp-ms"`
 }
 
+// UnmarshalJSON requires both fields that identify an entry in the metadata log.
+// Decoding into non-pointer fields would silently accept missing or null fields
+// as an empty file path or a timestamp of zero.
+func (e *MetadataLogEntry) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		MetadataFile *string `json:"metadata-file"`
+		TimestampMs  *int64  `json:"timestamp-ms"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.MetadataFile == nil {
+		return fmt.Errorf("%w: metadata-log entry is missing required metadata-file", ErrInvalidMetadata)
+	}
+	if wire.TimestampMs == nil {
+		return fmt.Errorf("%w: metadata-log entry is missing required timestamp-ms", ErrInvalidMetadata)
+	}
+
+	*e = MetadataLogEntry{MetadataFile: *wire.MetadataFile, TimestampMs: *wire.TimestampMs}
+
+	return nil
+}
+
 type SnapshotLogEntry struct {
 	SnapshotID  int64 `json:"snapshot-id"`
 	TimestampMs int64 `json:"timestamp-ms"`
 }
 
-// snapshotLogEntryAsOf returns the log entry with the greatest eligible
-// timestamp. Snapshot-log entries can be out of chronological order when
-// commits have small clock skews, so the result must not depend on iteration
-// order.
-func snapshotLogEntryAsOf(entries iter.Seq[SnapshotLogEntry], timestampMs int64, inclusive bool) (SnapshotLogEntry, bool) {
+// UnmarshalJSON distinguishes absent or null log fields from valid zero values.
+func (e *SnapshotLogEntry) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		SnapshotID  *int64 `json:"snapshot-id"`
+		TimestampMs *int64 `json:"timestamp-ms"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.SnapshotID == nil {
+		return fmt.Errorf("%w: snapshot-log entry is missing required snapshot-id", ErrInvalidMetadata)
+	}
+	if wire.TimestampMs == nil {
+		return fmt.Errorf("%w: snapshot-log entry is missing required timestamp-ms", ErrInvalidMetadata)
+	}
+
+	*e = SnapshotLogEntry{SnapshotID: *wire.SnapshotID, TimestampMs: *wire.TimestampMs}
+
+	return nil
+}
+
+// SnapshotLogEntryAsOf returns the snapshot-log entry with the greatest
+// timestamp at or before timestampMs (or strictly before it when inclusive is
+// false), and whether one was found. Snapshot-log entries can be out of
+// chronological order when commits have small clock skews, so the entry is
+// chosen by timestamp rather than by position. On equal timestamps the earliest
+// entry in log order wins, matching Java's
+// SnapshotUtil.nullableSnapshotIdAsOfTime. It is the time-travel resolution
+// used by the as-of-timestamp scan and the metadata_log_entries metadata table.
+func SnapshotLogEntryAsOf(entries iter.Seq[SnapshotLogEntry], timestampMs int64, inclusive bool) (SnapshotLogEntry, bool) {
 	var (
 		best  SnapshotLogEntry
 		found bool
@@ -576,7 +656,57 @@ func snapshotLogEntryAsOf(entries iter.Seq[SnapshotLogEntry], timestampMs int64,
 type SnapshotSummaryCollector struct {
 	metrics                          updateMetrics
 	partitionMetrics                 map[string]updateMetrics
+	partitionPathPlans               map[snapshotPartitionPathKey]snapshotPartitionPathPlan
 	maxChangedPartitionsForSummaries int
+}
+
+// Spec IDs are unique only within a table. Include schema and spec identity
+// so an independently constructed spec with the same ID cannot reuse a stale
+// formatting plan if the collector is used across table metadata.
+type snapshotPartitionPathKey struct {
+	schema     *iceberg.Schema
+	specID     int
+	firstField *iceberg.PartitionField
+}
+
+type snapshotPartitionPathPlan struct {
+	partitionType *iceberg.StructType
+	pathPlan      partitionPathPlan
+}
+
+// partitionPath reuses schema-dependent formatting state across files in the
+// same snapshot summary. The partition field slice is immutable for the
+// lifetime of its spec, so its first element identifies the spec's layout.
+func (s *SnapshotSummaryCollector) partitionPath(partition map[int]any, sc *iceberg.Schema, spec iceberg.PartitionSpec) string {
+	if s.partitionPathPlans == nil {
+		s.partitionPathPlans = make(map[snapshotPartitionPathKey]snapshotPartitionPathPlan)
+	}
+
+	fields := spec.FieldsRef(internal.PartitionSpecRef{})
+	key := snapshotPartitionPathKey{schema: sc, specID: spec.ID()}
+	if len(fields) > 0 {
+		key.firstField = &fields[0]
+	}
+
+	plan, ok := s.partitionPathPlans[key]
+	if !ok {
+		partitionType := spec.PartitionType(sc)
+		pathPlan := partitionPathPlan{fields: make([]partitionPathField, 0, partitionType.NumFields())}
+		for i, field := range spec.Fields() {
+			pathField := partitionPathField{
+				escapedName: field.EscapedName(),
+				transform:   field.Transform,
+				resultType:  partitionType.Field(i).Type,
+			}
+			pathPlan.fields = append(pathPlan.fields, pathField)
+			pathPlan.estimatedSize += len(pathField.escapedName) + 20
+		}
+
+		plan = snapshotPartitionPathPlan{partitionType: partitionType, pathPlan: pathPlan}
+		s.partitionPathPlans[key] = plan
+	}
+
+	return plan.pathPlan.format(borrowedPartitionRecord{partition: partition, partitionType: plan.partitionType})
 }
 
 func (s *SnapshotSummaryCollector) setPartitionSummaryLimit(limit int) {
@@ -610,8 +740,7 @@ func (s *SnapshotSummaryCollector) addFile(df iceberg.DataFile, sc *iceberg.Sche
 
 	partition := dataFilePartition(df)
 	if len(partition) > 0 {
-		partitionPath := spec.PartitionToPath(
-			newPartitionRecord(partition, spec.PartitionType(sc)), sc)
+		partitionPath := s.partitionPath(partition, sc, spec)
 
 		return s.updatePartitionMetrics(partitionPath, df, true)
 	}
@@ -626,8 +755,7 @@ func (s *SnapshotSummaryCollector) removeFile(df iceberg.DataFile, sc *iceberg.S
 
 	partition := dataFilePartition(df)
 	if len(partition) > 0 {
-		partitionPath := spec.PartitionToPath(
-			newPartitionRecord(partition, spec.PartitionType(sc)), sc)
+		partitionPath := s.partitionPath(partition, sc, spec)
 
 		return s.updatePartitionMetrics(partitionPath, df, false)
 	}
@@ -637,14 +765,13 @@ func (s *SnapshotSummaryCollector) removeFile(df iceberg.DataFile, sc *iceberg.S
 
 func (s *SnapshotSummaryCollector) partitionSummary(metrics *updateMetrics) string {
 	props := metrics.toProps()
+	parts := make([]string, 0, len(props))
+	for k, v := range props {
+		parts = append(parts, k+"="+v)
+	}
+	slices.Sort(parts)
 
-	return strings.Join(slices.Sorted(func(yield func(s string) bool) {
-		for k, v := range props {
-			if !yield(fmt.Sprintf("%s=%s", k, v)) {
-				return
-			}
-		}
-	}), ",")
+	return strings.Join(parts, ",")
 }
 
 func (s *SnapshotSummaryCollector) build() iceberg.Properties {
@@ -684,8 +811,21 @@ func updateSnapshotSummaries(sum Summary, previous iceberg.Properties) (Summary,
 		}
 	}
 
+	// A total is carried forward only when the previous snapshot reports it
+	// as a valid non-negative number. A missing or unparseable total is
+	// unknown and is left out rather than restarted from 0, matching Java's
+	// SnapshotProducer.updateTotal.
 	updateTotals := func(totalProp, addedProp, removedProp string) {
-		newTotal := previous.GetInt64(totalProp, 0)
+		prevTotal, ok := previous[totalProp]
+		if !ok {
+			return
+		}
+
+		newTotal, err := strconv.ParseInt(prevTotal, 10, 64)
+		if err != nil || newTotal < 0 {
+			return
+		}
+
 		newTotal += sum.Properties.GetInt64(addedProp, 0)
 		newTotal -= sum.Properties.GetInt64(removedProp, 0)
 

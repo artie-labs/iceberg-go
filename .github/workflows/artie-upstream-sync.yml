@@ -121,6 +121,6 @@ jobs:
           --title "$(git log -1 --format=%s)" --body "$body" --label "$labels"
 
         # PRs opened with GITHUB_TOKEN start no pull_request runs, so dispatch CI on the branch.
-        for wf in artie-go.yml artie-integration.yml artie-license.yml; do
+        for wf in artie-go.yml artie-integration.yml artie-license.yml artie-oracle.yml artie-bench.yml; do
           gh workflow run "$wf" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
         done

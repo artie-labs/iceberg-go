@@ -19,6 +19,7 @@ package table
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"testing"
 
@@ -33,14 +34,44 @@ const (
 	IntMinValue, IntMaxValue int32 = 30, 79
 )
 
+type noPartitionAccessManifestFile struct {
+	iceberg.ManifestFile
+}
+
+func (noPartitionAccessManifestFile) Partitions() []iceberg.FieldSummary {
+	panic("partition summaries should not be read")
+}
+
+func TestManifestEvaluatorAlwaysTrue(t *testing.T) {
+	schema := iceberg.NewSchema(1, iceberg.NestedField{
+		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
+	})
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1},
+		FieldID:   1000,
+		Name:      "id_part",
+		Transform: iceberg.IdentityTransform{},
+	})
+
+	eval, err := newManifestEvaluator(spec, schema, iceberg.AlwaysTrue{}, true)
+	require.NoError(t, err)
+
+	matches, err := eval(noPartitionAccessManifestFile{})
+	require.NoError(t, err)
+	assert.True(t, matches)
+}
+
 func TestManifestEvaluator(t *testing.T) {
 	var (
 		IntMin, IntMax       = []byte{byte(IntMinValue), 0x00, 0x00, 0x00}, []byte{byte(IntMaxValue), 0x00, 0x00, 0x00}
 		StringMin, StringMax = []byte("a"), []byte("z")
 		FloatMin, _          = iceberg.Float32Literal(0).MarshalBinary()
+		FloatNegZero, _      = iceberg.Float32Literal(math.Float32frombits(1 << 31)).MarshalBinary()
 		FloatMax, _          = iceberg.Float32Literal(20).MarshalBinary()
 		DblMin, _            = iceberg.Float64Literal(0).MarshalBinary()
 		DblMax, _            = iceberg.Float64Literal(20).MarshalBinary()
+		IntSeven, _          = iceberg.Int32Literal(7).MarshalBinary()
+		DblSeven, _          = iceberg.Float64Literal(7).MarshalBinary()
 		NanTrue, NanFalse    = true, false
 
 		testSchema = iceberg.NewSchema(1,
@@ -96,6 +127,26 @@ func TestManifestEvaluator(t *testing.T) {
 				ID: 13, Name: "no_nulls_same_value_a",
 				Type: iceberg.PrimitiveTypes.Binary, Required: false,
 			},
+			iceberg.NestedField{
+				ID: 14, Name: "no_nulls_same_value_seven",
+				Type: iceberg.PrimitiveTypes.Int32, Required: false,
+			},
+			iceberg.NestedField{
+				ID: 15, Name: "negative_zero_float",
+				Type: iceberg.PrimitiveTypes.Float32, Required: false,
+			},
+			iceberg.NestedField{
+				ID: 16, Name: "positive_zero_double",
+				Type: iceberg.PrimitiveTypes.Float64, Required: false,
+			},
+			iceberg.NestedField{
+				ID: 17, Name: "single_double_unknown_nan",
+				Type: iceberg.PrimitiveTypes.Float64, Required: false,
+			},
+			iceberg.NestedField{
+				ID: 18, Name: "single_double_contains_nan",
+				Type: iceberg.PrimitiveTypes.Float64, Required: false,
+			},
 		)
 	)
 
@@ -110,8 +161,8 @@ func TestManifestEvaluator(t *testing.T) {
 	}
 
 	spec := iceberg.NewPartitionSpec(partFields...)
-	manifestNoStats := iceberg.NewManifestFile(1, "", 0, 0, 0).Build()
-	manifest := iceberg.NewManifestFile(1, "", 0, 0, 0).Partitions(
+	manifestNoStats := iceberg.NewManifestBuilder(1, "", 0, 0, 0).Build()
+	manifest := iceberg.NewManifestBuilder(1, "", 0, 0, 0).Partitions(
 		[]iceberg.FieldSummary{
 			{ // id
 				ContainsNull: false,
@@ -190,6 +241,36 @@ func TestManifestEvaluator(t *testing.T) {
 				ContainsNaN:  nil,
 				LowerBound:   &StringMin,
 				UpperBound:   &StringMin,
+			},
+			{ // no_nulls_same_value_seven
+				ContainsNull: false,
+				ContainsNaN:  nil,
+				LowerBound:   &IntSeven,
+				UpperBound:   &IntSeven,
+			},
+			{ // negative_zero_float
+				ContainsNull: false,
+				ContainsNaN:  &NanFalse,
+				LowerBound:   &FloatNegZero,
+				UpperBound:   &FloatNegZero,
+			},
+			{ // positive_zero_double
+				ContainsNull: false,
+				ContainsNaN:  &NanFalse,
+				LowerBound:   &DblMin,
+				UpperBound:   &DblMin,
+			},
+			{ // single_double_unknown_nan
+				ContainsNull: false,
+				ContainsNaN:  nil,
+				LowerBound:   &DblSeven,
+				UpperBound:   &DblSeven,
+			},
+			{ // single_double_contains_nan
+				ContainsNull: false,
+				ContainsNaN:  &NanTrue,
+				LowerBound:   &DblSeven,
+				UpperBound:   &DblSeven,
 			},
 		}).Build()
 
@@ -499,6 +580,18 @@ func TestManifestEvaluator(t *testing.T) {
 				"should read: id above upper bound",
 			},
 			{
+				iceberg.NotEqualTo(iceberg.Reference("no_nulls_same_value_seven"), int32(7)), false,
+				"should skip: the later partition field has one excluded value",
+			},
+			{
+				iceberg.NotEqualTo(iceberg.Reference("single_double_unknown_nan"), float64(7)), true,
+				"should read: unknown double NaN presence",
+			},
+			{
+				iceberg.NotEqualTo(iceberg.Reference("single_double_contains_nan"), float64(7)), true,
+				"should read: double NaNs may match",
+			},
+			{
 				iceberg.NewNot(iceberg.EqualTo(iceberg.Reference("id"), int32(IntMinValue-25))), true,
 				"should read: id below lower bound",
 			},
@@ -619,6 +712,18 @@ func TestManifestEvaluator(t *testing.T) {
 				"should read: notIn on no nulls column",
 			},
 			{
+				iceberg.NotIn(iceberg.Reference("no_nulls_same_value_seven"), int32(7), int32(8)), false,
+				"should skip: the later partition field has one excluded value",
+			},
+			{
+				iceberg.NotIn(iceberg.Reference("negative_zero_float"), float32(0), float32(9)), true,
+				"should read: notIn uses row-filter signed-zero semantics",
+			},
+			{
+				iceberg.NotIn(iceberg.Reference("positive_zero_double"), math.Float64frombits(uint64(1)<<63), float64(9)), true,
+				"should read: notIn distinguishes double signed zero",
+			},
+			{
 				iceberg.StartsWith(iceberg.Reference("some_nulls"), "a"), true,
 				"should read: range matches",
 			},
@@ -732,7 +837,7 @@ func TestManifestEvaluatorWithDroppedPartitionSource(t *testing.T) {
 		return iceberg.FieldSummary{ContainsNull: false, LowerBound: &lower, UpperBound: &upper}
 	}
 	manifestWith := func(summaries ...iceberg.FieldSummary) iceberg.ManifestFile {
-		return iceberg.NewManifestFile(1, "", 0, 0, 0).Partitions(summaries).Build()
+		return iceberg.NewManifestBuilder(1, "", 0, 0, 0).Partitions(summaries).Build()
 	}
 	// evalForCol projects (col == 2) onto the spec and returns the manifest
 	// evaluator. In every case below the dropped field's slot contains 2
@@ -1207,6 +1312,66 @@ func (p *ProjectionTestSuite) TestMixedSpecUnknownTransformProjection() {
 	p.True(expr.Equals(iceberg.EqualTo(iceberg.Reference("id_bucket"), int32(3))))
 }
 
+func (p *ProjectionTestSuite) TestInvalidBuiltInMultiSourceFieldDoesNotPrune() {
+	schema := p.schema()
+	filter := iceberg.EqualTo(iceberg.Reference("data"), "val")
+	singleSourceSpec := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "data_bucket",
+		Transform: iceberg.BucketTransform{NumBuckets: 16},
+	})
+	singleProjection, err := newInclusiveProjection(schema, singleSourceSpec, true)(filter)
+	p.Require().NoError(err)
+	singleEvaluator, err := newManifestEvaluator(singleSourceSpec, schema, singleProjection, true)
+	p.Require().NoError(err)
+
+	// Find a bucket summary that the ordinary one-source projection excludes.
+	// Reusing that summary with the malformed historical spec proves that the
+	// malformed field no longer produces the unsafe unary projection.
+	var excludedManifest iceberg.ManifestFile
+	for bucket := range int32(16) {
+		bound, err := iceberg.Int32Literal(bucket).MarshalBinary()
+		p.Require().NoError(err)
+		manifest := iceberg.NewManifestBuilder(2, "manifest.avro", 0, 1, 1).
+			Partitions([]iceberg.FieldSummary{{
+				ContainsNull: false,
+				LowerBound:   &bound,
+				UpperBound:   &bound,
+			}}).Build()
+		matches, err := singleEvaluator(manifest)
+		p.Require().NoError(err)
+		if !matches {
+			excludedManifest = manifest
+
+			break
+		}
+	}
+	p.Require().NotNil(excludedManifest, "a non-matching bucket should be excluded by the valid spec")
+
+	var malformedSpec iceberg.PartitionSpec
+	p.Require().NoError(json.Unmarshal([]byte(`{"spec-id":1,"fields":[{"source-ids":[2,1],"field-id":1000,"name":"data_bucket","transform":"bucket[16]"}]}`), &malformedSpec))
+	projected, err := newInclusiveProjection(schema, malformedSpec, true)(filter)
+	p.Require().NoError(err)
+	p.Equal(iceberg.AlwaysTrue{}, projected)
+
+	malformedEvaluator, err := newManifestEvaluator(malformedSpec, schema, projected, true)
+	p.Require().NoError(err)
+	matches, err := malformedEvaluator(excludedManifest)
+	p.Require().NoError(err)
+	p.True(matches, "a malformed historical transform must not prune a manifest")
+
+	mixedSpec := iceberg.NewPartitionSpecID(1,
+		malformedSpec.Field(0),
+		iceberg.PartitionField{
+			SourceIDs: []int{2}, FieldID: 1001, Name: "safe_bucket",
+			Transform: iceberg.BucketTransform{NumBuckets: 16},
+		},
+	)
+	mixedProjection, err := newInclusiveProjection(schema, mixedSpec, true)(filter)
+	p.Require().NoError(err)
+	p.True(iceberg.EqualTo(iceberg.Reference("safe_bucket"), int32(14)).Equals(mixedProjection),
+		"valid fields should remain available for pruning")
+}
+
 func (p *ProjectionTestSuite) TestProjectEmptySpec() {
 	project := newInclusiveProjection(p.schema(), p.emptySpec(), true)
 	expr, err := project(iceberg.NewAnd(iceberg.LessThan(iceberg.Reference("id"), int32(5)),
@@ -1281,7 +1446,6 @@ func (m *mockDataFile) ColumnSizes() map[int]int64                { return m.col
 func (m *mockDataFile) ValueCounts() map[int]int64                { return m.valueCounts }
 func (m *mockDataFile) NullValueCounts() map[int]int64            { return m.nullCounts }
 func (m *mockDataFile) NaNValueCounts() map[int]int64             { return m.nanCounts }
-func (*mockDataFile) DistinctValueCounts() map[int]int64          { return nil }
 func (m *mockDataFile) LowerBoundValues() map[int][]byte          { return m.lowerBounds }
 func (m *mockDataFile) UpperBoundValues() map[int][]byte          { return m.upperBounds }
 func (*mockDataFile) KeyMetadata() []byte                         { return nil }
@@ -1628,6 +1792,38 @@ func (suite *InclusiveMetricsTestSuite) TestZeroRecordFileStats() {
 			shouldRead, err := eval(zeroRecordFile)
 			suite.Require().NoError(err)
 			suite.False(shouldRead, "should skip datafile without records")
+		})
+	}
+}
+
+func (suite *InclusiveMetricsTestSuite) TestAlwaysTrue() {
+	emptyFile := &mockDataFile{
+		path:   "empty.parquet",
+		format: iceberg.ParquetFile,
+		count:  0,
+	}
+
+	tests := []struct {
+		name              string
+		file              iceberg.DataFile
+		includeEmptyFiles bool
+		want              bool
+	}{
+		{name: "nonempty file", file: suite.dataFiles[0], want: true},
+		{name: "empty file", file: emptyFile, want: false},
+		{name: "empty file when included", file: emptyFile, includeEmptyFiles: true, want: true},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			eval, err := newInclusiveMetricsEvaluator(
+				suite.schemaDataFile, iceberg.AlwaysTrue{}, true, tt.includeEmptyFiles,
+			)
+			suite.Require().NoError(err)
+
+			matches, err := eval(tt.file)
+			suite.Require().NoError(err)
+			suite.Equal(tt.want, matches)
 		})
 	}
 }

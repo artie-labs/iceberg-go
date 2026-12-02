@@ -28,13 +28,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"iter"
 	"log"
 	"net/url"
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,11 +47,11 @@ import (
 )
 
 func init() {
-	catalog.Register(string(catalog.Hadoop), catalog.RegistrarFunc(
-		func(_ context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
+	catalog.MustRegister(string(catalog.Hadoop), catalog.RegistrarFunc(
+		func(ctx context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
 			warehouse := props.Get("warehouse", "")
 
-			return NewCatalog(name, warehouse, props)
+			return NewCatalog(ctx, name, warehouse, props)
 		},
 	))
 }
@@ -183,7 +181,7 @@ func validateIdentifierParts(ident table.Identifier, identifierName, componentNa
 // Catalog is a filesystem-based Iceberg catalog that requires no external
 // metastore. All state lives on disk as directories and versioned JSON
 // metadata files. Currently only local filesystem paths are supported.
-var _ catalog.PurgeableTable = (*Catalog)(nil)
+var _ catalog.Catalog = (*Catalog)(nil)
 
 type Catalog struct {
 	name       string
@@ -194,14 +192,29 @@ type Catalog struct {
 	// reporter builds and caches the catalog's metrics reporter once, so it is
 	// constructed per-catalog rather than per table load. Released by Close.
 	reporter metrics.CachedReporter
+
+	ioRegistry *io.Registry
 }
 
 // NewCatalog creates a new Hadoop catalog rooted at the given warehouse path.
+// The caller context is checked for cancellation around filesystem setup.
+// Its values, but not its cancellation or deadline, are kept for later I/O.
 // When using a local filesystem, the warehouse directory
 // is not created on construction; it is created implicitly by the first CreateNamespace
 // call. When using other schemes, the property `allow-unsafe-commits` must be set to
 // true since custom schemes and blob filesystems do not have the same atomicity guarantees.
-func NewCatalog(name, warehouse string, props iceberg.Properties) (*Catalog, error) {
+//
+// Pass WithIORegistry(registry) to use a catalog-specific filesystem registry.
+// A nil or omitted registry uses global FileIO; a non-nil empty registry does
+// not fall back to built-in schemes. The registry is shared, not copied, and
+// subsequent registry changes affect future table FileIO resolutions. The
+// warehouse filesystem is resolved once during construction.
+func NewCatalog(ctx context.Context, name, warehouse string, props iceberg.Properties, opts ...Option) (*Catalog, error) {
+	var config catalogOptions
+	for _, opt := range opts {
+		opt(&config)
+	}
+
 	if warehouse == "" {
 		return nil, errors.New("hadoop catalog requires a warehouse path")
 	}
@@ -240,8 +253,18 @@ func NewCatalog(name, warehouse string, props iceberg.Properties) (*Catalog, err
 
 		warehouse = absWarehouse
 	}
-	// TODO: propagate caller context once NewCatalog accepts one
-	filesystem, err := io.LoadFS(context.Background(), props, warehouse)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("hadoop catalog: failed to load filesystem: %w", err)
+	}
+
+	// Some filesystem implementations retain their construction context for
+	// every later operation. Keep the caller's values, but not its cancellation
+	// or deadline, for the lifetime of the catalog. The original context is
+	// checked before and after initialization so canceled setup still fails.
+	filesystem, err := internal.LoadFSWithRegistry(context.WithoutCancel(ctx), config.ioRegistry, props, warehouse)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("hadoop catalog: failed to load filesystem: %w", ctxErr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("hadoop catalog: failed to load filesystem: %w", err)
 	}
@@ -255,9 +278,10 @@ func NewCatalog(name, warehouse string, props iceberg.Properties) (*Catalog, err
 		name:      name,
 		warehouse: warehouse,
 		isLocal:   isLocal,
-		// filesystem is resolved dynamically from the IO registry based on the warehouse scheme
+		// Retain the warehouse filesystem selected during construction.
 		filesystem: hadoopFs,
 		props:      props,
+		ioRegistry: config.ioRegistry,
 	}
 
 	// Resolve the metrics reporter once, up front. CachedReporter caches the
@@ -272,15 +296,14 @@ func NewCatalog(name, warehouse string, props iceberg.Properties) (*Catalog, err
 	return cat, nil
 }
 
+func (c *Catalog) Name() string { return c.name }
+
 func (c *Catalog) CatalogType() catalog.Type {
 	return catalog.Hadoop
 }
 
-// Close releases the catalog's metrics reporter. Callers holding a
-// [catalog.Catalog] can reach this via a [catalog.Closer] type assertion.
+// Close releases the catalog's metrics reporter. Close is required by [catalog.Catalog].
 func (c *Catalog) Close() error { return c.reporter.Close() }
-
-var _ catalog.Closer = (*Catalog)(nil)
 
 // joinPath is a helper that allows paths to be joined as both local filesystem
 // paths or as remote URIs needed for filesystems like blob stores.
@@ -350,11 +373,11 @@ func (c *Catalog) defaultTableLocation(ident table.Identifier) string {
 // loadable metadata files in its metadata/ subdirectory. It recognizes:
 //   - v*.metadata.json (Hadoop catalog format)
 //   - <seq>-<uuid>.metadata.json (Java/PyIceberg format)
-func isTableDir(filesystem HadoopCatalogFS, isLocal bool, tablePath string) (bool, error) {
+func isTableDir(ctx context.Context, filesystem HadoopCatalogFS, isLocal bool, tablePath string) (bool, error) {
 	metaDir := joinPath(isLocal, tablePath, "metadata")
 
 	foundMetadata := false
-	err := filesystem.WalkDir(metaDir, func(path string, d fs.DirEntry, err error) error {
+	err := filesystem.WalkDir(ctx, metaDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -388,8 +411,8 @@ func isTableDir(filesystem HadoopCatalogFS, isLocal bool, tablePath string) (boo
 	return foundMetadata, nil
 }
 
-func isTableDirForListing(filesystem HadoopCatalogFS, isLocal bool, tablePath string) (bool, error) {
-	isTable, err := isTableDir(filesystem, isLocal, tablePath)
+func isTableDirForListing(ctx context.Context, filesystem HadoopCatalogFS, isLocal bool, tablePath string) (bool, error) {
+	isTable, err := isTableDir(ctx, filesystem, isLocal, tablePath)
 	if err != nil && shouldSuppressPermissionError(err) {
 		log.Printf("hadoop catalog: unable to inspect metadata directory %s: %v", joinPath(isLocal, tablePath, "metadata"), err)
 
@@ -399,8 +422,8 @@ func isTableDirForListing(filesystem HadoopCatalogFS, isLocal bool, tablePath st
 	return isTable, err
 }
 
-func (c *Catalog) readVersionHint(ident table.Identifier) int {
-	data, err := c.filesystem.ReadFile(c.versionHintPath(ident))
+func (c *Catalog) readVersionHint(ctx context.Context, ident table.Identifier) int {
+	data, err := c.filesystem.ReadFile(ctx, c.versionHintPath(ident))
 	if err != nil {
 		return 0
 	}
@@ -413,30 +436,31 @@ func (c *Catalog) readVersionHint(ident table.Identifier) int {
 	return ver
 }
 
-func (c *Catalog) writeVersionHint(ident table.Identifier, version int) {
+func (c *Catalog) writeVersionHint(ctx context.Context, ident table.Identifier, version int) {
 	dir := c.metadataDir(ident)
 	tempPath := joinPath(c.isLocal, dir, uuid.New().String()+"-version-hint.temp")
 	hintPath := c.versionHintPath(ident)
 
 	content := []byte(strconv.Itoa(version))
-	if err := c.filesystem.WriteFile(tempPath, content); err != nil {
+	if err := c.filesystem.WriteFile(ctx, tempPath, content); err != nil {
 		log.Printf("hadoop catalog: failed to write version hint temp file: %v", err)
 
 		return
 	}
 
-	if err := c.filesystem.Rename(tempPath, hintPath); err != nil {
+	if err := c.filesystem.Rename(ctx, tempPath, hintPath); err != nil {
 		log.Printf("hadoop catalog: failed to rename version hint: %v", err)
-		_ = c.filesystem.Remove(tempPath)
+		// Best-effort cleanup of the version-hint temp file; no caller context.
+		_ = c.filesystem.Remove(context.WithoutCancel(ctx), tempPath)
 	}
 }
 
-func (c *Catalog) scanMetadataFiles(ident table.Identifier) (map[int]metadataFile, metadataFile, error) {
+func (c *Catalog) scanMetadataFiles(ctx context.Context, ident table.Identifier) (map[int]metadataFile, metadataFile, error) {
 	dir := c.metadataDir(ident)
 	byVersion := map[int]metadataFile{}
 	var latest metadataFile
 
-	err := c.filesystem.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err := c.filesystem.WalkDir(ctx, dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -465,8 +489,8 @@ func (c *Catalog) scanMetadataFiles(ident table.Identifier) (map[int]metadataFil
 	return byVersion, latest, err
 }
 
-func (c *Catalog) metadataVersionLocation(ident table.Identifier, version int) (string, bool, error) {
-	files, _, err := c.scanMetadataFiles(ident)
+func (c *Catalog) metadataVersionLocation(ctx context.Context, ident table.Identifier, version int) (string, bool, error) {
+	files, _, err := c.scanMetadataFiles(ctx, ident)
 	if err != nil {
 		return "", false, err
 	}
@@ -476,8 +500,8 @@ func (c *Catalog) metadataVersionLocation(ident table.Identifier, version int) (
 	return file.location, ok, nil
 }
 
-func (c *Catalog) findMetadataLocation(ident table.Identifier) (string, int, error) {
-	_, latest, err := c.scanMetadataFiles(ident)
+func (c *Catalog) findMetadataLocation(ctx context.Context, ident table.Identifier) (string, int, error) {
+	_, latest, err := c.scanMetadataFiles(ctx, ident)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", 0, fmt.Errorf("hadoop catalog: cannot read metadata directory for %s: %w: %w",
@@ -496,645 +520,11 @@ func (c *Catalog) findMetadataLocation(ident table.Identifier) (string, int, err
 	return latest.location, latest.version, nil
 }
 
-func (c *Catalog) findVersion(ident table.Identifier) (int, error) {
-	_, version, err := c.findMetadataLocation(ident)
+func (c *Catalog) findVersion(ctx context.Context, ident table.Identifier) (int, error) {
+	_, version, err := c.findMetadataLocation(ctx, ident)
 	if err != nil {
 		return 0, err
 	}
 
 	return version, nil
-}
-
-func (c *Catalog) CreateTable(ctx context.Context, ident table.Identifier, sc *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
-	var cfg catalog.CreateTableCfg
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-
-	if err := validateTableIdentifier(ident); err != nil {
-		return nil, err
-	}
-
-	// Resolve the reporter before any catalog mutation: a bad
-	// metrics-reporter-impl must fail here, not after the metadata file and
-	// version hint are written, which would report a failure for a table that
-	// was actually created (and make the retry hit ErrTableAlreadyExists).
-	reporter, err := c.reporter.Get(c.props)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize metrics reporter: %w", err)
-	}
-
-	ns := catalog.NamespaceFromIdent(ident)
-	nsPath := c.namespaceToPath(ns)
-
-	info, err := c.filesystem.Stat(nsPath)
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
-		return nil, fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, strings.Join(ns, "."))
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("hadoop catalog: failed to stat namespace directory: %w", err)
-	}
-
-	loc := c.defaultTableLocation(ident)
-	if cfg.Location != "" && cfg.Location != loc {
-		return nil, errors.New("hadoop catalog: custom table locations are not supported")
-	}
-
-	exists, err := isTableDir(c.filesystem, c.isLocal, loc)
-	if err != nil {
-		return nil, fmt.Errorf("hadoop catalog: failed to inspect table directory: %w", err)
-	}
-	if exists {
-		return nil, fmt.Errorf("%w: %s", catalog.ErrTableAlreadyExists, strings.Join(ident, "."))
-	}
-
-	metadata, err := table.NewMetadata(sc, cfg.PartitionSpec, cfg.SortOrder, loc, cfg.Properties)
-	if err != nil {
-		return nil, fmt.Errorf("hadoop catalog: failed to create table metadata: %w", err)
-	}
-
-	metaDir := c.metadataDir(ident)
-	if err := c.filesystem.MkdirAll(metaDir); err != nil {
-		return nil, fmt.Errorf("hadoop catalog: failed to create metadata directory: %w", err)
-	}
-
-	version := 1
-	compression := table.MetadataCompressionDefault
-	if cfg.Properties != nil {
-		if v, ok := cfg.Properties[table.MetadataCompressionKey]; ok {
-			compression = v
-		}
-	}
-
-	metaPath, err := c.metadataFilePathForCompression(ident, version, compression)
-	if err != nil {
-		return nil, fmt.Errorf("hadoop catalog: failed to determine metadata file path: %w", err)
-	}
-
-	tempPath := joinPath(c.isLocal, metaDir, uuid.New().String()+".metadata.json")
-
-	if err := internal.WriteTableMetadata(metadata, c.filesystem, tempPath, compression); err != nil {
-		_ = c.filesystem.Remove(tempPath)
-
-		return nil, fmt.Errorf("hadoop catalog: failed to write table metadata: %w", err)
-	}
-
-	if err := c.commitMetadataFile(ident, version, tempPath, metaPath, catalog.ErrTableAlreadyExists); err != nil {
-		return nil, err
-	}
-
-	c.writeVersionHint(ident, version)
-
-	tbl := table.New(
-		ident,
-		metadata,
-		metaPath,
-		io.LoadFSFunc(c.props, metaPath),
-		c,
-		table.WithMetricsReporter(reporter),
-	)
-
-	return tbl, nil
-}
-
-func (c *Catalog) loadTable(ctx context.Context, ident table.Identifier) (*table.Table, int, error) {
-	if err := validateTableIdentifier(ident); err != nil {
-		return nil, 0, err
-	}
-
-	metaPath, version, err := c.findMetadataLocation(ident)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	reporter, err := c.reporter.Get(c.props)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to initialize metrics reporter: %w", err)
-	}
-
-	tbl, err := table.NewFromLocation(ctx, ident, metaPath, io.LoadFSFunc(c.props, metaPath), c, table.WithMetricsReporter(reporter))
-	if err != nil {
-		return nil, 0, err
-	}
-
-	return tbl, version, nil
-}
-
-func (c *Catalog) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
-	tbl, _, err := c.loadTable(ctx, ident)
-
-	return tbl, err
-}
-
-func (c *Catalog) CheckTableExists(_ context.Context, ident table.Identifier) (bool, error) {
-	if err := validateTableIdentifier(ident); err != nil {
-		return false, err
-	}
-
-	// Direct existence checks surface metadata directory read errors; listing
-	// paths use isTableDirForListing to skip unreadable entries.
-	exists, err := isTableDir(c.filesystem, c.isLocal, c.tableToPath(ident))
-	if err != nil {
-		return false, err
-	}
-
-	return exists, nil
-}
-
-func (c *Catalog) CommitTable(ctx context.Context, ident table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
-	if err := validateTableIdentifier(ident); err != nil {
-		return nil, "", err
-	}
-
-	// Step 1: Load current table (nil for create-via-commit).
-	current, currentVersion, err := c.loadTable(ctx, ident)
-	if err != nil && !errors.Is(err, catalog.ErrNoSuchTable) {
-		return nil, "", err
-	}
-
-	// Step 2: Validate requirements against current metadata.
-	var currentMetadata table.Metadata
-	if current != nil {
-		currentMetadata = current.Metadata()
-	}
-	for _, r := range reqs {
-		if err := r.Validate(currentMetadata); err != nil {
-			return nil, "", fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
-		}
-	}
-
-	// Step 3: Apply updates to produce new metadata.
-	var baseMeta table.Metadata
-	var currentMetadataLoc string
-
-	if current != nil {
-		baseMeta = current.Metadata()
-		currentMetadataLoc = current.MetadataLocation()
-	} else {
-		baseMeta, err = table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, "", nil)
-		if err != nil {
-			return nil, "", fmt.Errorf("hadoop catalog: failed to create base metadata: %w", err)
-		}
-	}
-
-	updated, err := internal.UpdateTableMetadata(baseMeta, updates, currentMetadataLoc)
-	if err != nil {
-		return nil, "", fmt.Errorf("hadoop catalog: failed to apply updates: %w", err)
-	}
-
-	// Step 4: Validate table location has not changed.
-	if current != nil && updated.Location() != current.Location() {
-		return nil, "", errors.New("hadoop catalog: table location cannot be changed")
-	}
-
-	// Step 5: Reject write.metadata.location property.
-	if v := updated.Properties().Get(table.WriteMetadataLocationKey, ""); v != "" {
-		return nil, "", fmt.Errorf("hadoop catalog: %s property is not supported", table.WriteMetadataLocationKey)
-	}
-
-	// Step 6: Determine next version number.
-	newVersion := currentVersion + 1
-
-	// Step 7: Create metadata directory if needed (create-via-commit).
-	metaDir := c.metadataDir(ident)
-	if err := c.filesystem.MkdirAll(metaDir); err != nil {
-		return nil, "", fmt.Errorf("hadoop catalog: failed to create metadata directory: %w", err)
-	}
-
-	compression := updated.Properties().Get(table.MetadataCompressionKey, table.MetadataCompressionDefault)
-	newMetaPath, err := c.metadataFilePathForCompression(ident, newVersion, compression)
-	if err != nil {
-		return nil, "", fmt.Errorf("hadoop catalog: failed to determine metadata file path: %w", err)
-	}
-
-	tempPath := joinPath(c.isLocal, metaDir, uuid.New().String()+".metadata.json")
-
-	if err := internal.WriteTableMetadata(updated, c.filesystem, tempPath, compression); err != nil {
-		_ = c.filesystem.Remove(tempPath)
-
-		return nil, "", fmt.Errorf("hadoop catalog: failed to write table metadata: %w", err)
-	}
-
-	if err := c.commitMetadataFile(ident, newVersion, tempPath, newMetaPath, table.ErrCommitFailed); err != nil {
-		return nil, "", err
-	}
-
-	// Step 8: Best-effort version hint update.
-	c.writeVersionHint(ident, newVersion)
-
-	return updated, newMetaPath, nil
-}
-
-func (c *Catalog) commitMetadataFile(ident table.Identifier, version int, tempPath, metaPath string, conflictErr error) error {
-	claimPath := c.metadataVersionClaimPath(ident, version)
-	for {
-		if err := c.filesystem.RenameNoReplace(tempPath, claimPath); err != nil {
-			if !errors.Is(err, fs.ErrExist) {
-				_ = c.filesystem.Remove(tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to claim metadata version: %w", err)
-			}
-
-			existingPath, exists, err := c.metadataVersionLocation(ident, version)
-			if err != nil {
-				_ = c.filesystem.Remove(tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to inspect metadata directory for version %d: %w",
-					version, err)
-			}
-			if exists {
-				_ = c.filesystem.Remove(tempPath)
-
-				return fmt.Errorf("%w: metadata file already exists for table %s: %s",
-					conflictErr, strings.Join(ident, "."), existingPath)
-			}
-
-			claimInfo, err := c.filesystem.Stat(claimPath)
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					continue
-				}
-
-				_ = c.filesystem.Remove(tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to inspect stale metadata claim %s: %w", claimPath, err)
-			}
-			if time.Since(claimInfo.ModTime()) < metadataClaimStaleAfter {
-				_ = c.filesystem.Remove(tempPath)
-
-				return fmt.Errorf("%w: metadata version already claimed for table %s: %s",
-					conflictErr, strings.Join(ident, "."), claimPath)
-			}
-
-			if err := c.filesystem.Remove(claimPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				_ = c.filesystem.Remove(tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to clear stale metadata claim %s: %w", claimPath, err)
-			}
-
-			continue
-		}
-
-		break
-	}
-
-	removeClaim := true
-	defer func() {
-		if removeClaim {
-			_ = c.filesystem.Remove(claimPath)
-		}
-	}()
-
-	existingPath, exists, err := c.metadataVersionLocation(ident, version)
-	if err != nil {
-		return fmt.Errorf("hadoop catalog: failed to inspect metadata directory for version %d: %w",
-			version, err)
-	}
-	if exists {
-		return fmt.Errorf("%w: metadata file already exists for table %s: %s",
-			conflictErr, strings.Join(ident, "."), existingPath)
-	}
-
-	if err := c.filesystem.RenameNoReplace(claimPath, metaPath); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%w: metadata file already exists for table %s: %s",
-				conflictErr, strings.Join(ident, "."), metaPath)
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			existingPath, exists, err := c.metadataVersionLocation(ident, version)
-			if err != nil {
-				return fmt.Errorf("hadoop catalog: failed to inspect metadata directory for version %d: %w",
-					version, err)
-			}
-			if exists {
-				return fmt.Errorf("%w: metadata file already exists for table %s: %s",
-					conflictErr, strings.Join(ident, "."), existingPath)
-			}
-
-			return fmt.Errorf("%w: metadata claim for table %s and version %d was removed before publish",
-				conflictErr, strings.Join(ident, "."), version)
-		}
-
-		return fmt.Errorf("hadoop catalog: failed to commit metadata file: %w", err)
-	}
-
-	removeClaim = false
-
-	return nil
-}
-
-func (c *Catalog) ListTables(_ context.Context, ns table.Identifier) iter.Seq2[table.Identifier, error] {
-	return func(yield func(table.Identifier, error) bool) {
-		if err := validateIdentifier(ns); err != nil {
-			yield(nil, err)
-
-			return
-		}
-
-		nsPath := c.namespaceToPath(ns)
-
-		info, err := c.filesystem.Stat(nsPath)
-		if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
-			yield(nil, fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, strings.Join(ns, ".")))
-
-			return
-		}
-
-		if err != nil {
-			yield(nil, fmt.Errorf("hadoop catalog: failed to stat namespace: %w", err))
-
-			return
-		}
-
-		err = c.filesystem.WalkDir(nsPath, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if path != nsPath && shouldSuppressPermissionError(err) {
-					log.Printf("hadoop catalog: unable to inspect path %s while listing tables: %v", path, err)
-
-					return fs.SkipDir
-				}
-
-				return err
-			}
-
-			// Anything that is a file is not a namespace or table, so skip it.
-			if !d.IsDir() {
-				return nil
-			}
-
-			// Skip the namespace directory itself.
-			if path == nsPath {
-				return nil
-			}
-
-			// Skip anything that is not a table directory.
-			isTable, err := isTableDirForListing(c.filesystem, c.isLocal, path)
-			if err != nil {
-				return err
-			}
-			if !isTable {
-				return fs.SkipDir
-			}
-			ident := make(table.Identifier, len(ns)+1)
-			copy(ident, ns)
-			ident[len(ns)] = d.Name()
-			if !yield(ident, nil) {
-				return fs.SkipAll
-			}
-			// If a table has been found, then that directory
-			// doesn't need to be walked further
-			return fs.SkipDir
-		})
-		if err != nil {
-			yield(nil, fmt.Errorf("hadoop catalog: failed to read namespace directory: %w", err))
-
-			return
-		}
-	}
-}
-
-func (c *Catalog) DropTable(ctx context.Context, ident table.Identifier) error {
-	if _, _, err := c.loadTable(ctx, ident); err != nil {
-		return err
-	}
-
-	tablePath := c.tableToPath(ident)
-
-	return c.filesystem.RemoveAll(tablePath)
-}
-
-func (c *Catalog) PurgeTable(ctx context.Context, identifier table.Identifier) error {
-	if err := validateTableIdentifier(identifier); err != nil {
-		return err
-	}
-
-	tbl, err := c.LoadTable(ctx, identifier)
-	if err != nil {
-		return err
-	}
-
-	// For Hadoop catalog, physical files walk must run BEFORE deleting the table directory root
-	if purgeErr := tbl.PurgeFiles(ctx); purgeErr != nil {
-		log.Printf("WARNING: failing to purge some files in Hadoop table %s: %v", identifier, purgeErr)
-	}
-
-	if !tbl.Metadata().Properties().GetBool("gc.enabled", true) {
-		return c.filesystem.RemoveAll(c.metadataDir(identifier))
-	}
-
-	return c.filesystem.RemoveAll(c.tableToPath(identifier))
-}
-
-func (c *Catalog) RenameTable(_ context.Context, _, _ table.Identifier) (*table.Table, error) {
-	return nil, errors.New("hadoop catalog: rename table is not supported")
-}
-
-func (c *Catalog) CreateNamespace(_ context.Context, ns table.Identifier, props iceberg.Properties) error {
-	if err := validateIdentifier(ns); err != nil {
-		return err
-	}
-
-	if len(props) > 0 {
-		return errors.New("hadoop catalog: namespace properties are not supported")
-	}
-
-	// Raise an error if the namespace already exists
-	if err := c.checkedMkdirAll(ns); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%w: %s", catalog.ErrNamespaceAlreadyExists, strings.Join(ns, "."))
-		}
-
-		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%w: parent namespace does not exist for %s",
-				catalog.ErrNoSuchNamespace, strings.Join(ns, "."))
-		}
-
-		return fmt.Errorf("hadoop catalog: failed to create namespace: %w", err)
-	}
-
-	return nil
-}
-
-func (c *Catalog) DropNamespace(_ context.Context, ns table.Identifier) error {
-	if err := validateIdentifier(ns); err != nil {
-		return err
-	}
-
-	path := c.namespaceToPath(ns)
-
-	// Walk the namespace directory directly so existence and type checks use the
-	// same filesystem view. The root entry preserves file-at-namespace handling.
-	rootNotDir := false
-	foundEntries := false
-	err := c.filesystem.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		if p == path {
-			rootNotDir = !d.IsDir()
-
-			return nil
-		}
-
-		foundEntries = true
-
-		return fs.SkipAll
-	})
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, strings.Join(ns, "."))
-		}
-
-		return fmt.Errorf("hadoop catalog: failed to read namespace directory: %w", err)
-	}
-
-	if rootNotDir {
-		return fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, strings.Join(ns, "."))
-	}
-
-	if foundEntries {
-		return fmt.Errorf("%w: %s", catalog.ErrNamespaceNotEmpty, strings.Join(ns, "."))
-	}
-
-	return c.filesystem.Remove(path)
-}
-
-func (c *Catalog) CheckNamespaceExists(_ context.Context, ns table.Identifier) (bool, error) {
-	if err := validateIdentifier(ns); err != nil {
-		return false, err
-	}
-
-	path := c.namespaceToPath(ns)
-
-	info, err := c.filesystem.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-
-	if err != nil {
-		return false, err
-	}
-
-	return info.IsDir(), nil
-}
-
-func (c *Catalog) ListNamespaces(_ context.Context, parent table.Identifier) ([]table.Identifier, error) {
-	if len(parent) > 0 {
-		if err := validateIdentifier(parent); err != nil {
-			return nil, err
-		}
-	}
-
-	var path string
-
-	if len(parent) == 0 {
-		path = c.warehouse
-	} else {
-		path = c.namespaceToPath(parent)
-
-		info, err := c.filesystem.Stat(path)
-		if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
-			return nil, fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, strings.Join(parent, "."))
-		}
-	}
-
-	result := []table.Identifier{}
-	err := c.filesystem.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if p != path && shouldSuppressPermissionError(err) {
-				log.Printf("hadoop catalog: unable to inspect path %s while listing namespaces: %v", p, err)
-
-				return fs.SkipDir
-			}
-
-			return err
-		}
-		if p == path {
-			return nil
-		}
-
-		if !d.IsDir() {
-			// skip plain files
-			return nil
-		}
-		isTable, err := isTableDirForListing(c.filesystem, c.isLocal, p)
-		if err != nil {
-			return err
-		}
-		if isTable {
-			// if a table, not a namespace, don't descend
-			return fs.SkipDir
-		}
-		child := append(slices.Clone(parent), d.Name())
-		result = append(result, child)
-		// found a namespace dir, don't recurse into it
-		return fs.SkipDir
-	})
-	if err != nil {
-		return nil, fmt.Errorf("hadoop catalog: failed to read directory: %w", err)
-	}
-
-	return result, nil
-}
-
-// LoadNamespaceProperties returns a synthetic "location" property for the
-// namespace. This is a Go-only convenience — the Hadoop catalog does not
-// persist user-defined namespace properties.
-func (c *Catalog) LoadNamespaceProperties(_ context.Context, ns table.Identifier) (iceberg.Properties, error) {
-	if err := validateIdentifier(ns); err != nil {
-		return nil, err
-	}
-
-	path := c.namespaceToPath(ns)
-
-	info, err := c.filesystem.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
-		return nil, fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, strings.Join(ns, "."))
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("hadoop catalog: failed to stat namespace: %w", err)
-	}
-
-	var loc string
-	if c.isLocal {
-		loc = (&url.URL{Scheme: "file", Path: path}).String()
-	} else {
-		// the path variable contains the proper scheme
-		// already if it is not a local file, so we can
-		// use it directly
-		loc = path
-	}
-
-	return iceberg.Properties{"location": loc}, nil
-}
-
-func (c *Catalog) UpdateNamespaceProperties(_ context.Context, _ table.Identifier, _ []string, _ iceberg.Properties) (catalog.PropertiesUpdateSummary, error) {
-	return catalog.PropertiesUpdateSummary{}, errors.New("hadoop catalog: UpdateNamespaceProperties not yet implemented")
-}
-
-// checkedMkdirAll is a helper function that checks
-// all subdirectories of a given identifier path exist before creating the full path.
-// This function is not atomic and may not return ErrNamespaceAlreadyExists if
-// called concurrently with other calls that change the same identifier
-func (c *Catalog) checkedMkdirAll(id table.Identifier) error {
-	path := c.namespaceToPath(id)
-	// Start at index 1 to skip the root warehouse directory
-	for pathIndex := 1; pathIndex < len(id); pathIndex++ {
-		subPath := id[:pathIndex]
-		parentPath := c.namespaceToPath(subPath)
-		if _, err := c.filesystem.Stat(parentPath); err != nil {
-			return err
-		}
-	}
-	// Check the final element in the path
-	if _, err := c.filesystem.Stat(path); err == nil {
-		// If there is no error and stat returns successfully,
-		// it means that it must already exist
-		return fs.ErrExist
-	}
-
-	return c.filesystem.MkdirAll(path)
 }

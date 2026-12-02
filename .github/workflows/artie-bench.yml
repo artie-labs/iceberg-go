@@ -25,7 +25,7 @@ on:
     inputs:
       base:
         description: Ref to compare against
-        default: artie/v0.7.0
+        default: artie/v0.8.0
   pull_request:
     branches:
       - 'artie/**'
@@ -58,7 +58,7 @@ jobs:
     - name: Install Go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
-        go-version: '1.26.1'
+        go-version: '1.27.1'
         cache: false
     - name: Restore Go module and build cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -66,9 +66,9 @@ jobs:
         path: |
           ${{ github.workspace }}/.gocache/mod
           ${{ github.workspace }}/.gocache/build
-        key: go-ubuntu-latest-go1.26.1-${{ hashFiles('go.sum') }}
+        key: go-ubuntu-latest-go1.27.1-${{ hashFiles('go.sum') }}
         restore-keys: |
-          go-ubuntu-latest-go1.26.1-
+          go-ubuntu-latest-go1.27.1-
     - name: Install benchstat
       run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
     - name: Check out base
@@ -90,4 +90,4 @@ jobs:
           echo '```'
           benchstat "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" 2>&1 || true
           echo '```'
-        } >> "$GITHUB_STEP_SUMMARY"
+        } | tee -a "$GITHUB_STEP_SUMMARY"

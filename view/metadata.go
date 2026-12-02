@@ -103,18 +103,19 @@ type Representation struct {
 	// Must be sql
 	Type string `json:"type"`
 	// A SQL SELECT statement
-	Sql string `json:"sql"`
+	SQL string `json:"sql"`
 	// The dialect of the sql SELECT statement (e.g., "trino" or "spark")
 	Dialect string `json:"dialect"`
 }
+
 type Representations []Representation
 
-func NewRepresentation(sql string, dialect string) Representation {
-	return Representation{
-		Type:    "sql",
-		Sql:     sql,
-		Dialect: dialect,
-	}
+// NewRepresentation creates a SQL view representation from named fields.
+// The SQL and Dialect fields are validated by NewVersion.
+func NewRepresentation(repr Representation) Representation {
+	repr.Type = "sql"
+
+	return repr
 }
 
 type Version struct {
@@ -132,6 +133,20 @@ type Version struct {
 	DefaultNamespace table.Identifier `json:"default-namespace"`
 	// An (optional) default catalog name for querying the view
 	DefaultCatalog string `json:"default-catalog,omitempty"`
+}
+
+// MarshalJSON writes a nil DefaultNamespace as an empty list because the spec requires the field.
+func (v Version) MarshalJSON() ([]byte, error) {
+	type alias Version
+
+	if v.Summary == nil {
+		v.Summary = VersionSummary{}
+	}
+	if v.DefaultNamespace == nil {
+		v.DefaultNamespace = table.Identifier{}
+	}
+
+	return json.Marshal(alias(v))
 }
 
 type VersionOpt func(*Version)
@@ -159,6 +174,8 @@ func WithTimestampMS(timestampMS int64) VersionOpt {
 }
 
 // NewVersion creates a Version instance from the provided parameters.
+// It copies the representations and namespace so later changes to the inputs
+// cannot modify the returned version.
 // If building updates using the MetadataBuilder, and one desires to use the last
 // added schema ID, one should use the LastAddedID constant as the provided schemaID
 //
@@ -188,10 +205,10 @@ func NewVersion(id int64, schemaID int, representations []Representation, defaul
 	version := &Version{
 		VersionID:        id,
 		SchemaID:         schemaID,
-		Representations:  representations,
+		Representations:  slices.Clone(representations),
 		Summary:          VersionSummary{viewEngineProperty: defaultViewEngine},
 		TimestampMS:      time.Now().UnixMilli(),
-		DefaultNamespace: defaultNS,
+		DefaultNamespace: slices.Clone(defaultNS),
 	}
 
 	for _, opt := range opts {
@@ -208,7 +225,7 @@ func validateRepresentation(repr Representation) (string, error) {
 		return "", errors.New("invalid view representation: type should be \"sql\"")
 	}
 
-	if strings.TrimSpace(repr.Sql) == "" {
+	if strings.TrimSpace(repr.SQL) == "" {
 		return "", errors.New("invalid view representation: sql is required")
 	}
 
@@ -220,10 +237,10 @@ func validateRepresentation(repr Representation) (string, error) {
 	return strings.ToLower(dialect), nil
 }
 
-// NewVersionFromSQL creates a new Version with a single representation
-// using the provided SQL and dialect "default".
-func NewVersionFromSQL(id int64, schemaID int, sql string, defaultNS table.Identifier, opts ...VersionOpt) (*Version, error) {
-	return NewVersion(id, schemaID, Representations{NewRepresentation(sql, "default")}, defaultNS, opts...)
+// NewVersionFromSQL creates a new Version with one SQL representation.
+// SQL and dialect are passed as named fields to avoid swapping them.
+func NewVersionFromSQL(id int64, schemaID int, representation Representation, defaultNS table.Identifier, opts ...VersionOpt) (*Version, error) {
+	return NewVersion(id, schemaID, Representations{NewRepresentation(representation)}, defaultNS, opts...)
 }
 
 // Equals checks whether the other Version would behave the same
@@ -304,7 +321,7 @@ func ParseMetadataBytes(b []byte) (Metadata, error) {
 // The extractKey function will be called on each item in the slice and assign the
 // item as a value for that key in the resultant map.
 func indexBy[T any, K comparable](s []T, extractKey func(T) K) map[K]T {
-	index := make(map[K]T)
+	index := make(map[K]T, len(s))
 	for _, v := range s {
 		index[extractKey(v)] = v
 	}
@@ -359,7 +376,8 @@ func (m *metadata) Equals(other Metadata) bool {
 		iceinternal.SliceEqualHelper(m.Schemas(), other.Schemas()) &&
 		iceinternal.SliceEqualHelper(m.Versions(), other.Versions()) &&
 		m.CurrentVersionIDValue == other.CurrentVersionID() &&
-		slices.Equal(m.VersionLogList, other.VersionLog())
+		slices.Equal(m.VersionLogList, other.VersionLog()) &&
+		maps.Equal(m.Props, other.Properties())
 }
 
 func (m *metadata) FormatVersion() int         { return m.FormatVersionValue }
@@ -608,10 +626,112 @@ func (m *metadata) UnmarshalJSON(b []byte) error {
 	if err := next.validate(); err != nil {
 		return err
 	}
+	if err := validateRequiredJSONFields(b); err != nil {
+		return err
+	}
 
 	*m = next
 	// init() rebinds the lazy-index closures to m after the value copy.
 	m.init()
+
+	return nil
+}
+
+func requireJSONFields(raw map[string]json.RawMessage, object string, fields ...string) error {
+	for _, field := range fields {
+		value, ok := raw[field]
+		if !ok || strings.TrimSpace(string(value)) == "null" {
+			return fmt.Errorf("%w: %s %s is required", ErrInvalidViewMetadata, object, field)
+		}
+	}
+
+	return nil
+}
+
+func validateRequiredJSONFields(data []byte) error {
+	var metadataFields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &metadataFields); err != nil {
+		return err
+	}
+	if err := requireJSONFields(metadataFields, "view metadata", "current-version-id", "version-log"); err != nil {
+		return err
+	}
+
+	var versions []json.RawMessage
+	if err := json.Unmarshal(metadataFields["versions"], &versions); err != nil {
+		return err
+	}
+	for i, versionData := range versions {
+		var versionFields map[string]json.RawMessage
+		if err := json.Unmarshal(versionData, &versionFields); err != nil {
+			return err
+		}
+		versionName := fmt.Sprintf("view version %d", i)
+		if err := requireJSONFields(
+			versionFields,
+			versionName,
+			"version-id",
+			"schema-id",
+			"timestamp-ms",
+			"representations",
+		); err != nil {
+			return err
+		}
+		// Older iceberg-go versions wrote null for nil summary and namespace.
+		// Accept those values for compatibility, but still require both keys.
+		for _, field := range []string{"summary", "default-namespace"} {
+			if _, ok := versionFields[field]; !ok {
+				return fmt.Errorf("%w: %s %s is required", ErrInvalidViewMetadata, versionName, field)
+			}
+		}
+
+		var representations []json.RawMessage
+		if err := json.Unmarshal(versionFields["representations"], &representations); err != nil {
+			return err
+		}
+		for j, representationData := range representations {
+			var representationFields map[string]json.RawMessage
+			if err := json.Unmarshal(representationData, &representationFields); err != nil {
+				return err
+			}
+			representationName := fmt.Sprintf("view representation %d for version %d", j, i)
+			if err := requireJSONFields(representationFields, representationName, "type"); err != nil {
+				return err
+			}
+
+			var representationType string
+			if err := json.Unmarshal(representationFields["type"], &representationType); err != nil {
+				return err
+			}
+			if strings.TrimSpace(representationType) == "" {
+				return fmt.Errorf("%w: %s type is required", ErrInvalidViewMetadata, representationName)
+			}
+			if representationType == "sql" {
+				if err := requireJSONFields(representationFields, representationName, "sql", "dialect"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	var versionLog []json.RawMessage
+	if err := json.Unmarshal(metadataFields["version-log"], &versionLog); err != nil {
+		return err
+	}
+	for i, entryData := range versionLog {
+		var entryFields map[string]json.RawMessage
+		if err := json.Unmarshal(entryData, &entryFields); err != nil {
+			return err
+		}
+		if err := requireJSONFields(
+			entryFields,
+			fmt.Sprintf("view version log entry %d", i),
+			"timestamp-ms",
+			"version-id",
+		); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -657,10 +777,7 @@ func NewMetadataWithUUID(version *Version, sc *iceberg.Schema, location string, 
 		version.VersionID = InitialVersionID
 	}
 
-	builder, err := NewMetadataBuilder()
-	if err != nil {
-		return nil, err
-	}
+	builder := NewMetadataBuilder()
 
 	return builder.
 		SetFormatVersion(formatVersion).

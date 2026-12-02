@@ -24,6 +24,7 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/puffin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,7 +58,7 @@ func TestMetadataGettersReturnDefensiveCopies(t *testing.T) {
 		SnapshotRefs: map[string]SnapshotRef{
 			MainBranch: {
 				SnapshotID:         2,
-				SnapshotRefType:    BranchRef,
+				Type:               BranchRef,
 				MinSnapshotsToKeep: &refMinSnapshots,
 				MaxSnapshotAgeMs:   &refMaxSnapshotAge,
 				MaxRefAgeMs:        &refMaxAge,
@@ -69,7 +70,7 @@ func TestMetadataGettersReturnDefensiveCopies(t *testing.T) {
 			StatisticsPath: "stats.puffin",
 			KeyMetadata:    &keyMetadata,
 			BlobMetadata: []BlobMetadata{{
-				Type:       BlobTypeApacheDatasketchesThetaV1,
+				Type:       puffin.BlobTypeDataSketchesTheta,
 				Fields:     []int32{1},
 				Properties: map[string]string{"source": "test"},
 			}},
@@ -190,8 +191,6 @@ func TestMetadataSchemaGetterCopiesNestedValues(t *testing.T) {
 	cloned.IdentifierFieldIDs[0] = 99
 	fields := cloned.FieldsRef(iceinternal.SchemaRef{})
 	payload := fields[0].Type.(*iceberg.StructType)
-	payload.FieldList[0].InitialDefault.([]byte)[0] = 99
-	payload.FieldList[0].WriteDefault.(iceberg.BinaryLiteral)[0] = 99
 	payload.FieldList[1].Name = "changed"
 	payload.FieldList[1].Type.(*iceberg.ListType).Element.(*iceberg.StructType).FieldList[0].InitialDefault.([]any)[0].(map[string]any)["bytes"].([]byte)[0] = 99
 	payload.FieldList[2].Type.(*iceberg.MapType).ValueType.(*iceberg.StructType).FieldList[0].WriteDefault.(map[string]any)["values"].([]any)[0] = "changed"
@@ -212,27 +211,22 @@ func BenchmarkCloneSchemaWithNestedDefaults(b *testing.B) {
 }
 
 func nestedSchemaWithMutableDefaults() *iceberg.Schema {
-	listElement := &iceberg.StructType{FieldList: []iceberg.NestedField{{
+	listElement := iceberg.NewStructType(iceberg.NestedField{
 		ID: 5, Name: "element", Type: iceberg.PrimitiveTypes.String,
 		InitialDefault: []any{map[string]any{"bytes": []byte{7, 8}}},
-	}}}
-	mapValue := &iceberg.StructType{FieldList: []iceberg.NestedField{{
+	})
+	mapValue := iceberg.NewStructType(iceberg.NestedField{
 		ID: 9, Name: "value", Type: iceberg.PrimitiveTypes.String,
 		WriteDefault: map[string]any{"values": []any{iceberg.FixedLiteral{10, 11}}},
-	}}}
-	payload := &iceberg.StructType{FieldList: []iceberg.NestedField{
-		{
+	})
+	payload := iceberg.NewStructType(
+		iceberg.NestedField{
 			ID: 2, Name: "binary", Type: iceberg.PrimitiveTypes.Binary,
 			InitialDefault: []byte{1, 2, 3}, WriteDefault: iceberg.BinaryLiteral{4, 5, 6},
 		},
-		{ID: 3, Name: "list", Type: &iceberg.ListType{
-			ElementID: 4, Element: listElement, ElementRequired: true,
-		}},
-		{ID: 6, Name: "map", Type: &iceberg.MapType{
-			KeyID: 7, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 8, ValueType: mapValue, ValueRequired: false,
-		}},
-	}}
+		iceberg.NestedField{ID: 3, Name: "list", Type: iceberg.NewListType(4, listElement, true)},
+		iceberg.NestedField{ID: 6, Name: "map", Type: iceberg.NewMapType(7, iceberg.PrimitiveTypes.String, 8, mapValue, false)},
+	)
 
 	return iceberg.NewSchemaWithIdentifiers(1, []int{1}, iceberg.NestedField{
 		ID: 1, Name: "payload", Type: payload,

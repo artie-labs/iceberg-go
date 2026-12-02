@@ -19,6 +19,7 @@ package dv
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -27,9 +28,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/iomock"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/puffin"
 	"github.com/stretchr/testify/assert"
@@ -61,7 +64,6 @@ func (*mockDVFile) ColumnSizes() map[int]int64                { return nil }
 func (*mockDVFile) ValueCounts() map[int]int64                { return nil }
 func (*mockDVFile) NullValueCounts() map[int]int64            { return nil }
 func (*mockDVFile) NaNValueCounts() map[int]int64             { return nil }
-func (*mockDVFile) DistinctValueCounts() map[int]int64        { return nil }
 func (*mockDVFile) LowerBoundValues() map[int][]byte          { return nil }
 func (*mockDVFile) UpperBoundValues() map[int][]byte          { return nil }
 func (*mockDVFile) KeyMetadata() []byte                       { return nil }
@@ -70,8 +72,6 @@ func (*mockDVFile) EqualityFieldIDs() []int                   { return nil }
 func (*mockDVFile) SortOrderID() *int                         { return nil }
 func (*mockDVFile) SpecID() int32                             { return 0 }
 func (*mockDVFile) FirstRowID() *int64                        { return nil }
-
-func strPtr(s string) *string { return &s }
 
 func readDVTestData(t *testing.T, name string) []byte {
 	t.Helper()
@@ -141,7 +141,7 @@ func writePuffinWithDVBlobs(t *testing.T, dir string, blobs ...testPuffinBlobInp
 			Type:           puffin.BlobTypeDeletionVector,
 			SnapshotID:     -1,
 			SequenceNumber: -1,
-			Fields:         []int32{2147483546},
+			Fields:         []int32{iceberg.RowPositionFieldID},
 			Properties:     blob.props,
 		}, blob.data)
 		require.NoError(t, err)
@@ -174,7 +174,7 @@ func writeRawPuffinBlob(t *testing.T, dir, name string, blobBytes []byte, blobTy
 	}
 	meta := puffin.BlobMetadata{
 		Type:             blobType,
-		Fields:           []int32{2147483546},
+		Fields:           []int32{iceberg.RowPositionFieldID},
 		SnapshotID:       -1,
 		SequenceNumber:   -1,
 		Offset:           int64(puffin.MagicSize),
@@ -221,7 +221,7 @@ func writeRawPuffinWithDVBlobs(t *testing.T, dir string, gap int, blobs ...testP
 			Type:           puffin.BlobTypeDeletionVector,
 			SnapshotID:     -1,
 			SequenceNumber: -1,
-			Fields:         []int32{2147483546},
+			Fields:         []int32{iceberg.RowPositionFieldID},
 			Offset:         int64(buf.Len()),
 			Length:         int64(len(blob.data)),
 			Properties:     blob.props,
@@ -252,7 +252,7 @@ func newDVTestFile(path string, count int64, offset, size *int64) *mockDVFile {
 		path:               path,
 		format:             iceberg.PuffinFile,
 		count:              count,
-		referencedDataFile: strPtr("s3://bucket/data/data-001.parquet"),
+		referencedDataFile: new("s3://bucket/data/data-001.parquet"),
 		contentOffset:      offset,
 		contentSizeInBytes: size,
 	}
@@ -262,8 +262,8 @@ type failingOpenFS struct {
 	err error
 }
 
-func (f failingOpenFS) Open(string) (iceio.File, error) { return nil, f.err }
-func (f failingOpenFS) Remove(string) error             { return nil }
+func (f failingOpenFS) Open(context.Context, string) (iceio.File, error) { return nil, f.err }
+func (f failingOpenFS) Remove(context.Context, string) error             { return nil }
 
 type countingReadIO struct {
 	base      iceio.IO
@@ -271,8 +271,8 @@ type countingReadIO struct {
 	readCalls []readAtCall
 }
 
-func (f *countingReadIO) Open(name string) (iceio.File, error) {
-	file, err := f.base.Open(name)
+func (f *countingReadIO) Open(_ context.Context, name string) (iceio.File, error) {
+	file, err := f.base.Open(context.Background(), name)
 	if err != nil {
 		return nil, err
 	}
@@ -280,8 +280,8 @@ func (f *countingReadIO) Open(name string) (iceio.File, error) {
 	return &countingReadFile{File: file, reads: &f.reads, readCalls: &f.readCalls}, nil
 }
 
-func (f *countingReadIO) Remove(name string) error {
-	return f.base.Remove(name)
+func (f *countingReadIO) Remove(_ context.Context, name string) error {
+	return f.base.Remove(context.Background(), name)
 }
 
 func (f *countingReadIO) reset() {
@@ -559,7 +559,7 @@ func TestReadDV(t *testing.T) {
 	path, meta := writePuffinWithDVBlob(t, dir, dvBlobBytes)
 
 	offset, size := meta.Offset, meta.Length
-	bm, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+	bm, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 	require.NoError(t, err)
 
 	assert.Equal(t, int64(5), bm.Cardinality())
@@ -592,11 +592,11 @@ func TestReadDVs(t *testing.T) {
 	for i, meta := range metas {
 		offset, size := meta.Offset, meta.Length
 		file := newDVTestFile(path, 5, &offset, &size)
-		file.referencedDataFile = strPtr(fmt.Sprintf("s3://bucket/data/data-%03d.parquet", i+1))
+		file.referencedDataFile = new(fmt.Sprintf("s3://bucket/data/data-%03d.parquet", i+1))
 		files[i] = file
 	}
 
-	bitmaps, err := ReadDVs(iceio.LocalFS{}, files)
+	bitmaps, err := ReadDVs(t.Context(), iceio.LocalFS{}, files)
 	require.NoError(t, err)
 	require.Len(t, bitmaps, 2)
 	for _, bitmap := range bitmaps {
@@ -606,7 +606,7 @@ func TestReadDVs(t *testing.T) {
 	}
 
 	t.Run("empty batch", func(t *testing.T) {
-		bitmaps, err := ReadDVs(iceio.LocalFS{}, nil)
+		bitmaps, err := ReadDVs(t.Context(), iceio.LocalFS{}, nil)
 		require.NoError(t, err)
 		assert.Nil(t, bitmaps)
 	})
@@ -616,7 +616,7 @@ func TestReadDVs(t *testing.T) {
 		second := *files[1].(*mockDVFile)
 		second.path = filepath.Join(t.TempDir(), "other.puffin")
 
-		_, err := ReadDVs(iceio.LocalFS{}, []iceberg.DataFile{first, &second})
+		_, err := ReadDVs(t.Context(), iceio.LocalFS{}, []iceberg.DataFile{first, &second})
 		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 		assert.ErrorContains(t, err, "uses Puffin file")
 	})
@@ -624,9 +624,9 @@ func TestReadDVs(t *testing.T) {
 	t.Run("invalid blob identity", func(t *testing.T) {
 		first := files[0].(*mockDVFile)
 		second := *files[1].(*mockDVFile)
-		second.referencedDataFile = strPtr("s3://bucket/data/wrong.parquet")
+		second.referencedDataFile = new("s3://bucket/data/wrong.parquet")
 
-		_, err := ReadDVs(iceio.LocalFS{}, []iceberg.DataFile{first, &second})
+		_, err := ReadDVs(t.Context(), iceio.LocalFS{}, []iceberg.DataFile{first, &second})
 		require.ErrorIs(t, err, ErrInvalidDeletionVector)
 		assert.ErrorContains(t, err, "manifest referenced_data_file")
 	})
@@ -667,11 +667,11 @@ func TestReadDVsCoalescesAdjacentBlobReads(t *testing.T) {
 		newDVTestFile(path, 1, &secondOffset, &secondSize),
 		newDVTestFile(path, 1, &firstOffset, &firstSize),
 	}
-	files[0].(*mockDVFile).referencedDataFile = strPtr("data-002.parquet")
-	files[1].(*mockDVFile).referencedDataFile = strPtr("data-001.parquet")
+	files[0].(*mockDVFile).referencedDataFile = new("data-002.parquet")
+	files[1].(*mockDVFile).referencedDataFile = new("data-001.parquet")
 
 	fs := &countingReadIO{base: iceio.LocalFS{}}
-	bitmaps, err := ReadDVs(fs, files)
+	bitmaps, err := ReadDVs(t.Context(), fs, files)
 	require.NoError(t, err)
 	require.Len(t, bitmaps, 2)
 	assert.True(t, bitmaps[0].Contains(2))
@@ -709,12 +709,12 @@ func TestReadDVsDoesNotCoalesceRangesOverSizeLimit(t *testing.T) {
 	for i, meta := range metas {
 		offset, size := meta.Offset, meta.Length
 		file := newDVTestFile(path, cardinality, &offset, &size)
-		file.referencedDataFile = strPtr(fmt.Sprintf("data-%03d.parquet", i+1))
+		file.referencedDataFile = new(fmt.Sprintf("data-%03d.parquet", i+1))
 		files[i] = file
 	}
 
 	fs := &countingReadIO{base: iceio.LocalFS{}}
-	bitmaps, err := ReadDVs(fs, files)
+	bitmaps, err := ReadDVs(t.Context(), fs, files)
 	require.NoError(t, err)
 	require.Len(t, bitmaps, 2)
 	assert.Equal(t, cardinality, bitmaps[0].Cardinality())
@@ -757,12 +757,12 @@ func TestReadDVsDoesNotCoalesceBlobsWithGaps(t *testing.T) {
 	for i, meta := range metas {
 		offset, size := meta.Offset, meta.Length
 		file := newDVTestFile(path, 1, &offset, &size)
-		file.referencedDataFile = strPtr(fmt.Sprintf("data-%03d.parquet", i+1))
+		file.referencedDataFile = new(fmt.Sprintf("data-%03d.parquet", i+1))
 		files[i] = file
 	}
 
 	fs := &countingReadIO{base: iceio.LocalFS{}}
-	bitmaps, err := ReadDVs(fs, files)
+	bitmaps, err := ReadDVs(t.Context(), fs, files)
 	require.NoError(t, err)
 	require.Len(t, bitmaps, 2)
 	assert.True(t, bitmaps[0].Contains(1))
@@ -798,7 +798,7 @@ func largeDVData(t *testing.T) ([]byte, int64) {
 // Condition: DataFile reports Parquet format instead of Puffin.
 // Assertion: returns an error containing "expected PUFFIN format".
 func TestReadDVWrongFormat(t *testing.T) {
-	_, err := ReadDV(iceio.LocalFS{}, &mockDVFile{
+	_, err := ReadDV(t.Context(), iceio.LocalFS{}, &mockDVFile{
 		path:   "s3://bucket/data/pos-del.parquet",
 		format: iceberg.ParquetFile,
 	})
@@ -812,14 +812,14 @@ func TestReadDVMissingContentMetadata(t *testing.T) {
 	t.Run("nil offset", func(t *testing.T) {
 		size := int64(50)
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile("s3://bucket/data/dv.puffin", 0, nil, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile("s3://bucket/data/dv.puffin", 0, nil, &size))
 		assert.ErrorContains(t, err, "missing ContentOffset/ContentSizeInBytes")
 	})
 
 	t.Run("nil size", func(t *testing.T) {
 		offset := int64(4)
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile("s3://bucket/data/dv.puffin", 0, &offset, nil))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile("s3://bucket/data/dv.puffin", 0, &offset, nil))
 		assert.ErrorContains(t, err, "missing ContentOffset/ContentSizeInBytes")
 	})
 }
@@ -833,14 +833,14 @@ func TestReadDVMissingReferencedDataFile(t *testing.T) {
 		referenced *string
 	}{
 		{name: "nil", referenced: nil},
-		{name: "empty", referenced: strPtr("")},
+		{name: "empty", referenced: new("")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			offset, size := int64(4), int64(50)
 			dvFile := newDVTestFile("missing.puffin", 5, &offset, &size)
 			dvFile.referencedDataFile = tt.referenced
 
-			_, err := ReadDV(iceio.LocalFS{}, dvFile)
+			_, err := ReadDV(t.Context(), iceio.LocalFS{}, dvFile)
 			assert.ErrorContains(t, err, "missing or empty referenced-data-file property")
 		})
 	}
@@ -853,7 +853,7 @@ func TestReadDVInvalidBlobSize(t *testing.T) {
 	offset := int64(4)
 	negSize := int64(-1)
 
-	_, err := ReadDV(iceio.LocalFS{}, newDVTestFile("s3://bucket/data/dv.puffin", 0, &offset, &negSize))
+	_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile("s3://bucket/data/dv.puffin", 0, &offset, &negSize))
 	assert.ErrorContains(t, err, "out of valid range")
 }
 
@@ -863,7 +863,7 @@ func TestReadDVInvalidBlobSize(t *testing.T) {
 func TestReadDVOpenError(t *testing.T) {
 	offset, size := int64(4), int64(16)
 
-	_, err := ReadDV(failingOpenFS{err: errors.New("boom")}, newDVTestFile("missing.puffin", 0, &offset, &size))
+	_, err := ReadDV(t.Context(), failingOpenFS{err: errors.New("boom")}, newDVTestFile("missing.puffin", 0, &offset, &size))
 	assert.ErrorContains(t, err, "open DV file missing.puffin")
 	assert.ErrorContains(t, err, "boom")
 }
@@ -877,8 +877,125 @@ func TestReadDVInvalidPuffin(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("not a puffin file"), 0o644))
 
 	offset, size := int64(4), int64(16)
-	_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 0, &offset, &size))
-	assert.ErrorContains(t, err, "create puffin reader")
+	_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 0, &offset, &size))
+	require.ErrorIs(t, err, ErrInvalidDeletionVector)
+	assert.ErrorContains(t, err, "not a Puffin container")
+}
+
+// Why: the bare-blob fallback must stay pinned to inputs that are genuinely
+// not Puffin. A file that starts with the Puffin magic but is truncated or has
+// a broken footer is a damaged Puffin file; routing it to the bare reader would
+// hide a partial upload behind a "format mismatch" diagnostic.
+// Condition: valid header magic, footer missing or corrupt.
+// Assertion: ReadDV fails in the Puffin reader, and the error does not wrap
+// puffin.ErrNotPuffinFile.
+func TestReadDVTruncatedPuffinDoesNotFallBack(t *testing.T) {
+	dir := t.TempDir()
+	dvBlobBytes := readDVTestData(t, "small-alternating-values-position-index.bin")
+	goodPath, meta := writePuffinWithDVBlob(t, dir, dvBlobBytes)
+	good, err := os.ReadFile(goodPath)
+	require.NoError(t, err)
+
+	cases := map[string][]byte{
+		"magic only":       good[:4],
+		"truncated footer": good[:len(good)-6],
+		"corrupt footer":   append(append([]byte{}, good[:len(good)-12]...), []byte("xxxxxxxxxxxx")...),
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(name, " ", "_")+".puffin")
+			require.NoError(t, os.WriteFile(path, raw, 0o644))
+			offset, size := meta.Offset, meta.Length
+			_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+			require.Error(t, err)
+			assert.False(t, errors.Is(err, puffin.ErrNotPuffinFile), "damaged Puffin file must not be treated as bare: %v", err)
+			assert.ErrorContains(t, err, "create puffin reader")
+			assert.NotContains(t, err.Error(), "not a Puffin container")
+		})
+	}
+}
+
+// Why: Databricks writes deletion vectors for IcebergCompatV3 (UniForm) tables
+// as a Delta deletion_vector_*.bin — a one-byte version prefix followed by
+// deletion-vector-v1 blobs, with no Puffin header or footer — and the manifest
+// addresses the blob with content_offset / content_size_in_bytes. The Java
+// reference reader reads these directly; so must we.
+// Condition: the DV file has no Puffin container but the manifest range holds a valid blob.
+// Assertion: ReadDV/ReadDVs decode the blob and validate cardinality against record_count.
+func TestReadDVBareBlobWithoutPuffinContainer(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "deletion_vector_0001.bin")
+
+	first := NewRoaringPositionBitmap()
+	first.Set(1)
+	first.Set(9)
+	firstData, err := SerializeDV(first)
+	require.NoError(t, err)
+	second := NewRoaringPositionBitmap()
+	second.Set(7)
+	secondData, err := SerializeDV(second)
+	require.NoError(t, err)
+
+	raw := append([]byte{0x01}, firstData...) // Delta DV file version byte, then blobs back to back
+	secondOffset := int64(len(raw))
+	raw = append(raw, secondData...)
+	require.NoError(t, os.WriteFile(path, raw, 0o644))
+
+	firstOffset, firstSize := int64(1), int64(len(firstData))
+	bm, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 2, &firstOffset, &firstSize))
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), bm.Cardinality())
+	assert.True(t, bm.Contains(1))
+	assert.True(t, bm.Contains(9))
+
+	secondSize := int64(len(secondData))
+	files := []iceberg.DataFile{
+		newDVTestFile(path, 2, &firstOffset, &firstSize),
+		newDVTestFile(path, 1, &secondOffset, &secondSize),
+	}
+	bitmaps, err := ReadDVs(t.Context(), iceio.LocalFS{}, files)
+	require.NoError(t, err)
+	require.Len(t, bitmaps, 2)
+	assert.Equal(t, int64(2), bitmaps[0].Cardinality())
+	assert.True(t, bitmaps[1].Contains(7))
+
+	t.Run("cardinality still validated against record_count", func(t *testing.T) {
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 3, &firstOffset, &firstSize))
+		require.ErrorIs(t, err, ErrInvalidDeletionVector)
+		assert.ErrorContains(t, err, "cardinality mismatch")
+	})
+
+	t.Run("range beyond file", func(t *testing.T) {
+		badOffset, badSize := int64(1), int64(len(raw)+8)
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 2, &badOffset, &badSize))
+		require.ErrorIs(t, err, ErrInvalidDeletionVector)
+		assert.ErrorContains(t, err, "direct read")
+	})
+
+	t.Run("corrupt blob CRC", func(t *testing.T) {
+		bad := append([]byte{}, raw...)
+		for i := int(firstOffset+firstSize) - 4; i < int(firstOffset+firstSize); i++ {
+			bad[i] ^= 0xFF
+		}
+		badPath := filepath.Join(dir, "deletion_vector_crc.bin")
+		require.NoError(t, os.WriteFile(badPath, bad, 0o644))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(badPath, 2, &firstOffset, &firstSize))
+		require.ErrorIs(t, err, ErrInvalidDeletionVector)
+		assert.ErrorContains(t, err, "blob at offset")
+		assert.ErrorContains(t, err, "CRC mismatch")
+	})
+
+	t.Run("blobs read in offset order, results in input order", func(t *testing.T) {
+		reversed := []iceberg.DataFile{
+			newDVTestFile(path, 1, &secondOffset, &secondSize),
+			newDVTestFile(path, 2, &firstOffset, &firstSize),
+		}
+		bitmaps, err := ReadDVs(t.Context(), iceio.LocalFS{}, reversed)
+		require.NoError(t, err)
+		require.Len(t, bitmaps, 2)
+		assert.True(t, bitmaps[0].Contains(7))
+		assert.Equal(t, int64(2), bitmaps[1].Cardinality())
+	})
 }
 
 // Why: offset, size, and cardinality cannot prove that the selected Puffin blob
@@ -896,7 +1013,7 @@ func TestReadDVValidatesBlobMetadata(t *testing.T) {
 		})
 		offset, size := meta.Offset, meta.Length
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "manifest referenced_data_file")
 		assert.ErrorContains(t, err, "data-001.parquet")
@@ -923,7 +1040,7 @@ func TestReadDVValidatesBlobMetadata(t *testing.T) {
 		)
 		offset, size := metas[1].Offset, metas[1].Length
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "manifest referenced_data_file")
 		assert.ErrorContains(t, err, "data-001.parquet")
@@ -936,7 +1053,7 @@ func TestReadDVValidatesBlobMetadata(t *testing.T) {
 			puffin.BlobTypeDeletionVector, map[string]string{dvCardinalityProperty: "5"})
 		offset, size := meta.Offset, meta.Length
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		assert.ErrorContains(t, err, "missing or empty referenced-data-file property")
 	})
 
@@ -949,7 +1066,7 @@ func TestReadDVValidatesBlobMetadata(t *testing.T) {
 			})
 		offset, size := meta.Offset, meta.Length
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		assert.ErrorContains(t, err, "missing or empty referenced-data-file property")
 	})
 
@@ -962,7 +1079,7 @@ func TestReadDVValidatesBlobMetadata(t *testing.T) {
 			})
 		offset, size := meta.Offset, meta.Length
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		assert.ErrorContains(t, err, `has type "test-blob", expected "deletion-vector-v1"`)
 	})
 
@@ -974,7 +1091,7 @@ func TestReadDVValidatesBlobMetadata(t *testing.T) {
 		})
 		offset, size := meta.Offset, meta.Length
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		require.ErrorIs(t, err, ErrInvalidDeletionVector)
 		assert.ErrorContains(t, err, "manifest referenced_data_file")
 		assert.ErrorContains(t, err, "s3://bucket/data/data-001.parquet")
@@ -990,7 +1107,7 @@ func TestReadDVValidatesBlobMetadata(t *testing.T) {
 			}, "zstd")
 		offset, size := meta.Offset, meta.Length
 
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		require.ErrorIs(t, err, ErrInvalidDeletionVector)
 		assert.ErrorContains(t, err, "unsupported compression codec")
 	})
@@ -1006,7 +1123,7 @@ func TestReadDVInvalidBlobRange(t *testing.T) {
 	path, meta := writePuffinWithDVBlob(t, dir, dvBlobBytes)
 
 	offset, size := int64(0), meta.Length
-	_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+	_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 	assert.ErrorContains(t, err, "no blob in puffin footer at offset 0")
 }
 
@@ -1025,7 +1142,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 			dvCardinalityProperty:        "5",
 		})
 		offset, size := meta.Offset, meta.Length
-		bm, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		bm, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		require.NoError(t, err)
 		assert.Equal(t, int64(5), bm.Cardinality())
 	})
@@ -1041,7 +1158,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 			dvCardinalityProperty:        "0",
 		})
 		offset, size := meta.Offset, meta.Length
-		bm, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 0, &offset, &size))
+		bm, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 0, &offset, &size))
 		require.NoError(t, err)
 		assert.Equal(t, int64(0), bm.Cardinality())
 	})
@@ -1054,7 +1171,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 			dvCardinalityProperty: "99",
 		})
 		offset, size := meta.Offset, meta.Length
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		require.Error(t, err)
 		// Cross-check fires before DeserializeDV: the two metadata sources
 		// disagree, so we never reach the bitmap "cardinality mismatch" path.
@@ -1072,7 +1189,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 			dvCardinalityProperty:        "5",
 		})
 		offset, size := meta.Offset, meta.Length
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 0, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 0, &offset, &size))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "manifest record_count 0 disagrees with puffin cardinality property 5")
 	})
@@ -1087,7 +1204,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 			dvCardinalityProperty:        "99",
 		})
 		offset, size := meta.Offset, meta.Length
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 99, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 99, &offset, &size))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cardinality mismatch")
 	})
@@ -1100,7 +1217,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 		dir := t.TempDir()
 		path, meta := writeRawPuffinWithDVBlobNoCardinality(t, dir, dvBlobBytes)
 		offset, size := meta.Offset, meta.Length
-		bm, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
+		bm, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &size))
 		require.NoError(t, err)
 		assert.Equal(t, int64(5), bm.Cardinality())
 	})
@@ -1113,7 +1230,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 		dir := t.TempDir()
 		path, meta := writeRawPuffinWithDVBlobNoCardinality(t, dir, dvBlobBytes)
 		offset, size := meta.Offset, meta.Length
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 3, &offset, &size))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 3, &offset, &size))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cardinality mismatch")
 	})
@@ -1141,7 +1258,7 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 		// region (no "extends into footer" error) while guaranteeing no
 		// footer blob starts at that exact offset.
 		wrongOffset, smallSize := meta.Offset+1, int64(8)
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &wrongOffset, &smallSize))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &wrongOffset, &smallSize))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no blob in puffin footer")
 	})
@@ -1155,8 +1272,37 @@ func TestReadDVCardinalityValidation(t *testing.T) {
 		path, meta := writePuffinWithDVBlob(t, dir, dvBlobBytes)
 		offset := meta.Offset
 		wrongSize := meta.Length - 1
-		_, err := ReadDV(iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &wrongSize))
+		_, err := ReadDV(t.Context(), iceio.LocalFS{}, newDVTestFile(path, 5, &offset, &wrongSize))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "manifest says")
 	})
+}
+
+func TestReadDVPassesContextToOpen(t *testing.T) {
+	type key struct{}
+	ctx := context.WithValue(t.Context(), key{}, "caller")
+	files := []iceberg.DataFile{
+		newDVTestFile("s3://bucket/dv.puffin", 1, new(int64(4)), new(int64(16))),
+		newDVTestFile("s3://bucket/dv.puffin", 1, new(int64(20)), new(int64(16))),
+	}
+
+	for name, read := range map[string]func(iceio.IO) error{
+		"ReadDV": func(fs iceio.IO) error {
+			_, err := ReadDV(ctx, fs, files[0])
+
+			return err
+		},
+		"ReadDVs": func(fs iceio.IO) error {
+			_, err := ReadDVs(ctx, fs, files)
+
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			probe := &iomock.ContextProbe{}
+			require.ErrorIs(t, read(probe), iomock.ErrContextProbe)
+			require.NotNil(t, probe.Ctx)
+			require.Equal(t, "caller", probe.Ctx.Value(key{}))
+		})
+	}
 }

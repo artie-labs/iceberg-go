@@ -20,6 +20,7 @@
 package hive
 
 import (
+	"context"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -31,8 +32,9 @@ import (
 func TestHiveCatalogConformance(t *testing.T) {
 	catalogtest.RunCatalogTests(t, catalogtest.Config{
 		SupportsNamespaceProperties: true,
+		SupportsRenameTable:         true,
 		NewCatalog: func(t *testing.T) catalog.Catalog {
-			cat, err := NewCatalog(iceberg.Properties{
+			cat, err := NewCatalog(context.Background(), iceberg.Properties{
 				URI:       getTestHiveURI(),
 				Warehouse: getTestTableLocation(),
 			})

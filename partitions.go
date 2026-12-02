@@ -69,15 +69,22 @@ type PartitionField struct {
 	escapedName string
 }
 
-// SourceID returns the first source column id. For single-argument transforms
-// this is the only source column. For multi-argument transforms this is the
-// first source column.
-func (p PartitionField) SourceID() int {
+// FirstSourceID returns the first source column id, or 0 when SourceIDs is
+// empty. For single-argument transforms this is the only source column; for
+// multi-argument transforms the other ids are only in SourceIDs.
+func (p PartitionField) FirstSourceID() int {
 	if len(p.SourceIDs) == 0 {
 		return 0
 	}
 
 	return p.SourceIDs[0]
+}
+
+// HasMultipleSourcesForBuiltInTransform reports whether this field has
+// multiple source IDs and uses a built-in transform. Unknown transforms may
+// have multiple sources.
+func (p PartitionField) HasMultipleSourcesForBuiltInTransform() bool {
+	return hasMultipleSourcesForBuiltInTransform(p.Transform, p.SourceIDs)
 }
 
 // EscapedName returns the URL-escaped version of the partition field name.
@@ -88,6 +95,22 @@ func (p *PartitionField) EscapedName() string {
 	}
 
 	return url.QueryEscape(p.Name)
+}
+
+func validatePartitionFieldSourceCount(transform Transform, sourceIDs []int) error {
+	if len(sourceIDs) == 0 {
+		return fmt.Errorf("%w: partition field requires a source ID", ErrInvalidPartitionSpec)
+	}
+	if hasMultipleSourcesForBuiltInTransform(transform, sourceIDs) {
+		return fmt.Errorf("%w: built-in partition transform %s requires exactly one source ID, got %d",
+			ErrInvalidPartitionSpec, transform, len(sourceIDs))
+	}
+
+	return nil
+}
+
+func hasMultipleSourcesForBuiltInTransform(transform Transform, sourceIDs []int) bool {
+	return len(sourceIDs) > 1 && isBuiltInPartitionTransform(transform)
 }
 
 func (p PartitionField) MarshalJSON() ([]byte, error) {
@@ -114,7 +137,7 @@ func (p PartitionField) MarshalJSON() ([]byte, error) {
 		FieldID   int       `json:"field-id"`
 		Name      string    `json:"name"`
 		Transform Transform `json:"transform"`
-	}{p.SourceID(), p.FieldID, p.Name, p.Transform})
+	}{p.FirstSourceID(), p.FieldID, p.Name, p.Transform})
 }
 
 func (p PartitionField) Equals(other PartitionField) bool {
@@ -129,7 +152,7 @@ func (p *PartitionField) String() string {
 		return fmt.Sprintf("%d: %s: %s(%v)", p.FieldID, p.Name, p.Transform, p.SourceIDs)
 	}
 
-	return fmt.Sprintf("%d: %s: %s(%d)", p.FieldID, p.Name, p.Transform, p.SourceID())
+	return fmt.Sprintf("%d: %s: %s(%d)", p.FieldID, p.Name, p.Transform, p.FirstSourceID())
 }
 
 func (p *PartitionField) UnmarshalJSON(b []byte) error {
@@ -212,6 +235,16 @@ func (p *PartitionField) unmarshal(b []byte, binding specBinding) error {
 		// which carry no source column to validate.
 		next.SourceIDs = []int{0}
 	}
+	// Unbound specs are new request payloads (create-table and add-spec), so
+	// reject invalid built-in transform arity before they reach the server or
+	// metadata builder. Bound specs may be historical metadata: keep reading
+	// those fields so an old malformed spec does not make the whole table
+	// unreadable.
+	if binding == unboundSpec {
+		if err := validatePartitionFieldSourceCount(next.Transform, next.SourceIDs); err != nil {
+			return err
+		}
+	}
 	if hasSourceID || hasSourceIDs {
 		for _, sourceID := range next.SourceIDs {
 			if err := validatePartitionSourceID(sourceID, binding); err != nil {
@@ -230,8 +263,7 @@ func (p *PartitionField) unmarshal(b []byte, binding specBinding) error {
 
 func unmarshalJSONField(data json.RawMessage, field string, value any) error {
 	if err := json.Unmarshal(data, value); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
+		if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 			typeErr.Struct = ""
 			typeErr.Field = field
 		}
@@ -285,6 +317,19 @@ func (u *UnboundPartitionSpec) UnmarshalJSON(b []byte) error {
 	return u.unmarshal(b, unboundSpec)
 }
 
+// MarshalJSON validates an unbound spec before writing it as a new request
+// payload. PartitionSpec JSON remains lenient so historical metadata can be
+// read and serialized even when it contains an invalid built-in field.
+func (u UnboundPartitionSpec) MarshalJSON() ([]byte, error) {
+	for _, field := range u.fields {
+		if err := validatePartitionFieldSourceCount(field.Transform, field.SourceIDs); err != nil {
+			return nil, err
+		}
+	}
+
+	return u.PartitionSpec.MarshalJSON()
+}
+
 type PartitionOption func(*PartitionSpec) error
 
 // BindToSchema creates a new PartitionSpec by copying the fields from the
@@ -314,7 +359,7 @@ func (p *PartitionSpec) BindToSchema(schema *Schema, lastPartitionID *int, newSp
 				continue
 			}
 		}
-		opts = append(opts, AddPartitionFieldBySourceID(field.SourceID(), field.Name, field.Transform, schema, &field.FieldID))
+		opts = append(opts, AddPartitionFieldBySourceIDs(field.SourceIDs, field.Name, field.Transform, schema, &field.FieldID))
 	}
 
 	// Replay, not authoring: the spec may come from another client, so it only
@@ -324,7 +369,7 @@ func (p *PartitionSpec) BindToSchema(schema *Schema, lastPartitionID *int, newSp
 		return PartitionSpec{}, err
 	}
 	if err = freshSpec.assignPartitionFieldIds(lastPartitionID); err != nil {
-		return PartitionSpec{}, err
+		return PartitionSpec{}, fmt.Errorf("%w: %w", ErrInvalidPartitionSpec, err)
 	}
 
 	return freshSpec, err
@@ -377,7 +422,7 @@ func AddPartitionFieldByName(sourceName string, targetName string, transform Tra
 		if !ok {
 			return fmt.Errorf("cannot find source column with name: %s in schema", sourceName)
 		}
-		err := p.addSpecFieldInternal(schema, targetName, field, transform, fieldID)
+		err := p.addSpecFieldInternal(schema, targetName, []NestedField{field}, transform, fieldID)
 		if err != nil {
 			return err
 		}
@@ -387,39 +432,96 @@ func AddPartitionFieldByName(sourceName string, targetName string, transform Tra
 }
 
 func AddPartitionFieldBySourceID(sourceID int, targetName string, transform Transform, schema *Schema, fieldID *int) PartitionOption {
+	return AddPartitionFieldBySourceIDs([]int{sourceID}, targetName, transform, schema, fieldID)
+}
+
+// AddPartitionFieldBySourceIDs adds a partition field from one or more source
+// columns. The source IDs are kept in the order provided for multi-argument
+// transforms.
+func AddPartitionFieldBySourceIDs(sourceIDs []int, targetName string, transform Transform, schema *Schema, fieldID *int) PartitionOption {
+	sourceIDs = slices.Clone(sourceIDs)
+
 	return func(p *PartitionSpec) error {
 		if schema == nil {
 			return errors.New("cannot add partition field with nil schema")
 		}
-		field, ok := schema.FindFieldByID(sourceID)
-		if !ok {
-			return fmt.Errorf("cannot find source column with id: %d in schema", sourceID)
-		}
-		err := p.addSpecFieldInternal(schema, targetName, field, transform, fieldID)
-		if err != nil {
-			return err
+		if len(sourceIDs) == 0 {
+			return errors.New("cannot add partition field without source IDs")
 		}
 
-		return nil
+		fields := make([]NestedField, len(sourceIDs))
+		for i, sourceID := range sourceIDs {
+			field, ok := schema.FindFieldByID(sourceID)
+			if !ok {
+				return fmt.Errorf("cannot find source column with id: %d in schema", sourceID)
+			}
+			fields[i] = field
+		}
+
+		return p.addSpecFieldInternal(schema, targetName, fields, transform, fieldID)
 	}
 }
 
-func (p *PartitionSpec) addSpecFieldInternal(schema *Schema, targetName string, field NestedField, transform Transform, fieldID *int) error {
+func (p *PartitionSpec) addSpecFieldInternal(schema *Schema, targetName string, sourceFields []NestedField, transform Transform, fieldID *int) error {
 	if targetName == "" {
 		return errors.New("cannot use empty partition name")
+	}
+	if len(sourceFields) == 0 {
+		return errors.New("cannot add partition field without source IDs")
+	}
+	if isNilTransform(transform) {
+		return fmt.Errorf("partition field %s has no transform", targetName)
 	}
 	if err := validateTransform(transform); err != nil {
 		return err
 	}
-	if _, ok := field.Type.(VariantType); ok {
-		return fmt.Errorf("%w: cannot partition by %s source field: %s", ErrInvalidArgument, field.Type, field.Name)
+	builtIn := isBuiltInPartitionTransform(transform)
+	if builtIn && len(sourceFields) > 1 {
+		return fmt.Errorf("%w: transform %s requires a single source field", ErrInvalidArgument, transform)
+	}
+	isVoid := isVoidPartitionTransform(transform)
+	var parents map[int]int
+	if !isVoid {
+		var err error
+		parents, err = schema.lazyIDToParent()
+		if err != nil {
+			return err
+		}
+	}
+	sourceIDs := make([]int, len(sourceFields))
+	for i, field := range sourceFields {
+		if _, ok := field.Type.(VariantType); ok {
+			return fmt.Errorf("%w: cannot partition by %s source field: %s", ErrInvalidArgument, field.Type, field.Name)
+		}
+		if !isVoid {
+			if _, ok := field.Type.(PrimitiveType); !ok {
+				return fmt.Errorf("%w: cannot partition by non-primitive source field: %s", ErrInvalidArgument, field.Name)
+			}
+			for parentID, ok := parents[field.ID]; ok; parentID, ok = parents[parentID] {
+				parent, found := schema.FindFieldByID(parentID)
+				if !found {
+					return fmt.Errorf("%w: cannot find parent field %d for %s", ErrInvalidArgument, parentID, field.Name)
+				}
+				if _, ok := parent.Type.(*StructType); !ok {
+					return fmt.Errorf("%w: partition source field %s cannot be nested in %s", ErrInvalidArgument, field.Name, parent.Name)
+				}
+			}
+		}
+		sourceIDs[i] = field.ID
+	}
+	// CanTransform describes a single input type. Multi-source transforms may
+	// accept different types for their other inputs, so check the first only.
+	if !isVoid {
+		if err := ValidatePartitionTransformSourceType(transform, sourceFields[0].Type); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		}
 	}
 	for _, existingField := range p.fields {
 		if existingField.Name == targetName {
 			return errors.New("duplicate partition name: " + targetName)
 		}
 	}
-	if err := validatePartitionNameAgainstSchema(schema, targetName, field.ID); err != nil {
+	if err := validatePartitionNameAgainstSchema(schema, targetName, sourceIDs); err != nil {
 		return err
 	}
 	var fieldIDValue int
@@ -429,7 +531,7 @@ func (p *PartitionSpec) addSpecFieldInternal(schema *Schema, targetName string, 
 		fieldIDValue = *fieldID
 	}
 	unboundField := PartitionField{
-		SourceIDs: []int{field.ID},
+		SourceIDs: sourceIDs,
 		FieldID:   fieldIDValue,
 		Name:      targetName,
 		Transform: transform,
@@ -443,14 +545,18 @@ func (p *PartitionSpec) addSpecFieldInternal(schema *Schema, targetName string, 
 // column. Without this, a spec bound to a schema its source IDs do not refer to
 // resolves each field to whichever column happens to hold that ID and reports
 // no error, so every partition field silently shifts.
-func validatePartitionNameAgainstSchema(schema *Schema, targetName string, sourceID int) error {
+func validatePartitionNameAgainstSchema(schema *Schema, targetName string, sourceIDs []int) error {
 	collision, ok := schema.FindFieldByName(targetName)
-	if !ok || collision.ID == sourceID {
+	if !ok || slices.Contains(sourceIDs, collision.ID) {
 		return nil
 	}
+	if len(sourceIDs) == 1 {
+		return fmt.Errorf("partition name %s matches schema column with field ID %d, but the field is sourced from %d",
+			targetName, collision.ID, sourceIDs[0])
+	}
 
-	return fmt.Errorf("partition name %s matches schema column with field ID %d, but the field is sourced from %d",
-		targetName, collision.ID, sourceID)
+	return fmt.Errorf("partition name %s matches schema column with field ID %d, but the field is sourced from %v",
+		targetName, collision.ID, sourceIDs)
 }
 
 func validateTransform(transform Transform) error {
@@ -600,6 +706,10 @@ func (ps *PartitionSpec) Fields() iter.Seq2[int, PartitionField] {
 // FieldsRef returns the partition fields owned by this spec for trusted
 // internal callers. The returned slice and everything reachable through the
 // fields must be treated as read-only.
+//
+// FieldsRef is for use by iceberg-go's own packages only: its sentinel argument
+// cannot be constructed outside this module. It is not covered by the module's
+// compatibility guarantees. Use [PartitionSpec.Fields] instead.
 func (ps *PartitionSpec) FieldsRef(_ internal.PartitionSpecRef) []PartitionField {
 	return ps.fields
 }
@@ -761,7 +871,7 @@ func (ps *PartitionSpec) initialize() {
 
 	for i := range ps.fields {
 		ps.fields[i].escapedName = url.QueryEscape(ps.fields[i].Name)
-		ps.sourceIdToFields[ps.fields[i].SourceID()] = append(ps.sourceIdToFields[ps.fields[i].SourceID()], ps.fields[i])
+		ps.sourceIdToFields[ps.fields[i].FirstSourceID()] = append(ps.sourceIdToFields[ps.fields[i].FirstSourceID()], ps.fields[i])
 	}
 }
 
@@ -777,7 +887,13 @@ func (ps PartitionSpec) IsUnpartitioned() bool {
 	}
 
 	for _, f := range ps.fields {
-		if _, ok := f.Transform.(VoidTransform); !ok {
+		switch transform := f.Transform.(type) {
+		case VoidTransform:
+		case *VoidTransform:
+			if transform == nil {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -862,8 +978,8 @@ func (ps *PartitionSpec) resolvedPartitionFields(schema *Schema) []resolvedParti
 	fields := make([]resolvedPartitionField, 0, len(ps.fields))
 	for _, field := range ps.fields {
 		sourceType := Type(UnknownType{})
-		if typ, ok := schema.FindTypeByID(field.SourceID()); ok {
-			sourceType = typ
+		if sourceField, ok := schema.FindFieldByIDRef(field.FirstSourceID(), internal.SchemaRef{}); ok {
+			sourceType = sourceField.Type
 		}
 
 		fields = append(fields, resolvedPartitionField{
@@ -891,15 +1007,19 @@ func (ps *PartitionSpec) resolvedPartitionFields(schema *Schema) []resolvedParti
 // retains the field's position and lets transforms with fixed result types,
 // such as bucket, continue to resolve their result type.
 func (ps *PartitionSpec) PartitionType(schema *Schema) *StructType {
-	resolvedFields := ps.resolvedPartitionFields(schema)
-	nestedFields := make([]NestedField, 0, len(resolvedFields))
-	for _, field := range resolvedFields {
-		nestedFields = append(nestedFields, NestedField{
-			ID:       field.field.FieldID,
-			Name:     field.field.Name,
-			Type:     field.resultType,
+	nestedFields := make([]NestedField, len(ps.fields))
+	for i, field := range ps.fields {
+		sourceType := Type(UnknownType{})
+		if typ, ok := schema.FindTypeByID(field.FirstSourceID()); ok {
+			sourceType = typ
+		}
+
+		nestedFields[i] = NestedField{
+			ID:       field.FieldID,
+			Name:     field.Name,
+			Type:     field.Transform.ResultType(sourceType),
 			Required: false,
-		})
+		}
 	}
 
 	return &StructType{FieldList: nestedFields}
@@ -938,8 +1058,8 @@ func (ps *PartitionSpec) PartitionToPath(data StructLike, sc *Schema) string {
 		sb.WriteByte('=')
 
 		// Only escape the value (which changes per row)
-		valueStr := resolvedFields[i].field.Transform.ToHumanStrType(resolvedFields[i].resultType, data.Get(i))
-		sb.WriteString(url.QueryEscape(valueStr))
+		valueStr := resolvedFields[i].field.Transform.ToHumanString(resolvedFields[i].resultType, data.Get(i))
+		internal.AppendQueryEscaped(&sb, valueStr)
 	}
 
 	return sb.String()
@@ -954,9 +1074,9 @@ func GeneratePartitionFieldName(schema *Schema, field PartitionField) (string, e
 		return field.Name, nil
 	}
 
-	sourceName, exists := schema.FindColumnName(field.SourceID())
+	sourceName, exists := schema.FindColumnName(field.FirstSourceID())
 	if !exists {
-		return "", fmt.Errorf("could not find field with id %d", field.SourceID())
+		return "", fmt.Errorf("could not find field with id %d", field.FirstSourceID())
 	}
 
 	transform := field.Transform

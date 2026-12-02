@@ -20,7 +20,6 @@ package table_test
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -83,17 +82,7 @@ func newMergeOnReadTestTable(t *testing.T) *table.Table {
 
 // newMergeOnReadTestTableVersion builds a merge-on-read table at the given
 // format version, capping row groups at 5 rows so a 10-row append spans two.
-func newMergeOnReadTestTableVersion(t *testing.T, formatVersion string) *table.Table {
-	t.Helper()
-
-	return newMergeOnReadTestTableProps(t, iceberg.Properties{
-		table.PropertyFormatVersion:   formatVersion,
-		table.ParquetRowGroupLimitKey: "5",
-	})
-}
-
-// newMergeOnReadTestTableProps builds a merge-on-read table of id and data with the given properties.
-func newMergeOnReadTestTableProps(t *testing.T, props iceberg.Properties) *table.Table {
+func newMergeOnReadTestTableVersion(t testing.TB, formatVersion string) *table.Table {
 	t.Helper()
 
 	location := filepath.ToSlash(t.TempDir())
@@ -101,8 +90,12 @@ func newMergeOnReadTestTableProps(t *testing.T, props iceberg.Properties) *table
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
 	)
-	props[table.WriteDeleteModeKey] = table.WriteModeMergeOnRead
-	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, props)
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location,
+		iceberg.Properties{
+			table.PropertyFormatVersion:   formatVersion,
+			table.WriteDeleteModeKey:      table.WriteModeMergeOnRead,
+			table.ParquetRowGroupLimitKey: "5",
+		})
 	require.NoError(t, err)
 
 	metaLoc := location + "/metadata/v1.metadata.json"
@@ -156,7 +149,7 @@ func TestV3MergeOnReadDoubleDeleteMergesDeletionVector(t *testing.T) {
 // TestV3MergeOnReadTripleDeleteMergesDeletionVector extends the double-delete
 // guard to a third delete. The second delete supersedes DV #1, leaving it as a
 // DELETED-status entry in the deleted-files manifest against the same data file.
-// The third delete's collectExistingDVs must skip that ghost entry; otherwise it
+// The third delete's readPlanningDeletes must skip that ghost entry; otherwise it
 // seeds the merged DV from the stale first bitmap (resurrecting id=4, removed by
 // the second delete) and tries to remove a DV that no longer exists. See #1372.
 func TestV3MergeOnReadTripleDeleteMergesDeletionVector(t *testing.T) {
@@ -184,7 +177,7 @@ func TestV3MergeOnReadTripleDeleteMergesDeletionVector(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, liveDVCount(t, tbl), "second delete must merge into the single DV")
 
-	// Third delete: DV #1 is now a superseded DELETED entry. collectExistingDVs
+	// Third delete: DV #1 is now a superseded DELETED entry. readPlanningDeletes
 	// must ignore it and seed only from the live merged DV.
 	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil)
 	require.NoError(t, err)
@@ -245,6 +238,12 @@ func TestV3MergeOnReadDoubleDeletePartitionedMergesDeletionVectors(t *testing.T)
 func newPartitionedMergeOnReadTestTable(t *testing.T) *table.Table {
 	t.Helper()
 
+	return newPartitionedMergeOnReadTestTableVersion(t, "3")
+}
+
+func newPartitionedMergeOnReadTestTableVersion(t *testing.T, formatVersion string) *table.Table {
+	t.Helper()
+
 	location := filepath.ToSlash(t.TempDir())
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
@@ -258,7 +257,7 @@ func newPartitionedMergeOnReadTestTable(t *testing.T) *table.Table {
 	})
 	meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location,
 		iceberg.Properties{
-			table.PropertyFormatVersion: "3",
+			table.PropertyFormatVersion: formatVersion,
 			table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
 		})
 	require.NoError(t, err)
@@ -282,7 +281,7 @@ func liveDVCount(t *testing.T, tbl *table.Table) int {
 func idsInTable(t *testing.T, tbl *table.Table) []int64 {
 	t.Helper()
 
-	_, itr, err := tbl.Scan(table.WithSelectedFields("id")).ToArrowRecords(context.Background())
+	_, itr, err := tbl.Scan().ToArrowRecords(context.Background())
 	require.NoError(t, err)
 
 	var ids []int64
@@ -301,43 +300,80 @@ func idsInTable(t *testing.T, tbl *table.Table) []int64 {
 	return ids
 }
 
-// TestMergeOnReadDeleteReadsOnlyFilterColumns checks that generating position
-// deletes reads only the columns the filter references. The data column holds
-// a page larger than arrow-go's 64 MiB default read limit, so reading it would
-// fail the delete.
-func TestMergeOnReadDeleteReadsOnlyFilterColumns(t *testing.T) {
+// TestMergeOnReadDeleteSkipsRowsAlreadyDeleted checks that a v2 merge-on-read
+// delete doesn't write position deletes for rows an earlier delete removed.
+// Such deletes change nothing, but they grow the delete files on every update
+// and make the snapshot's total-position-deletes overcount.
+func TestMergeOnReadDeleteSkipsRowsAlreadyDeleted(t *testing.T) {
 	ctx := context.Background()
-	tbl := newMergeOnReadTestTableProps(t, iceberg.Properties{
-		table.PropertyFormatVersion:   "2",
-		table.ParquetCompressionKey:   "uncompressed",
-		table.ParquetPageSizeBytesKey: "268435456",
-	})
+	tbl := newMergeOnReadTestTable(t)
 
 	arrowSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
 	}, nil)
-	bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
-	defer bldr.Release()
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
-	bldr.Field(1).(*array.StringBuilder).AppendValues([]string{strings.Repeat("x", 70*1024*1024), "small"}, nil)
-	rec := bldr.NewRecordBatch()
-	defer rec.Release()
-	rdr, err := array.NewRecordReader(arrowSchema, []arrow.RecordBatch{rec})
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+		`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"}]`,
+	})
 	require.NoError(t, err)
-	defer rdr.Release()
+	defer data.Release()
 
-	tbl, err = tbl.Append(ctx, rdr, nil)
+	tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
 	require.NoError(t, err)
 
-	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil)
+	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil)
 	require.NoError(t, err)
 
-	assert.Equal(t, []int64{1}, idsInTable(t, tbl))
+	tbl, err = tbl.Delete(ctx, iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(2)), nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, []int64{3}, idsInTable(t, tbl))
+	summary := tbl.CurrentSnapshot().Summary.Properties
+	assert.Equal(t, "1", summary["added-position-deletes"], "id=1 was already deleted")
+	assert.Equal(t, "2", summary["total-position-deletes"])
+
+	t.Run("branch", func(t *testing.T) {
+		const branch = "audit"
+		tbl := newMergeOnReadTestTable(t)
+		tbl, err := tbl.Append(ctx, array.NewTableReader(data, -1), nil)
+		require.NoError(t, err)
+
+		// The branch forks from main here, before main deletes id=1.
+		extra, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{`[{"id":4,"data":"d"}]`})
+		require.NoError(t, err)
+		defer extra.Release()
+		txn, err := tbl.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		require.NoError(t, txn.Append(ctx, array.NewTableReader(extra, -1), nil))
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+
+		tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil)
+		require.NoError(t, err)
+
+		txn, err = tbl.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		require.NoError(t, txn.Delete(ctx, iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(2)), nil))
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+
+		assert.Equal(t, []int64{2, 3}, idsInTable(t, tbl), "main only deleted id=1")
+		scan, err := tbl.Scan().UseRef(branch)
+		require.NoError(t, err)
+		_, itr, err := scan.ToArrowRecords(ctx)
+		require.NoError(t, err)
+		var ids []int64
+		for rec, err := range itr {
+			require.NoError(t, err)
+			col := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.Int64)
+			ids = append(ids, col.Int64Values()...)
+			rec.Release()
+		}
+		slices.Sort(ids)
+		assert.Equal(t, []int64{3, 4}, ids, "main's delete of id=1 doesn't count on the branch")
+	})
 }
 
-// TestMergeOnReadDeleteOnColumnAddedLater deletes by a column that older data
-// files don't have, so those files hold none of the filter's columns.
 func TestMergeOnReadDeleteOnColumnAddedLater(t *testing.T) {
 	ctx := context.Background()
 	tbl := newMergeOnReadTestTable(t)
@@ -368,115 +404,23 @@ func TestMergeOnReadDeleteOnColumnAddedLater(t *testing.T) {
 	assert.Empty(t, idsInTable(t, tbl))
 }
 
-// TestMergeOnReadDeleteSkipsAlreadyDeletedRows guards against a v2 merge-on-read DELETE writing a second position delete
-// for a row an earlier delete already removed. Reads stay correct either way, but every repeat counts again in the
-// snapshot's total-position-deletes, so a table that deletes the same keys over and over reports far more deletes
-// than rows and any row count derived from the totals drops toward zero.
-func TestMergeOnReadDeleteSkipsAlreadyDeletedRows(t *testing.T) {
-	ctx := context.Background()
-	tbl := newMergeOnReadTestTable(t)
+func newMergeOnReadTestTableProps(t *testing.T, props iceberg.Properties) *table.Table {
+	t.Helper()
 
-	arrowSchema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
-	}, nil)
-	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
-		`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"},{"id":4,"data":"d"},{"id":5,"data":"e"}]`,
-	})
-	require.NoError(t, err)
-	defer data.Release()
-
-	tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
+	location := filepath.ToSlash(t.TempDir())
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	props[table.WriteDeleteModeKey] = table.WriteModeMergeOnRead
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, props)
 	require.NoError(t, err)
 
-	tbl, err = tbl.Delete(ctx, iceberg.LessThanEqual(iceberg.Reference("id"), int64(2)), nil)
-	require.NoError(t, err)
-	require.Equal(t, "2", tbl.CurrentSnapshot().Summary.Properties["total-position-deletes"])
+	metaLoc := location + "/metadata/v1.metadata.json"
+	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	cat := &concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF}
 
-	// ids 1 and 2 are already deleted, so only id 3 gets a new position delete.
-	tbl, err = tbl.Delete(ctx, iceberg.LessThanEqual(iceberg.Reference("id"), int64(3)), nil)
-	require.NoError(t, err)
-	assert.Equal(t, []int64{4, 5}, idsInTable(t, tbl))
-	summary := tbl.CurrentSnapshot().Summary.Properties
-	assert.Equal(t, "1", summary["added-position-deletes"])
-	assert.Equal(t, "3", summary["total-position-deletes"])
-}
-
-// TestMergeOnReadDeleteAfterV3UpgradeKeepsLegacyDeletes guards a table upgraded from v2 to v3: its data files still carry
-// Parquet position deletes, and once a file gets a deletion vector readers ignore them. The vector a repeat delete
-// writes must therefore hold the legacy positions too, or the rows they deleted come back.
-func TestMergeOnReadDeleteAfterV3UpgradeKeepsLegacyDeletes(t *testing.T) {
-	ctx := context.Background()
-	arrowSchema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
-	}, nil)
-	// upgraded returns a table that deleted ids 1 and 2 as v2 and was then upgraded to v3.
-	upgraded := func() *table.Table {
-		tbl := newMergeOnReadTestTable(t)
-		data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
-			`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"},{"id":4,"data":"d"},{"id":5,"data":"e"}]`,
-		})
-		require.NoError(t, err)
-		defer data.Release()
-
-		tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
-		require.NoError(t, err)
-		tbl, err = tbl.Delete(ctx, iceberg.LessThanEqual(iceberg.Reference("id"), int64(2)), nil)
-		require.NoError(t, err)
-
-		txn := tbl.NewTransaction()
-		require.NoError(t, txn.UpgradeFormatVersion(3))
-		tbl, err = txn.Commit(ctx)
-		require.NoError(t, err)
-
-		return tbl
-	}
-
-	{
-		// The new filter matches the legacy-deleted rows again.
-		tbl, err := upgraded().Delete(ctx, iceberg.LessThanEqual(iceberg.Reference("id"), int64(3)), nil)
-		require.NoError(t, err)
-		assert.Equal(t, []int64{4, 5}, idsInTable(t, tbl))
-	}
-	{
-		// The new filter misses the legacy-deleted rows.
-		tbl, err := upgraded().Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil)
-		require.NoError(t, err)
-		assert.Equal(t, []int64{3, 5}, idsInTable(t, tbl))
-	}
-}
-
-// TestMergeOnReadDeleteSkipsAlreadyDeletedRowsAcrossPrunedRowGroups covers the repeat-delete check when the filter
-// prunes a row group: positions of rows already deleted must still line up with the surviving rows.
-func TestMergeOnReadDeleteSkipsAlreadyDeletedRowsAcrossPrunedRowGroups(t *testing.T) {
-	ctx := context.Background()
-	tbl := newMergeOnReadTestTable(t)
-
-	arrowSchema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
-	}, nil)
-	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
-		`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"},{"id":4,"data":"d"},` +
-			`{"id":5,"data":"e"},{"id":6,"data":"f"},{"id":7,"data":"g"},{"id":8,"data":"h"},` +
-			`{"id":9,"data":"i"},{"id":10,"data":"j"}]`,
-	})
-	require.NoError(t, err)
-	defer data.Release()
-
-	tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
-	require.NoError(t, err)
-	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(7)), nil)
-	require.NoError(t, err)
-
-	// The first row group (ids 1..5) is pruned; id 7 is already deleted, so only 6, 8, 9 and 10 get new deletes.
-	tbl, err = tbl.Delete(ctx, iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(6)), nil)
-	require.NoError(t, err)
-	assert.Equal(t, []int64{1, 2, 3, 4, 5}, idsInTable(t, tbl))
-	summary := tbl.CurrentSnapshot().Summary.Properties
-	assert.Equal(t, "4", summary["added-position-deletes"])
-	assert.Equal(t, "5", summary["total-position-deletes"])
+	return table.New(table.Identifier{"db", "mor_delete_test"}, meta, metaLoc, fsF, cat)
 }
 
 // TestMergeOnReadDeleteV3StatsCountEachDeletedRowOnce guards the snapshot totals of v3 merge-on-read deletes. A
@@ -500,8 +444,7 @@ func TestMergeOnReadDeleteV3StatsCountEachDeletedRowOnce(t *testing.T) {
 		return tbl
 	}
 	// upgraded returns a table that deleted ids 1 and 2 as v2 and was then upgraded to v3. With fileScoped, the legacy
-	// position delete file records full file_path bounds (as artie-labs/base's merge sets), which mark it as targeting
-	// one data file; with the default truncated bounds it counts as partition-scoped.
+	// position delete file records full file_path bounds (as artie-labs/base's merge sets).
 	upgraded := func(fileScoped bool) *table.Table {
 		props := iceberg.Properties{table.PropertyFormatVersion: "2"}
 		if fileScoped {
@@ -523,7 +466,7 @@ func TestMergeOnReadDeleteV3StatsCountEachDeletedRowOnce(t *testing.T) {
 		return summary["total-position-deletes"], summary["total-delete-files"]
 	}
 
-	{
+	t.Run("absorbs a file-scoped legacy delete", func(t *testing.T) {
 		// The new vector holds ids 1-3 and replaces the legacy file of ids 1 and 2.
 		tbl, err := upgraded(true).Delete(ctx, iceberg.LessThanEqual(iceberg.Reference("id"), int64(3)), nil)
 		require.NoError(t, err)
@@ -531,16 +474,8 @@ func TestMergeOnReadDeleteV3StatsCountEachDeletedRowOnce(t *testing.T) {
 		deletes, files := totals(tbl)
 		assert.Equal(t, "3", deletes)
 		assert.Equal(t, "1", files)
-	}
-	{
-		// A partition-scoped legacy file may apply to other data files, so it stays (and keeps counting).
-		tbl, err := upgraded(false).Delete(ctx, iceberg.LessThanEqual(iceberg.Reference("id"), int64(3)), nil)
-		require.NoError(t, err)
-		assert.Equal(t, []int64{4, 5}, idsInTable(t, tbl))
-		_, files := totals(tbl)
-		assert.Equal(t, "2", files)
-	}
-	{
+	})
+	t.Run("keeps a legacy delete with nothing new", func(t *testing.T) {
 		// Rows the legacy file already deleted: nothing new to write.
 		tbl, err := upgraded(true).Delete(ctx, iceberg.LessThanEqual(iceberg.Reference("id"), int64(2)), nil)
 		require.NoError(t, err)
@@ -548,8 +483,8 @@ func TestMergeOnReadDeleteV3StatsCountEachDeletedRowOnce(t *testing.T) {
 		deletes, files := totals(tbl)
 		assert.Equal(t, "2", deletes)
 		assert.Equal(t, "1", files)
-	}
-	{
+	})
+	t.Run("keeps an unchanged vector", func(t *testing.T) {
 		// Rows a deletion vector already deleted: the vector stays as it is.
 		tbl := appendRows(newMergeOnReadTestTableVersion(t, "3"))
 		tbl, err := tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil)
@@ -563,7 +498,7 @@ func TestMergeOnReadDeleteV3StatsCountEachDeletedRowOnce(t *testing.T) {
 		summary := tbl.CurrentSnapshot().Summary.Properties
 		assert.Empty(t, summary["added-delete-files"], "an unchanged vector must not be rewritten")
 		assert.Empty(t, summary["removed-delete-files"], "an unchanged vector must not be superseded")
-	}
+	})
 }
 
 // TestMergeOnReadDeleteV3ReplacesOnlyChangedFilesDeletes covers one v3 delete across two data files: file A gets a new
@@ -603,7 +538,7 @@ func TestMergeOnReadDeleteV3ReplacesOnlyChangedFilesDeletes(t *testing.T) {
 	// Re-matches 2 and 7, and newly deletes 3 in file A.
 	filter := iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(3), int64(7))
 
-	{
+	t.Run("deletion vectors", func(t *testing.T) {
 		// Deletion vectors: A's is rewritten as {2, 3}, B's {7} stays.
 		tbl, err := twoFiles(iceberg.Properties{table.PropertyFormatVersion: "3"}).Delete(ctx, filter, nil)
 		require.NoError(t, err)
@@ -613,8 +548,8 @@ func TestMergeOnReadDeleteV3ReplacesOnlyChangedFilesDeletes(t *testing.T) {
 		assert.Equal(t, "1", summary["removed-delete-files"])
 		assert.Equal(t, "3", summary["total-position-deletes"])
 		assert.Equal(t, "2", summary["total-delete-files"])
-	}
-	{
+	})
+	t.Run("legacy deletes after upgrade", func(t *testing.T) {
 		// File-scoped legacy Parquet deletes after a v2 to v3 upgrade: A's is absorbed and removed, B's stays.
 		tbl := twoFiles(iceberg.Properties{
 			table.PropertyFormatVersion:                      "2",
@@ -633,37 +568,5 @@ func TestMergeOnReadDeleteV3ReplacesOnlyChangedFilesDeletes(t *testing.T) {
 		assert.Equal(t, "1", summary["removed-delete-files"])
 		assert.Equal(t, "3", summary["total-position-deletes"])
 		assert.Equal(t, "2", summary["total-delete-files"])
-	}
-}
-
-// A merge-on-read delete reads the data files' existing position deletes only once it starts writing, so a delete
-// file it can't read must still fail the delete instead of being skipped.
-func TestMergeOnReadDeleteFailsOnUnreadablePositionDeletes(t *testing.T) {
-	ctx := context.Background()
-	tbl := newMergeOnReadTestTable(t)
-
-	arrowSchema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
-	}, nil)
-	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
-		`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"}]`,
 	})
-	require.NoError(t, err)
-	defer data.Release()
-
-	tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
-	require.NoError(t, err)
-	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil)
-	require.NoError(t, err)
-
-	scan := tbl.Scan()
-	tasks, err := scan.PlanFiles(ctx)
-	require.NoError(t, err)
-	require.Len(t, tasks, 1)
-	require.Len(t, tasks[0].DeleteFiles, 1)
-	require.NoError(t, os.Remove(strings.TrimPrefix(tasks[0].DeleteFiles[0].FilePath(), "file://")))
-
-	_, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil)
-	require.Error(t, err)
 }

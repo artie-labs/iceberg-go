@@ -20,6 +20,7 @@ package table
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
@@ -82,7 +83,7 @@ func TestPartitionResidualEvaluatorElidesSatisfiedIdentityPredicate(t *testing.T
 
 func TestPartitionResidualEvaluatorNormalizesDecodedLiteralValues(t *testing.T) {
 	schema := iceberg.NewSchema(1, iceberg.NestedField{
-		ID: 1, Name: "price", Type: iceberg.DecimalTypeOf(10, 2),
+		ID: 1, Name: "price", Type: iceberg.MustDecimalTypeOf(10, 2),
 	})
 	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 		SourceIDs: []int{1}, FieldID: 1000, Name: "price", Transform: iceberg.IdentityTransform{},
@@ -98,10 +99,10 @@ func TestPartitionResidualEvaluatorNormalizesDecodedLiteralValues(t *testing.T) 
 }
 
 func TestPartitionResidualEvaluatorHandlesNestedIdentityFields(t *testing.T) {
-	nested := &iceberg.StructType{FieldList: []iceberg.NestedField{
-		{ID: 2, Name: "tenant_id", Type: iceberg.PrimitiveTypes.String},
-		{ID: 3, Name: "amount", Type: iceberg.PrimitiveTypes.Int64},
-	}}
+	nested := iceberg.NewStructType(
+		iceberg.NestedField{ID: 2, Name: "tenant_id", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "amount", Type: iceberg.PrimitiveTypes.Int64},
+	)
 	schema := iceberg.NewSchema(1, iceberg.NestedField{
 		ID: 1, Name: "details", Type: nested,
 	})
@@ -137,6 +138,19 @@ func TestPartitionResidualEvaluatorLeavesMismatchedTransformsUnchanged(t *testin
 	evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
 	require.NoError(t, err)
 	assert.Nil(t, evaluator)
+}
+
+func TestPartitionResidualEvaluatorSkipsInvalidBuiltInMultiSourceField(t *testing.T) {
+	schema := partitionResidualTestSchema()
+	var spec iceberg.PartitionSpec
+	require.NoError(t, json.Unmarshal([]byte(`{"spec-id":1,"fields":[{"source-ids":[1,2],"field-id":1000,"name":"tenant_bucket","transform":"bucket[16]"}]}`), &spec))
+	filter, err := iceberg.BindExpr(schema,
+		iceberg.EqualTo(iceberg.Reference("tenant_id"), "acme"), true)
+	require.NoError(t, err)
+
+	evaluator, err := newPartitionResidualEvaluator(schema, &spec, filter, true)
+	require.NoError(t, err)
+	assert.Nil(t, evaluator, "an invalid historical field must not simplify row filters")
 }
 
 func TestPartitionResidualEvaluatorSimplifiesBooleanCombinations(t *testing.T) {
@@ -372,7 +386,7 @@ func TestPlanFilesLocalPopulatesPartitionResidual(t *testing.T) {
 	dataFile := newTestDataFile(t, spec, dataPath, map[int]any{1000: int32(5)})
 	entry := iceberg.NewManifestEntryBuilder(
 		iceberg.EntryStatusADDED, &snapshotID, dataFile,
-	).SequenceNum(1).Build()
+	).DataSequenceNumber(1).Build()
 
 	var manifestBuffer bytes.Buffer
 	manifest, err := iceberg.WriteManifest(
@@ -380,7 +394,7 @@ func TestPlanFilesLocalPopulatesPartitionResidual(t *testing.T) {
 		[]iceberg.ManifestEntry{entry},
 	)
 	require.NoError(t, err)
-	require.NoError(t, fs.WriteFile(manifestPath, manifestBuffer.Bytes()))
+	require.NoError(t, fs.WriteFile(context.Background(), manifestPath, manifestBuffer.Bytes()))
 
 	var listBuffer bytes.Buffer
 	sequenceNumber := int64(1)
@@ -388,7 +402,7 @@ func TestPlanFilesLocalPopulatesPartitionResidual(t *testing.T) {
 		2, &listBuffer, snapshotID, nil, &sequenceNumber, 0,
 		[]iceberg.ManifestFile{manifest},
 	))
-	require.NoError(t, fs.WriteFile(manifestListPath, listBuffer.Bytes()))
+	require.NoError(t, fs.WriteFile(context.Background(), manifestListPath, listBuffer.Bytes()))
 
 	tasks, err := scan.PlanFiles(context.Background())
 	require.NoError(t, err)

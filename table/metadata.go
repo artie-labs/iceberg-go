@@ -33,6 +33,7 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
 )
 
@@ -312,8 +313,8 @@ func partitionSpecIndexPosition(index *partitionSpecIndexData, specs []iceberg.P
 //
 // https://iceberg.apache.org/spec/#iceberg-table-spec
 type Metadata interface {
-	// Version indicates the version of this metadata, 1 for V1, 2 for V2, etc.
-	Version() int
+	// FormatVersion returns the Iceberg table format version (1, 2, 3, etc.).
+	FormatVersion() int
 	// TableUUID returns a UUID that identifies the table, generated when the
 	// table is created. Implementations must throw an exception if a table's
 	// UUID does not match the expected UUID after refreshing metadata.
@@ -431,15 +432,20 @@ type MetadataBuilder struct {
 	props              iceberg.Properties
 	snapshotList       []Snapshot
 	snapshotIndex      *snapshotIndexData // Derived from snapshotList; not serialized.
-	currentSnapshotID  *int64
-	snapshotLog        []SnapshotLogEntry
-	metadataLog        []MetadataLogEntry
-	sortOrderList      []SortOrder
-	defaultSortOrderID int
-	refs               map[string]SnapshotRef
-	statisticsList     []StatisticsFile
-	partitionStatsList []PartitionStatisticsFile
-	encryptionKeyList  []EncryptionKey
+	deferredSnapshots  *deferredSnapshotState
+	// removedDeferredSnapshotIDs contains tombstones only for IDs in the
+	// immutable deferred base. Additions are derived from snapshotList at Build
+	// time so snapshotList remains the builder's single mutable source of truth.
+	removedDeferredSnapshotIDs map[int64]struct{}
+	currentSnapshotID          *int64
+	snapshotLog                []SnapshotLogEntry
+	metadataLog                []MetadataLogEntry
+	sortOrderList              []SortOrder
+	defaultSortOrderID         int
+	refs                       map[string]SnapshotRef
+	statisticsList             []StatisticsFile
+	partitionStatsList         []PartitionStatisticsFile
+	encryptionKeyList          []EncryptionKey
 
 	previousFileEntry *MetadataLogEntry
 	// >v1 specific
@@ -491,7 +497,7 @@ func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*Me
 	b := &MetadataBuilder{}
 	b.base = metadata
 
-	b.formatVersion = metadata.Version()
+	b.formatVersion = metadata.FormatVersion()
 	b.uuid = metadata.TableUUID()
 	b.loc = metadata.Location()
 	b.lastUpdatedMS = 0
@@ -515,11 +521,14 @@ func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*Me
 		if b.props == nil {
 			b.props = iceberg.Properties{}
 		}
-		snapshots, err := common.snapshotsForMarshal()
-		if err != nil {
-			return nil, err
+		b.snapshotList = cloneSnapshots(common.SnapshotList)
+		if common.deferredSnapshots != nil {
+			b.deferredSnapshots = common.deferredSnapshots
+			b.removedDeferredSnapshotIDs = make(map[int64]struct{})
+			if common.snapshotOverlay != nil {
+				maps.Copy(b.removedDeferredSnapshotIDs, common.snapshotOverlay.removed)
+			}
 		}
-		b.snapshotList = cloneSnapshots(snapshots)
 		b.snapshotLog = cloneCollected(common.SnapshotLog)
 		b.metadataLog = cloneCollected(common.MetadataLog)
 		b.sortOrderList = cloneSortOrders(common.SortOrderList)
@@ -532,16 +541,16 @@ func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*Me
 			b.encryptionKeyList = cloneEncryptionKeys(common.EncryptionKeyList)
 		}
 		b.snapshotIndex = buildSnapshotIndex(b.snapshotList)
-		if metadata.Version() > 1 {
+		if metadata.FormatVersion() > 1 {
 			seq := metadata.LastSequenceNumber()
 			b.lastSequenceNumber = &seq
 		}
-		if metadata.Version() >= 3 {
+		if metadata.FormatVersion() >= 3 {
 			nextRowID := metadata.NextRowID()
 			b.nextRowID = &nextRowID
 		}
 		if common.CurrentSnapshotID != nil {
-			if _, ok := snapshotIndexPosition(b.snapshotIndex, b.snapshotList, *common.CurrentSnapshotID); ok {
+			if b.containsSnapshotID(*common.CurrentSnapshotID) {
 				b.currentSnapshotID = clonePtr(common.CurrentSnapshotID)
 			}
 		}
@@ -560,11 +569,11 @@ func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*Me
 		b.snapshotIndex = buildSnapshotIndex(b.snapshotList)
 		b.sortOrderList = slices.Clone(metadata.SortOrders())
 		b.defaultSortOrderID = metadata.DefaultSortOrder()
-		if metadata.Version() > 1 {
+		if metadata.FormatVersion() > 1 {
 			seq := metadata.LastSequenceNumber()
 			b.lastSequenceNumber = &seq
 		}
-		if metadata.Version() >= 3 {
+		if metadata.FormatVersion() >= 3 {
 			nextRowID := metadata.NextRowID()
 			b.nextRowID = &nextRowID
 		}
@@ -578,6 +587,7 @@ func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*Me
 		b.partitionStatsList = slices.Collect(metadata.PartitionStatistics())
 		b.encryptionKeyList = slices.Collect(metadata.EncryptionKeys())
 	}
+	b.lastColumnId = columnIDFloor(b.lastColumnId, b.schemaList)
 	b.schemaIndex = buildSchemaIndex(b.schemaList)
 
 	b.partitionSpecIndex = buildPartitionSpecIndex(b.specs)
@@ -612,35 +622,37 @@ func (b *MetadataBuilder) clone() *MetadataBuilder {
 	}
 
 	cloned := &MetadataBuilder{
-		base:                 b.base,
-		updates:              append([]Update(nil), b.updates...),
-		formatVersion:        b.formatVersion,
-		uuid:                 b.uuid,
-		loc:                  b.loc,
-		lastUpdatedMS:        b.lastUpdatedMS,
-		lastColumnId:         b.lastColumnId,
-		schemaList:           slices.Clone(b.schemaList),
-		currentSchemaID:      b.currentSchemaID,
-		specs:                slices.Clone(b.specs),
-		defaultSpecID:        b.defaultSpecID,
-		lastPartitionID:      clonePtr(b.lastPartitionID),
-		props:                maps.Clone(b.props),
-		snapshotList:         slices.Clone(b.snapshotList),
-		currentSnapshotID:    clonePtr(b.currentSnapshotID),
-		snapshotLog:          slices.Clone(b.snapshotLog),
-		metadataLog:          slices.Clone(b.metadataLog),
-		sortOrderList:        slices.Clone(b.sortOrderList),
-		defaultSortOrderID:   b.defaultSortOrderID,
-		refs:                 maps.Clone(b.refs),
-		statisticsList:       slices.Clone(b.statisticsList),
-		partitionStatsList:   slices.Clone(b.partitionStatsList),
-		encryptionKeyList:    slices.Clone(b.encryptionKeyList),
-		previousFileEntry:    clonePtr(b.previousFileEntry),
-		lastSequenceNumber:   clonePtr(b.lastSequenceNumber),
-		nextRowID:            clonePtr(b.nextRowID),
-		lastAddedSchemaID:    clonePtr(b.lastAddedSchemaID),
-		lastAddedPartitionID: clonePtr(b.lastAddedPartitionID),
-		lastAddedSortOrderID: clonePtr(b.lastAddedSortOrderID),
+		base:                       b.base,
+		updates:                    append([]Update(nil), b.updates...),
+		formatVersion:              b.formatVersion,
+		uuid:                       b.uuid,
+		loc:                        b.loc,
+		lastUpdatedMS:              b.lastUpdatedMS,
+		lastColumnId:               b.lastColumnId,
+		schemaList:                 slices.Clone(b.schemaList),
+		currentSchemaID:            b.currentSchemaID,
+		specs:                      slices.Clone(b.specs),
+		defaultSpecID:              b.defaultSpecID,
+		lastPartitionID:            clonePtr(b.lastPartitionID),
+		props:                      maps.Clone(b.props),
+		snapshotList:               slices.Clone(b.snapshotList),
+		deferredSnapshots:          b.deferredSnapshots,
+		removedDeferredSnapshotIDs: maps.Clone(b.removedDeferredSnapshotIDs),
+		currentSnapshotID:          clonePtr(b.currentSnapshotID),
+		snapshotLog:                slices.Clone(b.snapshotLog),
+		metadataLog:                slices.Clone(b.metadataLog),
+		sortOrderList:              slices.Clone(b.sortOrderList),
+		defaultSortOrderID:         b.defaultSortOrderID,
+		refs:                       maps.Clone(b.refs),
+		statisticsList:             slices.Clone(b.statisticsList),
+		partitionStatsList:         slices.Clone(b.partitionStatsList),
+		encryptionKeyList:          slices.Clone(b.encryptionKeyList),
+		previousFileEntry:          clonePtr(b.previousFileEntry),
+		lastSequenceNumber:         clonePtr(b.lastSequenceNumber),
+		nextRowID:                  clonePtr(b.nextRowID),
+		lastAddedSchemaID:          clonePtr(b.lastAddedSchemaID),
+		lastAddedPartitionID:       clonePtr(b.lastAddedPartitionID),
+		lastAddedSortOrderID:       clonePtr(b.lastAddedSortOrderID),
 	}
 	if b.schemaIndex != nil {
 		cloned.schemaIndex = &schemaIndexData{
@@ -702,14 +714,24 @@ func (b *MetadataBuilder) nextSequenceNumber() int64 {
 }
 
 func (b *MetadataBuilder) newSnapshotID() int64 {
-	b.ensureSnapshotIndex()
-
 	for {
 		snapshotID := generateSnapshotID()
-		if _, exists := b.snapshotIndex.positions[snapshotID]; !exists {
+		if !b.containsSnapshotID(snapshotID) {
 			return snapshotID
 		}
 	}
+}
+
+func (b *MetadataBuilder) containsSnapshotID(id int64) bool {
+	b.ensureSnapshotIndex()
+	if _, ok := snapshotIndexPosition(b.snapshotIndex, b.snapshotList, id); ok {
+		return true
+	}
+	if _, removed := b.removedDeferredSnapshotIDs[id]; removed {
+		return false
+	}
+
+	return b.deferredSnapshots != nil && b.deferredSnapshots.containsID(id)
 }
 
 func (b *MetadataBuilder) ensureSchemaIndex() {
@@ -791,6 +813,11 @@ func (b *MetadataBuilder) AddSchema(schema *iceberg.Schema) error {
 	if err := checkSchemaCompatibility(schema, b.formatVersion); err != nil {
 		return err
 	}
+	// The schema is stored with the caller's IDs, and reading metadata rejects
+	// duplicate IDs, including 0 and negatives, so reject them here too.
+	if err := validateUniqueFieldIDs(schema); err != nil {
+		return err
+	}
 
 	newSchemaID := b.reuseOrCreateNewSchemaID(schema)
 
@@ -803,7 +830,7 @@ func (b *MetadataBuilder) AddSchema(schema *iceberg.Schema) error {
 		return nil
 	}
 
-	b.lastColumnId = max(b.lastColumnId, schema.HighestFieldID())
+	b.lastColumnId = max(columnIDFloor(b.lastColumnId, b.schemaList), schema.HighestFieldID())
 
 	schema.ID = newSchemaID
 
@@ -827,6 +854,18 @@ func partitionFieldIDFloor(lastPartitionID *int, specs []iceberg.PartitionSpec) 
 	}
 	for _, spec := range specs {
 		floor = max(floor, spec.LastAssignedFieldID())
+	}
+
+	return floor
+}
+
+// columnIDFloor returns an allocation floor for new field IDs that accounts
+// for the persisted last-column-id and every field ID in schema history, so
+// a stale counter can never cause an ID to be reused.
+func columnIDFloor(lastColumnID int, schemas []*iceberg.Schema) int {
+	floor := lastColumnID
+	for _, schema := range schemas {
+		floor = max(floor, schema.HighestFieldID())
 	}
 
 	return floor
@@ -933,10 +972,11 @@ func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate
 	} else if b.formatVersion >= 2 &&
 		snapshot.ParentSnapshotID != nil &&
 		snapshot.SequenceNumber <= lastSeqNum {
-		return fmt.Errorf("can't add snapshot with sequence number %d, must be > than last sequence number %d",
-			snapshot.SequenceNumber, lastSeqNum)
+		return fmt.Errorf("%w: can't add snapshot with sequence number %d, must be > than last sequence number %d",
+			ErrCommitFailed, snapshot.SequenceNumber, lastSeqNum)
 	}
 
+	// Not retryable: replay renews only producer snapshots' timestamps.
 	if len(b.snapshotLog) > 0 {
 		last := b.snapshotLog[len(b.snapshotLog)-1]
 		if (snapshot.TimestampMs - last.TimestampMs) < -oneMinuteInMs {
@@ -992,7 +1032,11 @@ func (b *MetadataBuilder) validateAndUpdateRowLineage(snapshot *Snapshot) error 
 
 	nextRowID := b.currentNextRowID()
 	if *snapshot.FirstRowID < nextRowID {
-		return fmt.Errorf("%w: first-row-id %d is behind table next-row-id %d",
+		return fmt.Errorf("%w: %w: first-row-id %d is behind table next-row-id %d",
+			ErrCommitFailed, ErrInvalidRowLineage, *snapshot.FirstRowID, nextRowID)
+	}
+	if *snapshot.FirstRowID > nextRowID {
+		return fmt.Errorf("%w: first-row-id %d is ahead of table next-row-id %d",
 			ErrInvalidRowLineage, *snapshot.FirstRowID, nextRowID)
 	}
 
@@ -1044,8 +1088,13 @@ func (b *MetadataBuilder) NextRowID() int64 {
 }
 
 func (b *MetadataBuilder) RemoveSnapshots(snapshotIds []int64, postCommit bool) error {
-	removedIDs := make(map[int64]struct{}, len(snapshotIds))
-	for _, snapshotID := range snapshotIds {
+	return b.removeSnapshotsInternal(NewRemoveSnapshotsUpdate(snapshotIds, postCommit))
+}
+
+// Stage u itself because it carries the expired snapshots that cleanup reads.
+func (b *MetadataBuilder) removeSnapshotsInternal(u *removeSnapshotsUpdate) error {
+	removedIDs := make(map[int64]struct{}, len(u.SnapshotIDs))
+	for _, snapshotID := range u.SnapshotIDs {
 		removedIDs[snapshotID] = struct{}{}
 	}
 
@@ -1064,17 +1113,19 @@ func (b *MetadataBuilder) RemoveSnapshots(snapshotIds []int64, postCommit bool) 
 	if len(b.snapshotList) != previousSnapshotCount {
 		b.snapshotIndex = buildSnapshotIndex(b.snapshotList)
 	}
-	// Snapshot-log pruning is deferred to updateSnapshotLog during Build so
-	// removed entries remain available when trimming history gaps.
-
-	validSnapshotIDs := make(map[int64]struct{}, len(b.snapshotList))
-	for _, snapshot := range b.snapshotList {
-		validSnapshotIDs[snapshot.SnapshotID] = struct{}{}
+	if b.deferredSnapshots != nil {
+		for id := range removedIDs {
+			if b.deferredSnapshots.containsID(id) {
+				b.removedDeferredSnapshotIDs[id] = struct{}{}
+			}
+		}
 	}
+	// Snapshot-log pruning is deferred to updatedSnapshotLog during Build so
+	// removed entries remain available when trimming history gaps.
 
 	newRefs := make(map[string]SnapshotRef, len(b.refs))
 	for name, ref := range b.refs {
-		if _, ok := validSnapshotIDs[ref.SnapshotID]; ok {
+		if b.containsSnapshotID(ref.SnapshotID) {
 			newRefs[name] = ref
 		}
 	}
@@ -1093,7 +1144,7 @@ func (b *MetadataBuilder) RemoveSnapshots(snapshotIds []int64, postCommit bool) 
 		return ok
 	})
 
-	b.updates = append(b.updates, NewRemoveSnapshotsUpdate(snapshotIds, postCommit))
+	b.updates = append(b.updates, u)
 
 	return nil
 }
@@ -1110,8 +1161,8 @@ func (b *MetadataBuilder) AddSortOrder(sortOrder *SortOrder) error {
 		// do NOT emit an add-sort-order update (REST catalogs reject
 		// adding a sort order under an existing ID). Record it as
 		// last-added so a following SetDefaultSortOrderID(-1) resolves
-		// to the reused ID; SetDefaultSortOrderID encodes the concrete
-		// ID in that case because no add update precedes it.
+		// to the reused ID. The set-default update uses a concrete ID
+		// if the last serialized add was for a different order.
 		sortOrder.orderID = newOrderID
 		b.lastAddedSortOrderID = &newOrderID
 
@@ -1141,7 +1192,7 @@ func (b *MetadataBuilder) RemoveProperties(keys []string) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	for _, reserved := range ReservedProperties {
+	for _, reserved := range reservedProperties {
 		if slices.Contains(keys, reserved) {
 			return fmt.Errorf("can't remove reserved property %s", reserved)
 		}
@@ -1197,11 +1248,10 @@ func (b *MetadataBuilder) SetDefaultSortOrderID(defaultSortOrderID int) error {
 		return fmt.Errorf("%w: can't set default sort order to sort order with id %d: %w", iceberg.ErrInvalidArgument, defaultSortOrderID, err)
 	}
 
-	// Encode -1 ("last added") only when this builder actually emitted
-	// an add-sort-order update for that ID; when the last AddSortOrder
-	// reused an existing order no add update precedes this one, so the
-	// payload must carry the concrete ID to stay self-contained.
-	if b.lastAddedSortOrderID != nil && defaultSortOrderID == *b.lastAddedSortOrderID && b.hasAddSortOrderUpdate(defaultSortOrderID) {
+	// -1 refers to the most recently emitted add-sort-order update, not
+	// the most recent call to AddSortOrder. Reusing an older order after
+	// adding another one must use its concrete ID in the commit payload.
+	if b.lastAddedSortOrderID != nil && defaultSortOrderID == *b.lastAddedSortOrderID && b.lastEmittedSortOrderIDIs(defaultSortOrderID) {
 		b.updates = append(b.updates, NewSetDefaultSortOrderUpdate(-1))
 	} else {
 		b.updates = append(b.updates, NewSetDefaultSortOrderUpdate(defaultSortOrderID))
@@ -1314,7 +1364,7 @@ func (b *MetadataBuilder) SetProperties(props iceberg.Properties) error {
 		return nil
 	}
 
-	for _, key := range ReservedProperties {
+	for _, key := range reservedProperties {
 		if _, ok := props[key]; ok {
 			return fmt.Errorf("%w: can't set reserved property %s", iceberg.ErrInvalidArgument, key)
 		}
@@ -1373,8 +1423,8 @@ func (b *MetadataBuilder) SetSnapshotRef(
 	options ...setSnapshotRefOption,
 ) error {
 	ref := SnapshotRef{
-		SnapshotID:      snapshotID,
-		SnapshotRefType: refType,
+		SnapshotID: snapshotID,
+		Type:       refType,
 	}
 	for _, opt := range options {
 		if err := opt(&ref); err != nil {
@@ -1383,6 +1433,9 @@ func (b *MetadataBuilder) SetSnapshotRef(
 	}
 	if err := ref.validate(); err != nil {
 		return fmt.Errorf("%w: invalid snapshot ref: %w", iceberg.ErrInvalidArgument, err)
+	}
+	if name == MainBranch && ref.Type != BranchRef {
+		return fmt.Errorf("%w: main snapshot ref must be a branch", iceberg.ErrInvalidArgument)
 	}
 
 	var maxRefAgeMs, maxSnapshotAgeMs int64
@@ -1439,7 +1492,7 @@ func (b *MetadataBuilder) SetSnapshotRef(
 func (b *MetadataBuilder) NewRetainingSnapshotRefUpdate(name string, snapshotID int64, refType RefType) *setSnapshotRefUpdate {
 	var maxRefAgeMs, maxSnapshotAgeMs int64
 	var minSnapshotsToKeep int
-	if existing, ok := b.refs[name]; ok && existing.SnapshotRefType == refType {
+	if existing, ok := b.refs[name]; ok && existing.Type == refType {
 		if existing.MaxRefAgeMs != nil {
 			maxRefAgeMs = *existing.MaxRefAgeMs
 		}
@@ -1490,6 +1543,43 @@ func (b *MetadataBuilder) SetLastUpdatedMS() *MetadataBuilder {
 	return b
 }
 
+func (b *MetadataBuilder) deferredSnapshotOverlay() *deferredSnapshotOverlay {
+	if b.deferredSnapshots == nil {
+		return nil
+	}
+
+	additions := make([]Snapshot, 0)
+	for _, snapshot := range b.snapshotList {
+		_, removedBase := b.removedDeferredSnapshotIDs[snapshot.SnapshotID]
+		if removedBase || !b.deferredSnapshots.containsID(snapshot.SnapshotID) {
+			additions = append(additions, snapshot)
+		}
+	}
+	if len(additions) == 0 && len(b.removedDeferredSnapshotIDs) == 0 {
+		return nil
+	}
+
+	return &deferredSnapshotOverlay{
+		additions: cloneSnapshots(additions),
+		removed:   maps.Clone(b.removedDeferredSnapshotIDs),
+	}
+}
+
+// snapshotsForFullScan intentionally materializes deferred history for builder
+// operations, such as expiration, whose result depends on every snapshot.
+func (b *MetadataBuilder) snapshotsForFullScan() ([]Snapshot, error) {
+	if b.deferredSnapshots == nil {
+		return b.snapshotList, nil
+	}
+
+	snapshots, _, err := b.deferredSnapshots.load()
+	if err != nil {
+		return nil, err
+	}
+
+	return b.deferredSnapshotOverlay().apply(snapshots), nil
+}
+
 func (b *MetadataBuilder) buildCommonMetadata() (*commonMetadata, error) {
 	b.ensureSchemaIndex()
 	if b.schemaIndex != nil {
@@ -1509,20 +1599,36 @@ func (b *MetadataBuilder) buildCommonMetadata() (*commonMetadata, error) {
 	}
 	defaultSpecID := b.defaultSpecID
 
-	if err := b.updateSnapshotLog(); err != nil {
+	snapshotLog, err := b.updatedSnapshotLog()
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
 
+	// If no change has set lastUpdatedMS yet, the first Build sets it and keeps it on
+	// the builder on purpose (Java's TableMetadata.Builder does the same), so repeated
+	// builds of the same changes report the same time. After that only AddSnapshot,
+	// SetSnapshotRef on main and SetLastUpdatedMS move it: a later SetProperties or
+	// AddSchema followed by another Build still reports the first Build's time.
 	if b.lastUpdatedMS == 0 {
 		b.lastUpdatedMS = time.Now().UnixMilli()
 	}
 
+	// Build may run more than once on the same builder, so the log is extended on a
+	// copy. Appending to b.metadataLog would add the previous file again on every call.
+	metadataLog := slices.Clone(b.metadataLog)
 	if b.previousFileEntry != nil && b.HasChanges() {
 		maxMetadataLogEntries := max(1,
 			b.props.GetInt(
 				MetadataPreviousVersionsMaxKey, MetadataPreviousVersionsMaxDefault))
-		b.AppendMetadataLog(*b.previousFileEntry)
-		b.TrimMetadataLogs(maxMetadataLogEntries)
+		metadataLog = trimMetadataLog(append(metadataLog, *b.previousFileEntry), maxMetadataLogEntries)
+	}
+	snapshotList := b.snapshotList
+	snapshotIndex := b.snapshotIndex
+	if b.deferredSnapshots != nil {
+		// Deferred builders remain mutable after Build. Keep the eagerly known
+		// snapshots in built metadata independent from later overlay mutations.
+		snapshotList = cloneSnapshots(b.snapshotList)
+		snapshotIndex = buildSnapshotIndex(snapshotList)
 	}
 
 	return &commonMetadata{
@@ -1539,11 +1645,13 @@ func (b *MetadataBuilder) buildCommonMetadata() (*commonMetadata, error) {
 		DefaultSpecID:      defaultSpecID,
 		LastPartitionID:    b.lastPartitionID,
 		Props:              b.props,
-		SnapshotList:       b.snapshotList,
-		snapshotIndex:      b.snapshotIndex,
+		SnapshotList:       snapshotList,
+		snapshotIndex:      snapshotIndex,
+		deferredSnapshots:  b.deferredSnapshots,
+		snapshotOverlay:    b.deferredSnapshotOverlay(),
 		CurrentSnapshotID:  b.currentSnapshotID,
-		SnapshotLog:        b.snapshotLog,
-		MetadataLog:        b.metadataLog,
+		SnapshotLog:        snapshotLog,
+		MetadataLog:        metadataLog,
 		SortOrderList:      b.sortOrderList,
 		DefaultSortOrderID: b.defaultSortOrderID,
 		SnapshotRefs:       b.refs,
@@ -1553,7 +1661,13 @@ func (b *MetadataBuilder) buildCommonMetadata() (*commonMetadata, error) {
 	}, nil
 }
 
-func (b *MetadataBuilder) updateSnapshotLog() error {
+// updatedSnapshotLog returns the snapshot log with intermediate and removed
+// snapshots dropped. It leaves b.snapshotLog unchanged, so Build stays free of
+// side effects on the log. The result is always a new slice that never aliases
+// b.snapshotLog, including the slices.Clone when nothing is pruned, so callers
+// may modify it. The pruning is derived again from b.updates on every call, so
+// it relies on b.updates holding every change made through this builder.
+func (b *MetadataBuilder) updatedSnapshotLog() ([]SnapshotLogEntry, error) {
 	addedIDs := make(map[int64]struct{}, 2)
 	hasRemoved := false
 	for _, upd := range b.updates {
@@ -1573,14 +1687,9 @@ func (b *MetadataBuilder) updateSnapshotLog() error {
 		}
 	}
 	if len(intermediateIDs) != 0 || hasRemoved {
-		validSnapshotIDs := make(map[int64]struct{}, len(b.snapshotList))
-		for _, snapshot := range b.snapshotList {
-			validSnapshotIDs[snapshot.SnapshotID] = struct{}{}
-		}
-
 		newSnapsLog := make([]SnapshotLogEntry, 0, len(b.snapshotLog))
 		for _, s := range b.snapshotLog {
-			if _, ok := validSnapshotIDs[s.SnapshotID]; ok {
+			if b.containsSnapshotID(s.SnapshotID) {
 				if _, ok := intermediateIDs[s.SnapshotID]; !ok {
 					newSnapsLog = append(newSnapsLog, s)
 				}
@@ -1591,13 +1700,14 @@ func (b *MetadataBuilder) updateSnapshotLog() error {
 		if b.currentSnapshotID != nil && len(newSnapsLog) != 0 {
 			last := newSnapsLog[len(newSnapsLog)-1]
 			if last.SnapshotID != *b.currentSnapshotID {
-				return fmt.Errorf("%w: cannot set invalid snapshot log: latest entry is not the current snapshot", iceberg.ErrInvalidArgument)
+				return nil, fmt.Errorf("%w: cannot set invalid snapshot log: latest entry is not the current snapshot", iceberg.ErrInvalidArgument)
 			}
 		}
-		b.snapshotLog = newSnapsLog
+
+		return newSnapsLog, nil
 	}
 
-	return nil
+	return slices.Clone(b.snapshotLog), nil
 }
 
 func (b *MetadataBuilder) GetSchemaByID(id int) (*iceberg.Schema, error) {
@@ -1647,6 +1757,18 @@ func (b *MetadataBuilder) SnapshotByID(id int64) (*Snapshot, error) {
 
 		return &snapshot, nil
 	}
+	if _, removed := b.removedDeferredSnapshotIDs[id]; removed {
+		return nil, fmt.Errorf("%w: id %d", ErrSnapshotNotFound, id)
+	}
+	if b.deferredSnapshots != nil {
+		snapshot, err := b.deferredSnapshots.snapshotByID(id)
+		if err != nil {
+			return nil, err
+		}
+		if snapshot != nil {
+			return snapshot, nil
+		}
+	}
 
 	return nil, fmt.Errorf("%w: id %d", ErrSnapshotNotFound, id)
 }
@@ -1662,14 +1784,24 @@ func (b *MetadataBuilder) NameMapping() iceberg.NameMapping {
 	return nil
 }
 
-func (b *MetadataBuilder) TrimMetadataLogs(maxEntries int) *MetadataBuilder {
-	if len(b.metadataLog) <= maxEntries {
-		return b
-	}
+func validateNameMappingProperty(props iceberg.Properties, mapping iceberg.NameMapping) error {
+	return tblutils.ValidateNameMappingProperty(props, DefaultNameMappingKey, mapping, ErrInvalidMetadata)
+}
 
-	b.metadataLog = b.metadataLog[len(b.metadataLog)-maxEntries:]
+func (b *MetadataBuilder) TrimMetadataLogs(maxEntries int) *MetadataBuilder {
+	b.metadataLog = trimMetadataLog(b.metadataLog, maxEntries)
 
 	return b
+}
+
+// trimMetadataLog returns the newest maxEntries entries of log, leaving log itself
+// unchanged.
+func trimMetadataLog(log []MetadataLogEntry, maxEntries int) []MetadataLogEntry {
+	if len(log) <= maxEntries {
+		return log
+	}
+
+	return log[len(log)-maxEntries:]
 }
 
 func (b *MetadataBuilder) AppendMetadataLog(entry MetadataLogEntry) *MetadataBuilder {
@@ -1746,12 +1878,12 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 	}
 }
 
-// hasAddSortOrderUpdate reports whether this builder has emitted an
-// add-sort-order update for the given order ID.
-func (b *MetadataBuilder) hasAddSortOrderUpdate(orderID int) bool {
-	for _, u := range b.updates {
-		if a, ok := u.(*addSortOrderUpdate); ok && a.SortOrder.OrderID() == orderID {
-			return true
+// lastEmittedSortOrderIDIs reports whether the latest add-sort-order
+// update added orderID. A reused order may not be the last serialized add.
+func (b *MetadataBuilder) lastEmittedSortOrderIDIs(orderID int) bool {
+	for _, update := range slices.Backward(b.updates) {
+		if add, ok := update.(*addSortOrderUpdate); ok {
+			return add.SortOrder.OrderID() == orderID
 		}
 	}
 
@@ -1906,10 +2038,13 @@ func (b *MetadataBuilder) SetStatistics(stats StatisticsFile) error {
 // RemoveStatistics removes the statistics file associated with the given snapshot ID.
 // It is not an error if no such file exists.
 func (b *MetadataBuilder) RemoveStatistics(snapshotID int64) error {
+	previousLen := len(b.statisticsList)
 	b.statisticsList = slices.DeleteFunc(b.statisticsList, func(s StatisticsFile) bool {
 		return s.SnapshotID == snapshotID
 	})
-	b.updates = append(b.updates, NewRemoveStatisticsUpdate(snapshotID))
+	if len(b.statisticsList) != previousLen {
+		b.updates = append(b.updates, NewRemoveStatisticsUpdate(snapshotID))
+	}
 
 	return nil
 }
@@ -1940,10 +2075,13 @@ func (b *MetadataBuilder) SetPartitionStatistics(stats PartitionStatisticsFile) 
 // RemovePartitionStatistics removes the partition statistics file associated with the given
 // snapshot ID. It is not an error if no such file exists.
 func (b *MetadataBuilder) RemovePartitionStatistics(snapshotID int64) error {
+	previousLen := len(b.partitionStatsList)
 	b.partitionStatsList = slices.DeleteFunc(b.partitionStatsList, func(s PartitionStatisticsFile) bool {
 		return s.SnapshotID == snapshotID
 	})
-	b.updates = append(b.updates, NewRemovePartitionStatisticsUpdate(snapshotID))
+	if len(b.partitionStatsList) != previousLen {
+		b.updates = append(b.updates, NewRemovePartitionStatisticsUpdate(snapshotID))
+	}
 
 	return nil
 }
@@ -2048,7 +2186,10 @@ func ParseMetadataBytes(b []byte) (Metadata, error) {
 		return nil, err
 	}
 
-	var ret Metadata
+	var ret interface {
+		Metadata
+		json.Unmarshaler
+	}
 	switch formatVersion {
 	case 1:
 		ret = &metadataV1{}
@@ -2065,16 +2206,19 @@ func ParseMetadataBytes(b []byte) (Metadata, error) {
 		return nil, err
 	}
 
-	if err := json.Unmarshal(normalized, ret); err != nil {
+	// Preflight already checked JSON syntax. Call the decoder directly to avoid
+	// scanning the entire document again before entering UnmarshalJSON.
+	start, end := trimJSONSpan(normalized, 0, len(normalized))
+	if err := ret.UnmarshalJSON(normalized[start:end]); err != nil {
 		if errors.Is(err, ErrInvalidMetadata) {
 			return nil, err
 		}
 
 		return nil, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
-	if ret.Version() != formatVersion {
+	if ret.FormatVersion() != formatVersion {
 		return nil, fmt.Errorf("%w: preflight selected version %d, decoded version %d",
-			ErrInvalidMetadataFormatVersion, formatVersion, ret.Version())
+			ErrInvalidMetadataFormatVersion, formatVersion, ret.FormatVersion())
 	}
 
 	return ret, nil
@@ -2115,29 +2259,6 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	}
 
 	return metadata, formatVersion, nil
-}
-
-func requirePartitionSpecIDs(b []byte) error {
-	var metadata map[string]json.RawMessage
-	if err := json.Unmarshal(b, &metadata); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
-	}
-
-	return requirePartitionSpecIDsFromMetadata(metadata)
-}
-
-func requirePartitionSpecIDsFromMetadata(metadata map[string]json.RawMessage) error {
-	rawSpecs, ok := metadata["partition-specs"]
-	if !ok {
-		return nil
-	}
-
-	var specs []rawPartitionSpec
-	if err := json.Unmarshal(rawSpecs, &specs); err != nil {
-		return fmt.Errorf("%w: invalid partition-specs: %w", ErrInvalidMetadata, err)
-	}
-
-	return validatePartitionSpecIDs(specs)
 }
 
 type rawPartitionSpec struct {
@@ -2286,6 +2407,7 @@ type commonMetadata struct {
 	partitionSpecIndex *partitionSpecIndexData
 	snapshotIndex      *snapshotIndexData
 	deferredSnapshots  *deferredSnapshotState
+	snapshotOverlay    *deferredSnapshotOverlay
 }
 
 func (c *commonMetadata) metadataBuilderCommon() *commonMetadata { return c }
@@ -2525,6 +2647,9 @@ func (c *commonMetadata) SnapshotByID(id int64) *Snapshot {
 	if ok {
 		return cloneSnapshotPtr(&c.SnapshotList[i])
 	}
+	if c.snapshotOverlay != nil && c.snapshotOverlay.isRemoved(id) {
+		return nil
+	}
 	if c.deferredSnapshots != nil {
 		snapshot, err := c.deferredSnapshots.snapshotByID(id)
 		if err != nil {
@@ -2559,8 +2684,11 @@ func (c *commonMetadata) snapshotsForMarshal() ([]Snapshot, error) {
 	}
 
 	snapshots, _, err := c.deferredSnapshots.load()
+	if err != nil {
+		return nil, err
+	}
 
-	return snapshots, err
+	return c.snapshotOverlay.apply(snapshots), nil
 }
 
 func (c *commonMetadata) SnapshotByName(name string) *Snapshot {
@@ -2716,6 +2844,10 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 		value := *snapshot.AddedRows
 		clone.AddedRows = &value
 	}
+	if snapshot.KeyID != nil {
+		value := *snapshot.KeyID
+		clone.KeyID = &value
+	}
 	if snapshot.Summary != nil {
 		clone.Summary = &Summary{
 			Operation:  snapshot.Summary.Operation,
@@ -2833,8 +2965,8 @@ func (c *commonMetadata) preValidate() {
 	if c.CurrentSnapshotID != nil {
 		if _, ok := c.SnapshotRefs[MainBranch]; !ok {
 			c.SnapshotRefs[MainBranch] = SnapshotRef{
-				SnapshotID:      *c.CurrentSnapshotID,
-				SnapshotRefType: BranchRef,
+				SnapshotID: *c.CurrentSnapshotID,
+				Type:       BranchRef,
 			}
 		}
 	}
@@ -2932,8 +3064,8 @@ func (c *commonMetadata) constructRefs() {
 		_, ok := c.SnapshotRefs[MainBranch]
 		if !ok {
 			c.SnapshotRefs[MainBranch] = SnapshotRef{
-				SnapshotID:      *c.CurrentSnapshotID,
-				SnapshotRefType: BranchRef,
+				SnapshotID: *c.CurrentSnapshotID,
+				Type:       BranchRef,
 			}
 		}
 	}
@@ -3020,9 +3152,11 @@ func (c *commonMetadata) NameMapping() iceberg.NameMapping {
 	return nil
 }
 
-func (c *commonMetadata) Version() int { return c.FormatVersion }
-
 func (c *commonMetadata) checkMainRefMatchesCurrentSnapshot() error {
+	if ref, ok := c.SnapshotRefs[MainBranch]; ok && ref.Type != BranchRef {
+		return fmt.Errorf("%w: main snapshot ref must be a branch", ErrInvalidMetadata)
+	}
+
 	if c.CurrentSnapshotID != nil {
 		if ref, ok := c.SnapshotRefs[MainBranch]; ok {
 			if ref.SnapshotID != *c.CurrentSnapshotID {
@@ -3101,6 +3235,8 @@ func initMetadataV1Deser() *metadataV1 {
 	return &meta
 }
 
+func (m *metadataV1) FormatVersion() int { return m.commonMetadata.FormatVersion }
+
 func (m *metadataV1) LastSequenceNumber() int64 { return 0 }
 func (m *metadataV1) NextRowID() int64          { return 0 } // V1 doesn't support row lineage
 
@@ -3172,7 +3308,7 @@ func (m *metadataV1) UnmarshalJSON(b []byte) error {
 
 func (m *metadataV1) finishUnmarshal() error {
 	if err := rejectFieldsBeyondVersion(
-		m.FormatVersion,
+		m.commonMetadata.FormatVersion,
 		versionScopedField{name: "last-sequence-number", introduced: 2, present: m.commonMetadata.LastSequenceNumber != nil},
 		versionScopedField{name: "next-row-id", introduced: 3, present: m.commonMetadata.NextRowID != nil},
 		versionScopedField{name: "encryption-keys", introduced: 3, present: len(m.EncryptionKeyList) > 0},
@@ -3224,6 +3360,7 @@ func (m *metadataV1) ToV2() metadataV2 {
 	commonOut.SnapshotList = m.allSnapshots()
 	commonOut.snapshotIndex = buildSnapshotIndex(commonOut.SnapshotList)
 	commonOut.deferredSnapshots = nil
+	commonOut.snapshotOverlay = nil
 	commonOut.FormatVersion = 2
 	if commonOut.UUID == uuid.Nil {
 		commonOut.UUID = uuid.New()
@@ -3244,6 +3381,8 @@ func initMetadataV2Deser() *metadataV2 {
 		commonMetadata: initCommonMetadataForDeserialization(),
 	}
 }
+
+func (m *metadataV2) FormatVersion() int { return m.commonMetadata.FormatVersion }
 
 func (m *metadataV2) LastSequenceNumber() int64 { return m.LastSeqNum }
 func (m *metadataV2) NextRowID() int64          { return 0 } // V2 doesn't support row lineage
@@ -3281,7 +3420,7 @@ func (m *metadataV2) UnmarshalJSON(b []byte) error {
 
 func (m *metadataV2) finishUnmarshal() error {
 	if err := rejectFieldsBeyondVersion(
-		m.FormatVersion,
+		m.commonMetadata.FormatVersion,
 		versionScopedField{name: "next-row-id", introduced: 3, present: m.commonMetadata.NextRowID != nil},
 		versionScopedField{name: "encryption-keys", introduced: 3, present: len(m.EncryptionKeyList) > 0},
 	); err != nil {
@@ -3345,6 +3484,8 @@ func initMetadataV3Deser() *metadataV3 {
 	}
 }
 
+func (m *metadataV3) FormatVersion() int { return m.commonMetadata.FormatVersion }
+
 func (m *metadataV3) LastSequenceNumber() int64 { return m.LastSeqNum }
 func (m *metadataV3) NextRowID() int64 {
 	if m.NextRowIDValue == -1 {
@@ -3387,7 +3528,7 @@ func (m *metadataV3) UnmarshalJSON(b []byte) error {
 }
 
 func (m *metadataV3) finishUnmarshal() error {
-	if err := rejectFieldsBeyondVersion(m.FormatVersion); err != nil {
+	if err := rejectFieldsBeyondVersion(m.commonMetadata.FormatVersion); err != nil {
 		return err
 	}
 
@@ -3553,6 +3694,12 @@ func NewMetadataWithUUID(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, 
 		return nil, err
 	}
 
+	// reassignIDs looks up partition and sort columns by ID, so each ID must
+	// point to one field (#2393).
+	if err := validateUniqueFieldIDs(sc); err != nil {
+		return nil, err
+	}
+
 	reassignedIds, err := reassignIDs(sc, partitions, sortOrder)
 	if err != nil {
 		return nil, err
@@ -3602,13 +3749,13 @@ func NewMetadataWithUUID(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, 
 	return builder.Build()
 }
 
-type ReassignedIds struct {
+type ReassignedIDs struct {
 	schema        *iceberg.Schema
 	partitionSpec *iceberg.PartitionSpec
 	sortOrder     SortOrder
 }
 
-func reassignIDs(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrder SortOrder) (*ReassignedIds, error) {
+func reassignIDs(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrder SortOrder) (*ReassignedIDs, error) {
 	previousMapFn := sc.FindColumnName
 	freshSc, err := iceberg.AssignFreshSchemaIDs(sc, nil)
 	if err != nil {
@@ -3620,12 +3767,20 @@ func reassignIDs(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrde
 	}
 	opts := make([]iceberg.PartitionOption, 0)
 	for _, f := range partitions.Fields() {
-		var s string
-		var ok bool
-		if s, ok = previousMapFn(f.SourceID()); !ok {
-			return nil, fmt.Errorf("%w: partition source field %d not found in schema", ErrInvalidMetadata, f.SourceID())
+		sourceIDs := make([]int, len(f.SourceIDs))
+		for i, sourceID := range f.SourceIDs {
+			sourceName, ok := previousMapFn(sourceID)
+			if !ok {
+				return nil, fmt.Errorf("%w: partition source field %d not found in schema", ErrInvalidMetadata, sourceID)
+			}
+			freshField, ok := freshSc.FindFieldByName(sourceName)
+			if !ok {
+				return nil, fmt.Errorf("%w: partition source field %d (%s) not found in reassigned schema",
+					ErrInvalidMetadata, sourceID, sourceName)
+			}
+			sourceIDs[i] = freshField.ID
 		}
-		opts = append(opts, iceberg.AddPartitionFieldByName(s, f.Name, f.Transform, freshSc, nil))
+		opts = append(opts, iceberg.AddPartitionFieldBySourceIDs(sourceIDs, f.Name, f.Transform, freshSc, nil))
 	}
 	freshPartitions, err := iceberg.NewPartitionSpecOpts(opts...)
 	if err != nil {
@@ -3637,7 +3792,7 @@ func reassignIDs(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrde
 		return nil, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
 
-	return &ReassignedIds{
+	return &ReassignedIDs{
 		schema:        freshSc,
 		partitionSpec: &freshPartitions,
 		sortOrder:     freshSortOrder,

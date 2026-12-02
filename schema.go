@@ -50,19 +50,22 @@ type Schema struct {
 	idToName      atomic.Pointer[map[int]string]
 	idToField     atomic.Pointer[map[int]NestedField]
 	nameToID      atomic.Pointer[map[string]int]
-	nameToIDLower atomic.Pointer[map[string]int]
+	nameToIDLower atomic.Pointer[map[string]caseInsensitiveNameEntry]
 	idToAccessor  atomic.Pointer[map[int]accessor]
 
 	lazyIDToParent  func() (map[int]int, error)
 	lazyNameMapping func() NameMapping
 }
 
-// NewSchemaFromJsonFields constructs a new schema with the provided ID and fields in json form
-func NewSchemaFromJsonFields(id int, jsonFieldsStr string) (*Schema, error) {
+// NewSchemaFromJSONFields constructs a new schema with the provided ID and fields in JSON form.
+func NewSchemaFromJSONFields(id int, jsonFieldsStr string) (*Schema, error) {
 	var fields []NestedField
 	err := json.Unmarshal([]byte(jsonFieldsStr), &fields)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse schema JSON: %w", err)
+	}
+	if err := checkDuplicateFieldIDs(nil, fields); err != nil {
+		return nil, err
 	}
 
 	return NewSchema(id, fields...), nil
@@ -77,7 +80,14 @@ func NewSchema(id int, fields ...NestedField) *Schema {
 // NewSchemaWithIdentifiers constructs a new schema with the provided ID
 // and fields, along with a slice of field IDs to be listed as identifier
 // fields.
+//
+// The defaults of binary and fixed fields, including fields nested in structs,
+// lists and maps, are stored as hex strings when given as []byte,
+// [BinaryLiteral] or [FixedLiteral], the form they take in metadata JSON.
+// Byte slices inside other defaults are left as they are. The provided fields
+// and types are not modified.
 func NewSchemaWithIdentifiers(id int, identifierIDs []int, fields ...NestedField) *Schema {
+	fields, _ = normalizeDefaults(fields)
 	s := &Schema{ID: id, fields: fields, IdentifierFieldIDs: identifierIDs}
 	s.init()
 
@@ -92,18 +102,88 @@ func NewSchemaWithIdentifiers(id int, identifierIDs []int, fields ...NestedField
 	return s
 }
 
+// ValidateIdentifierFields enforces the identifier-field rules in the Iceberg
+// spec. Identifiers must be required primitive fields, excluding floats, and
+// may only be nested in required structs. Callers that construct temporary
+// schemas can defer this validation until reading or writing metadata.
+func (s *Schema) ValidateIdentifierFields() error {
+	if len(s.IdentifierFieldIDs) == 0 {
+		return nil
+	}
+
+	fieldsByID, err := IndexByID(s)
+	if err != nil {
+		return err
+	}
+	parents, err := IndexParents(s)
+	if err != nil {
+		return err
+	}
+
+	seen := make(map[int]struct{}, len(s.IdentifierFieldIDs))
+	for _, id := range s.IdentifierFieldIDs {
+		if _, exists := seen[id]; exists {
+			return fmt.Errorf("%w: duplicate identifier field id %d", ErrInvalidSchema, id)
+		}
+		seen[id] = struct{}{}
+
+		field, ok := fieldsByID[id]
+		if !ok {
+			return fmt.Errorf("%w: identifier field id %d does not exist", ErrInvalidSchema, id)
+		}
+		if _, primitive := field.Type.(PrimitiveType); !primitive {
+			return fmt.Errorf("%w: identifier field %q must be primitive", ErrInvalidSchema, field.Name)
+		}
+		if !field.Required {
+			return fmt.Errorf("%w: identifier field %q must be required", ErrInvalidSchema, field.Name)
+		}
+		switch field.Type.(type) {
+		case Float32Type, Float64Type, *Float32Type, *Float64Type:
+			return fmt.Errorf("%w: identifier field %q cannot be float or double", ErrInvalidSchema, field.Name)
+		}
+
+		for parentID, exists := parents[id]; exists; parentID, exists = parents[parentID] {
+			parent, ok := fieldsByID[parentID]
+			if !ok {
+				return fmt.Errorf("%w: identifier field %q has unknown parent %d", ErrInvalidSchema, field.Name, parentID)
+			}
+			if _, isStruct := parent.Type.(*StructType); !isStruct {
+				return fmt.Errorf("%w: identifier field %q cannot be nested in %q", ErrInvalidSchema, field.Name, parent.Name)
+			}
+			if !parent.Required {
+				return fmt.Errorf("%w: identifier field %q cannot be nested in optional field %q", ErrInvalidSchema, field.Name, parent.Name)
+			}
+		}
+	}
+
+	return nil
+}
+
 // checkDuplicateFieldIDs recursively walks a list of fields and returns an
 // error if any field ID appears more than once anywhere in the tree. The
 // seen map is lazily created on the first call so the top-level caller can
-// pass nil.
+// pass nil. IDs <= 0 are skipped, because they are used as unassigned
+// placeholders while a schema is being built (#879).
 func checkDuplicateFieldIDs(seen map[int]string, fields []NestedField) error {
+	return checkFieldIDs(seen, fields, false)
+}
+
+// checkAllDuplicateFieldIDs checks every ID, including 0 and negatives, for a
+// schema that is already complete. A schema read from metadata JSON has final
+// IDs, so a duplicate 0 is not a placeholder: it makes lookups by ID return an
+// arbitrary one of the two fields (#2540).
+func checkAllDuplicateFieldIDs(fields []NestedField) error {
+	return checkFieldIDs(nil, fields, true)
+}
+
+// checkFieldIDs is the shared walker. allIDs reports whether IDs <= 0 take
+// part in the uniqueness check.
+func checkFieldIDs(seen map[int]string, fields []NestedField, allIDs bool) error {
 	if seen == nil {
 		seen = make(map[int]string)
 	}
 	for _, f := range fields {
-		// Negative IDs (e.g. -1) are used as unassigned placeholders during
-		// schema construction; only positive IDs must be unique per the spec.
-		if f.ID > 0 {
+		if allIDs || f.ID > 0 {
 			if prev, ok := seen[f.ID]; ok {
 				return fmt.Errorf("%w: multiple fields for id %d: %s and %s",
 					ErrInvalidSchema, f.ID, prev, f.Name)
@@ -116,20 +196,20 @@ func checkDuplicateFieldIDs(seen map[int]string, fields []NestedField) error {
 		switch t := f.Type.(type) {
 		case *StructType:
 			if t != nil {
-				if err := checkDuplicateFieldIDs(seen, t.FieldList); err != nil {
+				if err := checkFieldIDs(seen, t.FieldList, allIDs); err != nil {
 					return err
 				}
 			}
 		case *ListType:
 			if t != nil {
 				elem := t.ElementField()
-				if err := checkDuplicateFieldIDs(seen, []NestedField{elem}); err != nil {
+				if err := checkFieldIDs(seen, []NestedField{elem}, allIDs); err != nil {
 					return err
 				}
 			}
 		case *MapType:
 			if t != nil {
-				if err := checkDuplicateFieldIDs(seen, []NestedField{t.KeyField(), t.ValueField()}); err != nil {
+				if err := checkFieldIDs(seen, []NestedField{t.KeyField(), t.ValueField()}, allIDs); err != nil {
 					return err
 				}
 			}
@@ -225,7 +305,24 @@ func (s *Schema) lazyIDToName() (map[int]string, error) {
 	return idx, nil
 }
 
-func (s *Schema) lazyNameToIDLower() (map[string]int, error) {
+// caseInsensitiveNameEntry stores a collision alongside its lowercase name.
+// Only lookups for that name fail; unrelated columns stay accessible.
+type caseInsensitiveNameEntry struct {
+	id              int
+	name            string
+	conflictingName string
+}
+
+func (e caseInsensitiveNameEntry) ambiguityError() error {
+	if e.conflictingName == "" {
+		return nil
+	}
+
+	return fmt.Errorf("%w: ambiguous case-insensitive field names %q and %q",
+		ErrInvalidSchema, e.name, e.conflictingName)
+}
+
+func (s *Schema) lazyNameToIDLower() (map[string]caseInsensitiveNameEntry, error) {
 	index := s.nameToIDLower.Load()
 	if index != nil {
 		return *index, nil
@@ -236,9 +333,26 @@ func (s *Schema) lazyNameToIDLower() (map[string]int, error) {
 		return nil, err
 	}
 
-	out := make(map[string]int)
-	for k, v := range idx {
-		out[strings.ToLower(k)] = v
+	names := make([]string, 0, len(idx))
+	for name := range idx {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	out := make(map[string]caseInsensitiveNameEntry, len(idx))
+	for _, name := range names {
+		id := idx[name]
+		lower := strings.ToLower(name)
+		if previous, exists := out[lower]; exists {
+			if previous.id != id && previous.conflictingName == "" {
+				previous.conflictingName = name
+				out[lower] = previous
+			}
+
+			continue
+		}
+
+		out[lower] = caseInsensitiveNameEntry{id: id, name: name}
 	}
 
 	s.nameToIDLower.Store(&out)
@@ -282,6 +396,10 @@ func (s *Schema) Fields() []NestedField   { return cloneFields(s.fields) }
 // FieldsRef returns the schema-owned fields for trusted internal callers.
 // The returned slice and everything reachable through the fields must be
 // treated as read-only.
+//
+// FieldsRef is for use by iceberg-go's own packages only: its sentinel argument
+// cannot be constructed outside this module. It is not covered by the module's
+// compatibility guarantees. Use [Schema.Fields] instead.
 func (s *Schema) FieldsRef(_ internal.SchemaRef) []NestedField { return s.fields }
 
 func (s *Schema) FieldIDs() []int {
@@ -291,13 +409,12 @@ func (s *Schema) FieldIDs() []int {
 }
 
 func (s *Schema) UnmarshalJSON(b []byte) error {
-	type Alias Schema
-	var decoded Schema
 	aux := struct {
-		Type   *string         `json:"type"`
-		Fields json.RawMessage `json:"fields"`
-		*Alias
-	}{Alias: (*Alias)(&decoded)}
+		Type               *string         `json:"type"`
+		Fields             json.RawMessage `json:"fields"`
+		ID                 int             `json:"schema-id"`
+		IdentifierFieldIDs []int           `json:"identifier-field-ids"`
+	}{}
 
 	if err := json.Unmarshal(b, &aux); err != nil {
 		return err
@@ -318,18 +435,28 @@ func (s *Schema) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: invalid schema fields: %w", ErrInvalidSchema, err)
 	}
 
-	if err := checkDuplicateFieldIDs(nil, fields); err != nil {
+	if err := checkAllDuplicateFieldIDs(fields); err != nil {
 		return err
 	}
 
-	decoded.fields = fields
-	if decoded.IdentifierFieldIDs == nil {
-		decoded.IdentifierFieldIDs = []int{}
+	// Java reads identifier IDs into a set. Ignore repeated IDs while
+	// preserving the order of their first occurrence in the JSON array.
+	ids := make([]int, 0, len(aux.IdentifierFieldIDs))
+	seenIDs := make(map[int]struct{}, len(aux.IdentifierFieldIDs))
+	for _, id := range aux.IdentifierFieldIDs {
+		if _, exists := seenIDs[id]; exists {
+			continue
+		}
+		seenIDs[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if err := (&Schema{fields: fields, IdentifierFieldIDs: ids}).ValidateIdentifierFields(); err != nil {
+		return err
 	}
 
-	s.ID = decoded.ID
-	s.IdentifierFieldIDs = decoded.IdentifierFieldIDs
-	s.fields = decoded.fields
+	s.ID = aux.ID
+	s.IdentifierFieldIDs = ids
+	s.fields = fields
 	s.idToName.Store(nil)
 	s.idToField.Store(nil)
 	s.nameToID.Store(nil)
@@ -350,17 +477,14 @@ func (s *Schema) MarshalJSON() ([]byte, error) {
 		fields = []NestedField{}
 	}
 
-	type Alias Schema
-
-	// Keep this literal in sync with every JSON-marshaled Schema field. Copying
-	// the whole Schema would also copy its lazy atomic caches after they are used.
-	aliasCopy := Alias{ID: s.ID, IdentifierFieldIDs: ids}
-
+	// Name every serialized field instead of encoding through an alias of
+	// Schema, so the wire format does not depend on which fields are exported.
 	return json.Marshal(struct {
-		Type   string        `json:"type"`
-		Fields []NestedField `json:"fields"`
-		*Alias
-	}{Type: "struct", Fields: fields, Alias: &aliasCopy})
+		Type               string        `json:"type"`
+		Fields             []NestedField `json:"fields"`
+		ID                 int           `json:"schema-id"`
+		IdentifierFieldIDs []int         `json:"identifier-field-ids"`
+	}{Type: "struct", Fields: fields, ID: s.ID, IdentifierFieldIDs: ids})
 }
 
 func cloneFields(fields []NestedField) []NestedField {
@@ -447,17 +571,28 @@ func (s *Schema) FindFieldByName(name string) (NestedField, bool) {
 // FindFieldByNameCaseInsensitive is like [*Schema.FindFieldByName],
 // but performs a case insensitive search.
 func (s *Schema) FindFieldByNameCaseInsensitive(name string) (NestedField, bool) {
+	field, found, _ := s.findFieldByNameCaseInsensitive(name)
+
+	return field, found
+}
+
+func (s *Schema) findFieldByNameCaseInsensitive(name string) (NestedField, bool, error) {
 	idx, err := s.lazyNameToIDLower()
 	if err != nil {
-		return NestedField{}, false
+		return NestedField{}, false, err
 	}
 
-	id, ok := idx[strings.ToLower(name)]
+	entry, ok := idx[strings.ToLower(name)]
 	if !ok {
-		return NestedField{}, false
+		return NestedField{}, false, nil
+	}
+	if err := entry.ambiguityError(); err != nil {
+		return NestedField{}, false, err
 	}
 
-	return s.FindFieldByID(id)
+	field, found := s.FindFieldByID(entry.id)
+
+	return field, found, nil
 }
 
 // FindFieldByID is like [*Schema.FindColumnName], but returns the whole
@@ -475,6 +610,10 @@ func (s *Schema) FindFieldByID(id int) (NestedField, bool) {
 // field is a value copy, but its Type and everything reachable from that Type
 // are shared with the schema and must be treated as read-only. This method is
 // limited to internal callers that need to avoid clone-on-read overhead.
+//
+// FindFieldByIDRef is for use by iceberg-go's own packages only: its sentinel
+// argument cannot be constructed outside this module. It is not covered by the
+// module's compatibility guarantees. Use [Schema.FindFieldByID] instead.
 func (s *Schema) FindFieldByIDRef(id int, _ internal.SchemaRef) (NestedField, bool) {
 	idx, _ := s.lazyIDToField()
 	f, ok := idx[id]
@@ -542,13 +681,15 @@ func (s *Schema) columnPathSegments(id int) []string {
 		if !ok {
 			return nil
 		}
-		segs = append([]string{f.Name}, segs...)
+		segs = append(segs, f.Name)
 		p, ok := parents[cur]
 		if !ok {
 			break
 		}
 		cur = p
 	}
+
+	slices.Reverse(segs)
 
 	return segs
 }
@@ -580,9 +721,40 @@ func (s *Schema) Equals(other *Schema) bool {
 // HighestFieldID returns the value of the numerically highest field ID
 // in this schema.
 func (s *Schema) HighestFieldID() int {
-	id, _ := Visit(s, findLastFieldID{})
+	if s == nil {
+		return 0
+	}
 
-	return id
+	return highestFieldIDFields(s.fields)
+}
+
+func highestFieldIDFields(fields []NestedField) int {
+	highest := 0
+	for i := range fields {
+		highest = max(highest, fields[i].ID, highestFieldIDType(fields[i].Type))
+	}
+
+	return highest
+}
+
+func highestFieldIDType(typ Type) int {
+	switch typ := typ.(type) {
+	case *StructType:
+		if typ != nil {
+			return highestFieldIDFields(typ.FieldList)
+		}
+	case *ListType:
+		if typ != nil {
+			return max(typ.ElementID, highestFieldIDType(typ.Element))
+		}
+	case *MapType:
+		if typ != nil {
+			return max(typ.KeyID, typ.ValueID, highestFieldIDType(typ.KeyType), highestFieldIDType(typ.ValueType))
+		}
+	}
+
+	// New types with nested field IDs must be included in the traversal above.
+	return 0
 }
 
 type Void = struct{}
@@ -616,11 +788,14 @@ func (s *Schema) Select(caseSensitive bool, names ...string) (*Schema, error) {
 		}
 
 		for _, n := range names {
-			id, ok := nameMap[strings.ToLower(n)]
+			entry, ok := nameMap[strings.ToLower(n)]
 			if !ok {
 				return nil, fmt.Errorf("%w: could not find column %s", ErrInvalidSchema, n)
 			}
-			ids[id] = void
+			if err := entry.ambiguityError(); err != nil {
+				return nil, err
+			}
+			ids[entry.id] = void
 		}
 	}
 
@@ -1013,10 +1188,8 @@ func IndexByName(schema *Schema) (map[string]int, error) {
 
 	if len(schema.fields) > 0 {
 		indexer := &indexByName{
-			index:           make(map[string]int),
-			shortNameId:     make(map[string]int),
-			fieldNames:      make([]string, 0),
-			shortFieldNames: make([]string, 0),
+			index:       make(map[string]int),
+			shortNameId: make(map[string]int),
 		}
 		if _, err := Visit(schema, indexer); err != nil {
 			return nil, err
@@ -1032,10 +1205,7 @@ func IndexByName(schema *Schema) (map[string]int, error) {
 // a mapping from field ID to field name.
 func IndexNameByID(schema *Schema) (map[int]string, error) {
 	indexer := &indexByName{
-		index:           make(map[string]int),
-		shortNameId:     make(map[string]int),
-		fieldNames:      make([]string, 0),
-		shortFieldNames: make([]string, 0),
+		index: make(map[string]int),
 	}
 	if _, err := Visit(schema, indexer); err != nil {
 		return nil, err
@@ -1045,11 +1215,49 @@ func IndexNameByID(schema *Schema) (map[int]string, error) {
 }
 
 type indexByName struct {
-	index           map[string]int
-	shortNameId     map[string]int
-	combinedIndex   map[string]int
-	fieldNames      []string
-	shortFieldNames []string
+	index         map[string]int
+	shortNameId   map[string]int
+	combinedIndex map[string]int
+
+	fullPath  nameIndexPath
+	shortPath nameIndexPath
+}
+
+// nameIndexPath retains a mutable prefix across the schema traversal. Fields
+// at the same level share the prefix instead of repeatedly joining ancestors.
+// Checkpoints also preserve empty path segments, including their separators.
+type nameIndexPath struct {
+	buf         []byte
+	checkpoints []int
+}
+
+func (p *nameIndexPath) push(name string) {
+	depth := len(p.checkpoints)
+	p.checkpoints = append(p.checkpoints, len(p.buf))
+	if depth > 0 {
+		p.buf = append(p.buf, '.')
+	}
+	p.buf = append(p.buf, name...)
+}
+
+func (p *nameIndexPath) pop() {
+	last := len(p.checkpoints) - 1
+	p.buf = p.buf[:p.checkpoints[last]]
+	p.checkpoints = p.checkpoints[:last]
+}
+
+func (p *nameIndexPath) prefixedName(name string) string {
+	if len(p.checkpoints) == 0 {
+		return name
+	}
+
+	var b strings.Builder
+	b.Grow(len(p.buf) + 1 + len(name))
+	b.Write(p.buf)
+	b.WriteByte('.')
+	b.WriteString(name)
+
+	return b.String()
 }
 
 func (i *indexByName) ByID() map[int]string {
@@ -1071,19 +1279,20 @@ func (i *indexByName) ByName() map[string]int {
 func (i *indexByName) Primitive(PrimitiveType) map[string]int { return i.index }
 func (i *indexByName) Variant(VariantType) map[string]int     { return i.index }
 func (i *indexByName) addField(name string, fieldID int) {
-	fullName := name
-	if len(i.fieldNames) > 0 {
-		fullName = strings.Join(i.fieldNames, ".") + "." + name
-	}
-
+	fullName := i.fullPath.prefixedName(name)
 	if _, ok := i.index[fullName]; ok {
 		panic(fmt.Errorf("%w: multiple fields for name %s: %d and %d",
 			ErrInvalidSchema, fullName, i.index[fullName], fieldID))
 	}
 
 	i.index[fullName] = fieldID
-	if len(i.shortFieldNames) > 0 {
-		shortName := strings.Join(i.shortFieldNames, ".") + "." + name
+	if len(i.shortPath.checkpoints) > 0 {
+		// A regular struct path is the same in both indexes. Reuse the
+		// immutable full-name string rather than formatting it twice.
+		shortName := fullName
+		if len(i.fullPath.checkpoints) == 0 || !bytes.Equal(i.fullPath.buf, i.shortPath.buf) {
+			shortName = i.shortPath.prefixedName(name)
+		}
 		i.shortNameId[shortName] = fieldID
 	}
 }
@@ -1116,27 +1325,31 @@ func (i *indexByName) Map(mapType MapType, _, _ map[string]int) map[string]int {
 }
 
 func (i *indexByName) BeforeListElement(elem NestedField) {
-	if _, ok := elem.Type.(*StructType); !ok {
-		i.shortFieldNames = append(i.shortFieldNames, elem.Name)
+	if _, ok := elem.Type.(*StructType); !ok && i.shortNameId != nil {
+		i.shortPath.push(elem.Name)
 	}
-	i.fieldNames = append(i.fieldNames, elem.Name)
+	i.fullPath.push(elem.Name)
 }
 
 func (i *indexByName) AfterListElement(elem NestedField) {
-	if _, ok := elem.Type.(*StructType); !ok {
-		i.shortFieldNames = i.shortFieldNames[:len(i.shortFieldNames)-1]
+	if _, ok := elem.Type.(*StructType); !ok && i.shortNameId != nil {
+		i.shortPath.pop()
 	}
-	i.fieldNames = i.fieldNames[:len(i.fieldNames)-1]
+	i.fullPath.pop()
 }
 
 func (i *indexByName) BeforeField(field NestedField) {
-	i.fieldNames = append(i.fieldNames, field.Name)
-	i.shortFieldNames = append(i.shortFieldNames, field.Name)
+	i.fullPath.push(field.Name)
+	if i.shortNameId != nil {
+		i.shortPath.push(field.Name)
+	}
 }
 
-func (i *indexByName) AfterField(field NestedField) {
-	i.fieldNames = i.fieldNames[:len(i.fieldNames)-1]
-	i.shortFieldNames = i.shortFieldNames[:len(i.shortFieldNames)-1]
+func (i *indexByName) AfterField(NestedField) {
+	i.fullPath.pop()
+	if i.shortNameId != nil {
+		i.shortPath.pop()
+	}
 }
 
 // PruneColumns visits a schema pruning any columns which do not exist in the
@@ -1346,31 +1559,6 @@ func (*pruneColVisitor) projectMap(mapType *MapType, valueResult Type) *MapType 
 	}
 }
 
-type findLastFieldID struct{}
-
-func (findLastFieldID) Schema(_ *Schema, result int) int {
-	return result
-}
-
-func (findLastFieldID) Struct(_ StructType, fieldResults []int) int {
-	return slices.Max(fieldResults)
-}
-
-func (findLastFieldID) Field(field NestedField, fieldResult int) int {
-	return max(field.ID, fieldResult)
-}
-
-func (findLastFieldID) List(field ListType, elemResult int) int {
-	return max(field.ElementID, elemResult)
-}
-
-func (findLastFieldID) Map(field MapType, keyResult, valueResult int) int {
-	return max(field.KeyID, field.ValueID, keyResult, valueResult)
-}
-
-func (findLastFieldID) Primitive(PrimitiveType) int { return 0 }
-func (findLastFieldID) Variant(VariantType) int     { return 0 }
-
 // IndexParents generates an index of field IDs to their parent field
 // IDs. Root fields are not indexed
 func IndexParents(schema *Schema) (map[int]int, error) {
@@ -1486,13 +1674,27 @@ func buildAccessors(schema *Schema) (map[int]accessor, error) {
 type setFreshIDs struct {
 	oldIdToNew map[int]int
 	nextIDFunc func() int
+	source     *Schema
+	base       *Schema
 }
 
 func (s *setFreshIDs) getAndInc(currentID int) int {
-	next := s.nextIDFunc()
+	next := s.idFor(currentID)
 	s.oldIdToNew[currentID] = next
 
 	return next
+}
+
+func (s *setFreshIDs) idFor(currentID int) int {
+	if s.base != nil {
+		if name, ok := s.source.FindColumnName(currentID); ok {
+			if f, ok := s.base.FindFieldByName(name); ok {
+				return f.ID
+			}
+		}
+	}
+
+	return s.nextIDFunc()
 }
 
 func (s *setFreshIDs) Schema(_ *Schema, structResult func() Type) Type {
@@ -1500,10 +1702,16 @@ func (s *setFreshIDs) Schema(_ *Schema, structResult func() Type) Type {
 }
 
 func (s *setFreshIDs) Struct(st StructType, fieldResults []func() Type) Type {
+	// Assign all sibling IDs before recursing, matching Java.
+	newIDs := make([]int, len(st.FieldList))
+	for idx, f := range st.FieldList {
+		newIDs[idx] = s.getAndInc(f.ID)
+	}
+
 	newFields := make([]NestedField, len(st.FieldList))
 	for idx, f := range st.FieldList {
 		newFields[idx] = NestedField{
-			ID:             s.getAndInc(f.ID),
+			ID:             newIDs[idx],
 			Name:           f.Name,
 			Type:           fieldResults[idx](),
 			Doc:            f.Doc,
@@ -1555,15 +1763,29 @@ func (s *setFreshIDs) Variant(v VariantType) Type {
 // fields in it. The nextID function is used to iteratively generate the ids, if
 // it is nil then a simple incrementing counter is used starting at 1.
 func AssignFreshSchemaIDs(sc *Schema, nextID func() int) (*Schema, error) {
+	return AssignFreshSchemaIDsWithBase(sc, nil, nextID)
+}
+
+// AssignFreshSchemaIDsWithBase is like AssignFreshSchemaIDs, but fields whose
+// full name exists in base reuse the ID from base. Only fields not found in
+// base get fresh IDs from nextID. Name matching is case-sensitive.
+//
+// nextID must return IDs greater than base.HighestFieldID(), otherwise an
+// error is returned for the duplicate. If nextID is nil, the counter starts
+// after base's highest field ID.
+func AssignFreshSchemaIDsWithBase(sc, base *Schema, nextID func() int) (*Schema, error) {
 	if nextID == nil {
 		id := 0
+		if base != nil {
+			id = base.HighestFieldID()
+		}
 		nextID = func() int {
 			id++
 
 			return id
 		}
 	}
-	visitor := &setFreshIDs{oldIdToNew: make(map[int]int), nextIDFunc: nextID}
+	visitor := &setFreshIDs{oldIdToNew: make(map[int]int), nextIDFunc: nextID, source: sc, base: base}
 	outType, err := PreOrderVisit(sc, visitor)
 	if err != nil {
 		return nil, err
@@ -1574,8 +1796,16 @@ func AssignFreshSchemaIDs(sc *Schema, nextID func() int) (*Schema, error) {
 	if len(sc.IdentifierFieldIDs) != 0 {
 		newIdentifierIDs = make([]int, len(sc.IdentifierFieldIDs))
 		for i, id := range sc.IdentifierFieldIDs {
-			newIdentifierIDs[i] = visitor.oldIdToNew[id]
+			newID, ok := visitor.oldIdToNew[id]
+			if !ok {
+				return nil, fmt.Errorf("%w: cannot find field for identifier field id %d", ErrInvalidSchema, id)
+			}
+			newIdentifierIDs[i] = newID
 		}
+	}
+
+	if err := checkDuplicateFieldIDs(nil, fields); err != nil {
+		return nil, err
 	}
 
 	return NewSchemaWithIdentifiers(0, newIdentifierIDs, fields...), nil

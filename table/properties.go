@@ -19,6 +19,7 @@ package table
 
 import (
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
@@ -45,6 +46,33 @@ const (
 	// retaining manifest descriptors between operations.
 	ReadManifestListCacheEnabledKey     = "read.manifest-list-cache.enabled"
 	ReadManifestListCacheEnabledDefault = true
+
+	// IOManifestCacheEnabledKey controls Java-compatible raw manifest-file
+	// content caching. These settings come from catalog/FileIO properties;
+	// saved per-table configuration overrides matching catalog keys.
+	IOManifestCacheEnabledKey     = "io.manifest.cache-enabled"
+	IOManifestCacheEnabledDefault = false
+
+	// IOManifestCacheExpirationIntervalMsKey controls how long an unused cached
+	// manifest remains eligible for reuse. Expired bytes are removed lazily on
+	// cache access or insertion. Zero disables time-based expiration, matching
+	// Java Iceberg's ContentCache. Invalid negative values warn and disable
+	// the Go cache rather than throwing a Java ValidationException.
+	IOManifestCacheExpirationIntervalMsKey     = "io.manifest.cache.expiration-interval-ms"
+	IOManifestCacheExpirationIntervalMsDefault = 60 * 1000
+
+	// IOManifestCacheMaxTotalBytesKey bounds total retained manifest content per
+	// independently loaded table. Commit-derived handles share the same budget.
+	// Non-positive or unparsable values warn and disable the Go cache, whereas
+	// Java Iceberg rejects them.
+	IOManifestCacheMaxTotalBytesKey     = "io.manifest.cache.max-total-bytes"
+	IOManifestCacheMaxTotalBytesDefault = 100 * 1024 * 1024
+
+	// IOManifestCacheMaxContentLengthKey skips caching individual manifests
+	// larger than this size. Non-positive or unparsable values warn and disable
+	// the Go cache, whereas Java Iceberg rejects them.
+	IOManifestCacheMaxContentLengthKey     = "io.manifest.cache.max-content-length"
+	IOManifestCacheMaxContentLengthDefault = 8 * 1024 * 1024
 
 	// These Java-compatible properties are reserved for future task-group
 	// planning. They are exported so applications can share configuration
@@ -76,9 +104,30 @@ const (
 	ParquetCompressionDefault                = internal.ParquetCompressionDefault
 	ParquetCompressionLevelKey               = internal.ParquetCompressionLevelKey
 	ParquetCompressionLevelDefault           = internal.ParquetCompressionLevelDefault
+	ParquetCompressionColumnCodecKeyPrefix   = internal.ParquetCompressionColumnCodecKeyPrefix
+	ParquetCompressionColumnLevelKeyPrefix   = internal.ParquetCompressionColumnLevelKeyPrefix
+	DeleteParquetRowGroupSizeBytesKey        = "write.delete.parquet.row-group-size-bytes"
+	DeleteParquetPageSizeBytesKey            = "write.delete.parquet.page-size-bytes"
+	DeleteParquetPageRowLimitKey             = "write.delete.parquet.page-row-limit"
+	DeleteParquetDictSizeBytesKey            = "write.delete.parquet.dict-size-bytes"
+	DeleteParquetPageVersionKey              = "write.delete.parquet.page-version"
+	DeleteParquetCompressionKey              = "write.delete.parquet.compression-codec"
+	DeleteParquetCompressionLevelKey         = "write.delete.parquet.compression-level"
 	ParquetBloomFilterMaxBytesKey            = internal.ParquetBloomFilterMaxBytesKey
 	ParquetBloomFilterMaxBytesDefault        = internal.ParquetBloomFilterMaxBytesDefault
+	ParquetBloomFilterAdaptiveEnabledKey     = internal.ParquetBloomFilterAdaptiveEnabledKey
+	ParquetBloomFilterAdaptiveEnabledDefault = internal.ParquetBloomFilterAdaptiveEnabledDefault
 	ParquetBloomFilterColumnEnabledKeyPrefix = internal.ParquetBloomFilterColumnEnabledKeyPrefix
+	ParquetBloomFilterColumnFPPKeyPrefix     = internal.ParquetBloomFilterColumnFPPKeyPrefix
+	ParquetBloomFilterColumnNDVKeyPrefix     = internal.ParquetBloomFilterColumnNDVKeyPrefix
+	ParquetColumnStatsEnabledKeyPrefix       = internal.ParquetColumnStatsEnabledKeyPrefix
+
+	// Parquet read page limits are Go-specific bounds on page body sizes.
+	// Table properties provide defaults; WithOptions overrides them per scan.
+	ParquetMaxCompressedPageSizeBytesKey       = internal.ParquetMaxCompressedPageSizeBytesKey
+	ParquetMaxCompressedPageSizeBytesDefault   = internal.ParquetMaxCompressedPageSizeBytesDefault
+	ParquetMaxUncompressedPageSizeBytesKey     = internal.ParquetMaxUncompressedPageSizeBytesKey
+	ParquetMaxUncompressedPageSizeBytesDefault = internal.ParquetMaxUncompressedPageSizeBytesDefault
 
 	ParquetBatchSizeKey     = internal.ParquetBatchSizeKey
 	ParquetBatchSizeDefault = internal.ParquetBatchSizeDefault
@@ -113,8 +162,10 @@ const (
 	WriteFormatDefaultKey     = "write.format.default"
 	WriteFormatDefaultDefault = "parquet"
 
-	WriteTargetFileSizeBytesKey     = "write.target-file-size-bytes"
-	WriteTargetFileSizeBytesDefault = 512 * 1024 * 1024 // 512 MB
+	WriteTargetFileSizeBytesKey           = "write.target-file-size-bytes"
+	WriteTargetFileSizeBytesDefault       = 512 * 1024 * 1024 // 512 MB
+	WriteDeleteTargetFileSizeBytesKey     = "write.delete.target-file-size-bytes"
+	WriteDeleteTargetFileSizeBytesDefault = 64 * 1024 * 1024 // 64 MB
 
 	ParquetShredVariantsKey         = internal.ParquetShredVariantsKey
 	ParquetShredVariantsDefault     = internal.ParquetShredVariantsDefault
@@ -140,13 +191,12 @@ const (
 	// CommitNumRetriesKey is the number of commit retry attempts before
 	// giving up on ErrCommitFailed from the catalog.
 	//
-	// The default is 0 (no retries). Each retry attempt reloads the
-	// current catalog state and replays the update against it (see
-	// doCommit's refresh-and-replay loop), so raising this can resolve
-	// both transient catalog flakiness (dropped connections, brief 409
-	// during leader election) and genuine OCC conflicts from concurrent
-	// writers. It stays opt-in by default because a retry rebuilds the
-	// snapshot's manifest list and adds latency.
+	// The default is 4, as in Java and PyIceberg; set it to 0 to fail on
+	// the first conflict. Each retry attempt reloads the current catalog
+	// state and replays the update against it (see doCommit's
+	// refresh-and-replay loop), so retries resolve both transient catalog
+	// flakiness (dropped connections, brief 409 during leader election)
+	// and genuine OCC conflicts from concurrent writers.
 	//
 	// Commits that carry delete-file removals (e.g. the
 	// deleteFilesToRemove argument of [Transaction.ReplaceFiles], or a
@@ -158,7 +208,7 @@ const (
 	// transaction; the failed transaction's staged removals cannot be
 	// rebased.
 	CommitNumRetriesKey     = "commit.retry.num-retries"
-	CommitNumRetriesDefault = 0
+	CommitNumRetriesDefault = 4
 
 	// CommitMinRetryWaitMsKey is the initial wait time in milliseconds
 	// for exponential backoff between commit retry attempts. Default: 100ms.
@@ -176,7 +226,15 @@ const (
 	CommitTotalRetryTimeoutMsDefault = 30 * 60 * 1000
 )
 
-func isGCEnabled(props iceberg.Properties) bool {
+// IsGCEnabled reports whether garbage collection (physical file deletion) is
+// enabled for the given table properties. A missing "gc.enabled" key returns
+// [GCEnabledDefault]. Otherwise GC is enabled only when the value is a
+// case-insensitive "true"; any other value, including "1", "true " (with
+// surrounding whitespace), or arbitrary text, disables it.
+//
+// This is exported so the table/maintenance package can gate destructive
+// operations on it; the parsing rules above are part of that contract.
+func IsGCEnabled(props iceberg.Properties) bool {
 	value, ok := props[GCEnabledKey]
 	if !ok {
 		return GCEnabledDefault
@@ -188,26 +246,32 @@ func isGCEnabled(props iceberg.Properties) bool {
 // Reserved properties
 const (
 	PropertyFormatVersion            = "format-version"
-	PropertyUuid                     = "uuid"
+	PropertyUUID                     = "uuid"
 	PropertySnapshotCount            = "snapshot-count"
-	PropertyCurrentSnapshotId        = "current-snapshot-id"
+	PropertyCurrentSnapshotID        = "current-snapshot-id"
 	PropertyCurrentSnapshotSummary   = "current-snapshot-summary"
-	PropertyCurrentSnapshotTimestamp = "current-snapshot-timestamp"
+	PropertyCurrentSnapshotTimestamp = "current-snapshot-timestamp-ms"
 	PropertyCurrentSchema            = "current-schema"
 	PropertyDefaultPartitionSpec     = "default-partition-spec"
 	PropertyDefaultSortOrder         = "default-sort-order"
 )
 
-var ReservedProperties = [9]string{
+var reservedProperties = [...]string{
 	PropertyFormatVersion,
-	PropertyUuid,
+	PropertyUUID,
 	PropertySnapshotCount,
-	PropertyCurrentSnapshotId,
+	PropertyCurrentSnapshotID,
 	PropertyCurrentSnapshotSummary,
 	PropertyCurrentSnapshotTimestamp,
 	PropertyCurrentSchema,
 	PropertyDefaultPartitionSpec,
 	PropertyDefaultSortOrder,
+}
+
+// ReservedProperties returns a new slice of reserved table property names.
+// Mutating the returned slice does not change metadata validation.
+func ReservedProperties() []string {
+	return slices.Clone(reservedProperties[:])
 }
 
 // Metadata compression codecs
