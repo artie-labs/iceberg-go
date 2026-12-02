@@ -84,6 +84,40 @@ func BenchmarkPlanFilesSnapshotManifestCache(b *testing.B) {
 	}
 }
 
+func BenchmarkManifestListAfterCommit(b *testing.B) {
+	const manifestListPath = "mem://row-limit-benchmark/metadata/snap-1.avro"
+
+	for _, manifestCount := range []int{1_000, 10_000} {
+		b.Run(fmt.Sprintf("manifests=%d", manifestCount), func(b *testing.B) {
+			tbl := newRowLimitPlanningBenchmarkTable(b, manifestCount)
+			baseFS, err := tbl.fsF(b.Context())
+			if err != nil {
+				b.Fatal(err)
+			}
+			fs := &snapshotManifestCacheBenchmarkIO{IO: baseFS, opens: make(map[string]int)}
+			tbl.fsF = testFSF(fs)
+			snapshot := *tbl.CurrentSnapshot()
+			if _, err := tbl.ManifestProvider().Manifests(b.Context(), snapshot); err != nil {
+				b.Fatal(err)
+			}
+			fs.opens[manifestListPath] = 0
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				tbl = tbl.withMetadata(tbl.metadata, tbl.metadataLocation)
+				manifests, err := tbl.ManifestProvider().Manifests(b.Context(), snapshot)
+				if err != nil {
+					b.Fatal(err)
+				}
+				snapshotManifestCacheBenchmarkSink = countManifests(manifests)
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(fs.opens[manifestListPath])/float64(b.N), "manifest-list-opens")
+		})
+	}
+}
+
 type snapshotManifestCacheBenchmarkIO struct {
 	iceio.IO
 
