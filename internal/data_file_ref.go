@@ -66,6 +66,41 @@ func BorrowedDataFileStats(file DataFileStats) (
 		file.LowerBoundValues(), file.UpperBoundValues()
 }
 
+// StatsScratch holds reusable maps for DataFileStatsForFieldsRef.
+type StatsScratch struct {
+	ValueCounts, NullCounts, NaNCounts map[int]int64
+	LowerBounds, UpperBounds           map[int][]byte
+}
+
+// DataFileStatsForFieldsRef is implemented by the built-in data file to expose
+// statistics for only the requested field IDs, filling maps from scratch.
+type DataFileStatsForFieldsRef interface {
+	DataFileStatsForFieldsRef(DataFileRef, []int, *StatsScratch) (
+		valueCounts map[int]int64,
+		nullCounts map[int]int64,
+		nanCounts map[int]int64,
+		lowerBounds map[int][]byte,
+		upperBounds map[int][]byte,
+	)
+}
+
+// BorrowedDataFileStatsForFields is BorrowedDataFileStats for callers that
+// read only the given field IDs. The returned maps may hold other fields too
+// and may alias scratch, so they are valid only until scratch is reused.
+func BorrowedDataFileStatsForFields(file DataFileStats, ids []int, scratch *StatsScratch) (
+	valueCounts map[int]int64,
+	nullCounts map[int]int64,
+	nanCounts map[int]int64,
+	lowerBounds map[int][]byte,
+	upperBounds map[int][]byte,
+) {
+	if ref, ok := file.(DataFileStatsForFieldsRef); ok {
+		return ref.DataFileStatsForFieldsRef(DataFileRef{}, ids, scratch)
+	}
+
+	return BorrowedDataFileStats(file)
+}
+
 type DataFileCollections interface {
 	ColumnSizes() map[int]int64
 	KeyMetadata() []byte

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
@@ -967,10 +968,17 @@ func newInclusiveMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpress
 		return nil, err
 	}
 
+	var collector sortedInSetCollector
+	_, _ = iceberg.VisitExpr(bound, &collector)
+	if len(collector.fieldIDs) > maxStatsLookupFields {
+		collector.fieldIDs = nil
+	}
+
 	return (&inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              bound,
-		sortedInSets:      collectSortedInSets(bound),
+		sortedInSets:      collector.sets,
+		fieldIDs:          collector.fieldIDs,
 	}).Eval, nil
 }
 
@@ -1008,10 +1016,20 @@ type inclusiveMetricsEval struct {
 	expr              iceberg.BooleanExpression
 	includeEmptyFiles bool
 	sortedInSets      map[iceberg.BoundPredicate][]iceberg.Literal
+	// fieldIDs lists the columns the bound predicates read, or nil to read
+	// stats for all columns.
+	fieldIDs []int
 }
 
+// maxStatsLookupFields caps how many referenced columns are looked up one by
+// one before reading full stats maps is cheaper.
+const maxStatsLookupFields = 8
+
+var statsScratchPool = sync.Pool{New: func() any { return new(iceberginternal.StatsScratch) }}
+
 type sortedInSetCollector struct {
-	sets map[iceberg.BoundPredicate][]iceberg.Literal
+	sets     map[iceberg.BoundPredicate][]iceberg.Literal
+	fieldIDs []int
 }
 
 func (c *sortedInSetCollector) VisitTrue() struct{}                            { return struct{}{} }
@@ -1022,6 +1040,9 @@ func (c *sortedInSetCollector) VisitOr(struct{}, struct{}) struct{}            {
 func (c *sortedInSetCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} { return struct{}{} }
 
 func (c *sortedInSetCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
+	if id := pred.Ref().Field().ID; !slices.Contains(c.fieldIDs, id) {
+		c.fieldIDs = append(c.fieldIDs, id)
+	}
 	setPred, ok := pred.(iceberg.BoundSetPredicate)
 	if !ok {
 		return struct{}{}
@@ -1182,7 +1203,13 @@ func (m *inclusiveMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
 		sortedInSets:      m.sortedInSets,
 	}
 
-	ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
+	if m.fieldIDs != nil {
+		scratch := statsScratchPool.Get().(*iceberginternal.StatsScratch)
+		defer statsScratchPool.Put(scratch)
+		ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = iceberginternal.BorrowedDataFileStatsForFields(file, m.fieldIDs, scratch)
+	} else {
+		ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
+	}
 
 	result, err := iceberg.VisitExprEvaluator(m.expr, &ev)
 	if errors.Is(err, iceberg.ErrInvalidFixedLength) {

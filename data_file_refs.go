@@ -17,7 +17,11 @@
 
 package iceberg
 
-import "github.com/artie-labs/iceberg-go/internal"
+import (
+	"slices"
+
+	"github.com/artie-labs/iceberg-go/internal"
+)
 
 // DataFileStatsRef returns statistics maps owned by the data file. The token
 // restricts this zero-copy accessor to trusted in-module callers; the public
@@ -42,6 +46,49 @@ func (d *dataFile) DataFileStatsRef(_ internal.DataFileRef) (
 	d.initColumnStatsData()
 
 	return d.valCntMap, d.nullCntMap, d.nanCntMap, d.lowerBoundMap, d.upperBoundMap
+}
+
+// DataFileStatsForFieldsRef is DataFileStatsRef restricted to the given field
+// IDs. On the first lookup it copies only those entries from the decoded
+// stats slices into the scratch maps, so a filter on a few columns does not
+// build maps for every column. Files read again get the full cached maps.
+func (d *dataFile) DataFileStatsForFieldsRef(_ internal.DataFileRef, ids []int, scratch *internal.StatsScratch) (
+	valueCounts map[int]int64,
+	nullCounts map[int]int64,
+	nanCounts map[int]int64,
+	lowerBounds map[int][]byte,
+	upperBounds map[int][]byte,
+) {
+	if d.columnStatsInit.Load() || d.statsLookups.Add(1) > 1 {
+		d.initColumnStatsData()
+
+		return d.valCntMap, d.nullCntMap, d.nanCntMap, d.lowerBoundMap, d.upperBoundMap
+	}
+
+	return pickColMap(d.ValCounts, ids, &scratch.ValueCounts),
+		pickColMap(d.NullCounts, ids, &scratch.NullCounts),
+		pickColMap(d.NaNCounts, ids, &scratch.NaNCounts),
+		pickColMap(d.LowerBounds, ids, &scratch.LowerBounds),
+		pickColMap(d.UpperBounds, ids, &scratch.UpperBounds)
+}
+
+func pickColMap[V any](c *[]colMap[int, V], ids []int, dst *map[int]V) map[int]V {
+	if c == nil {
+		return nil
+	}
+
+	if *dst == nil {
+		*dst = make(map[int]V, len(ids))
+	} else {
+		clear(*dst)
+	}
+	for _, e := range *c {
+		if slices.Contains(ids, e.Key) {
+			(*dst)[e.Key] = e.Value
+		}
+	}
+
+	return *dst
 }
 
 // DataFileSplitOffsetsRef returns the data file's split offsets without

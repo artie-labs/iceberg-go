@@ -516,3 +516,37 @@ func BenchmarkGetPartitionRecordDataFilePartition(b *testing.B) {
 		})
 	}
 }
+
+func TestInclusiveMetricsFieldLookupMatchesFullStats(t *testing.T) {
+	schema, build := wideStatsSchemaAndFiles(t, 20, 1)
+	exprs := []iceberg.BooleanExpression{
+		iceberg.GreaterThan(iceberg.Reference("c1"), int64(150)),
+		iceberg.LessThan(iceberg.Reference("c3"), int64(2)),
+		iceberg.EqualTo(iceberg.Reference("c5"), int64(50)),
+		iceberg.IsNull(iceberg.Reference("c1")),
+		iceberg.IsNull(iceberg.Reference("c2")),
+		iceberg.NotNull(iceberg.Reference("c4")),
+		iceberg.IsIn(iceberg.Reference("c7"), int64(0), int64(500)),
+		iceberg.NewAnd(iceberg.GreaterThan(iceberg.Reference("c1"), int64(10)), iceberg.LessThan(iceberg.Reference("c20"), int64(5))),
+		iceberg.NewOr(iceberg.EqualTo(iceberg.Reference("c2"), int64(500)), iceberg.EqualTo(iceberg.Reference("c9"), int64(9))),
+	}
+	for _, expr := range exprs {
+		t.Run(expr.String(), func(t *testing.T) {
+			eval, err := newInclusiveMetricsEvaluator(schema, expr, true, false)
+			require.NoError(t, err)
+
+			file := build()[0]
+			require.Implements(t, (*internal.DataFileStatsForFieldsRef)(nil), file)
+			got, err := eval(file)
+			require.NoError(t, err)
+
+			want, err := eval(&publicStatsDataFile{DataFile: file})
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+
+			again, err := eval(file)
+			require.NoError(t, err)
+			assert.Equal(t, want, again)
+		})
+	}
+}
