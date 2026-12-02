@@ -2516,7 +2516,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 
 		rangeStart := rowGroupTester.Start
 		rangeEnd := rangeStart + rowGroupTester.Length
-		rgList = make([]int, 0, numRg)
+		rgList = make([]int, 0)
 		var firstRowPos int64
 		for rg := range numRg {
 			pos := firstRowPos
