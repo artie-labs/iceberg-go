@@ -160,18 +160,18 @@ func applyIntPairValues[L, R int32 | int64](m *equalityDeleteMask, leftValues []
 			continue
 		}
 
-		values := [2]uint64{uint64(int64(leftValues[row])), uint64(int64(rightValues[row]))}
+		// The value slot under a null is undefined and may be missing.
+		var values [2]uint64
 		var nulls uint8
-		if hasNulls {
-			// The value slot under a null is undefined.
-			if left.IsNull(row) {
-				values[0] = 0
-				nulls |= 1
-			}
-			if right.IsNull(row) {
-				values[1] = 0
-				nulls |= 2
-			}
+		if hasNulls && left.IsNull(row) {
+			nulls |= 1
+		} else {
+			values[0] = uint64(int64(leftValues[row]))
+		}
+		if hasNulls && right.IsNull(row) {
+			nulls |= 2
+		} else {
+			values[1] = uint64(int64(rightValues[row]))
 		}
 
 		if nulls == 0 {

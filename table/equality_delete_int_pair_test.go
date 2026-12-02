@@ -77,10 +77,10 @@ func intPairTestColumn(t *testing.T, mem memory.Allocator, typ iceberg.Type, off
 
 func TestProcessEqualityDeletesIntPairMatchesGeneric(t *testing.T) {
 	int32Type, int64Type := iceberg.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Int64
-	left := []int64{math.MinInt32, -1, 0, 7, 7, 42, 5, math.MaxInt32}
-	leftValid := []bool{true, true, true, false, true, true, true, true}
-	right := []int64{-1, 2, 0, 9, 9, 3, 5, 1}
-	rightValid := []bool{true, true, false, true, true, true, false, true}
+	left := []int64{math.MinInt32, -1, 0, 7, 7, 42, 5, math.MaxInt32, 0}
+	leftValid := []bool{true, true, true, false, true, true, true, true, false}
+	right := []int64{-1, 2, 0, 9, 9, 3, 5, 1, 0}
+	rightValid := []bool{true, true, false, true, true, true, false, true, true}
 	firstDeletes := [][2]any{{int64(math.MinInt32), int64(-1)}, {int64(7), int64(9)}, {nil, int64(9)}, {int64(42), int64(3)}}
 	secondDeletes := [][2]any{{int64(0), nil}, {nil, nil}, {int64(5), int64(5)}, {int64(5), nil}, {int64(-1), int64(3)}}
 
@@ -139,7 +139,7 @@ func TestProcessEqualityDeletesIntPairMatchesGeneric(t *testing.T) {
 				defer want.Release()
 
 				assert.True(t, array.RecordEqual(want, got), "generic: %s; fast: %s", want, got)
-				assert.Equal(t, int64(2), got.NumRows())
+				assert.Equal(t, int64(3), got.NumRows())
 			})
 		}
 	}
