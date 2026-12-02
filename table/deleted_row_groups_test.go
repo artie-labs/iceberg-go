@@ -177,6 +177,22 @@ func TestScanSkipsFullyDeletedRowGroups(t *testing.T) {
 		require.Equal(t, want, got)
 	})
 
+	t.Run("deletion vector with a group pruned by statistics", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.parquet")
+		data := writeGroupedIDParquet(t, path, 4, 10, 40)
+		deletes := append(positionRange(10, 20), 25, 33)
+		dvFile := writeDeletionVector(t, path, deletes)
+		scan := newDeletedRowGroupsScan(t)
+		filter, err := iceberg.BindExpr(scan.scanSchema, iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(10)), true)
+		require.NoError(t, err)
+		scan.boundRowFilter = filter
+
+		got := scanIDs(t, scan, []FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{dvFile}}})
+
+		want := slices.DeleteFunc(positionRange(20, 40), func(p int64) bool { return slices.Contains(deletes, p) })
+		require.Equal(t, want, got)
+	})
+
 	t.Run("every group deleted, next task still read", func(t *testing.T) {
 		dir := t.TempDir()
 		deletedPath := filepath.Join(dir, "deleted.parquet")
