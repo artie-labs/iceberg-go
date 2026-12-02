@@ -2338,6 +2338,9 @@ func fieldIndexByID(schema *arrow.Schema, fieldID int) int {
 // cursors fall back to a contiguous counter from zero.
 type rowPositionSource struct {
 	spans []tblutils.RowGroupSpan
+	// fullyDeleted, if set, reports whether a pipeline step drops every row of
+	// a row group, so the reader can skip the group.
+	fullyDeleted func(firstRowPos, numRows int64) bool
 }
 
 func (s *rowPositionSource) cursor() *rowPositionCursor {
@@ -2699,6 +2702,7 @@ func (as *arrowScan) processRecordsWithPlans(
 		}
 		if posSource != nil {
 			tester.Survivors = &posSource.spans
+			tester.FullyDeleted = posSource.fullyDeleted
 		}
 		testRowGroups = tester
 	}
@@ -2981,10 +2985,19 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	if applyPosDeletes {
 		pipeline = append(pipeline,
 			processPositionalDeleteBitmap(ctx, positionalDeleteBitmap, posSource.cursor()))
+		posSource.fullyDeleted = func(first, n int64) bool {
+			return positionalDeleteBitmap.ContainsAllInRange(uint64(first), uint64(first+n))
+		}
 	}
 
 	if hasDV {
-		pipeline = append(pipeline, filterByDeletionVector(ctx, dvBitmap, task.Value.File.Count(), posSource.cursor()))
+		rowCount := task.Value.File.Count()
+		pipeline = append(pipeline, filterByDeletionVector(ctx, dvBitmap, rowCount, posSource.cursor()))
+		// The DV filter keeps rows past a stale row count, so only groups
+		// inside it can be skipped.
+		posSource.fullyDeleted = func(first, n int64) bool {
+			return first+n <= rowCount && dvBitmap.ContainsAllInRange(uint64(first), uint64(first+n))
+		}
 	}
 
 	if len(eqDeleteSets) > 0 {

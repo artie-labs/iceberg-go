@@ -349,6 +349,26 @@ func (b *RoaringPositionBitmap) KeepMaskBytes(length int64) []byte {
 	return out
 }
 
+// ContainsAllInRange reports whether every position in [start, end) is set.
+// It returns false for an empty range.
+func (b *RoaringPositionBitmap) ContainsAllInRange(start, end uint64) bool {
+	if start >= end {
+		return false
+	}
+
+	for start < end {
+		base := start >> 32 << 32
+		lo, hi := start-base, min(end-base, uint64(1)<<32)
+		bm := b.bitmaps[uint32(start>>32)]
+		if bm == nil || bm.CardinalityInRange(lo, hi) != hi-lo {
+			return false
+		}
+		start = base + hi
+	}
+
+	return true
+}
+
 // KeepMaskForRange returns a bit-packed Arrow Boolean keep-mask for [start, end).
 // A nil result means the range contains no deletes. Only an affected range
 // allocates a mask, so a scan does not need one bit for every row in the file.

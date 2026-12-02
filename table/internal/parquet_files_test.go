@@ -2366,6 +2366,31 @@ func countRecords(t testing.TB, rr array.RecordReader) int64 {
 	return n
 }
 
+func TestFullyDeletedRowGroupPruning(t *testing.T) {
+	const rgSize = 100
+	data := buildBloomTestParquet(t, rgSize)
+
+	t.Run("fully deleted RG0 is skipped", func(t *testing.T) {
+		rdr := openBloomTestReader(t, data)
+		var survivors []internal.RowGroupSpan
+		var asked []internal.RowGroupSpan
+		tester := &internal.ParquetRowGroupTester{
+			FullyDeleted: func(firstRowPos, numRows int64) bool {
+				asked = append(asked, internal.RowGroupSpan{FirstRowPos: firstRowPos, NumRows: numRows})
+
+				return firstRowPos == 0
+			},
+			Survivors: &survivors,
+		}
+		rr, err := rdr.GetRecords(context.Background(), []int{0}, tester)
+		require.NoError(t, err)
+
+		assert.Equal(t, int64(rgSize), countRecords(t, rr))
+		assert.Equal(t, []internal.RowGroupSpan{{FirstRowPos: 0, NumRows: rgSize}, {FirstRowPos: rgSize, NumRows: rgSize}}, asked)
+		assert.Equal(t, []internal.RowGroupSpan{{FirstRowPos: rgSize, NumRows: rgSize}}, survivors)
+	})
+}
+
 // TestBloomFilterRowGroupPruning verifies that ParquetRowGroupTester's bloom
 // filter pass correctly skips row groups that definitively do not contain a
 // queried value, while keeping row groups where the value is present.
