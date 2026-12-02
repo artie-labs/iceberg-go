@@ -463,6 +463,9 @@ type perFileDVBitmaps = map[string]*dv.RoaringPositionBitmap
 // in the scan-scoped cache so tasks sharing a file do not repeat the read.
 type lazyDeletionVectorLoader struct {
 	fs iceio.IO
+	// directRead skips the Puffin footer checks (dv.ReadDVsDirect). Set it
+	// only for reads whose result is not written back to the table.
+	directRead bool
 
 	byDataFile map[string]*lazyDeletionVectorGroup
 }
@@ -511,7 +514,11 @@ func (l *lazyDeletionVectorLoader) load(ctx context.Context, dataFilePath string
 	}
 
 	group.once.Do(func() {
-		bitmaps, err := dv.ReadDVs(ctx, l.fs, group.files)
+		read := dv.ReadDVs
+		if l.directRead {
+			read = dv.ReadDVsDirect
+		}
+		bitmaps, err := read(ctx, l.fs, group.files)
 		if err != nil {
 			group.err = fmt.Errorf("read deletion vectors from %s: %w", group.puffinPath, err)
 
@@ -3546,6 +3553,7 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	if err != nil {
 		return nil, nil, err
 	}
+	dvLoader.directRead = true
 
 	equalityDeleteLoader, err := newLazyEqualityDeleteLoader(
 		as.fs, invariants.tableSchema, nil, invariants.nameMapping, tasks)
