@@ -2385,6 +2385,9 @@ type wrapPqArrowReader struct {
 	dictionarySource    parquet.ReaderAtSeeker
 	dictionaryMem       memory.Allocator
 	dictionaryReadProps *parquet.ReaderProperties
+	// coalescer, when set, is the source of FileReader and fetches the
+	// planned column chunks of each row group together.
+	coalescer *coalescingReader
 }
 
 func (w wrapPqArrowReader) Metadata() Metadata {
@@ -2564,6 +2567,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		if rowGroupTester.Survivors != nil && len(rgList) == numRg {
 			*rowGroupTester.Survivors = nil
 		}
+	}
+
+	if w.coalescer != nil {
+		w.coalescer.plan(w.ParquetReader().MetaData(), cols, rgList)
 	}
 
 	return w.GetRecordReader(ctx, cols, rgList)
@@ -3037,6 +3044,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		}
 	}()
 
+	src := newCoalescingReader(ctx, pf)
 	var rdr *file.Reader
 	var rowGroupInfos []parquetRowGroupInfo
 	if cache := parquetMetadataCacheFromContext(ctx); cache != nil {
@@ -3047,7 +3055,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 
 		var parsed *file.Reader
 		entry.once.Do(func() {
-			parsed, entry.err = file.NewParquetReader(pf, file.WithReadProps(readProps))
+			parsed, entry.err = file.NewParquetReader(src, file.WithReadProps(readProps))
 			if entry.err == nil {
 				entry.fileMetadata = parsed.MetaData()
 				entry.rowGroupInfos = parquetRowGroupInfos(parsed)
@@ -3061,19 +3069,20 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		if parsed != nil {
 			rdr = parsed
 		} else {
-			rdr, err = file.NewParquetReader(pf,
+			rdr, err = file.NewParquetReader(src,
 				file.WithMetadata(entry.fileMetadata), file.WithReadProps(readProps))
 			if err != nil {
 				return nil, err
 			}
 		}
 	} else {
-		rdr, err = file.NewParquetReader(pf, file.WithReadProps(readProps))
+		rdr, err = file.NewParquetReader(src, file.WithReadProps(readProps))
 		if err != nil {
 			return nil, err
 		}
 	}
 
+	coalescer, _ := src.(*coalescingReader)
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
 		Parallel:  true,
@@ -3096,6 +3105,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		dictionarySource:    pf,
 		dictionaryMem:       pfs.mem,
 		dictionaryReadProps: readProps,
+		coalescer:           coalescer,
 	}
 
 	return result, nil
