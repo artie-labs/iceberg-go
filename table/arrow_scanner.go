@@ -34,6 +34,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -1333,82 +1334,49 @@ func combinePositionalDeleteBitmap(
 ) arrow.Array {
 	// Unpruned batches occupy one contiguous file range. Query the bitmap once
 	// rather than doing a roaring lookup for every row, including clean batches.
-	// Advancing the cursor matters even when no rows are deleted.
+	// Advancing the cursor matters even when no rows are deleted. Pruned
+	// batches query the bitmap once per contiguous run.
+	var mask []byte
 	if !cursor.src.pruned() && cursor.consumed >= 0 && nrows >= 0 &&
 		nrows <= math.MaxInt64-cursor.consumed {
 		start := cursor.consumed
 		cursor.consumed += nrows
-		mask := deletes.KeepMaskForRange(uint64(start), uint64(cursor.consumed))
-		if mask == nil {
-			return nil
-		}
-
-		kept := 0
-		for _, value := range mask {
-			kept += bits.OnesCount8(value)
-		}
-
-		bldr := array.NewInt64Builder(mem)
-		defer bldr.Release()
-		if kept > 0 {
-			bldr.Resize(kept)
-		}
-		if kept <= int(nrows)/2 {
-			// For dense deletes, visit surviving bits instead of every row.
-			// KeepMaskForRange clears padding bits in the final byte.
-			for byteIndex, keep := range mask {
-				for keep != 0 {
-					bit := bits.TrailingZeros8(keep)
-					bldr.UnsafeAppend(int64(byteIndex*8 + bit))
-					keep &= keep - 1
-				}
-			}
-		} else {
-			// Dense keep masks are faster with a straight row scan.
-			for i := range nrows {
-				if mask[i>>3]&(1<<uint(i&7)) != 0 {
-					bldr.UnsafeAppend(i)
-				}
-			}
-		}
-
-		return bldr.NewArray()
+		mask = deletes.KeepMaskForRange(uint64(start), uint64(cursor.consumed))
+	} else {
+		mask = cursor.keepMask(deletes, nrows, math.MaxInt64)
 	}
-
-	// Keep the row-by-row cursor for scans with skipped row groups.
-	var bldr *array.Int64Builder
-
-	for i := range nrows {
-		if deletes.Contains(uint64(cursor.next())) {
-			if bldr == nil {
-				bldr = array.NewInt64Builder(mem)
-				if i > 0 {
-					// This row is deleted. Resize avoids rounding the maximum
-					// survivor count up to a power of two as Reserve would.
-					bldr.Resize(int(nrows - 1))
-				}
-				for j := range i {
-					bldr.UnsafeAppend(j)
-				}
-			}
-
-			continue
-		}
-
-		if bldr != nil {
-			// A leading run of deletes needs no values buffer until a row
-			// survives. Size it once for the remaining possible survivors.
-			if bldr.Cap() == 0 {
-				bldr.Resize(int(nrows - i))
-			}
-			bldr.UnsafeAppend(i)
-		}
-	}
-
-	if bldr == nil {
+	if mask == nil {
 		return nil
 	}
+
+	kept := 0
+	for _, value := range mask {
+		kept += bits.OnesCount8(value)
+	}
+
+	bldr := array.NewInt64Builder(mem)
 	defer bldr.Release()
+	if kept > 0 {
+		bldr.Resize(kept)
+	}
+	if kept <= int(nrows)/2 {
+		// For dense deletes, visit surviving bits instead of every row.
+		// Both mask builders clear padding bits in the final byte.
+		for byteIndex, keep := range mask {
+			for keep != 0 {
+				bit := bits.TrailingZeros8(keep)
+				bldr.UnsafeAppend(int64(byteIndex*8 + bit))
+				keep &= keep - 1
+			}
+		}
+	} else {
+		// Dense keep masks are faster with a straight row scan.
+		for i := range nrows {
+			if mask[i>>3]&(1<<uint(i&7)) != 0 {
+				bldr.UnsafeAppend(i)
+			}
+		}
+	}
 
 	return bldr.NewArray()
 }
@@ -1472,7 +1440,7 @@ func deletionVectorKeepsRow(bitmap *dv.RoaringPositionBitmap, rowCount, pos int6
 // filterByDeletionVector drops deleted rows without materializing a keep-mask
 // for the whole file. Contiguous batches use a bit-packed mask for only their
 // affected positions; clean batches are returned unchanged. Pruned row groups
-// use the position cursor and build a mask only after finding a deleted row.
+// build the mask one contiguous run of the position cursor at a time.
 // Positions beyond a stale manifest row count are retained.
 func filterByDeletionVector(ctx context.Context, bitmap *dv.RoaringPositionBitmap, rowCount int64, cursor *rowPositionCursor) recProcessFn {
 	nextIdx := int64(0)
@@ -1521,29 +1489,13 @@ func filterByDeletionVector(ctx context.Context, bitmap *dv.RoaringPositionBitma
 			return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
 		}
 
-		var bldr *array.BooleanBuilder
-		for i := range nrows {
-			pos := cursor.next()
-			keep := deletionVectorKeepsRow(bitmap, rowCount, pos)
-			if bldr == nil {
-				if keep {
-					continue
-				}
-				bldr = array.NewBooleanBuilder(mem)
-				bldr.Reserve(int(nrows))
-				for range i {
-					bldr.Append(true)
-				}
-			}
-			bldr.Append(keep)
-		}
-		if bldr == nil {
+		keepBits := cursor.keepMask(bitmap, nrows, rowCount)
+		if keepBits == nil {
 			r.Retain()
 
 			return r, nil
 		}
-		defer bldr.Release()
-		mask := bldr.NewBooleanArray()
+		mask := array.NewBoolean(int(nrows), memory.NewBufferBytes(keepBits), nil, 0)
 		defer mask.Release()
 
 		return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
@@ -2385,6 +2337,56 @@ func (c *rowPositionCursor) next() int64 {
 	c.consumed++
 
 	return pos
+}
+
+// nextRun consumes up to limit rows that are contiguous in the file and returns
+// the position of the first and how many were consumed. It follows next: the
+// last span is unbounded and a span boundary is crossed on the next read.
+func (c *rowPositionCursor) nextRun(limit int64) (pos, n int64) {
+	spans := c.src.spans
+	if len(spans) == 0 {
+		pos = c.consumed
+		c.consumed += limit
+
+		return pos, limit
+	}
+
+	for c.spanIdx < len(spans)-1 && c.consumed >= spans[c.spanIdx].NumRows {
+		c.spanIdx++
+		c.consumed = 0
+	}
+
+	span := spans[c.spanIdx]
+	n = limit
+	if c.spanIdx < len(spans)-1 {
+		n = min(n, span.NumRows-c.consumed)
+	}
+	pos = span.FirstRowPos + c.consumed
+	c.consumed += n
+
+	return pos, n
+}
+
+// keepMask consumes n rows and returns their bit-packed keep-mask, querying
+// deletes once per contiguous run. Positions at or past limit are kept. A nil
+// result means no row is deleted.
+func (c *rowPositionCursor) keepMask(deletes *dv.RoaringPositionBitmap, n, limit int64) []byte {
+	var out []byte
+	for off := int64(0); off < n; {
+		start, run := c.nextRun(n - off)
+		if end := min(start+run, limit); start < end {
+			if m := deletes.KeepMaskForRange(uint64(start), uint64(end)); m != nil {
+				if out == nil {
+					out = make([]byte, bitutil.BytesForBits(n))
+					bitutil.SetBitsTo(out, 0, n, true)
+				}
+				bitutil.CopyBitmap(m, 0, int(end-start), out, int(off))
+			}
+		}
+		off += run
+	}
+
+	return out
 }
 
 // advance consumes rows without materializing their positions. This is used
