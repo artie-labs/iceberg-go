@@ -73,6 +73,8 @@ type equalityDeleteSet struct {
 	singleInt32     *singleInt32EqualityDeleteSet
 	singleBytesOnce sync.Once
 	singleBytes     *singleBytesEqualityDeleteSet
+	intPairOnce     sync.Once
+	intPair         *intPairEqualityDeleteSet
 }
 
 type arrowFieldRef struct {
@@ -2073,13 +2075,19 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 	singleInt64Sets := make([]*singleInt64EqualityDeleteSet, len(eqDeleteSets))
 	singleInt32Sets := make([]*singleInt32EqualityDeleteSet, len(eqDeleteSets))
 	singleBytesSets := make([]*singleBytesEqualityDeleteSet, len(eqDeleteSets))
+	intPairSets := make([]*intPairEqualityDeleteSet, len(eqDeleteSets))
 	for i, eqDel := range eqDeleteSets {
 		// Nested fields need parent validity checks and use the generic path.
 		// Do not duplicate their encoded keys in an index that cannot be used.
-		if len(fieldRefs[i]) == 1 && len(fieldRefs[i][0].path) == 1 {
-			singleInt64Sets[i] = eqDel.singleInt64Set(fileSchema)
-			singleInt32Sets[i] = eqDel.singleInt32Set(fileSchema)
-			singleBytesSets[i] = eqDel.singleBytesSet(fileSchema)
+		if !slices.ContainsFunc(fieldRefs[i], func(ref arrowFieldRef) bool { return len(ref.path) != 1 }) {
+			switch len(fieldRefs[i]) {
+			case 1:
+				singleInt64Sets[i] = eqDel.singleInt64Set(fileSchema)
+				singleInt32Sets[i] = eqDel.singleInt32Set(fileSchema)
+				singleBytesSets[i] = eqDel.singleBytesSet(fileSchema)
+			case 2:
+				intPairSets[i] = eqDel.intPairSet(fileSchema)
+			}
 		}
 	}
 
@@ -2112,6 +2120,20 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 					continue
 				}
 				if bytesSet != nil && mask.applySingleBytes(column, bytesSet, mem) {
+					continue
+				}
+			}
+
+			if pairSet := intPairSets[setIdx]; pairSet != nil {
+				var columns [2]arrow.Array
+				for i := range columns {
+					var err error
+					if columns[i], _, err = arrowArraysAtField(
+						r, fieldRefs[setIdx][i], eqDel.fieldIDs[i], eqDel.colNames[i], dataFilePath); err != nil {
+						return nil, err
+					}
+				}
+				if mask.applyIntPair(columns[0], columns[1], pairSet, mem) {
 					continue
 				}
 			}
