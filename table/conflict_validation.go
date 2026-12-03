@@ -58,6 +58,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/artie-labs/iceberg-go"
@@ -65,6 +67,7 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // IsolationLevel controls how strictly a commit rejects concurrent
@@ -230,6 +233,7 @@ var errConflictManifestIOReadOnly = errors.New("conflict manifest IO is read-onl
 // inheritance metadata.
 type conflictManifestIO struct {
 	base        iceio.IO
+	mu          sync.Mutex
 	files       map[string][]byte
 	cachedBytes int64
 }
@@ -242,7 +246,11 @@ func newConflictManifestIO(base iceio.IO) *conflictManifestIO {
 }
 
 func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File, error) {
-	if data, ok := c.files[name]; ok {
+	c.mu.Lock()
+	data, ok := c.files[name]
+	cachedBytes := c.cachedBytes
+	c.mu.Unlock()
+	if ok {
 		return newConflictManifestFile(name, data), nil
 	}
 
@@ -250,7 +258,7 @@ func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File,
 	if err != nil {
 		return nil, err
 	}
-	if c.cachedBytes >= maxConflictManifestCacheBytes {
+	if cachedBytes >= maxConflictManifestCacheBytes {
 		return f, nil
 	}
 
@@ -269,7 +277,7 @@ func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File,
 		cache:        c,
 		name:         name,
 		expectedSize: info.Size(),
-		cacheLimit:   maxConflictManifestCacheBytes - c.cachedBytes,
+		cacheLimit:   maxConflictManifestCacheBytes - cachedBytes,
 		cacheable:    true,
 		complete:     info.Size() == 0,
 	}, nil
@@ -280,7 +288,10 @@ func (c *conflictManifestIO) Remove(context.Context, string) error {
 }
 
 func (c *conflictManifestIO) Stat(ctx context.Context, name string) (fs.FileInfo, error) {
-	if data, ok := c.files[name]; ok {
+	c.mu.Lock()
+	data, ok := c.files[name]
+	c.mu.Unlock()
+	if ok {
 		return conflictManifestFileInfo{name: name, size: int64(len(data))}, nil
 	}
 
@@ -362,8 +373,12 @@ func (f *conflictManifestRecordingFile) Stat() (fs.FileInfo, error) {
 func (f *conflictManifestRecordingFile) Close() error {
 	err := f.base.Close()
 	if err == nil && f.cacheable && f.complete && int64(len(f.data)) == f.expectedSize {
-		f.cache.files[f.name] = f.data
-		f.cache.cachedBytes += int64(len(f.data))
+		f.cache.mu.Lock()
+		if f.cache.cachedBytes+int64(len(f.data)) <= maxConflictManifestCacheBytes {
+			f.cache.files[f.name] = f.data
+			f.cache.cachedBytes += int64(len(f.data))
+		}
+		f.cache.mu.Unlock()
 	}
 
 	return err
@@ -604,13 +619,30 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 	if err != nil {
 		return fmt.Errorf("iterating data files for current head %d: %w", head.SnapshotID, err)
 	}
+	dataManifests := make([]iceberg.ManifestFile, 0, len(manifests))
 	for _, mf := range manifests {
-		if mf.ManifestContent() != iceberg.ManifestContentData {
-			continue
+		if mf.ManifestContent() == iceberg.ManifestContentData {
+			dataManifests = append(dataManifests, mf)
 		}
-		for entry, err := range mf.Entries(cc.ctx, cc.manifestReadIO(), false) {
+	}
+
+	var (
+		mu        sync.Mutex
+		remaining atomic.Int64
+	)
+	remaining.Store(int64(len(needed)))
+	readIO := cc.manifestReadIO()
+	scan := func(mf iceberg.ManifestFile) error {
+		// The scan that finds the last path reads its manifest to the end, as
+		// the serial walk did, so the manifest cache can keep it. Other scans
+		// stop early.
+		foundLast := false
+		for entry, err := range mf.Entries(cc.ctx, readIO, false) {
 			if err != nil {
 				return fmt.Errorf("iterating data files for current head %d: %w", head.SnapshotID, err)
+			}
+			if !foundLast && remaining.Load() == 0 {
+				return nil
 			}
 			// A DELETED entry means the file was removed (e.g. rewritten by a
 			// concurrent compaction); it is no longer live data a pos-delete can
@@ -619,15 +651,38 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 				continue
 			}
 			path := entry.DataFile().FilePath()
-			delete(needed, path)
+			mu.Lock()
+			if _, ok := needed[path]; ok {
+				delete(needed, path)
+				foundLast = remaining.Add(-1) == 0
+			}
+			mu.Unlock()
 		}
-		if len(needed) == 0 {
-			return nil
-		}
+
+		return nil
 	}
 
-	if len(needed) == 0 {
-		return nil
+	// Read the manifests in list order, in windows that double up to the
+	// concurrency limit: 1, 1, 2, 4, ... A window is as large as the number
+	// of manifests already read, so fewer than twice the manifests the
+	// serial walk needs are read. A failed read stops the walk after its
+	// window. Its error is dropped only if every path was found in that same
+	// window, because then the result does not depend on the failed manifest.
+	limit := manifestMergeConcurrencyLimit(0)
+	for start := 0; start < len(dataManifests); {
+		end := min(start+max(start, 1), start+limit, len(dataManifests))
+		var g errgroup.Group
+		for _, mf := range dataManifests[start:end] {
+			g.Go(func() error { return scan(mf) })
+		}
+		err := g.Wait()
+		if remaining.Load() == 0 {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		start = end
 	}
 
 	missing := make([]string, 0, len(needed))
