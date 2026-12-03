@@ -20,10 +20,13 @@ package table
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
@@ -869,4 +872,153 @@ func TestPositionDeleteDatePromotion(t *testing.T) {
 	require.False(t, canPromoteDateToTimestamp(
 		iceberg.PrimitiveTypes.Date, iceberg.PrimitiveTypes.TimestampTz),
 		"date promotion must not target a timezone-aware timestamp")
+}
+
+func floorTimestampNsToMicrosWithBuilder(mem memory.Allocator, vals *array.Timestamp, targetType *arrow.TimestampType) *array.Timestamp {
+	bldr := array.NewTimestampBuilder(mem, targetType)
+	defer bldr.Release()
+	for i := range vals.Len() {
+		if vals.IsNull(i) {
+			bldr.AppendNull()
+
+			continue
+		}
+		v := int64(vals.Value(i))
+		us := v / 1_000
+		if v%1_000 < 0 {
+			us--
+		}
+		bldr.Append(arrow.Timestamp(us))
+	}
+
+	return bldr.NewTimestampArray()
+}
+
+func TestFloorTimestampNanosecondsToMicroseconds(t *testing.T) {
+	nsType := &arrow.TimestampType{Unit: arrow.Nanosecond}
+	usType := &arrow.TimestampType{Unit: arrow.Microsecond}
+
+	build := func(vals []int64, valid []bool) *array.Timestamp {
+		ts := make([]arrow.Timestamp, len(vals))
+		for i, v := range vals {
+			ts[i] = arrow.Timestamp(v)
+		}
+		var bitmap *memory.Buffer
+		nulls := 0
+		if valid != nil {
+			bits := make([]byte, bitutil.BytesForBits(int64(len(vals))))
+			for i, ok := range valid {
+				bitutil.SetBitTo(bits, i, ok)
+				if !ok {
+					nulls++
+				}
+			}
+			bitmap = memory.NewBufferBytes(bits)
+		}
+		// values stay non-zero under nulls
+		data := array.NewData(nsType, len(vals),
+			[]*memory.Buffer{bitmap, memory.NewBufferBytes(arrow.TimestampTraits.CastToBytes(ts))}, nil, nulls, 0)
+		defer data.Release()
+
+		return array.NewTimestampData(data)
+	}
+
+	check := func(t *testing.T, vals *array.Timestamp) {
+		mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+		defer mem.AssertSize(t, 0)
+
+		got := floorTimestampNanosecondsToMicroseconds(mem, vals, usType).(*array.Timestamp)
+		defer got.Release()
+		want := floorTimestampNsToMicrosWithBuilder(memory.DefaultAllocator, vals, usType)
+		defer want.Release()
+
+		require.True(t, arrow.TypeEqual(usType, got.DataType()))
+		assert.Equal(t, 0, got.Data().Offset())
+		assert.Equal(t, vals.Len(), got.Len())
+		assert.Equal(t, vals.NullN(), got.NullN())
+		assert.True(t, array.Equal(want, got), "want %s, got %s", want, got)
+		for i := range got.Len() {
+			if got.IsNull(i) {
+				assert.Zero(t, got.Value(i))
+			}
+		}
+	}
+
+	values := make([]int64, 40)
+	valid := make([]bool, 40)
+	for i := range values {
+		values[i] = int64(i)*1_234_567 - 20_000_000
+		valid[i] = i%3 != 0
+	}
+
+	t.Run("no nulls", func(t *testing.T) {
+		arr := build(values, nil)
+		defer arr.Release()
+		check(t, arr)
+	})
+
+	t.Run("with nulls", func(t *testing.T) {
+		arr := build(values, valid)
+		defer arr.Release()
+		check(t, arr)
+	})
+
+	t.Run("all null", func(t *testing.T) {
+		allNull := make([]bool, len(values))
+		arr := build(values, allNull)
+		defer arr.Release()
+		require.Equal(t, len(values), arr.NullN())
+		check(t, arr)
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		arr := build(nil, nil)
+		defer arr.Release()
+		check(t, arr)
+	})
+
+	t.Run("empty slice", func(t *testing.T) {
+		arr := build(values, valid)
+		defer arr.Release()
+		sliced := array.NewSlice(arr, 5, 5).(*array.Timestamp)
+		defer sliced.Release()
+		check(t, sliced)
+	})
+
+	t.Run("slices", func(t *testing.T) {
+		arr := build(values, valid)
+		defer arr.Release()
+		for _, bounds := range [][2]int64{{3, 20}, {13, 40}, {1, 2}, {8, 16}} {
+			t.Run(fmt.Sprintf("%d-%d", bounds[0], bounds[1]), func(t *testing.T) {
+				sliced := array.NewSlice(arr, bounds[0], bounds[1]).(*array.Timestamp)
+				defer sliced.Release()
+				check(t, sliced)
+			})
+		}
+	})
+
+	t.Run("negative values floor", func(t *testing.T) {
+		arr := build([]int64{-1, -999, -1000, -1001, 999, 1000, 0}, nil)
+		defer arr.Release()
+		got := floorTimestampNanosecondsToMicroseconds(memory.DefaultAllocator, arr, usType).(*array.Timestamp)
+		defer got.Release()
+		assert.Equal(t, []arrow.Timestamp{-1, -1, -1, -2, 0, 1, 0}, got.TimestampValues())
+	})
+
+	t.Run("bytes match builder", func(t *testing.T) {
+		arr := build(values, valid)
+		defer arr.Release()
+		sliced := array.NewSlice(arr, 3, 37).(*array.Timestamp)
+		defer sliced.Release()
+
+		got := floorTimestampNanosecondsToMicroseconds(memory.DefaultAllocator, sliced, usType)
+		defer got.Release()
+		want := floorTimestampNsToMicrosWithBuilder(memory.DefaultAllocator, sliced, usType)
+		defer want.Release()
+
+		n := sliced.Len()
+		assert.True(t, bytes.Equal(want.Data().Buffers()[1].Bytes()[:n*8], got.Data().Buffers()[1].Bytes()[:n*8]))
+		nb := int(bitutil.BytesForBits(int64(n)))
+		assert.True(t, bytes.Equal(want.Data().Buffers()[0].Bytes()[:nb], got.Data().Buffers()[0].Bytes()[:nb]))
+	})
 }

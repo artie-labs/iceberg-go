@@ -1206,20 +1206,35 @@ func floorTimestampNanosecondsToMicroseconds(
 	vals *array.Timestamp,
 	targetType *arrow.TimestampType,
 ) arrow.Array {
-	bldr := array.NewTimestampBuilder(mem, targetType)
-	defer bldr.Release()
+	n := vals.Len()
+	values := memory.NewResizableBuffer(mem)
+	defer values.Release()
+	values.Resize(arrow.TimestampTraits.BytesRequired(n))
 
-	for i := range vals.Len() {
-		if vals.IsNull(i) {
-			bldr.AppendNull()
-
-			continue
-		}
-
-		bldr.Append(arrow.Timestamp(internal.FloorDiv(int64(vals.Value(i)), int64(1_000))))
+	out := arrow.TimestampTraits.CastFromBytes(values.Bytes())
+	for i, v := range vals.TimestampValues() {
+		out[i] = arrow.Timestamp(internal.FloorDiv(int64(v), 1_000))
 	}
 
-	return bldr.NewArray()
+	var validity *memory.Buffer
+	if vals.NullN() > 0 {
+		validity = memory.NewResizableBuffer(mem)
+		defer validity.Release()
+		validity.Resize(int(bitutil.BytesForBits(int64(n))))
+		bits := validity.Bytes()
+		clear(bits)
+		bitutil.CopyBitmap(vals.NullBitmapBytes(), vals.Data().Offset(), n, bits, 0)
+		for i := range out {
+			if !bitutil.BitIsSet(bits, i) {
+				out[i] = 0
+			}
+		}
+	}
+
+	data := array.NewData(targetType, n, []*memory.Buffer{validity, values}, nil, vals.NullN(), 0)
+	defer data.Release()
+
+	return array.NewTimestampData(data)
 }
 
 func (a *arrowProjectionVisitor) constructField(field iceberg.NestedField, arrowType arrow.DataType) arrow.Field {
