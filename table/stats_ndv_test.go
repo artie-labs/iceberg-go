@@ -54,6 +54,7 @@ func newNDVTable(t *testing.T, name string, sc *iceberg.Schema, props iceberg.Pr
 		"warehouse":    "file://" + t.TempDir(),
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = cat.Close() })
 
 	ident := table.Identifier{"default", name}
 	require.NoError(t, cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(ident), nil))

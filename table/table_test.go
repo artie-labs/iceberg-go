@@ -2457,6 +2457,7 @@ func (t *TableWritingTestSuite) getInMemCatalog() catalog.Catalog {
 		"warehouse":    "file://" + t.location,
 	})
 	t.Require().NoError(err)
+	t.T().Cleanup(func() { _ = cat.Close() })
 
 	return cat
 }
@@ -2966,6 +2967,7 @@ func TestNullableStructRequiredField(t *testing.T) {
 		"warehouse":    "file://" + loc,
 	})
 	require.NoError(t, err)
+	defer cat.Close()
 
 	arrowSchema := arrow.NewSchema([]arrow.Field{
 		{
@@ -3192,6 +3194,7 @@ func TestWriteMapType(t *testing.T) {
 		"warehouse":    "file://" + loc,
 	})
 	require.NoError(t, err)
+	defer cat.Close()
 
 	mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
 	defer mem.AssertSize(t, 0)
@@ -3268,6 +3271,7 @@ func (t *TableTestSuite) TestRefresh() {
 		"warehouse":    "file://" + t.T().TempDir(),
 	})
 	t.Require().NoError(err)
+	defer cat.Close()
 
 	ident := table.Identifier{"test", "refresh_table"}
 	t.Require().NoError(cat.CreateNamespace(context.Background(), catalog.NamespaceFromIdent(ident), nil))
@@ -3313,6 +3317,7 @@ func (t *TableTestSuite) TestTransactionRemoveProperties() {
 		"warehouse":    "file://" + t.T().TempDir(),
 	})
 	t.Require().NoError(err)
+	defer cat.Close()
 
 	ident := table.Identifier{"test", "remove_properties_table"}
 	t.Require().NoError(cat.CreateNamespace(context.Background(), catalog.NamespaceFromIdent(ident), nil))
@@ -3342,6 +3347,7 @@ func (t *TableTestSuite) TestMetadataCompressionRoundTrip() {
 		"warehouse":    "file://" + t.T().TempDir(),
 	})
 	t.Require().NoError(err)
+	defer cat.Close()
 
 	ident := table.Identifier{"test", "compression_table"}
 	t.Require().NoError(cat.CreateNamespace(context.Background(), catalog.NamespaceFromIdent(ident), nil))
@@ -3405,6 +3411,7 @@ func (t *TableTestSuite) TestMetadataCompressionRoundTripZstd() {
 		"warehouse":    "file://" + t.T().TempDir(),
 	})
 	t.Require().NoError(err)
+	defer cat.Close()
 
 	ident := table.Identifier{"test", "zstd_compression_table"}
 	t.Require().NoError(cat.CreateNamespace(context.Background(), catalog.NamespaceFromIdent(ident), nil))
@@ -3656,6 +3663,7 @@ func TestCreateTableWithUnknownTransformSpec(t *testing.T) {
 		"warehouse":    "file://" + location,
 	})
 	require.NoError(t, err)
+	defer cat.Close()
 
 	unknown, err := iceberg.ParseTransform("custom_transform[42]")
 	require.NoError(t, err)

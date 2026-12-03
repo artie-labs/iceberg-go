@@ -65,6 +65,7 @@ func TestCommitEmitsCommitReport(t *testing.T) {
 		metrics.ReporterImplKey: commitReportReporterName,
 	})
 	require.NoError(t, err)
+	defer cat.Close()
 
 	ident := table.Identifier{"default", "commit_report_tbl"}
 	require.NoError(t, cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(ident), nil))
@@ -122,6 +123,7 @@ func TestMetadataOnlyCommitEmitsNoCommitReport(t *testing.T) {
 		metrics.ReporterImplKey: commitReportReporterName,
 	})
 	require.NoError(t, err)
+	defer cat.Close()
 
 	ident := table.Identifier{"default", "metadata_only_tbl"}
 	require.NoError(t, cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(ident), nil))
