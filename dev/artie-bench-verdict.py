@@ -38,6 +38,8 @@ import os
 import re
 import sys
 
+# Significant time changes past this are listed, but don't fail the job.
+NOTABLE = 0.10
 TIME_ONE = 0.25
 TIME_ALL = 0.05
 MEM_ONE = 0.10
@@ -55,7 +57,7 @@ def top_level(name):
 def main():
     recheck_mode = "--recheck" in sys.argv[1:]
     unit = None
-    worse, better, ratios, flagged = [], [], [], set()
+    worse, faster, slower, ratios, flagged = [], [], [], [], set()
     for row in csv.reader(sys.stdin):
         if len(row) < 7:
             continue
@@ -75,11 +77,14 @@ def main():
             ratios.append(ratio)
         if row[5] == "~":
             continue  # not significant
+        change = f"{row[0]} {unit} {ratio - 1:+.1%}"
         if ratio - 1 > LIMITS[unit]:
-            worse.append(f"{row[0]} {unit} {ratio - 1:+.1%}")
+            worse.append(change)
             flagged.add(top_level(row[0]))
-        elif 1 - ratio > LIMITS[unit]:
-            better.append(f"{row[0]} {unit} {ratio - 1:+.1%}")
+        elif unit == "sec/op" and ratio - 1 > NOTABLE:
+            slower.append(change)
+        elif 1 - ratio > (NOTABLE if unit == "sec/op" else LIMITS[unit]):
+            faster.append(change)
 
     if not ratios:
         print("### Perf verdict: OK (no time benchmarks to compare)")
@@ -96,7 +101,11 @@ def main():
     print(f"### {title}: {'REGRESSION' if worse else 'OK'}")
     print()
     print(f"Geomean sec/op over {len(ratios)} benchmarks: {geo:+.1%} (limit +{TIME_ALL:.0%}).")
-    for title, items in (("Regressions", worse), ("Improvements", better)):
+    for title, items in (
+        ("Regressions", worse),
+        (f"Faster by more than {NOTABLE:.0%}", faster),
+        (f"Slower by {NOTABLE:.0%} to {TIME_ONE:.0%} (under the limit, often noise)", slower),
+    ):
         if items:
             print(f"\n{title}:")
             print("\n".join(f"- {item}" for item in items))

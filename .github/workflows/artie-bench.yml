@@ -112,6 +112,9 @@ jobs:
     needs: shard
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
     env:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
       GOCACHE: ${{ github.workspace }}/.gocache/build
@@ -157,7 +160,7 @@ jobs:
           echo '```'
           benchstat "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" 2>&1 || true
           echo '```'
-        } | tee -a "$GITHUB_STEP_SUMMARY"
+        } | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/compare.md"
     # A single-benchmark regression may be one noisy runner, so those
     # benchmarks run again here, base and head alternating, and only a
     # regression that shows up again fails the job.
@@ -167,7 +170,7 @@ jobs:
       run: |
         set -o pipefail
         if benchstat -format csv "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" |
-          python3 -I dev/artie-bench-verdict.py | tee -a "$GITHUB_STEP_SUMMARY"; then
+          python3 -I dev/artie-bench-verdict.py | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/verdict.md"; then
           exit 0
         fi
         [ -s "$RECHECK" ] || exit 1
@@ -180,4 +183,33 @@ jobs:
           go test -run='^$' -bench="$re" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 $PKGS >> "$RUNNER_TEMP/head2.txt"
         done
         benchstat -format csv "base=$RUNNER_TEMP/base2.txt" "head=$RUNNER_TEMP/head2.txt" |
-          python3 -I dev/artie-bench-verdict.py --recheck | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I dev/artie-bench-verdict.py --recheck | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/verdict.md"
+    # One comment per PR, edited on each run.
+    - name: Comment on the PR
+      if: always() && github.event_name == 'pull_request'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        body="$RUNNER_TEMP/comment.md"
+        {
+          echo '<!-- artie-bench -->'
+          cat "$RUNNER_TEMP/verdict.md" 2>/dev/null || echo '### Perf verdict: did not run'
+          echo
+          echo '<details><summary>benchstat</summary>'
+          echo
+          head -c 55000 "$RUNNER_TEMP/compare.md" 2>/dev/null || true
+          echo
+          echo '</details>'
+          echo
+          echo "[Run]($RUN_URL)"
+        } > "$body"
+        id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+          --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- artie-bench -->"))) | .id' | head -1)
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$body" > /dev/null
+        else
+          gh api "repos/$REPO/issues/$PR/comments" -F "body=@$body" > /dev/null
+        fi
