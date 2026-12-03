@@ -84,6 +84,96 @@ func BenchmarkPlanFilesSnapshotManifestCache(b *testing.B) {
 	}
 }
 
+func BenchmarkManifestListAfterRefresh(b *testing.B) {
+	for _, manifestCount := range []int{1_000, 10_000} {
+		for _, tc := range []struct {
+			name        string
+			newSnapshot bool
+			readParent  bool
+		}{
+			{"unchanged", false, false},
+			{"new-snapshot", true, false},
+			{"new-snapshot/read-parent", true, true},
+		} {
+			b.Run(fmt.Sprintf("manifests=%d/%s", manifestCount, tc.name), func(b *testing.B) {
+				benchmarkManifestListAfterRefresh(b, manifestCount, tc.newSnapshot, tc.readParent)
+			})
+		}
+	}
+}
+
+func benchmarkManifestListAfterRefresh(b *testing.B, manifestCount int, newSnapshot, readParent bool) {
+	tbl := newRowLimitPlanningBenchmarkTable(b, manifestCount)
+	baseFS, err := tbl.fsF(b.Context())
+	if err != nil {
+		b.Fatal(err)
+	}
+	mem := baseFS.(*trackingIO)
+	listBytes := mem.files["mem://row-limit-benchmark/metadata/snap-1.avro"]
+	if _, err := tbl.ManifestProvider().Manifests(b.Context(), *tbl.CurrentSnapshot()); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		meta := tbl.metadata
+		if newSnapshot {
+			b.StopTimer()
+			meta = appendBenchmarkSnapshot(b, mem, meta, int64(i+2), listBytes)
+			b.StartTimer()
+		}
+		parent := *tbl.CurrentSnapshot()
+		tbl = tbl.withMetadata(meta, tbl.metadataLocation)
+		provider := tbl.ManifestProvider()
+		manifests, err := provider.Manifests(b.Context(), *tbl.CurrentSnapshot())
+		if err != nil {
+			b.Fatal(err)
+		}
+		snapshotManifestCacheBenchmarkSink = countManifests(manifests)
+		if readParent {
+			manifests, err := provider.Manifests(b.Context(), parent)
+			if err != nil {
+				b.Fatal(err)
+			}
+			snapshotManifestCacheBenchmarkSink += countManifests(manifests)
+		}
+	}
+}
+
+func appendBenchmarkSnapshot(b *testing.B, mem *trackingIO, meta Metadata, snapshotID int64, listBytes []byte) Metadata {
+	listPath := fmt.Sprintf("mem://row-limit-benchmark/metadata/snap-%d.avro", snapshotID)
+	if err := mem.WriteFile(b.Context(), listPath, listBytes); err != nil {
+		b.Fatal(err)
+	}
+	builder, err := MetadataBuilderFromBase(meta, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	parent := meta.CurrentSnapshot()
+	schemaID := meta.CurrentSchema().ID
+	if err := builder.AddSnapshot(&Snapshot{
+		SnapshotID:       snapshotID,
+		ParentSnapshotID: &parent.SnapshotID,
+		SequenceNumber:   meta.LastSequenceNumber() + 1,
+		TimestampMs:      parent.TimestampMs + 1,
+		ManifestList:     listPath,
+		Summary:          &Summary{Operation: OpAppend},
+		SchemaID:         &schemaID,
+	}); err != nil {
+		b.Fatal(err)
+	}
+	if err := builder.SetSnapshotRef(MainBranch, snapshotID, BranchRef); err != nil {
+		b.Fatal(err)
+	}
+	next, err := builder.Build()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	return next
+}
+
 type snapshotManifestCacheBenchmarkIO struct {
 	iceio.IO
 

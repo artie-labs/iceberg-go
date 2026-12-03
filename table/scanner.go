@@ -375,14 +375,14 @@ func openManifestWithProjection(
 	dropColumnStats bool,
 ) ([]iceberg.ManifestEntry, error) {
 	return openManifestWithReadOptions(ctx,
-		io, manifest, partitionFilter, metricsEval, projection, dropColumnStats, true, false)
+		io, manifest, partitionFilter, metricsEval, projection, dropColumnStats, true, false, nil)
 }
 
 func openManifestWithOptions(ctx context.Context, io io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error), discardDeleted, discardExisting bool,
 ) ([]iceberg.ManifestEntry, error) {
 	return openManifestWithReadOptions(ctx,
-		io, manifest, partitionFilter, metricsEval, nil, false, discardDeleted, discardExisting)
+		io, manifest, partitionFilter, metricsEval, nil, false, discardDeleted, discardExisting, nil)
 }
 
 func openManifestWithReadOptions(
@@ -392,6 +392,7 @@ func openManifestWithReadOptions(
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
 	projection *iceberg.ManifestEntryProjection,
 	dropColumnStats, discardDeleted, discardExisting bool,
+	entryCache *manifestEntryCache,
 ) ([]iceberg.ManifestEntry, error) {
 	// Counts may be -1 (unset) on V1 manifests, so clamp before allocating.
 	capacity := 0
@@ -411,7 +412,7 @@ func openManifestWithReadOptions(
 	out := make([]iceberg.ManifestEntry, 0, capacity)
 	if err := streamManifestWithReadOptions(ctx,
 		io, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
-		discardDeleted, discardExisting, func(entry iceberg.ManifestEntry) error {
+		discardDeleted, discardExisting, entryCache, func(entry iceberg.ManifestEntry) error {
 			out = append(out, entry)
 
 			return nil
@@ -434,18 +435,19 @@ func streamManifest(ctx context.Context, manifestIO io.IO, manifest iceberg.Mani
 ) error {
 	return streamManifestWithReadOptions(ctx,
 		manifestIO, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
-		true, false, visit)
+		true, false, nil, visit)
 }
 
 func streamManifestWithReadOptions(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
 	projection *iceberg.ManifestEntryProjection,
 	dropColumnStats, discardDeleted, discardExisting bool,
+	entryCache *manifestEntryCache,
 	visit func(iceberg.ManifestEntry) error,
 ) error {
 	entries := manifest.Entries(ctx, manifestIO, discardDeleted)
 	if projection != nil {
-		entries = iceberg.EntriesWithProjection(ctx, manifestIO, manifest, discardDeleted, *projection)
+		entries = entryCache.manifestEntries(ctx, manifestIO, manifest, discardDeleted, *projection)
 	}
 	for entry, err := range entries {
 		if err != nil {
@@ -532,6 +534,7 @@ type Scan struct {
 	ioF                  FSysF
 	manifestCache        *snapshotManifestCache
 	manifestContentCache *manifestContentCache
+	manifestEntryCache   *manifestEntryCache
 	planner              ScanPlanner
 	scanPlanningIOProps  iceberg.Properties
 	planningMode         ScanPlanningMode
@@ -1342,7 +1345,7 @@ func (scan *Scan) collectManifestEntriesWithSchemaOptionsAndMinSequenceNum(
 			var skipped int64
 			manifestEntries, err := openManifestWithReadOptions(ctx,
 				fs, mf, countRejections(partEval, &skipped), countRejections(metricsEval, &skipped),
-				projection, false, discardDeleted, discardExisting)
+				projection, false, discardDeleted, discardExisting, scan.manifestEntryCache)
 			if err != nil {
 				return err
 			}
@@ -1524,7 +1527,7 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 			var skipped int64
 			countedPartEval := countRejections(partEval, &skipped)
 			countedMetricsEval := countRejections(metricsEval, &skipped)
-			err = streamManifest(ctx, fs, manifest, countedPartEval, countedMetricsEval, projection, dropColumnStats, func(entry iceberg.ManifestEntry) error {
+			err = streamManifestWithReadOptions(ctx, fs, manifest, countedPartEval, countedMetricsEval, projection, dropColumnStats, true, false, scan.manifestEntryCache, func(entry iceberg.ManifestEntry) error {
 				dataFile := entry.DataFile()
 				if dataFile.ContentType() != iceberg.EntryContentData {
 					return fmt.Errorf("%w: data manifest contains %s file %q",
