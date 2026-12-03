@@ -142,6 +142,7 @@ func TestPositionDeletePartitionedFanoutWriterProcessBatch(t *testing.T) {
 				withContentType(iceberg.EntryContentPosDeletes),
 				withFactoryFileSchema(iceberg.PositionalDeleteSchema))
 			require.NoError(t, err)
+			defer factory.abortAll()
 			writer := newPositionDeletePartitionedFanoutWriter(latestMeta, tc.pathToPartitionContext, nil, factory)
 
 			dataFileCh := make(chan iceberg.DataFile, 10)
