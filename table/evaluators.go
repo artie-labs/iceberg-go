@@ -1388,7 +1388,7 @@ func (m *inclusiveMetricsEval) cmpBound(t iceberg.BoundTerm, raw []byte, lit ice
 	if raw == nil {
 		return 0, false, false
 	}
-	if _, isExtract := t.(iceberg.BoundExtract); !isExtract {
+	if _, isExtract := t.(iceberg.BoundExtract); !isExtract && (len(raw) == 4 || len(raw) == 8) {
 		if c, nan, ok := cmpRawBound(t.Ref().Field().Type, raw, lit); ok {
 			return c, nan, true
 		}
