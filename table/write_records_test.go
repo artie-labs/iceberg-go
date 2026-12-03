@@ -38,6 +38,7 @@ import (
 	"github.com/geoarrow/geoarrow-go"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/goleak"
 )
 
 type WriteRecordsTestSuite struct {
@@ -523,4 +524,64 @@ func (readOnlyFS) Open(_ context.Context, name string) (iceio.File, error) {
 
 func (readOnlyFS) Remove(_ context.Context, name string) error {
 	return errors.New("not supported")
+}
+
+func (s *WriteRecordsTestSuite) TestUnrangedWriteStartsNoWork() {
+	tests := []struct {
+		name        string
+		partitioned bool
+		batches     int
+		rows        int
+		opts        []table.WriteRecordOption
+	}{
+		{name: "unpartitioned", batches: 16, rows: 1000, opts: []table.WriteRecordOption{table.WithTargetFileSize(4096), table.WithParquetRowGroupLimit(500)}},
+		{name: "fanout", partitioned: true, batches: 3, rows: 1, opts: []table.WriteRecordOption{table.WithMaxWriteWorkers(1)}},
+		{name: "clustered", partitioned: true, batches: 20, rows: 1, opts: []table.WriteRecordOption{table.WithClusteredWrite()}},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			defer goleak.VerifyNone(s.T(), goleak.IgnoreCurrent())
+
+			loc := filepath.ToSlash(s.T().TempDir())
+			iceSch := iceberg.NewSchema(1,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32},
+				iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+			)
+			spec := iceberg.NewPartitionSpec()
+			if tt.partitioned {
+				spec = iceberg.NewPartitionSpec(iceberg.PartitionField{
+					SourceIDs: []int{1}, FieldID: 1000, Name: "id", Transform: iceberg.IdentityTransform{},
+				})
+			}
+			meta, err := table.NewMetadata(iceSch, &spec, table.UnsortedSortOrder, loc, iceberg.Properties{})
+			s.Require().NoError(err)
+			tbl := table.New(
+				table.Identifier{"test", tt.name}, meta, filepath.Join(loc, "metadata", "v1.metadata.json"),
+				func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, nil,
+			)
+
+			schema := s.arrowSchema()
+			var produced atomic.Int32
+			records := func(yield func(arrow.RecordBatch, error) bool) {
+				for i := range tt.batches {
+					produced.Add(1)
+					bldr := array.NewRecordBuilder(s.mem, schema)
+					for j := range tt.rows {
+						bldr.Field(0).(*array.Int32Builder).Append(int32(i*tt.rows + j))
+						bldr.Field(1).(*array.StringBuilder).Append("value")
+					}
+					rec := bldr.NewRecordBatch()
+					bldr.Release()
+					if !yield(rec, nil) {
+						return
+					}
+				}
+			}
+
+			_ = table.WriteRecords(s.ctx, tbl, schema, records, tt.opts...)
+
+			s.Zero(produced.Load())
+		})
+	}
 }
