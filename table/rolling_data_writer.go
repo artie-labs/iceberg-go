@@ -49,6 +49,10 @@ var ErrWriterClosed = errors.New("writer is closed")
 // [WithRecordBatchBufferSize].
 const rollingDataWriterQueueCapacity = 64
 
+// rollCloseSlots caps how many rolled files a factory finalizes in the
+// background at once. Each holds its last row group in memory until done.
+const rollCloseSlots = 2
+
 // writerFactory manages the creation and lifecycle of RollingDataWriter instances
 // for different partitions, providing shared configuration and coordination
 // across all writers in a partitioned write operation.
@@ -87,6 +91,10 @@ type writerFactory struct {
 	// recordBufferSize overrides the rolling writers' record channel
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
+
+	// rollCloses holds one token per rolled file being finalized in the
+	// background. Nil finalizes every file inline.
+	rollCloses chan struct{}
 
 	writers            sync.Map
 	nextCount          func() (int, bool)
@@ -212,6 +220,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
+		rollCloses:       make(chan struct{}, rollCloseSlots),
 	}
 	for _, apply := range opts {
 		if err := apply(f); err != nil {
@@ -456,6 +465,19 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	var currentWriter tblutils.FileWriter
 	var fileArrowSchema *arrow.Schema // per-file shredded schema; nil => factory default
 
+	// rolled reports the result of the rolled file being finalized in the
+	// background, if any.
+	var rolled chan error
+	waitRolled := func() error {
+		if rolled == nil {
+			return nil
+		}
+		err := <-rolled
+		rolled = nil
+
+		return err
+	}
+
 	// Set only when stream reaches the end of its input and finalizes without
 	// error. The cleanup defer uses it to skip cancelling ctx on the success
 	// path — cancellation is an error-exit signal that unblocks parked senders,
@@ -510,6 +532,9 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		if !exitedCleanly {
 			r.cancel()
 		}
+		if err := waitRolled(); err != nil {
+			r.sendError(err)
+		}
 		r.sendMu.Lock()
 		defer r.sendMu.Unlock()
 		r.noMoreSends = true
@@ -526,8 +551,20 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		}
 	}()
 
-	closeWriter := func() error {
+	closeWriter := func(roll bool) error {
+		// One background close per writer keeps its files in order.
+		if err := waitRolled(); err != nil {
+			return err
+		}
 		if currentWriter == nil {
+			return nil
+		}
+		if roll && r.factory.tryRollClose() {
+			rolled = r.closeRolled(currentWriter, outputDataFilesCh)
+			currentWriter = nil
+			fileArrowSchema = nil
+			bootstrapping = r.factory.shredEnabled
+
 			return nil
 		}
 		df, err := currentWriter.Close()
@@ -582,7 +619,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		}
 
 		if allowRoll && currentWriter.BytesWritten() >= r.factory.targetFileSize {
-			return closeWriter()
+			return closeWriter(true)
 		}
 
 		return nil
@@ -617,7 +654,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 			}
 		}
 		if currentWriter != nil && currentWriter.BytesWritten() >= r.factory.targetFileSize {
-			return closeWriter()
+			return closeWriter(true)
 		}
 
 		return nil
@@ -723,7 +760,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 			return
 		}
 	}
-	if err := closeWriter(); err != nil {
+	if err := closeWriter(false); err != nil {
 		r.sendError(err)
 
 		return
@@ -778,6 +815,37 @@ func inferShreddingFromBatches(buf []arrow.RecordBatch, limit int) map[int]arrow
 	}
 
 	return inferred
+}
+
+func (w *writerFactory) tryRollClose() bool {
+	select {
+	case w.rollCloses <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeRolled finalizes fw in the background so the next file can start, and
+// sends its data file to out. The returned channel gets the close error.
+func (r *RollingDataWriter) closeRolled(fw tblutils.FileWriter, out chan<- iceberg.DataFile) chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-r.factory.rollCloses }()
+		defer func() {
+			if rec := recover(); rec != nil {
+				_ = fw.Abort()
+				done <- fmt.Errorf("panic during rolling data file writing: %v", rec)
+			}
+		}()
+		df, err := fw.Close()
+		if err == nil {
+			out <- df
+		}
+		done <- err
+	}()
+
+	return done
 }
 
 func (r *RollingDataWriter) sendError(err error) {
