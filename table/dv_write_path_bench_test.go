@@ -29,50 +29,57 @@ import (
 )
 
 func BenchmarkPositionDeletesToDV(b *testing.B) {
-	const (
-		numFiles     = 32
-		posPerFile   = 32 * 1024
-		rowsPerBatch = 8192
-	)
-
-	paths := make([]string, numFiles)
-	for i := range paths {
-		paths[i] = fmt.Sprintf("s3://bucket/warehouse/db/tbl/data/part-%05d-0f3c2a1e-6b1d-4c55-9a43-1f2e3d4c5b6a.parquet", i)
-	}
-
-	pathBldr := array.NewStringBuilder(memory.DefaultAllocator)
-	posBldr := array.NewInt64Builder(memory.DefaultAllocator)
-	var batches []arrow.RecordBatch
-	for _, p := range paths {
-		for j := range posPerFile {
-			pathBldr.Append(p)
-			posBldr.Append(int64(2 * j))
-			if pathBldr.Len() == rowsPerBatch {
-				batches = append(batches, array.NewRecordBatch(PositionalDeleteArrowSchema,
-					[]arrow.Array{pathBldr.NewArray(), posBldr.NewArray()}, rowsPerBatch))
-			}
-		}
-	}
-
-	seeds := make(map[string]*dv.RoaringPositionBitmap, numFiles)
-	for _, p := range paths {
-		seed := dv.NewRoaringPositionBitmap()
-		for j := range posPerFile / 2 {
-			seed.Set(uint64(2 * j))
-		}
-		seeds[p] = seed
-	}
-
+	const rowsPerBatch = 8192
 	mb := newPositionDeleteUnpartitionedMetadata(b, 3)
-	contexts := unpartitionedContexts(paths...)
 
 	for _, tc := range []struct {
-		name  string
-		seeds map[string]*dv.RoaringPositionBitmap
+		name       string
+		numFiles   int
+		posPerFile int
+		seeded     bool
 	}{
-		{name: "no_seed", seeds: nil},
-		{name: "half_seeded", seeds: seeds},
+		{name: "no_seed", numFiles: 32, posPerFile: 32 * 1024},
+		{name: "half_seeded", numFiles: 32, posPerFile: 32 * 1024, seeded: true},
+		{name: "short_runs", numFiles: 64 * 1024, posPerFile: 2},
 	} {
+		paths := make([]string, tc.numFiles)
+		for i := range paths {
+			paths[i] = fmt.Sprintf("s3://bucket/warehouse/db/tbl/data/part-%05d-0f3c2a1e-6b1d-4c55-9a43-1f2e3d4c5b6a.parquet", i)
+		}
+
+		pathBldr := array.NewStringBuilder(memory.DefaultAllocator)
+		posBldr := array.NewInt64Builder(memory.DefaultAllocator)
+		var batches []arrow.RecordBatch
+		flush := func() {
+			if n := pathBldr.Len(); n > 0 {
+				batches = append(batches, array.NewRecordBatch(PositionalDeleteArrowSchema,
+					[]arrow.Array{pathBldr.NewArray(), posBldr.NewArray()}, int64(n)))
+			}
+		}
+		for _, p := range paths {
+			for j := range tc.posPerFile {
+				pathBldr.Append(p)
+				posBldr.Append(int64(2 * j))
+				if pathBldr.Len() == rowsPerBatch {
+					flush()
+				}
+			}
+		}
+		flush()
+
+		var seeds map[string]*dv.RoaringPositionBitmap
+		if tc.seeded {
+			seeds = make(map[string]*dv.RoaringPositionBitmap, tc.numFiles)
+			for _, p := range paths {
+				seed := dv.NewRoaringPositionBitmap()
+				for j := range tc.posPerFile / 2 {
+					seed.Set(uint64(2 * j))
+				}
+				seeds[p] = seed
+			}
+		}
+		contexts := unpartitionedContexts(paths...)
+
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -84,7 +91,7 @@ func BenchmarkPositionDeletesToDV(b *testing.B) {
 					}
 				}
 				for _, err := range positionDeleteRecordsToDataFiles(b.Context(), "mem://bench", mb, contexts,
-					recordWritingArgs{sc: PositionalDeleteArrowSchema, itr: itr, fs: iceio.NewMemFS(), existingDVs: tc.seeds}) {
+					recordWritingArgs{sc: PositionalDeleteArrowSchema, itr: itr, fs: iceio.NewMemFS(), existingDVs: seeds}) {
 					if err != nil {
 						b.Fatal(err)
 					}
