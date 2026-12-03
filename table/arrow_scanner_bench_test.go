@@ -893,17 +893,31 @@ func BenchmarkArrowScanRowGroupAllMatch(b *testing.B) {
 	metadata, fs, tasks, _, rowCount := benchmarkSplitParquetScanWithRowGroups(b, rowGroups, rowsPerGroup)
 	schema := metadata.CurrentSchema()
 
+	minID := func(id int64) iceberg.BooleanExpression {
+		return iceberg.GreaterThanEqual(iceberg.Reference("id"), id)
+	}
+	// Every payload starts with "payload-".
+	payloadRange := iceberg.NewAnd(
+		iceberg.GreaterThanEqual(iceberg.Reference("payload"), "p"),
+		iceberg.LessThan(iceberg.Reference("payload"), "q"))
+
 	for _, tc := range []struct {
 		name     string
-		minID    int64
+		filter   iceberg.BooleanExpression
 		wantRows int64
 	}{
-		{name: "all_groups_match", minID: 0, wantRows: rowCount},
-		{name: "half_pruned_half_match", minID: rowCount / 2, wantRows: rowCount / 2},
-		{name: "boundary_inside_group", minID: rowCount/2 + rowsPerGroup/2, wantRows: rowCount/2 - rowsPerGroup/2},
+		{name: "all_groups_match", filter: minID(0), wantRows: rowCount},
+		{name: "half_pruned_half_match", filter: minID(rowCount / 2), wantRows: rowCount / 2},
+		{name: "boundary_inside_group", filter: minID(rowCount/2 + rowsPerGroup/2), wantRows: rowCount/2 - rowsPerGroup/2},
+		{name: "string_range", filter: payloadRange, wantRows: rowCount},
+		{
+			name: "four_predicates",
+			filter: iceberg.NewAnd(payloadRange, iceberg.NewAnd(minID(0),
+				iceberg.LessThan(iceberg.Reference("id"), rowCount))),
+			wantRows: rowCount,
+		},
 	} {
-		filter, err := iceberg.BindExpr(schema,
-			iceberg.GreaterThanEqual(iceberg.Reference("id"), tc.minID), true)
+		filter, err := iceberg.BindExpr(schema, tc.filter, true)
 		if err != nil {
 			b.Fatal(err)
 		}
