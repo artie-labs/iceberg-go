@@ -692,6 +692,7 @@ func setupVariantScanTable(t *testing.T, name string, rows []map[string]any) (*t
 		"warehouse":    loc,
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = cat.Close() })
 
 	iceSchema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
