@@ -30,11 +30,9 @@ import (
 
 // defaultSchemaCacheSize is the initial capacity of dataFileSchemaCache,
 // which NewManifestWriter and the DataFile codec share. Entries are keyed
-// by partition shape and format version, not by table, so all
-// unpartitioned tables share one entry per version. Each entry retains
-// about 100 KiB, so a full cache holds up to about 1 GiB. SetSchemaCacheSize
-// tunes this at runtime.
-const defaultSchemaCacheSize = 8192
+// by partition shape and format version, not by table. Each entry retains
+// up to about 125 KiB, so a full cache holds at most about 62 MiB.
+const defaultSchemaCacheSize = 512
 
 func init() {
 	if datafileavro.Unmarshal != nil {
@@ -281,14 +279,12 @@ func mustNewSchemaCache(size int) *lru.Cache[dataFileSchemaCacheKey, *dataFileSc
 }
 
 // SetSchemaCacheSize resizes the manifest-entry schema cache used by
-// NewManifestWriter and the DataFile codec. Each entry retains about
-// 100 KiB. Processes with many distinct partition shapes can raise it
-// to avoid rebuilding schemas, or lower it to bound memory. A miss
-// rebuilds and reparses the schema. Existing entries are preserved on
-// grow; on shrink, least-recently used entries are evicted down to the
-// new size. Safe to call concurrently with codec operations
-// and NewManifestWriter: the underlying golang-lru/v2 cache serializes
-// Resize against Get/Add through the same mutex.
+// NewManifestWriter and the DataFile codec. Each entry retains up to about
+// 125 KiB; a miss rebuilds and reparses the schema. Existing entries are
+// preserved on grow; on shrink, least-recently used entries are evicted
+// down to the new size. Safe to call concurrently with cache users: the
+// underlying golang-lru/v2 cache serializes Resize against Get/Add through
+// the same mutex.
 func SetSchemaCacheSize(size int) error {
 	if size <= 0 {
 		return fmt.Errorf("iceberg: SetSchemaCacheSize: size must be positive, got %d", size)
