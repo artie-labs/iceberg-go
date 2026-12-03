@@ -35,13 +35,13 @@ permissions:
 
 jobs:
   oracle:
-    name: round-trip oracle (${{ matrix.shard }}/5)
+    name: round-trip oracle (${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # Seeds 1-30 dealt round-robin over 5 legs: shard k runs k, k+5, ...
-        shard: [1, 2, 3, 4, 5]
+        # Seeds 1-30 dealt round-robin over 8 legs: shard k runs k, k+8, ...
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     # Reuses the artie-integration cache; that workflow saves it.
     env:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
@@ -52,6 +52,17 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+
+      # Only Spark and what it depends on (REST catalog, object store): the
+      # oracle and provision.py use nothing else. It starts in the background
+      # while Go restores its cache and compiles the tests.
+      - name: Start Spark 3.5 in the background
+        run: |
+          mkdir -p /tmp/iceberg-hadoop-warehouse
+          cmd='docker compose -f internal/recipe/docker-compose.yml up -d --build --wait spark-iceberg &&
+            docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py'
+          setsid nohup bash -c "{ $cmd; } > '$RUNNER_TEMP/setup.log' 2>&1; echo \$? > '$RUNNER_TEMP/setup.rc'" > /dev/null 2>&1 &
+
       - name: Install Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -68,14 +79,15 @@ jobs:
           restore-keys: |
             go-integration-
 
-      # Only Spark and what it depends on (REST catalog, object store): the
-      # oracle and provision.py use nothing else, and skipping the other
-      # images saves about a minute of pulls.
-      - name: Start Spark 3.5
+      - name: Compile tests
+        run: go test -tags=integration -count=1 -run '^$' ./table > /dev/null
+
+      - name: Wait for Spark
+        timeout-minutes: 10
         run: |
-          mkdir -p /tmp/iceberg-hadoop-warehouse
-          docker compose -f internal/recipe/docker-compose.yml up -d --build --wait spark-iceberg
-          docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py
+          while [ ! -f "$RUNNER_TEMP/setup.rc" ]; do sleep 2; done
+          cat "$RUNNER_TEMP/setup.log"
+          exit "$(cat "$RUNNER_TEMP/setup.rc")"
 
       - name: Setup environment variables
         run: |
@@ -90,9 +102,10 @@ jobs:
           SPARK_CONTAINER_ID: "${{ env.SPARK_CONTAINER_ID }}"
           ORACLE_STEPS: "12"
           SHARD: ${{ matrix.shard }}
-        run: ORACLE_SEEDS=$(seq -s, "$SHARD" 5 30) make integration-oracle
+        run: ORACLE_SEEDS=$(seq -s, "$SHARD" 8 30) make integration-oracle
 
       - name: Show debug logs
         if: ${{ failure() }}
-        run: docker compose -f internal/recipe/docker-compose.yml logs
-
+        run: |
+          cat "$RUNNER_TEMP/setup.log" || true
+          docker compose -f internal/recipe/docker-compose.yml logs

@@ -46,15 +46,35 @@ jobs:
         spark:
           - { version: "3.5", setup: "integration-setup", image: "pyiceberg-spark", dockerfile: "Dockerfile" }
           - { version: "4.0", setup: "integration-setup-spark4", image: "pyiceberg-spark4", dockerfile: "Dockerfile.spark4" }
-        # TestSparkIntegration alone takes as long as everything else, so it
-        # gets its own leg, which only needs Spark and its dependencies.
-        part: [spark, rest]
+        # TestSparkIntegration takes as long as everything else, so its suite
+        # methods are split over two legs that only start Spark and its
+        # dependencies. The rest leg runs every other integration target.
+        part: [spark-1, spark-2, rest]
     name: integration ${{ matrix.part }} (Spark ${{ matrix.spark.version }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
+
+      # Docker setup runs in the background while Go restores its cache and
+      # compiles the tests; "Wait for services" joins it.
+      - name: Start services in the background
+        env:
+          PART: ${{ matrix.part }}
+          SETUP: ${{ matrix.spark.setup }}
+          SPARK_IMAGE: ${{ matrix.spark.image }}
+          SPARK_DOCKERFILE: ${{ matrix.spark.dockerfile }}
+        run: |
+          mkdir -p /tmp/iceberg-hadoop-warehouse
+          if [ "$PART" = rest ]; then
+            cmd="make $SETUP"
+          else
+            cmd='docker compose -f internal/recipe/docker-compose.yml up -d --build --wait spark-iceberg &&
+              docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py'
+          fi
+          setsid nohup bash -c "{ $cmd; } > '$RUNNER_TEMP/setup.log' 2>&1; echo \$? > '$RUNNER_TEMP/setup.rc'" > /dev/null 2>&1 &
+
       - name: Install Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -72,19 +92,19 @@ jobs:
           restore-keys: |
             go-integration-
 
-      - name: Integration setup (Spark ${{ matrix.spark.version }})
-        if: matrix.part == 'rest'
-        run: make ${{ matrix.spark.setup }}
-
-      - name: Start Spark ${{ matrix.spark.version }}
-        if: matrix.part == 'spark'
+      - name: Compile tests
         env:
-          SPARK_IMAGE: ${{ matrix.spark.image }}
-          SPARK_DOCKERFILE: ${{ matrix.spark.dockerfile }}
+          PART: ${{ matrix.part }}
         run: |
-          mkdir -p /tmp/iceberg-hadoop-warehouse
-          docker compose -f internal/recipe/docker-compose.yml up -d --build --wait spark-iceberg
-          docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py
+          if [ "$PART" = rest ]; then pkgs=./...; else pkgs=./table; fi
+          go test -tags=integration -count=1 -run '^$' $pkgs > /dev/null
+
+      - name: Wait for services
+        timeout-minutes: 10
+        run: |
+          while [ ! -f "$RUNNER_TEMP/setup.rc" ]; do sleep 2; done
+          cat "$RUNNER_TEMP/setup.log"
+          exit "$(cat "$RUNNER_TEMP/setup.rc")"
 
       - name: Setup environment variables
         run: |
@@ -99,14 +119,19 @@ jobs:
           SPARK_CONTAINER_ID: "${{ env.SPARK_CONTAINER_ID }}"
           DOCKER_API_VER: "${{ env.DOCKER_API_VER }}"
           PART: ${{ matrix.part }}
-        # The rest leg runs every integration-test prerequisite but
-        # integration-spark, read from the Makefile so new targets are not missed.
+        # Targets and suite methods are read from the source, so new ones are
+        # not missed.
         run: |
-          if [ "$PART" = spark ]; then
-            make integration-spark
-          else
+          case "$PART" in
+          rest)
             make $(sed -n 's/^integration-test://p' Makefile | tr ' ' '\n' | grep -vx 'integration-spark' | tr '\n' ' ')
-          fi
+            ;;
+          spark-*)
+            methods=$(grep -rhoE '^func \(s \*SparkIntegrationTestSuite\) Test[A-Za-z0-9_]+' table/ |
+              awk '{print $4}' | sort -u | awk -v k="${PART#spark-}" 'NR % 2 == k - 1' | paste -sd'|' -)
+            go test -tags=integration -v -run '^TestSparkIntegration$' -testify.m "^($methods)\$" ./table
+            ;;
+          esac
 
       # Polaris does not depend on Spark, so the external REST catalog
       # conformance suite runs on one matrix leg only.
@@ -121,6 +146,7 @@ jobs:
       - name: Show debug logs
         if: ${{ failure() }}
         run: |
+          cat "$RUNNER_TEMP/setup.log" || true
           docker compose -f internal/recipe/docker-compose.yml logs
           docker logs iceberg-go-polaris || true
 
