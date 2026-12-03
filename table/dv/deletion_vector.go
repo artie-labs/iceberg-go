@@ -369,7 +369,6 @@ var bareDVWarnOnce sync.Once
 // prefix and no Puffin header or footer. The blob's type, referenced data file
 // and cardinality property cannot be cross-checked here.
 func readBareDVs(f iceio.File, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
-	filePath := dvFiles[0].FilePath()
 	bitmaps, err := readDVsAtOffsets(f, dvFiles)
 	if err != nil {
 		return nil, fmt.Errorf("not a Puffin container; direct read: %w", err)
@@ -377,7 +376,7 @@ func readBareDVs(f iceio.File, dvFiles []iceberg.DataFile) ([]*RoaringPositionBi
 
 	bareDVWarnOnce.Do(func() {
 		slog.Warn("DV file is not a Puffin container; reading deletion-vector-v1 blobs directly at content_offset, footer metadata validation skipped",
-			"dv_file", filePath)
+			"dv_file", dvFiles[0].FilePath())
 	})
 
 	return bitmaps, nil
