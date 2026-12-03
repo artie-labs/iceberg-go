@@ -2255,7 +2255,16 @@ func checkNoUnknownTransformInSpecs(meta Metadata, partitionContextByFilePath ma
 	return checkNoUnknownTransform(&currentSpec)
 }
 
-func recordsToDataFiles(ctx context.Context, rootLocation string, meta *MetadataBuilder, args recordWritingArgs) (ret iter.Seq2[iceberg.DataFile, error]) {
+// recordsToDataFiles starts no goroutines and opens no files until the
+// returned iterator is ranged, so an iterator that is never ranged leaks
+// nothing.
+func recordsToDataFiles(ctx context.Context, rootLocation string, meta *MetadataBuilder, args recordWritingArgs) iter.Seq2[iceberg.DataFile, error] {
+	return func(yield func(iceberg.DataFile, error) bool) {
+		startRecordsToDataFiles(ctx, rootLocation, meta, args)(yield)
+	}
+}
+
+func startRecordsToDataFiles(ctx context.Context, rootLocation string, meta *MetadataBuilder, args recordWritingArgs) (ret iter.Seq2[iceberg.DataFile, error]) {
 	spec, err := meta.CurrentSpec()
 	if err == nil {
 		err = checkNoUnknownTransform(spec)

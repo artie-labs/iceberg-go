@@ -153,7 +153,10 @@ func WithPreserveRowLineage(schema *iceberg.Schema) WriteRecordOption {
 }
 
 // WriteRecords writes Arrow record batches to Parquet data files for the given
-// table, returning an iterator of the resulting DataFile objects.
+// table, returning an iterator of the resulting DataFile objects. No
+// goroutines start, no files are opened and records is not pulled until the
+// iterator is ranged. The iterator is single-use: ranging it again writes the
+// records again.
 //
 // The provided Arrow schema must be compatible with the table's current Iceberg
 // schema: each field in the Arrow schema is matched to the table schema by
