@@ -19,6 +19,7 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -53,15 +54,50 @@ func newReadAheadTestReader(t *testing.T, mem memory.Allocator, batches int) arr
 	return rdr
 }
 
-type countingRecordReader struct {
+var errTestRead = errors.New("test read failed")
+
+// testBatchReader counts Next calls, signals each decoded batch on decoded
+// and fails on Next call failAt when it is positive.
+type testBatchReader struct {
 	array.RecordReader
-	nexts int
+	nexts   int
+	failAt  int
+	decoded chan struct{}
 }
 
-func (r *countingRecordReader) Next() bool {
-	r.nexts++
+func newTestBatchReader(t *testing.T, mem memory.Allocator, batches, failAt int) *testBatchReader {
+	t.Helper()
 
-	return r.RecordReader.Next()
+	return &testBatchReader{
+		RecordReader: newReadAheadTestReader(t, mem, batches),
+		failAt:       failAt,
+		decoded:      make(chan struct{}, batches),
+	}
+}
+
+func (r *testBatchReader) Next() bool {
+	r.nexts++
+	if r.nexts == r.failAt {
+		return false
+	}
+	if !r.RecordReader.Next() {
+		return false
+	}
+	r.decoded <- struct{}{}
+
+	return true
+}
+
+func (r *testBatchReader) Err() error {
+	if r.failAt > 0 && r.nexts >= r.failAt {
+		return errTestRead
+	}
+
+	return r.RecordReader.Err()
+}
+
+func batchValue(rec arrow.RecordBatch) int64 {
+	return rec.Column(0).(*array.Int64).Value(0)
 }
 
 func TestDecodedBatches(t *testing.T) {
@@ -69,38 +105,76 @@ func TestDecodedBatches(t *testing.T) {
 		t.Run(fmt.Sprintf("read_ahead_%t/all", readAhead), func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 			defer mem.AssertSize(t, 0)
-			rdr := newReadAheadTestReader(t, mem, 5)
+			rdr := newTestBatchReader(t, mem, 5, 0)
 			defer rdr.Release()
 
 			var got []int64
-			for rec := range decodedBatches(rdr, readAhead) {
-				got = append(got, rec.Column(0).(*array.Int64).Value(0))
+			for rec := range decodedBatches(t.Context(), rdr, readAhead) {
+				got = append(got, batchValue(rec))
 				rec.Release()
 			}
 			require.Equal(t, []int64{0, 1, 2, 3, 4}, got)
 			require.NoError(t, rdr.Err())
 		})
 
-		t.Run(fmt.Sprintf("read_ahead_%t/early_stop", readAhead), func(t *testing.T) {
+		t.Run(fmt.Sprintf("read_ahead_%t/reader_error", readAhead), func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 			defer mem.AssertSize(t, 0)
-			rdr := newReadAheadTestReader(t, mem, 5)
+			rdr := newTestBatchReader(t, mem, 5, 3)
 			defer rdr.Release()
 
-			counted := &countingRecordReader{RecordReader: rdr}
-			seen := 0
-			for rec := range decodedBatches(counted, readAhead) {
+			var got []int64
+			for rec := range decodedBatches(t.Context(), rdr, readAhead) {
+				got = append(got, batchValue(rec))
 				rec.Release()
-				seen++
-				if seen == 2 {
-					break
-				}
 			}
-			require.Equal(t, 2, seen)
-			// At most one batch is decoded past the last one consumed.
-			require.LessOrEqual(t, counted.nexts, 3)
+			require.Equal(t, []int64{0, 1}, got)
+			require.ErrorIs(t, rdr.Err(), errTestRead)
 		})
 	}
+
+	// In the cases below the caller holds batch 0 until batch 1 is decoded,
+	// so the read-ahead goroutine is parked handing batch 1 over.
+	t.Run("read_ahead_true/stop", func(t *testing.T) {
+		mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+		defer mem.AssertSize(t, 0)
+		rdr := newTestBatchReader(t, mem, 5, 0)
+		defer rdr.Release()
+
+		var got []int64
+		for rec := range decodedBatches(t.Context(), rdr, true) {
+			got = append(got, batchValue(rec))
+			rec.Release()
+			<-rdr.decoded
+			<-rdr.decoded
+
+			break
+		}
+		require.Equal(t, []int64{0}, got)
+		require.Equal(t, 2, rdr.nexts)
+	})
+
+	t.Run("read_ahead_true/cancel", func(t *testing.T) {
+		mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+		defer mem.AssertSize(t, 0)
+		rdr := newTestBatchReader(t, mem, 5, 0)
+		defer rdr.Release()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var got []int64
+		for rec := range decodedBatches(ctx, rdr, true) {
+			got = append(got, batchValue(rec))
+			rec.Release()
+			if len(got) == 1 {
+				<-rdr.decoded
+				<-rdr.decoded
+				cancel()
+			}
+		}
+		require.Equal(t, []int64{0, 1}, got)
+		require.Equal(t, 2, rdr.nexts)
+	})
 }
 
 func TestArrowScanReadAhead(t *testing.T) {
