@@ -221,7 +221,11 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		folded foldedPositionDeletes
 	)
 	if meta.formatVersion >= 3 && (len(filesToDelete) > 0 || len(withPartialDeletions) > 0) {
-		classified, err := t.classifyLiveDeletes(ctx, fs)
+		targets := slices.Clip(filesToDelete)
+		for _, entry := range withPartialDeletions {
+			targets = append(targets, entry.DataFile())
+		}
+		classified, err := t.classifyLiveDeletesForFiles(ctx, fs, targets)
 		if err != nil {
 			return nil, err
 		}
@@ -618,7 +622,8 @@ type planningDeletes struct {
 // classifyLiveDeletes reads every live delete file of the planning snapshot and sorts it by kind.
 //
 // Known limitation (#2160): every live delete manifest of the snapshot is read on each call,
-// with no partition pruning, so a narrow delete or rewrite on a delete-heavy table pays for all of them.
+// with no partition pruning, so a narrow rewrite on a delete-heavy table pays for all of them.
+// Merge-on-read deletes use classifyLiveDeletesForFiles instead.
 func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classifiedManifestEntries, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
@@ -634,6 +639,43 @@ func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classi
 				return classifiedManifestEntries{}, fmt.Errorf("failed to read delete manifests: %w", err)
 			}
 			liveDeletes = append(liveDeletes, entry)
+		}
+	}
+
+	return classifyManifestEntries(liveDeletes)
+}
+
+// classifyLiveDeletesForFiles reads the live deletion vectors and position deletes of the planning snapshot that
+// can apply to files. It skips delete manifests whose partition summaries exclude every partition of files and
+// leaves out equality deletes. See deleteTargets.
+func (t *Transaction) classifyLiveDeletesForFiles(ctx context.Context, fs io.IO, files []iceberg.DataFile) (classifiedManifestEntries, error) {
+	meta, err := t.txnMeta()
+	if err != nil {
+		return classifiedManifestEntries{}, err
+	}
+	s := t.planningSnapshot(meta)
+	if s == nil || len(files) == 0 {
+		return classifiedManifestEntries{}, nil
+	}
+	manifests, err := s.Manifests(ctx, fs)
+	if err != nil {
+		return classifiedManifestEntries{}, fmt.Errorf("failed to read delete manifests: %w", err)
+	}
+
+	targets := newDeleteTargets(meta, files)
+	var liveDeletes []iceberg.ManifestEntry
+	for _, m := range manifests {
+		if m.ManifestContent() != iceberg.ManifestContentDeletes || !targets.mayContain(m) {
+			continue
+		}
+		// Skip DELETED entries, as classifyLiveDeletes does.
+		for entry, err := range m.Entries(ctx, fs, true) {
+			if err != nil {
+				return classifiedManifestEntries{}, fmt.Errorf("failed to read delete manifests: %w", err)
+			}
+			if targets.applies(entry.DataFile()) {
+				liveDeletes = append(liveDeletes, entry)
+			}
 		}
 	}
 
