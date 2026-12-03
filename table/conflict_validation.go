@@ -483,10 +483,8 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 
 // forEachEntryInSnapshot visits the ADDED entries, plus the DELETED entries
 // when withDeleted is set, that snap wrote in the selected manifest content.
-// Writers stamp ADDED and DELETED entries with the ID of the snapshot that
-// writes the manifest, so only manifests snap wrote can hold them; manifests
-// it inherited are skipped without reading. A manifest rewrite may still carry
-// entries from an earlier snapshot, so each entry's snapshot ID is checked too.
+// A manifest rewrite may carry entries from an earlier snapshot, so each
+// entry's snapshot ID is checked too.
 //
 // The visitor returns early if the callback returns a non-nil error.
 func (c *conflictContext) forEachEntryInSnapshot(
@@ -503,8 +501,7 @@ func (c *conflictContext) forEachEntryInSnapshot(
 		if content >= 0 && mf.ManifestContent() != content {
 			continue
 		}
-		changed := mf.HasAddedFiles() || (withDeleted && mf.DeletedDataFiles() != 0)
-		if !mayBeWrittenBy(mf, snap) || !changed {
+		if !mayHoldChanges(mf, snap, withDeleted) {
 			continue
 		}
 
@@ -528,12 +525,17 @@ func (c *conflictContext) forEachEntryInSnapshot(
 	return nil
 }
 
-// mayBeWrittenBy reports whether snap may have written mf. A v1 manifest list
-// may omit added_snapshot_id, which reads as -1, so such manifests are kept.
-func mayBeWrittenBy(mf iceberg.ManifestFile, snap Snapshot) bool {
-	id := mf.SnapshotID()
+// mayHoldChanges reports whether mf can hold ADDED entries, or DELETED
+// entries when withDeleted is set, that snap wrote. Writers stamp those
+// entries with the ID of the snapshot that writes the manifest, so manifests
+// snap inherited are skipped. A v1 manifest list may omit added_snapshot_id,
+// which reads as -1, so such manifests are kept.
+func mayHoldChanges(mf iceberg.ManifestFile, snap Snapshot, withDeleted bool) bool {
+	if id := mf.SnapshotID(); id != -1 && id != snap.SnapshotID {
+		return false
+	}
 
-	return id == -1 || id == snap.SnapshotID
+	return mf.HasAddedFiles() || (withDeleted && mf.DeletedDataFiles() != 0)
 }
 
 // forEachAddedEntry visits every ADDED entry attributed to a concurrent
@@ -836,8 +838,7 @@ func validateAddedDataFilesMatchingFilter(
 			return fmt.Errorf("loading manifests for concurrent snapshot %d: %w", snap.SnapshotID, err)
 		}
 		for _, mf := range manifests {
-			// Only manifests snap wrote can hold its ADDED entries.
-			if mf.ManifestContent() != iceberg.ManifestContentData || !mayBeWrittenBy(mf, snap) || !mf.HasAddedFiles() {
+			if mf.ManifestContent() != iceberg.ManifestContentData || !mayHoldChanges(mf, snap, false) {
 				continue
 			}
 

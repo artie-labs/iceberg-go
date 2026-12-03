@@ -1088,22 +1088,7 @@ func TestConflictValidationSkipsManifestsSnapshotDidNotWrite(t *testing.T) {
 
 	// A rewrite_manifests snapshot carries both files as EXISTING entries that
 	// keep their original snapshot IDs, in a manifest stamped with its own ID.
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-	)
-	var buf bytes.Buffer
-	cnt := &internal.CountingWriter{W: &buf}
-	writer, err := iceberg.NewManifestWriter(2, cnt, *iceberg.UnpartitionedSpec, schema, rewriteID)
-	require.NoError(t, err)
-	for _, mf := range []iceberg.ManifestFile{appendMF, baseMF} {
-		for entry, err := range mf.Entries(t.Context(), tio.trackingIO, false) {
-			require.NoError(t, err)
-			require.NoError(t, writer.Existing(entry))
-		}
-	}
-	rewriteMF, err := writer.ToManifestFile(rewritePath, cnt.Count)
-	require.NoError(t, err)
-	require.NoError(t, tio.WriteFile(t.Context(), rewritePath, buf.Bytes()))
+	rewriteMF := rewriteManifest(t, tio, rewriteID, rewritePath, (*iceberg.ManifestWriter).Existing, appendMF, baseMF)
 	writeManifestList(t, tio.trackingIO, rewriteID, rewriteListPath, []iceberg.ManifestFile{rewriteMF})
 
 	ctx := &conflictContext{
@@ -1184,21 +1169,8 @@ func TestDynamicOverwriteConflictsReadsManifestsWithOnlyDeletedFiles(t *testing.
 		removedData := filepath.Join(dir, "removed.parquet")
 
 		baseMF := writeManifest(t, tio.trackingIO, baseID, 1, basePath, removedData)
-		schema := iceberg.NewSchema(0,
-			iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		)
-		var buf bytes.Buffer
-		cnt := &internal.CountingWriter{W: &buf}
-		writer, err := iceberg.NewManifestWriter(2, cnt, *iceberg.UnpartitionedSpec, schema, peerID)
-		require.NoError(t, err)
-		for entry, err := range baseMF.Entries(t.Context(), tio.trackingIO, false) {
-			require.NoError(t, err)
-			require.NoError(t, writer.Delete(entry))
-		}
-		peerMF, err := writer.ToManifestFile(peerPath, cnt.Count)
-		require.NoError(t, err)
+		peerMF := rewriteManifest(t, tio, peerID, peerPath, (*iceberg.ManifestWriter).Delete, baseMF)
 		require.False(t, peerMF.HasAddedFiles())
-		require.NoError(t, tio.WriteFile(t.Context(), peerPath, buf.Bytes()))
 		writeManifestList(t, tio.trackingIO, peerID, peerListPath, []iceberg.ManifestFile{peerMF})
 
 		cc := &conflictContext{
@@ -1208,4 +1180,36 @@ func TestDynamicOverwriteConflictsReadsManifestsWithOnlyDeletedFiles(t *testing.
 		}
 		require.ErrorIs(t, validateDynamicOverwriteConflicts(cc, 0, true, nil, true), ErrConflictingDataFiles)
 	})
+}
+
+// rewriteManifest writes a data manifest stamped with snapshotID that holds
+// every entry of from, each passed through add.
+func rewriteManifest(
+	t *testing.T,
+	tio *trackingCallsIO,
+	snapshotID int64,
+	path string,
+	add func(*iceberg.ManifestWriter, iceberg.ManifestEntry) error,
+	from ...iceberg.ManifestFile,
+) iceberg.ManifestFile {
+	t.Helper()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	var buf bytes.Buffer
+	cnt := &internal.CountingWriter{W: &buf}
+	writer, err := iceberg.NewManifestWriter(2, cnt, *iceberg.UnpartitionedSpec, schema, snapshotID)
+	require.NoError(t, err)
+	for _, mf := range from {
+		for entry, err := range mf.Entries(t.Context(), tio.trackingIO, false) {
+			require.NoError(t, err)
+			require.NoError(t, add(writer, entry))
+		}
+	}
+	out, err := writer.ToManifestFile(path, cnt.Count)
+	require.NoError(t, err)
+	require.NoError(t, tio.WriteFile(t.Context(), path, buf.Bytes()))
+
+	return out
 }
