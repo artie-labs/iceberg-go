@@ -149,6 +149,7 @@ func s3HTTPClientFromProps(props map[string]string) (*s3HTTPClient, error) {
 	}
 
 	c, _ := s3HTTPClients.LoadOrStore(key, &s3HTTPClient{buildable: b, frozen: b.Freeze()})
+
 	return c.(*s3HTTPClient), nil
 }
 
