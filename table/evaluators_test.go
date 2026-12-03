@@ -3599,3 +3599,59 @@ func TestInclusiveMetricsExtractNotNull(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, rowsMightMatch, res, "populated variant column must not prune NotNull(extract)")
 }
+
+func TestCmpRawBoundMatchesLiteralPath(t *testing.T) {
+	le32 := func(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
+	le64 := func(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
+	nan32 := float32(math.NaN())
+
+	tests := []struct {
+		name string
+		typ  iceberg.Type
+		raw  []byte
+		lit  iceberg.Literal
+	}{
+		{"int_min_vs_max", iceberg.PrimitiveTypes.Int32, le32(uint32(1) << 31), iceberg.Int32Literal(math.MaxInt32)},
+		{"int_equal", iceberg.PrimitiveTypes.Int32, le32(7), iceberg.Int32Literal(7)},
+		{"long_max_vs_min", iceberg.PrimitiveTypes.Int64, le64(math.MaxInt64), iceberg.Int64Literal(math.MinInt64)},
+		{"long_promoted_negative", iceberg.PrimitiveTypes.Int64, le32(math.MaxUint32), iceberg.Int64Literal(0)},
+		{"date", iceberg.PrimitiveTypes.Date, le32(19_000), iceberg.DateLiteral(19_001)},
+		{"time", iceberg.PrimitiveTypes.Time, le64(5), iceberg.TimeLiteral(5)},
+		{"timestamp", iceberg.PrimitiveTypes.Timestamp, le64(1 << 60), iceberg.TimestampLiteral(1)},
+		{"timestamptz", iceberg.PrimitiveTypes.TimestampTz, le64(1), iceberg.TimestampLiteral(1 << 60)},
+		{"timestamp_ns", iceberg.PrimitiveTypes.TimestampNs, le64(3), iceberg.TimestampNsLiteral(2)},
+		{"float_signed_zeros", iceberg.PrimitiveTypes.Float32, le32(math.Float32bits(float32(math.Copysign(0, -1)))), iceberg.Float32Literal(0)},
+		{"float_nan_bound", iceberg.PrimitiveTypes.Float32, le32(math.Float32bits(nan32)), iceberg.Float32Literal(1)},
+		{"float_nan_literal", iceberg.PrimitiveTypes.Float32, le32(math.Float32bits(1)), iceberg.Float32Literal(nan32)},
+		{"double_inf", iceberg.PrimitiveTypes.Float64, le64(math.Float64bits(math.Inf(1))), iceberg.Float64Literal(math.MaxFloat64)},
+		{"double_promoted", iceberg.PrimitiveTypes.Float64, le32(math.Float32bits(1.5)), iceberg.Float64Literal(1.5)},
+		{"double_nan_bound", iceberg.PrimitiveTypes.Float64, le64(math.Float64bits(math.NaN())), iceberg.Float64Literal(1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bound, err := iceberg.LiteralFromBytes(tt.typ, tt.raw)
+			require.NoError(t, err)
+			var m metricsEvaluator
+			wantNaN := m.isNan(bound)
+			wantCmp := 0
+			if !wantNaN {
+				wantCmp = getPredicateCmpLiteral(bound)(bound, tt.lit)
+			}
+
+			c, nan, ok := cmpRawBound(tt.typ, tt.raw, tt.lit)
+			require.True(t, ok)
+			assert.Equal(t, wantNaN, nan)
+			assert.Equal(t, wantCmp, c)
+		})
+	}
+
+	t.Run("wrong_length_falls_back", func(t *testing.T) {
+		_, _, ok := cmpRawBound(iceberg.PrimitiveTypes.Int64, []byte{1, 2, 3}, iceberg.Int64Literal(1))
+		assert.False(t, ok)
+	})
+
+	t.Run("mismatched_literal_falls_back", func(t *testing.T) {
+		_, _, ok := cmpRawBound(iceberg.PrimitiveTypes.Date, le32(1), iceberg.Int32Literal(1))
+		assert.False(t, ok)
+	})
+}
