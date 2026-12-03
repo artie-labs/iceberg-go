@@ -47,6 +47,10 @@ const snapshotManifestCacheManifestLimit = 32 * 1024
 type snapshotManifestSet struct {
 	all  []iceberg.ManifestFile
 	data []iceberg.ManifestFile
+
+	// encoded holds a primed manifest list that is decoded on first read.
+	encoded      []byte
+	encodedCount int
 }
 
 func newSnapshotManifestSet(manifests []iceberg.ManifestFile) snapshotManifestSet {
@@ -92,6 +96,10 @@ func (s snapshotManifestSet) borrowDataManifests() []iceberg.ManifestFile {
 }
 
 func snapshotManifestSetSize(set snapshotManifestSet) int {
+	if set.encoded != nil {
+		return set.encodedCount
+	}
+
 	return len(set.all)
 }
 
@@ -200,9 +208,13 @@ func (c *snapshotManifestCache) get(
 
 		c.mu.Lock()
 		if manifests, ok := c.complete.Get(key); ok {
-			c.mu.Unlock()
+			if manifests.encoded == nil {
+				c.mu.Unlock()
 
-			return manifests, nil
+				return manifests, nil
+			}
+			c.complete.Remove(key)
+			load = decodeOrLoad(manifests.encoded, load)
 		}
 		if entry, ok := c.entries[key]; ok {
 			c.mu.Unlock()
@@ -245,7 +257,7 @@ func (c *snapshotManifestCache) tryGetComplete(snapshot Snapshot) (snapshotManif
 	manifests, ok := c.complete.Get(snapshotManifestCacheKeyFor(snapshot))
 	c.mu.Unlock()
 
-	return manifests, ok
+	return manifests, ok && manifests.encoded == nil
 }
 
 func (c *snapshotManifestCache) load(
@@ -289,19 +301,36 @@ func (c *snapshotManifestCache) finish(
 	if current, ok := c.entries[key]; ok && current == entry {
 		delete(c.entries, key)
 		if err == nil {
-			c.complete.Add(key, value)
-			c.completeManifestCount += snapshotManifestSetSize(value)
-			for c.completeManifestCount > snapshotManifestCacheManifestLimit {
-				if _, _, ok := c.complete.RemoveOldest(); !ok {
-					break
-				}
-			}
+			c.add(key, value)
 		}
 	}
 
 	entry.manifests = value
 	entry.err = err
 	entry.readyOnce.Do(func() { close(entry.ready) })
+}
+
+// add stores a completed set and trims the cache to its descriptor budget.
+// The caller holds c.mu.
+func (c *snapshotManifestCache) add(key snapshotManifestCacheKey, value snapshotManifestSet) {
+	c.complete.Add(key, value)
+	c.completeManifestCount += snapshotManifestSetSize(value)
+	for c.completeManifestCount > snapshotManifestCacheManifestLimit {
+		if _, _, ok := c.complete.RemoveOldest(); !ok {
+			break
+		}
+	}
+}
+
+// decodeOrLoad decodes primed bytes and falls back to load if they do not decode.
+func decodeOrLoad(data []byte, load snapshotManifestLoader) snapshotManifestLoader {
+	return func(ctx context.Context) (snapshotManifestSet, error) {
+		if manifests, err := iceberg.ReadManifestList(bytes.NewReader(data)); err == nil {
+			return newSnapshotManifestSet(manifests), nil
+		}
+
+		return load(ctx)
+	}
 }
 
 func readSnapshotManifestSet(
@@ -336,7 +365,9 @@ func (c *snapshotManifestCache) manifests(ctx context.Context, snapshot Snapshot
 	if c == nil {
 		return snapshot.Manifests(ctx, fio)
 	}
+	loaded := false
 	set, err := c.get(ctx, snapshot, func(loadCtx context.Context) (snapshotManifestSet, error) {
+		loaded = true
 		manifests, err := snapshot.Manifests(loadCtx, fio)
 		if err != nil {
 			return snapshotManifestSet{}, err
@@ -345,26 +376,31 @@ func (c *snapshotManifestCache) manifests(ctx context.Context, snapshot Snapshot
 		return newSnapshotManifestSet(manifests), nil
 	})
 	if err != nil {
-		return nil, err
+		// Do not fail a commit on an error from another caller's read.
+		if loaded || ctx.Err() != nil {
+			return nil, err
+		}
+
+		return snapshot.Manifests(ctx, fio)
 	}
 
 	return set.allManifests(), nil
 }
 
-// prime caches a snapshot's manifest list from the bytes written to its
-// manifest list file, so the next commit on this table does not read it back.
-func (c *snapshotManifestCache) prime(ctx context.Context, snapshot Snapshot, data []byte) {
+// prime keeps the bytes written to a snapshot's manifest list file, so the
+// next commit on this table decodes them instead of reading the file back.
+// The bytes count against the descriptor budget and are dropped on eviction.
+func (c *snapshotManifestCache) prime(snapshot Snapshot, data []byte, count int) {
 	if c == nil || len(data) == 0 {
 		return
 	}
-	_, _ = c.get(ctx, snapshot, func(context.Context) (snapshotManifestSet, error) {
-		manifests, err := iceberg.ReadManifestList(bytes.NewReader(data))
-		if err != nil {
-			return snapshotManifestSet{}, err
-		}
-
-		return newSnapshotManifestSet(manifests), nil
-	})
+	key := snapshotManifestCacheKeyFor(snapshot)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[key]; ok || c.complete.Contains(key) {
+		return
+	}
+	c.add(key, snapshotManifestSet{encoded: data, encodedCount: count})
 }
 
 func (t *Transaction) manifestCache() *snapshotManifestCache {
@@ -375,21 +411,40 @@ func (t *Transaction) manifestCache() *snapshotManifestCache {
 	return t.tbl.manifestCache
 }
 
-// primeCommittedManifestLists caches the manifest lists of committed snapshots
-// whose landed manifest list is the one this commit wrote.
-func primeCommittedManifestLists(ctx context.Context, cache *snapshotManifestCache, meta Metadata, updates []Update) {
-	if cache == nil || meta == nil {
-		return
+// parentManifests reads a parent snapshot's manifest list. Only snapshots
+// committed to the table go through the table cache, not staged ones.
+func (t *Transaction) parentManifests(ctx context.Context, parent Snapshot, fio iceio.IO) ([]iceberg.ManifestFile, error) {
+	cache := t.manifestCache()
+	if cache != nil {
+		if t.tbl.metadata == nil {
+			return parent.Manifests(ctx, fio)
+		}
+		if s := t.tbl.metadata.SnapshotByID(parent.SnapshotID); s == nil || s.ManifestList != parent.ManifestList {
+			cache = nil
+		}
 	}
+
+	return cache.manifests(ctx, parent, fio)
+}
+
+// primeCommittedManifestLists primes the cache with the manifest lists of
+// committed snapshots whose landed manifest list is the one this commit wrote.
+// It drops the written bytes in all cases; a nil meta only drops them.
+func primeCommittedManifestLists(cache *snapshotManifestCache, meta Metadata, updates []Update) {
 	for _, u := range updates {
 		su, ok := u.(*addSnapshotUpdate)
-		if !ok || su.written == nil || su.written.list != su.Snapshot.ManifestList {
+		if !ok || su.written == nil || su.written.listData == nil {
 			continue
 		}
-		if landed := meta.SnapshotByID(su.Snapshot.SnapshotID); landed != nil && landed.ManifestList == su.written.list {
-			cache.prime(ctx, *landed, su.written.listData)
+		w := su.written
+		data, count := w.listData, w.listCount
+		w.listData = nil
+		if meta == nil || w.list != su.Snapshot.ManifestList {
+			continue
 		}
-		su.written.listData = nil
+		if landed := meta.SnapshotByID(su.Snapshot.SnapshotID); landed != nil && landed.ManifestList == w.list {
+			cache.prime(*landed, data, count)
+		}
 	}
 }
 

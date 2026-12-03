@@ -69,9 +69,11 @@ type producerImpl interface {
 // snapshot and each rebuild. Staged manifests are deleted only after a commit
 // lands, and a failed commit deletes only what its rebuilds wrote.
 type writtenManifests struct {
-	// list and listData are the last manifest list written and its bytes.
+	// list, listData and listCount are the last manifest list written, its
+	// bytes and its manifest count.
 	list         string
 	listData     []byte
+	listCount    int
 	stagedList   string
 	staged       map[string]struct{}
 	unreferenced []string
@@ -94,8 +96,8 @@ func (w *writtenManifests) stage(list string, referenced, added []string) {
 	}
 }
 
-func (w *writtenManifests) recordList(list string, data *bytes.Buffer) {
-	w.list, w.listData = list, nil
+func (w *writtenManifests) recordList(list string, data *bytes.Buffer, count int) {
+	w.list, w.listData, w.listCount = list, nil, count
 	if data != nil {
 		w.listData = data.Bytes()
 	}
@@ -173,7 +175,7 @@ func (fa *fastAppendFiles) parentDependentManifests(ctx context.Context, parent 
 		return nil, nil
 	}
 
-	return fa.base.txn.manifestCache().manifests(ctx, *parent, fa.base.io)
+	return fa.base.txn.parentManifests(ctx, *parent, fa.base.io)
 }
 
 // validate is a no-op for fastAppendFiles: appends are commutative
@@ -434,7 +436,7 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 		return result, nil
 	}
 
-	manifestList, err := of.base.txn.manifestCache().manifests(ctx, *parent, of.base.io)
+	manifestList, err := of.base.txn.parentManifests(ctx, *parent, of.base.io)
 	if err != nil {
 		return result, err
 	}
@@ -1557,7 +1559,7 @@ func (sp *snapshotProducer) checkRemovedFiles(ctx context.Context, parent *Snaps
 		return sp.missingDataError(present, missingData)
 	}
 
-	manifests, err := sp.txn.manifestCache().manifests(ctx, *parent, sp.io)
+	manifests, err := sp.txn.parentManifests(ctx, *parent, sp.io)
 	if err != nil {
 		return nil, err
 	}
@@ -1745,7 +1747,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 		return nil, nil, err
 	}
 	sp.txn.recordStagedFile(manifestListFilePath)
-	sp.written.recordList(manifestListFilePath, listData)
+	sp.written.recordList(manifestListFilePath, listData, len(newManifests))
 	sp.written.stage(manifestListFilePath, sp.writtenPaths(newManifests), sp.writtenPaths(addedContent))
 
 	snapshot := Snapshot{
@@ -1910,7 +1912,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 			return nil, fmt.Errorf("rebuild manifest list: write: %w", writeErr)
 		}
 		sp.txn.recordStagedFile(manifestListPath)
-		sp.written.recordList(manifestListPath, listData)
+		sp.written.recordList(manifestListPath, listData, len(combined))
 
 		rebuilt := capturedSnapshot
 		rebuilt.ManifestList = manifestListPath

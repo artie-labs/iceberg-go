@@ -694,7 +694,7 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	removed := make(map[string]struct{})
 	for _, su := range chain {
 		id := su.Snapshot.SnapshotID
-		manifests, err := t.manifestCache().manifests(ctx, *su.Snapshot, fs)
+		manifests, err := su.Snapshot.Manifests(ctx, fs)
 		if err != nil {
 			return nil, fmt.Errorf("iterating data files removed by staged snapshot %d: %w", id, err)
 		}

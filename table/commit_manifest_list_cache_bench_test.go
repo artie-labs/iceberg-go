@@ -57,64 +57,68 @@ func (fs *commitManifestListBenchIO) Create(ctx context.Context, name string) (i
 	return writer, nil
 }
 
-// BenchmarkCommitParentManifestList runs sequential appends on one table. Each
-// commit layers on the snapshot the previous commit wrote. The delay stands in
-// for object store latency on each manifest list read.
+// BenchmarkCommitParentManifestList runs sequential appends. Each commit layers
+// on the snapshot the previous commit wrote. A reused handle commits through
+// the table each commit returns; a fresh handle starts each commit with an
+// empty cache, as when a caller loads the table before every commit. The delay
+// stands in for object store latency on each manifest list read.
 func BenchmarkCommitParentManifestList(b *testing.B) {
 	const commits = 4
 	spec := iceberg.NewPartitionSpec()
 
-	for _, manifestCount := range []int{100, 10_000} {
-		for _, delay := range []time.Duration{0, time.Millisecond} {
-			b.Run(fmt.Sprintf("manifests=%d/commits=%d/delay=%s", manifestCount, commits, delay), func(b *testing.B) {
-				base := newRowLimitPlanningBenchmarkTable(b, manifestCount)
-				baseFS, err := base.fsF(b.Context())
-				if err != nil {
-					b.Fatal(err)
-				}
-				fs := &commitManifestListBenchIO{trackingIO: baseFS.(*trackingIO), listDelay: delay}
-				base.fsF = testFSF(fs)
-				baseFiles := make(map[string]struct{}, len(fs.files))
-				for name := range fs.files {
-					baseFiles[name] = struct{}{}
-				}
-
-				var opens int64
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := range b.N {
-					b.StopTimer()
-					for name := range fs.files {
-						if _, ok := baseFiles[name]; !ok {
-							delete(fs.files, name)
-						}
-					}
-					tbl := base.withMetadata(base.metadata, base.metadataLocation)
-					tbl.manifestCache = newSnapshotManifestCache()
-					tbl.cat = &sequentialCatalog{metadata: base.metadata}
-					if _, err := tbl.ManifestProvider().Manifests(b.Context(), *tbl.CurrentSnapshot()); err != nil {
+	for _, handle := range []string{"reused", "fresh"} {
+		for _, manifestCount := range []int{100, 10_000} {
+			for _, delay := range []time.Duration{0, time.Millisecond} {
+				b.Run(fmt.Sprintf("handle=%s/manifests=%d/commits=%d/delay=%s", handle, manifestCount, commits, delay), func(b *testing.B) {
+					base := newRowLimitPlanningBenchmarkTable(b, manifestCount)
+					baseFS, err := base.fsF(b.Context())
+					if err != nil {
 						b.Fatal(err)
 					}
-					before := fs.listOpens.Load()
-					b.StartTimer()
-
-					for c := range commits {
-						sp := newFastAppendFilesProducer(OpAppend, tbl.NewTransaction(), fs, nil, nil)
-						sp.appendDataFile(newTestDataFile(b, spec,
-							fmt.Sprintf("mem://row-limit-benchmark/data/new-%d-%d.parquet", i, c), nil))
-						updates, reqs, err := sp.commit(b.Context())
-						if err != nil {
-							b.Fatal(err)
-						}
-						if tbl, err = tbl.doCommit(b.Context(), updates, reqs, withCommitBranch(MainBranch)); err != nil {
-							b.Fatal(err)
-						}
+					fs := &commitManifestListBenchIO{trackingIO: baseFS.(*trackingIO), listDelay: delay}
+					base.fsF = testFSF(fs)
+					baseFiles := make(map[string]struct{}, len(fs.files))
+					for name := range fs.files {
+						baseFiles[name] = struct{}{}
 					}
-					opens += fs.listOpens.Load() - before
-				}
-				b.StopTimer()
-				b.ReportMetric(float64(opens)/float64(b.N), "manifest-list-opens/op")
-			})
+
+					var opens int64
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := range b.N {
+						b.StopTimer()
+						for name := range fs.files {
+							if _, ok := baseFiles[name]; !ok {
+								delete(fs.files, name)
+							}
+						}
+						tbl := base.withMetadata(base.metadata, base.metadataLocation)
+						tbl.manifestCache = newSnapshotManifestCache()
+						tbl.cat = &sequentialCatalog{metadata: base.metadata}
+						before := fs.listOpens.Load()
+						b.StartTimer()
+
+						for c := range commits {
+							if handle == "fresh" {
+								tbl.manifestCache = newSnapshotManifestCache()
+							}
+							sp := newFastAppendFilesProducer(OpAppend, tbl.NewTransaction(), fs, nil, nil)
+							sp.appendDataFile(newTestDataFile(b, spec,
+								fmt.Sprintf("mem://row-limit-benchmark/data/new-%d-%d.parquet", i, c), nil))
+							updates, reqs, err := sp.commit(b.Context())
+							if err != nil {
+								b.Fatal(err)
+							}
+							if tbl, err = tbl.doCommit(b.Context(), updates, reqs, withCommitBranch(MainBranch)); err != nil {
+								b.Fatal(err)
+							}
+						}
+						opens += fs.listOpens.Load() - before
+					}
+					b.StopTimer()
+					b.ReportMetric(float64(opens)/float64(b.N), "manifest-list-opens/op")
+				})
+			}
 		}
 	}
 }

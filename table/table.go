@@ -735,6 +735,11 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	staged := stagedManifestLists(updates)
 	rebuiltLists := make(map[string]struct{}) // manifest lists this call's rebuilds wrote
 	defer func() {
+		var landed Metadata
+		if committed {
+			landed = newMeta
+		}
+		primeCommittedManifestLists(t.manifestCache, landed, updates)
 		if !cleanupOrphans {
 			return
 		}
@@ -1007,7 +1012,6 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	}
 
 	deleteOldMetadata(fs, t.metadata, newMeta)
-	primeCommittedManifestLists(ctx, t.manifestCache, newMeta, updates)
 
 	// Emit a commit report on success. Prefer the just-committed branch head
 	// over the table's current snapshot so commits to a non-default branch

@@ -156,7 +156,7 @@ func (r *rewriteManifests) parentDependentManifests(ctx context.Context, parent 
 		return nil, nil
 	}
 
-	return r.base.txn.manifestCache().manifests(ctx, *parent, r.base.io)
+	return r.base.txn.parentManifests(ctx, *parent, r.base.io)
 }
 
 // rebuildManifests reuses the clustered output when a concurrent commit only
@@ -181,7 +181,7 @@ func (r *rewriteManifests) reuseManifests(ctx context.Context, parent *Snapshot)
 		return nil, false, nil
 	}
 
-	current, err := r.base.txn.manifestCache().manifests(ctx, *parent, r.base.io)
+	current, err := r.base.txn.parentManifests(ctx, *parent, r.base.io)
 	if err != nil {
 		return nil, false, err
 	}
