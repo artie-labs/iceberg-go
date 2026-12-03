@@ -47,7 +47,7 @@ jobs:
           - { version: "3.5", setup: "integration-setup", image: "pyiceberg-spark", dockerfile: "Dockerfile" }
           - { version: "4.0", setup: "integration-setup-spark4", image: "pyiceberg-spark4", dockerfile: "Dockerfile.spark4" }
         # TestSparkIntegration takes as long as everything else, so its suite
-        # methods are split over two legs that only start Spark and its
+        # methods are split over two legs (go test -run Suite/Method) that only start Spark and its
         # dependencies. The rest leg runs every other integration target.
         part: [spark-1, spark-2, rest]
     name: integration ${{ matrix.part }} (Spark ${{ matrix.spark.version }})
@@ -96,7 +96,7 @@ jobs:
         env:
           PART: ${{ matrix.part }}
         run: |
-          if [ "$PART" = rest ]; then pkgs=./...; else pkgs=./table; fi
+          if [ "$PART" = rest ]; then pkgs='./table ./io/... ./catalog/...'; else pkgs=./table; fi
           go test -tags=integration -count=1 -run '^$' $pkgs > /dev/null
 
       - name: Wait for services
@@ -129,7 +129,10 @@ jobs:
           spark-*)
             methods=$(grep -rhoE '^func \(s \*SparkIntegrationTestSuite\) Test[A-Za-z0-9_]+' table/ |
               awk '{print $4}' | sort -u | awk -v k="${PART#spark-}" 'NR % 2 == k - 1' | paste -sd'|' -)
-            go test -tags=integration -v -run '^TestSparkIntegration$' -testify.m "^($methods)\$" ./table
+            set -o pipefail
+            go test -tags=integration -v -run "^TestSparkIntegration\$/^($methods)\$" ./table | tee "$RUNNER_TEMP/spark.log"
+            # A filter that matches nothing would pass silently.
+            grep -q -- '--- PASS: TestSparkIntegration/' "$RUNNER_TEMP/spark.log"
             ;;
           esac
 
@@ -150,6 +153,8 @@ jobs:
           docker compose -f internal/recipe/docker-compose.yml logs
           docker logs iceberg-go-polaris || true
 
+      # Keyed by commit, so each push to the base saves a fresh build cache;
+      # restores take the newest by prefix.
       - name: Save Go module and build cache
         if: github.ref == 'refs/heads/artie/v0.8.0' && matrix.spark.version == '3.5' && matrix.part == 'rest'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -157,4 +162,4 @@ jobs:
           path: |
             ${{ github.workspace }}/.gocache/mod
             ${{ github.workspace }}/.gocache/build
-          key: go-integration-${{ hashFiles('go.sum') }}
+          key: go-integration-${{ hashFiles('go.sum') }}-${{ github.sha }}
