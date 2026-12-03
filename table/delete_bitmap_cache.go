@@ -19,6 +19,7 @@ package table
 
 import (
 	"container/list"
+	"maps"
 	"sync"
 
 	"github.com/artie-labs/iceberg-go"
@@ -27,9 +28,11 @@ import (
 
 // DeleteBitmapCache keeps the position-delete bitmaps that scans load, so
 // later scans that apply the same delete files do not read them again. It
-// holds about maxBytes of bitmaps and evicts the least recently used delete
-// files first. One cache can be shared by many scans and tables; pass it to
-// a scan with [WithDeleteBitmapCache]. It is safe for concurrent use.
+// keeps an estimate of its memory under maxBytes and evicts the least
+// recently used delete files first. Entries are keyed by delete file path,
+// size and record count, so share one cache only between tables whose delete
+// file paths are unique. Pass it to a scan with [WithDeleteBitmapCache]. It is
+// safe for concurrent use.
 type DeleteBitmapCache struct {
 	mu       sync.Mutex
 	maxBytes int64
@@ -52,8 +55,8 @@ type deleteBitmapCacheEntry struct {
 	bytes   int64
 }
 
-// NewDeleteBitmapCache returns a cache that holds about maxBytes of
-// bitmaps, or nil, which disables caching, if maxBytes is not positive.
+// NewDeleteBitmapCache returns a cache that keeps an estimate of its memory
+// under maxBytes, or nil, which disables caching, if maxBytes is not positive.
 func NewDeleteBitmapCache(maxBytes int64) *DeleteBitmapCache {
 	if maxBytes <= 0 {
 		return nil
@@ -98,34 +101,79 @@ func (c *DeleteBitmapCache) get(deleteFile iceberg.DataFile, targets map[string]
 	return entry.bitmaps, true
 }
 
+// put adds the bitmaps read for targets, merged with any entry already
+// cached for deleteFile.
 func (c *DeleteBitmapCache) put(deleteFile iceberg.DataFile, targets map[string]struct{}, bitmaps map[string]*dv.RoaringPositionBitmap) {
 	if c == nil {
 		return
 	}
 	key := deleteBitmapCacheKeyFor(deleteFile)
-	size := int64(len(key.path))
-	for path := range targets {
-		size += int64(len(path))
-	}
-	for path, bitmap := range bitmaps {
-		size += int64(len(path)) + bitmap.SizeInBytes()
-	}
-	if size > c.maxBytes {
-		return
-	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if elem, ok := c.entries[key]; ok {
+	elem, ok := c.entries[key]
+	if ok {
+		old := elem.Value.(*deleteBitmapCacheEntry)
+		if old.targets == nil {
+			c.lru.MoveToFront(elem)
+
+			return
+		}
+		if targets != nil {
+			bitmaps = mergeTargetBitmaps(old, targets, bitmaps)
+			targets = maps.Clone(targets)
+			maps.Copy(targets, old.targets)
+		}
+	}
+	entry := &deleteBitmapCacheEntry{key: key, targets: targets, bitmaps: bitmaps}
+	entry.bytes = entry.size()
+	if entry.bytes > c.maxBytes {
+		return
+	}
+	if ok {
 		c.remove(elem)
 	}
-	entry := &deleteBitmapCacheEntry{key: key, targets: targets, bitmaps: bitmaps, bytes: size}
 	c.entries[key] = c.lru.PushFront(entry)
-	c.used += size
+	c.used += entry.bytes
 	for c.used > c.maxBytes {
 		c.remove(c.lru.Back())
 	}
+}
+
+// mergeTargetBitmaps returns a new map with the bitmaps of old and the new
+// bitmaps, each limited to its own targets. Cached maps are shared with
+// scans, so they are not changed.
+func mergeTargetBitmaps(old *deleteBitmapCacheEntry, targets map[string]struct{}, bitmaps map[string]*dv.RoaringPositionBitmap) map[string]*dv.RoaringPositionBitmap {
+	merged := make(map[string]*dv.RoaringPositionBitmap, len(old.bitmaps)+len(bitmaps))
+	for path, bitmap := range old.bitmaps {
+		if _, ok := old.targets[path]; ok {
+			merged[path] = bitmap
+		}
+	}
+	for path, bitmap := range bitmaps {
+		if _, ok := targets[path]; ok {
+			merged[path] = bitmap
+		}
+	}
+
+	return merged
+}
+
+// deleteBitmapCachePathOverhead estimates the map slot and string header that
+// each path in targets and bitmaps uses.
+const deleteBitmapCachePathOverhead = 48
+
+func (e *deleteBitmapCacheEntry) size() int64 {
+	size := int64(len(e.key.path))
+	for path := range e.targets {
+		size += int64(len(path)) + deleteBitmapCachePathOverhead
+	}
+	for path, bitmap := range e.bitmaps {
+		size += int64(len(path)) + deleteBitmapCachePathOverhead + bitmap.SizeInBytes()
+	}
+
+	return size
 }
 
 func (c *DeleteBitmapCache) remove(elem *list.Element) {

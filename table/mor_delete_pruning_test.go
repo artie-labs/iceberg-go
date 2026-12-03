@@ -20,6 +20,7 @@ package table_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -569,4 +570,29 @@ func TestMergeOnReadDeleteV3ReplacesOnlyChangedFilesDeletes(t *testing.T) {
 		assert.Equal(t, "3", summary["total-position-deletes"])
 		assert.Equal(t, "2", summary["total-delete-files"])
 	})
+}
+
+// TestScanWithDeleteBitmapCache warms a shared cache with two scans that each
+// need one data file, then removes the position delete file: a full scan must
+// still apply its deletes from the cache.
+func TestScanWithDeleteBitmapCache(t *testing.T) {
+	tbl := newMergeOnReadTestTableVersion(t, "2")
+	tbl = appendRows(t, tbl, `[{"id":1,"data":"a"},{"id":2,"data":"b"}]`)
+	tbl = appendRows(t, tbl, `[{"id":3,"data":"c"},{"id":4,"data":"d"}]`)
+	tbl, err := tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(3)), nil)
+	require.NoError(t, err)
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tasks, 2)
+	require.Len(t, tasks[0].DeleteFiles, 1)
+
+	cache := table.NewDeleteBitmapCache(1 << 20)
+	withCache := table.WithDeleteBitmapCache(cache)
+	require.Equal(t, []int64{2}, idsMatchingFilter(t, tbl, withCache,
+		table.WithRowFilter(iceberg.LessThan(iceberg.Reference("id"), int64(3)))))
+	require.Equal(t, []int64{4}, idsMatchingFilter(t, tbl, withCache,
+		table.WithRowFilter(iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(3)))))
+
+	require.NoError(t, os.Remove(tasks[0].DeleteFiles[0].FilePath()))
+	require.Equal(t, []int64{2, 4}, idsMatchingFilter(t, tbl, withCache))
 }
