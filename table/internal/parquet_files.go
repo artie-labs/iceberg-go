@@ -2299,8 +2299,8 @@ type ParquetRowGroupTester struct {
 type RowGroupRowFilter struct {
 	// Cols are the leaf columns the filter reads.
 	Cols []int
-	// Match reports whether any row of a batch of Cols matches the filter.
-	Match func(arrow.RecordBatch) (bool, error)
+	// Match counts the rows of a batch of Cols that match the filter.
+	Match func(arrow.RecordBatch) (int64, error)
 }
 
 // RowGroupSpan locates a surviving row group within the data file: the absolute
@@ -2611,6 +2611,9 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 // Below it, setting up the extra read costs more than skipping saves.
 const rowFilterMinSkipBytes = 1 << 20
 
+// rowFilterBatchSize is the batch size, in rows, of the filter column reads.
+const rowFilterBatchSize = 8192
+
 // rowFilterPays reports whether reading the filter columns of rgList first is
 // cheap next to the full projection: under a third of its compressed bytes,
 // with at least rowFilterMinSkipBytes per group left to skip. Nil filterCols
@@ -2622,40 +2625,49 @@ func rowFilterPays(meta *metadata.FileMetaData, cols, filterCols, rgList []int) 
 
 	var filterBytes, allBytes int64
 	for _, rg := range rgList {
-		rgMeta := meta.RowGroup(rg)
-		filterBytes += columnChunkBytes(rgMeta, filterCols)
-		allBytes += columnChunkBytes(rgMeta, orAll(cols, meta.Schema.NumColumns()))
+		chunks := meta.RowGroups[rg].GetColumns()
+		for _, c := range filterCols {
+			if m := chunks[c].GetMetaData(); m != nil {
+				filterBytes += m.TotalCompressedSize
+			}
+		}
+		for _, c := range orAll(cols, len(chunks)) {
+			if m := chunks[c].GetMetaData(); m != nil {
+				allBytes += m.TotalCompressedSize
+			}
+		}
 	}
 
 	return filterBytes*3 < allBytes && allBytes-filterBytes >= rowFilterMinSkipBytes*int64(len(rgList))
 }
 
-func columnChunkBytes(rgMeta *metadata.RowGroupMetaData, cols []int) int64 {
-	var n int64
-	for _, c := range cols {
-		if col, err := rgMeta.ColumnChunk(c); err == nil {
-			n += col.TotalCompressedSize()
-		}
-	}
-
-	return n
-}
-
 // prefilterRowGroups drops the groups of rgList where rf matches no row, and
-// their spans from survivors. Once at least two groups matched and fewer than
-// a third of the checked groups were skipped, it keeps the rest unchecked,
-// since the filter is then unlikely to skip enough to pay.
+// their spans from survivors. It keeps the rest unchecked once a checked batch
+// matched in over half its rows, or at least two groups matched and fewer than
+// a third of the checked groups were skipped, since the filter is then
+// unlikely to skip enough to pay.
 func (w wrapPqArrowReader) prefilterRowGroups(
 	ctx context.Context, rf *RowGroupRowFilter, rgList []int, survivors *[]RowGroupSpan,
 ) ([]int, error) {
+	mem := w.dictionaryMem
+	if mem == nil {
+		mem = memory.DefaultAllocator
+	}
+	// A small batch lets a group that matches stop after its first rows.
+	fr, err := pqarrow.NewFileReader(w.ParquetReader(), pqarrow.ArrowReadProperties{BatchSize: rowFilterBatchSize}, mem)
+	if err != nil {
+		return nil, err
+	}
+
 	kept := rgList[:0]
 	planned := 0
+	dense := false
 	for i, rg := range rgList {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
 		skipped := i - len(kept)
-		match := len(kept) >= 2 && len(kept) > 2*skipped
+		match := dense || (len(kept) >= 2 && len(kept) > 2*skipped)
 		if !match {
 			// Plan only the groups that are sure to be checked, so read-ahead
 			// does not fetch filter columns past the point the checks stop.
@@ -2663,8 +2675,7 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 				planned = min(len(rgList), i+max(2, 2*skipped+1)-len(kept))
 				w.coalescer.plan(w.ParquetReader().MetaData(), rf.Cols, rgList[i:planned])
 			}
-			var err error
-			if match, err = w.rowGroupMatches(ctx, rf, rg); err != nil {
+			if match, dense, err = rowGroupMatches(ctx, fr, rf, rg); err != nil {
 				return nil, err
 			}
 		}
@@ -2683,23 +2694,27 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 	return kept, nil
 }
 
-func (w wrapPqArrowReader) rowGroupMatches(ctx context.Context, rf *RowGroupRowFilter, rg int) (bool, error) {
-	rr, err := w.GetRecordReader(ctx, rf.Cols, []int{rg})
+// rowGroupMatches reports whether any row of group rg matches rf, and whether
+// the first batch with a match matched in over half its rows.
+func rowGroupMatches(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (match, dense bool, err error) {
+	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer rr.Release()
 
 	for rr.Next() {
-		if match, err := rf.Match(rr.RecordBatch()); err != nil || match {
-			return match, err
+		rec := rr.RecordBatch()
+		n, err := rf.Match(rec)
+		if err != nil || n > 0 {
+			return n > 0, 2*n > rec.NumRows(), err
 		}
 	}
 	if err := rr.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return false, err
+		return false, false, err
 	}
 
-	return false, nil
+	return false, false, nil
 }
 
 // nonClosingReaderAtSeeker gives a temporary Parquet reader access to a shared

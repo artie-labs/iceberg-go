@@ -67,35 +67,36 @@ func (p *compiledFileFilterPlan) recordProcessor(ctx context.Context) recProcess
 	return filterRecords(ctx, p.recordFilter)
 }
 
-// rowMatcher returns a function that reports whether any row of a batch
-// matches the plan's record filter.
-func (p *compiledFileFilterPlan) rowMatcher(ctx context.Context) func(arrow.RecordBatch) (bool, error) {
+// rowMatcher returns a function that counts the rows of a batch that match
+// the plan's record filter.
+func (p *compiledFileFilterPlan) rowMatcher(ctx context.Context) func(arrow.RecordBatch) (int64, error) {
 	ctx = exprs.WithExtensionIDSet(ctx, exprs.NewExtensionSetDefault(*p.extensionRegistry))
 
-	return func(rec arrow.RecordBatch) (bool, error) {
+	return func(rec arrow.RecordBatch) (int64, error) {
 		mask, err := exprs.ExecuteScalarExpression(ctx, rec.Schema(), p.recordFilter, compute.NewDatumWithoutOwning(rec))
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		defer mask.Release()
 
 		arrDatum, ok := mask.(*compute.ArrayDatum)
 		if !ok {
-			return true, nil
+			return rec.NumRows(), nil
 		}
 		arr := arrDatum.MakeArray()
 		defer arr.Release()
 		bools, ok := arr.(*array.Boolean)
 		if !ok {
-			return true, nil
+			return rec.NumRows(), nil
 		}
+		var n int64
 		for i := range bools.Len() {
 			if bools.IsValid(i) && bools.Value(i) {
-				return true, nil
+				n++
 			}
 		}
 
-		return false, nil
+		return n, nil
 	}
 }
 

@@ -132,6 +132,26 @@ func TestScanRowFilterSkipsRowGroups(t *testing.T) {
 		require.Equal(t, []int64{10005, 20005, 30005, 40005}, got)
 	})
 
+	t.Run("stops checking after a dense match and keeps deletes aligned", func(t *testing.T) {
+		n := int64(rowFilterTestGroupRows)
+		path := filepath.Join(t.TempDir(), "data.parquet")
+		data := writeRowFilterParquet(t, path, 4, rowFilterTestGroupRows)
+		dvFile := writeDeletionVector(t, path, []int64{3*n + 5})
+		scan := newRowFilterScan(t, iceberg.NewAnd(
+			iceberg.GreaterThanEqual(iceberg.Reference("key"), n),
+			iceberg.LessThan(iceberg.Reference("key"), int64(1<<40))))
+
+		got := scanIDs(t, scan, []FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{dvFile}}})
+
+		var want []int64
+		for id := n + 1; id < 4*n-1; id++ {
+			if id%n != 0 && id%n != n-1 && id != 3*n+5 {
+				want = append(want, id)
+			}
+		}
+		require.Equal(t, want, got)
+	})
+
 	t.Run("no group matches", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "data.parquet")
 		data := writeRowFilterParquet(t, path, 4, rowFilterTestGroupRows)
