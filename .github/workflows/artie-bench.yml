@@ -51,7 +51,7 @@ jobs:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
       GOCACHE: ${{ github.workspace }}/.gocache/build
       BASE_REF: ${{ github.base_ref || inputs.base }}
-      BENCH: '^Benchmark(ArrowScan|LazyPositionDeleteLoading|ProcessPositionalDeletes|ReadDeletes|CollectPosDeletePositions|GroupPosDeletesByFilePath|ReadDVs|SerializeDV|ConflictValidation|DecideDeadEqualityDeletes|SlicePacker|AddSurvivorWithSpec|CanonicalPartitionKey|PhysicalSchemaKey)'
+      BENCH: '^Benchmark(ArrowScan|LazyPositionDeleteLoading|ProcessPositionalDeletes|ReadDeletes|CollectPosDeletePositions|GroupPosDeletesByFilePath|ReadDVs|SerializeDV|ConflictValidation|DecideDeadEqualityDeletes|SlicePacker|AddSurvivorWithSpec|CanonicalPartitionKey|PhysicalSchemaKey|KeepMask)'
       # The legacy "before" variants take seconds per op and only measure old code.
       SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$'
       PKGS: ./table/ ./table/dv/ ./table/compaction/ ./internal/

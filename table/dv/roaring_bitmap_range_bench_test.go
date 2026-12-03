@@ -56,34 +56,62 @@ func BenchmarkKeepMaskBatchRange(b *testing.B) {
 func BenchmarkKeepMaskForRange(b *testing.B) {
 	const (
 		fileRows  uint64 = 10_000_000
-		start     uint64 = 4_000_000
-		batchSize uint64 = 65_536
+		start     uint64 = 4_000_007
+		batchSize uint64 = 131_072
 	)
+	setEvery := func(bitmap *RoaringPositionBitmap, from, to, every uint64) {
+		for pos := from; pos < to; pos += every {
+			bitmap.Set(pos)
+		}
+	}
+	uniform := func(every uint64) func(*RoaringPositionBitmap) {
+		return func(bitmap *RoaringPositionBitmap) { setEvery(bitmap, 0, fileRows, every) }
+	}
+	// Up to 4096 deletes in one 64Ki chunk stay in an array container.
+	cluster := func(bitmap *RoaringPositionBitmap) { setEvery(bitmap, start, start+6_000, 2) }
 	for _, tc := range []struct {
-		name  string
-		every uint64
-		run   bool
+		name   string
+		start  uint64
+		length uint64
+		setup  func(*RoaringPositionBitmap)
 	}{
-		{name: "sparse", every: 4_096},
-		{name: "1pct", every: 100},
-		{name: "6pct", every: 16},
-		{name: "10pct", every: 10},
-		{name: "50pct", every: 2},
-		{name: "run", run: true},
+		{name: "sparse", start: start, length: batchSize, setup: uniform(4_096)},
+		{name: "1pct", start: start, length: batchSize, setup: uniform(100)},
+		{name: "6pct", start: start, length: batchSize, setup: uniform(16)},
+		{name: "10pct", start: start, length: batchSize, setup: uniform(10)},
+		{name: "10pct_mid_chunk", start: start + 32_768, length: batchSize, setup: uniform(10)},
+		{name: "50pct", start: start, length: batchSize, setup: uniform(2)},
+		{
+			name: "runs_100_on_100_off", start: start, length: batchSize,
+			setup: func(bitmap *RoaringPositionBitmap) {
+				for pos := uint64(0); pos < fileRows; pos += 200 {
+					bitmap.SetRange(pos, pos+100)
+				}
+				bitmap.RunLengthEncode()
+			},
+		},
+		{name: "array_cluster", start: start, length: 6_000, setup: cluster},
+		{name: "array_cluster_4096", start: start, length: 4_096, setup: cluster},
+		{name: "array_cluster_1024", start: start, length: 1_024, setup: cluster},
+		{
+			name: "array_consecutive_8192", start: start, length: 8_192,
+			setup: func(bitmap *RoaringPositionBitmap) { bitmap.SetRange(start, start+4_000) },
+		},
+		{
+			name: "array_clusters_3_chunks", start: start, length: batchSize,
+			setup: func(bitmap *RoaringPositionBitmap) {
+				bitmap.SetRange(start, start+4_000)
+				bitmap.SetRange(62<<16, 62<<16+4_000)
+				bitmap.SetRange(63<<16, 63<<16+2_000)
+			},
+		},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			bitmap := NewRoaringPositionBitmap()
-			if tc.run {
-				bitmap.SetRange(0, fileRows)
-				bitmap.RunLengthEncode()
-			} else {
-				for pos := uint64(0); pos < fileRows; pos += tc.every {
-					bitmap.Set(pos)
-				}
-			}
+			tc.setup(bitmap)
 			b.ReportAllocs()
 			for b.Loop() {
-				keepMaskBenchmarkSink = bitmap.KeepMaskForRange(start+7, start+7+batchSize)
+				keepMaskBenchmarkSink = bitmap.KeepMaskForRange(tc.start, tc.start+tc.length)
 			}
 		})
 	}

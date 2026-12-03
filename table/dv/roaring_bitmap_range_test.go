@@ -93,6 +93,38 @@ func TestKeepMaskForRangeDense(t *testing.T) {
 			},
 		},
 		{
+			name: "range cardinality 511", start: 1_001, length: 1_022,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, 0, 65_536, 2) },
+		},
+		{
+			name: "range cardinality 512", start: 1_001, length: 1_024,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, 0, 65_536, 2) },
+		},
+		{
+			name: "range cardinality 513", start: 1_001, length: 1_026,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, 0, 65_536, 2) },
+		},
+		{
+			name: "chunk cardinality 4096", start: 100, length: 8_192,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, 0, 4_096, 1) },
+		},
+		{
+			name: "chunk cardinality 4097", start: 100, length: 8_192,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, 0, 4_097, 1) },
+		},
+		{
+			name: "array cluster", start: 70_000, length: 6_000,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, 70_000, 76_000, 2) },
+		},
+		{
+			name: "array and bitmap chunks", start: 60_001, length: 140_000,
+			setup: func(b *RoaringPositionBitmap) {
+				setEvery(b, 60_000, 66_000, 2)
+				setEvery(b, 65_536, 131_072, 3)
+				setEvery(b, 131_072, 137_072, 2)
+			},
+		},
+		{
 			name: "clean range between dense runs", start: 100_000, length: 100_000,
 			setup: func(b *RoaringPositionBitmap) {
 				setEvery(b, 0, 100_000, 2)

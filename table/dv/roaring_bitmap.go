@@ -406,26 +406,36 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 			memory.Set(out, 0xFF)
 		}
 
-		// Batched iteration needs a copy clipped to [lo, hi). It pays off only
-		// for many deletes denser than an array container (4096 of 65536),
-		// which puts them in bitmap or run containers.
 		if card < 512 || card*16 <= hi-lo {
-			it := bm.Iterator()
-			it.AdvanceIfNeeded(uint32(lo))
-			for it.HasNext() {
-				pos := uint64(it.Next())
-				if pos >= hi {
-					break
-				}
-				offset := base + pos - start
-				out[offset>>3] &^= byte(1 << (offset & 7))
-			}
+			clearDeletes(out, bm, lo, hi, base, start)
 
 			continue
 		}
 
-		window := roaring.New()
-		window.AddRange(lo, hi)
+		// Roaring keeps a 64Ki chunk with at most 4096 values in a sorted
+		// array, which the single-value iterator walks fast. Only chunks
+		// stored as bitmap or run containers gain from a copy clipped with
+		// And and drained in batches.
+		var window *roaring.Bitmap
+		for c := lo; c < hi; {
+			chunk := c >> 16 << 16
+			next := min(chunk+1<<16, hi)
+			n := bm.CardinalityInRange(c, next)
+			switch {
+			case n >= 512 && (n > 4096 || bm.CardinalityInRange(chunk, chunk+1<<16) > 4096):
+				if window == nil {
+					window = roaring.New()
+				}
+				window.AddRange(c, next)
+			case n > 0:
+				clearDeletes(out, bm, c, next, base, start)
+			}
+			c = next
+		}
+		if window == nil {
+			continue
+		}
+
 		it := roaring.And(bm, window).ManyIterator()
 		var buf [512]uint32
 		for n := it.NextMany(buf[:]); n > 0; n = it.NextMany(buf[:]) {
@@ -443,4 +453,17 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 	}
 
 	return out
+}
+
+func clearDeletes(out []byte, bm *roaring.Bitmap, lo, hi, base, start uint64) {
+	it := bm.Iterator()
+	it.AdvanceIfNeeded(uint32(lo))
+	for it.HasNext() {
+		pos := uint64(it.Next())
+		if pos >= hi {
+			break
+		}
+		offset := base + pos - start
+		out[offset>>3] &^= byte(1 << (offset & 7))
+	}
 }
