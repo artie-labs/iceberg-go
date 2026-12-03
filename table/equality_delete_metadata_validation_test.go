@@ -105,7 +105,7 @@ func TestEqualityDeleteMetadataAcceptsDistinctSamePathFiles(t *testing.T) {
 				var key bytes.Buffer
 				key.WriteByte(1)
 				bufPutUint64(&key, 1)
-				assert.Equal(t, set[string]{key.String(): {}}, firstSet.keys)
+				assert.Equal(t, set[string]{key.String(): {}}, firstSet.encodedKeys())
 				assert.Equal(t, []int{1}, firstSet.fieldIDs)
 
 				fs.attempts.Store(0)

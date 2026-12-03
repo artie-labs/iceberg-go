@@ -130,7 +130,7 @@ func buildEqualityDeleteSetsPerTaskWithCopies(
 				groups[groupKey] = deleteSet
 			}
 
-			for key := range fileSet.keys {
+			for key := range fileSet.encodedKeys() {
 				deleteSet.keys[key] = struct{}{}
 			}
 		}

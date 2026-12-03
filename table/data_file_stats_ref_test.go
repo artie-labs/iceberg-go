@@ -19,6 +19,7 @@ package table
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	iceberg "github.com/artie-labs/iceberg-go"
@@ -513,6 +514,59 @@ func BenchmarkGetPartitionRecordDataFilePartition(b *testing.B) {
 					_ = GetPartitionRecord(wrapped, partType)
 				}
 			})
+		})
+	}
+}
+
+func fieldLookupTestExprs() []iceberg.BooleanExpression {
+	var manyColumns iceberg.BooleanExpression = iceberg.GreaterThan(iceberg.Reference("c9"), int64(500))
+	for i := 1; i <= maxStatsLookupFields; i++ {
+		manyColumns = iceberg.NewAnd(manyColumns, iceberg.NotNull(iceberg.Reference(fmt.Sprintf("c%d", i))))
+	}
+
+	return []iceberg.BooleanExpression{
+		iceberg.GreaterThan(iceberg.Reference("c1"), int64(150)),
+		iceberg.LessThan(iceberg.Reference("c3"), int64(2)),
+		iceberg.EqualTo(iceberg.Reference("c5"), int64(50)),
+		iceberg.IsNull(iceberg.Reference("c1")),
+		iceberg.IsNull(iceberg.Reference("c2")),
+		iceberg.NotNull(iceberg.Reference("c4")),
+		iceberg.IsIn(iceberg.Reference("c7"), int64(0), int64(500)),
+		iceberg.NewAnd(iceberg.GreaterThan(iceberg.Reference("c1"), int64(10)), iceberg.LessThan(iceberg.Reference("c20"), int64(5))),
+		iceberg.NewOr(iceberg.EqualTo(iceberg.Reference("c2"), int64(500)), iceberg.EqualTo(iceberg.Reference("c9"), int64(9))),
+		manyColumns,
+	}
+}
+
+func TestInclusiveMetricsFieldLookupMatchesFullStats(t *testing.T) {
+	schema, build := wideStatsSchemaAndFiles(t, 20, 1)
+	for _, expr := range fieldLookupTestExprs() {
+		t.Run(expr.String(), func(t *testing.T) {
+			eval, err := newInclusiveMetricsEvaluator(schema, expr, true, false)
+			require.NoError(t, err)
+
+			want, err := eval(&publicStatsDataFile{DataFile: build()[0]})
+			require.NoError(t, err)
+
+			file := build()[0]
+			require.Implements(t, (*internal.DataFileStatsForFieldsRef)(nil), file)
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					for range 3 {
+						got, err := eval(file)
+						assert.NoError(t, err)
+						assert.Equal(t, want, got)
+					}
+				})
+			}
+			wg.Wait()
+
+			// Once the full maps exist, eval reads them instead.
+			file.ValueCounts()
+			got, err := eval(file)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
 		})
 	}
 }
