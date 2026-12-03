@@ -90,6 +90,10 @@ type writerFactory struct {
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
 
+	// writeWorkers is the fanout worker count of the write; closeAll sizes
+	// its limit from it. Non-positive uses config.EnvConfig.MaxWorkers.
+	writeWorkers int
+
 	writers            sync.Map
 	nextCount          func() (int, bool)
 	stopCount          func()
@@ -825,15 +829,15 @@ func (r *RollingDataWriter) abortAndWait() {
 	r.wg.Wait()
 }
 
-// closeAll finalizes up to closeAllConcurrency writers at a time, so the last
-// row group and upload of each partition overlap instead of running one after
+// closeAll finalizes up to closeLimit writers at a time, so the last row
+// group and upload of each partition overlap instead of running one after
 // another. It returns the first error in writer order.
 func (w *writerFactory) closeAll() error {
 	defer w.stopCount()
 	writers := w.writerList()
 	errs := make([]error, len(writers))
 	var g errgroup.Group
-	g.SetLimit(closeAllConcurrency())
+	g.SetLimit(w.closeLimit())
 	for i, writer := range writers {
 		g.Go(func() error {
 			errs[i] = writer.closeAndWait()
@@ -851,8 +855,17 @@ func (w *writerFactory) closeAll() error {
 	return nil
 }
 
-func closeAllConcurrency() int {
-	return max(1, config.EnvConfig.MaxWorkers*2)
+// closeLimit is twice the write workers. A final close mixes CPU (encode and
+// compress the last row group) with waiting on the upload, so two closes per
+// worker keep the CPUs busy while others wait. Each in-flight close holds a
+// row group, so fewer write workers also means less close-phase memory.
+func (w *writerFactory) closeLimit() int {
+	workers := w.writeWorkers
+	if workers <= 0 {
+		workers = config.EnvConfig.MaxWorkers
+	}
+
+	return max(1, workers*2)
 }
 
 func (w *writerFactory) abortAll() {

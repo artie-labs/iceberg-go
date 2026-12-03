@@ -1265,11 +1265,13 @@ func (s *RollingDataWriterTestSuite) TestConcurrentAddDuringStreamErrorLeaksNoth
 }
 
 func (s *RollingDataWriterTestSuite) TestCloseAllFinalizesWritersConcurrently() {
-	limit := closeAllConcurrency()
+	const workers = 2
+	limit := 2 * workers
 
-	s.Run("overlaps closes up to the limit", func() {
+	s.Run("overlaps closes up to twice the write workers", func() {
 		fs := &slowCloseFS{release: make(chan struct{})}
 		factory, _ := openPartitionWriters(s.T(), fs, limit+3)
+		factory.writeWorkers = workers
 
 		done := make(chan error, 1)
 		go func() { done <- factory.closeAll() }()
@@ -1294,6 +1296,7 @@ func (s *RollingDataWriterTestSuite) TestCloseAllFinalizesWritersConcurrently() 
 	s.Run("returns the first error in writer order and closes every writer", func() {
 		fs := &slowCloseFS{delay: time.Millisecond, failOn: "/p00"}
 		factory, _ := openPartitionWriters(s.T(), fs, limit+3)
+		factory.writeWorkers = workers
 
 		err := factory.closeAll()
 		s.Require().ErrorContains(err, "upload failed")
