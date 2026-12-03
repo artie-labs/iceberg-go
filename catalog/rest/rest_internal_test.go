@@ -46,6 +46,7 @@ import (
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 // markingSigner marks every request it signs with sentinel headers, so a test
@@ -1258,7 +1259,7 @@ func TestDefaultUserAgent(t *testing.T) {
 }
 
 func TestAuthHeader(t *testing.T) {
-	t.Parallel()
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
 
@@ -1318,7 +1319,7 @@ func TestAuthHeader(t *testing.T) {
 }
 
 func TestAuthUriHeader(t *testing.T) {
-	t.Parallel()
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
 
