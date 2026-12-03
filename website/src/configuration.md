@@ -310,8 +310,6 @@ Tuning properties:
 | `s3.connect-timeout` (`io.S3ConnectTimeout`) | Either a number of seconds (`"60"`, `"60.0"`) or a Go duration (`"5s"`). |
 | `s3.force-virtual-addressing` (`io.S3ForceVirtualAddressing`) | Force virtual-host-style addressing. |
 | `s3.compat-mode` (`io.S3CompatMode`) | Enable for non-AWS S3 endpoints. Defaults to off. |
-| `s3.multipart.part-size-bytes` (`io.S3MultipartPartSize`) | Part size of multipart uploads, at least 5 MiB. Defaults to 8 MiB. |
-| `s3.multipart.num-threads` (`io.S3MultipartNumThreads`) | Parts that one upload sends at a time. Defaults to 8. Each upload holds about (num-threads + 1) parts in memory. |
 | `s3.remote-signing-enabled` (`io.S3RemoteSigningEnabled`) | Set to `true` to have a REST service sign S3 requests. Defaults to `false`. |
 | `s3.signer.uri` (`io.S3SignerURI`) | Legacy signing service base URI. Requests use `<base>/v1/aws/s3/sign`. |
 

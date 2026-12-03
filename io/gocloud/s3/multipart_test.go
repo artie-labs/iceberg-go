@@ -19,17 +19,22 @@ package s3
 
 import (
 	"bytes"
+	"fmt"
 	stdio "io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/artie-labs/iceberg-go/internal/schemes"
 	"github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/io/gocloud/blobfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gocloud.dev/blob"
 )
 
 // fakeMultipartS3 accepts uploads and records each part's size and the most
@@ -78,21 +83,17 @@ func (f *fakeMultipartS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func writeToFakeS3(tb testing.TB, fake *fakeMultipartS3, props map[string]string, data []byte) {
-	tb.Helper()
-	srv := httptest.NewServer(fake)
-	defer srv.Close()
-	all := map[string]string{
-		io.S3EndpointURL:     srv.URL,
+func fakeS3Props(url string) map[string]string {
+	return map[string]string{
+		io.S3EndpointURL:     url,
 		io.S3Region:          "us-east-1",
 		io.S3AccessKeyID:     "key",
 		io.S3SecretAccessKey: "secret",
 	}
-	for k, v := range props {
-		all[k] = v
-	}
-	fsys, err := io.LoadFS(tb.Context(), all, "s3://bucket/data")
-	require.NoError(tb, err)
+}
+
+func writeFile(tb testing.TB, fsys io.IO, data []byte) {
+	tb.Helper()
 	w, err := fsys.(io.WriteFileIO).Create(tb.Context(), "s3://bucket/data/file.parquet")
 	require.NoError(tb, err)
 	_, err = w.Write(data)
@@ -100,29 +101,21 @@ func writeToFakeS3(tb testing.TB, fake *fakeMultipartS3, props map[string]string
 	require.NoError(tb, w.Close())
 }
 
+func writeToFakeS3(tb testing.TB, fake *fakeMultipartS3, opts *blob.WriterOptions, data []byte) {
+	tb.Helper()
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	parsed, err := url.Parse("s3://bucket/data")
+	require.NoError(tb, err)
+	bucket, err := createS3Bucket(tb.Context(), parsed, fakeS3Props(srv.URL))
+	require.NoError(tb, err)
+	writeFile(tb, blobfs.NewWithWriterOptions(tb.Context(), bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...), opts), data)
+}
+
 func TestS3WriterOptions(t *testing.T) {
-	t.Run("defaults", func(t *testing.T) {
-		opts, err := s3WriterOptions(nil)
-		require.NoError(t, err)
-		assert.Equal(t, defaultS3MultipartPartSize, opts.BufferSize)
-		assert.Equal(t, defaultS3MultipartConcurrency, opts.MaxConcurrency)
-	})
-
-	for name, props := range map[string]map[string]string{
-		"part size below 5 MiB":  {io.S3MultipartPartSize: "1048576"},
-		"part size not a number": {io.S3MultipartPartSize: "big"},
-		"zero threads":           {io.S3MultipartNumThreads: "0"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := s3WriterOptions(props)
-			assert.Error(t, err)
-		})
-	}
-
-	t.Run("properties reach the multipart upload", func(t *testing.T) {
+	t.Run("writer options reach the multipart upload", func(t *testing.T) {
 		fake := &fakeMultipartS3{latency: 50 * time.Millisecond, bytesPerSec: 1 << 30}
-		props := map[string]string{io.S3MultipartPartSize: strconv.Itoa(5 << 20), io.S3MultipartNumThreads: "3"}
-		writeToFakeS3(t, fake, props, bytes.Repeat([]byte{1}, 40<<20))
+		writeToFakeS3(t, fake, &blob.WriterOptions{BufferSize: 5 << 20, MaxConcurrency: 3}, bytes.Repeat([]byte{1}, 40<<20))
 
 		require.Len(t, fake.partSizes, 8)
 		for _, n := range fake.partSizes {
@@ -130,25 +123,33 @@ func TestS3WriterOptions(t *testing.T) {
 		}
 		assert.Equal(t, 3, fake.maxInFlight)
 	})
+
+	t.Run("LoadFS sends more than 5 parts at a time", func(t *testing.T) {
+		fake := &fakeMultipartS3{latency: 50 * time.Millisecond, bytesPerSec: 1 << 30}
+		srv := httptest.NewServer(fake)
+		defer srv.Close()
+		fsys, err := io.LoadFS(t.Context(), fakeS3Props(srv.URL), "s3://bucket/data")
+		require.NoError(t, err)
+		writeFile(t, fsys, bytes.Repeat([]byte{1}, 64<<20))
+
+		assert.Greater(t, fake.maxInFlight, 5)
+	})
 }
 
-// BenchmarkS3MultipartUpload writes one 128 MiB file to a fake S3 with 20ms
-// request latency and 100 MiB/s per connection.
+// BenchmarkS3MultipartUpload writes one file in a single Write to a fake S3
+// with 20ms request latency, 100 MiB/s per connection and no total bandwidth
+// limit. The 32 MiB file fits in one round of parts either way; the 128 MiB
+// file needs fewer rounds with 8 parts at a time.
 func BenchmarkS3MultipartUpload(b *testing.B) {
-	data := bytes.Repeat([]byte{1}, 128<<20)
-	for _, bc := range []struct {
-		name  string
-		props map[string]string
-	}{
-		{"part=8MiB/threads=5", map[string]string{io.S3MultipartPartSize: strconv.Itoa(8 << 20), io.S3MultipartNumThreads: "5"}},
-		{"default", nil},
-		{"part=16MiB/threads=8", map[string]string{io.S3MultipartPartSize: strconv.Itoa(16 << 20), io.S3MultipartNumThreads: "8"}},
-	} {
-		b.Run(bc.name, func(b *testing.B) {
-			b.SetBytes(int64(len(data)))
-			for b.Loop() {
-				writeToFakeS3(b, &fakeMultipartS3{latency: 20 * time.Millisecond, bytesPerSec: 100 << 20}, bc.props, data)
-			}
-		})
+	for _, size := range []int{32 << 20, 128 << 20} {
+		data := bytes.Repeat([]byte{1}, size)
+		for _, concurrency := range []int{5, 8} {
+			b.Run(fmt.Sprintf("size=%dMiB/concurrency=%d", size>>20, concurrency), func(b *testing.B) {
+				b.SetBytes(int64(size))
+				for b.Loop() {
+					writeToFakeS3(b, &fakeMultipartS3{latency: 20 * time.Millisecond, bytesPerSec: 100 << 20}, &blob.WriterOptions{MaxConcurrency: concurrency}, data)
+				}
+			})
+		}
 	}
 }
