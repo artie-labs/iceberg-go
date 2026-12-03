@@ -516,7 +516,7 @@ func (c *conflictContext) forEachEntryInSnapshot(
 				continue
 			}
 			status := entry.Status()
-			if status != iceberg.EntryStatusADDED && !(withDeleted && status == iceberg.EntryStatusDELETED) {
+			if status != iceberg.EntryStatusADDED && (!withDeleted || status != iceberg.EntryStatusDELETED) {
 				continue
 			}
 			if err := visit(snap, entry); err != nil {

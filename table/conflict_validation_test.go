@@ -1103,7 +1103,7 @@ func TestConflictValidationSkipsManifestsSnapshotDidNotWrite(t *testing.T) {
 	}
 	rewriteMF, err := writer.ToManifestFile(rewritePath, cnt.Count)
 	require.NoError(t, err)
-	require.NoError(t, tio.trackingIO.WriteFile(t.Context(), rewritePath, buf.Bytes()))
+	require.NoError(t, tio.WriteFile(t.Context(), rewritePath, buf.Bytes()))
 	writeManifestList(t, tio.trackingIO, rewriteID, rewriteListPath, []iceberg.ManifestFile{rewriteMF})
 
 	ctx := &conflictContext{
@@ -1151,12 +1151,12 @@ func TestConflictValidationReadsManifestsWithoutSnapshotID(t *testing.T) {
 		var buf bytes.Buffer
 		_, err = iceberg.WriteManifest(manifestPath, &buf, 1, *iceberg.UnpartitionedSpec, schema, snapshotID, []iceberg.ManifestEntry{entry})
 		require.NoError(t, err)
-		require.NoError(t, tio.trackingIO.WriteFile(t.Context(), manifestPath, buf.Bytes()))
+		require.NoError(t, tio.WriteFile(t.Context(), manifestPath, buf.Bytes()))
 
 		mf := iceberg.NewManifestBuilder(1, manifestPath, int64(buf.Len()), 0, -1).AddedFiles(1).Build()
 		buf.Reset()
 		require.NoError(t, iceberg.WriteManifestList(1, &buf, snapshotID, nil, nil, 0, []iceberg.ManifestFile{mf}))
-		require.NoError(t, tio.trackingIO.WriteFile(t.Context(), listPath, buf.Bytes()))
+		require.NoError(t, tio.WriteFile(t.Context(), listPath, buf.Bytes()))
 
 		ctx := &conflictContext{
 			ctx:        t.Context(),
@@ -1198,7 +1198,7 @@ func TestDynamicOverwriteConflictsReadsManifestsWithOnlyDeletedFiles(t *testing.
 		peerMF, err := writer.ToManifestFile(peerPath, cnt.Count)
 		require.NoError(t, err)
 		require.False(t, peerMF.HasAddedFiles())
-		require.NoError(t, tio.trackingIO.WriteFile(t.Context(), peerPath, buf.Bytes()))
+		require.NoError(t, tio.WriteFile(t.Context(), peerPath, buf.Bytes()))
 		writeManifestList(t, tio.trackingIO, peerID, peerListPath, []iceberg.ManifestFile{peerMF})
 
 		cc := &conflictContext{
