@@ -95,14 +95,14 @@ func BenchmarkKeepMaskForRange(b *testing.B) {
 		{name: "array_cluster_1024", start: start, length: 1_024, setup: cluster},
 		{
 			name: "array_consecutive_8192", start: start, length: 8_192,
-			setup: func(bitmap *RoaringPositionBitmap) { bitmap.SetRange(start, start+4_000) },
+			setup: func(bitmap *RoaringPositionBitmap) { setEvery(bitmap, start, start+4_000, 1) },
 		},
 		{
 			name: "array_clusters_3_chunks", start: start, length: batchSize,
 			setup: func(bitmap *RoaringPositionBitmap) {
-				bitmap.SetRange(start, start+4_000)
-				bitmap.SetRange(62<<16, 62<<16+4_000)
-				bitmap.SetRange(63<<16, 63<<16+2_000)
+				setEvery(bitmap, start, start+4_000, 1)
+				setEvery(bitmap, 62<<16, 62<<16+4_000, 1)
+				setEvery(bitmap, 63<<16, 63<<16+2_000, 1)
 			},
 		},
 		{
@@ -112,9 +112,9 @@ func BenchmarkKeepMaskForRange(b *testing.B) {
 				for pos := uint64(0); pos < 1<<30; pos += 1 << 16 {
 					bitmap.Set(pos)
 				}
-				bitmap.SetRange(1<<30+2_311, 1<<30+6_311)
-				bitmap.SetRange(1<<30+1<<16, 1<<30+1<<16+4_000)
-				bitmap.SetRange(1<<30+2<<16, 1<<30+2<<16+2_000)
+				setEvery(bitmap, 1<<30+2_311, 1<<30+6_311, 1)
+				setEvery(bitmap, 1<<30+1<<16, 1<<30+1<<16+4_000, 1)
+				setEvery(bitmap, 1<<30+2<<16, 1<<30+2<<16+2_000, 1)
 			},
 		},
 	} {
