@@ -1626,6 +1626,45 @@ func maskSelectsAll(mask compute.Datum, numRows int64) bool {
 	return int64(bitutil.CountSetBits(m.Value.Buffers()[1].Bytes(), m.Value.Offset(), m.Value.Len())) == numRows
 }
 
+// matchedBatches lets the record filter pass through read batches that lie
+// inside row groups whose statistics prove that every row matches the filter.
+type matchedBatches struct {
+	plan  *compiledFileFilterPlan
+	spans []tblutils.RowGroupSpan
+	next  int64
+	skip  bool
+	// ran is set once the filter has run cleanly on a batch of the task.
+	// Until then a type mismatch the filter would reject could make the
+	// statistics prove rows it cannot evaluate.
+	ran bool
+}
+
+// advance moves to the next read batch, of n rows.
+func (m *matchedBatches) advance(n int64) {
+	start := m.next
+	m.next += n
+	m.skip = false
+	for _, s := range m.spans {
+		if start >= s.FirstRowPos && m.next <= s.FirstRowPos+s.NumRows {
+			m.skip = true
+
+			return
+		}
+	}
+}
+
+func (m *matchedBatches) filter(f recProcessFn) recProcessFn {
+	return func(rec arrow.RecordBatch) (arrow.RecordBatch, error) {
+		if m.skip && m.ran {
+			return rec, nil
+		}
+		out, err := f(rec)
+		m.ran = err == nil
+
+		return out, err
+	}
+}
+
 type arrowScan struct {
 	fs              iceio.IO
 	metadata        Metadata
@@ -2219,16 +2258,20 @@ func positionDeleteFallbackNumericField(fields []iceberg.NestedField) (iceberg.N
 }
 
 func (as *arrowScan) getRecordFilter(ctx context.Context, fileSchema *iceberg.Schema, rowFilter iceberg.BooleanExpression) (recProcessFn, bool, error) {
-	if rowFilter == nil || rowFilter.Equals(iceberg.AlwaysTrue{}) {
-		return nil, false, nil
-	}
-
-	plan, err := compileFileFilterPlan(fileSchema, rowFilter, as.caseSensitive, true, false)
+	plan, err := as.compileRecordPlan(fileSchema, rowFilter)
 	if err != nil {
 		return nil, false, err
 	}
 
-	return as.recordProcessorWithExtracts(ctx, plan), plan.dropFile, nil
+	return as.getRecordFilterFromPlan(ctx, plan)
+}
+
+func (as *arrowScan) compileRecordPlan(fileSchema *iceberg.Schema, rowFilter iceberg.BooleanExpression) (*compiledFileFilterPlan, error) {
+	if rowFilter == nil || rowFilter.Equals(iceberg.AlwaysTrue{}) {
+		return nil, nil
+	}
+
+	return compileFileFilterPlan(fileSchema, rowFilter, as.caseSensitive, true, false)
 }
 
 // recordProcessorWithExtracts returns the plan's record filter, wrapped with the
@@ -2764,7 +2807,7 @@ func (as *arrowScan) processRecords(
 	posSource *rowPositionSource,
 	sink *recordSink,
 ) error {
-	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, nil, nil, sink, nil)
+	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, nil, nil, sink, nil, nil)
 }
 
 // adjustParquetTaskRange keeps a planned range within the physical file when
@@ -2797,6 +2840,7 @@ func (as *arrowScan) processRecordsWithPlans(
 	rowGroupFilter func() *tblutils.RowGroupRowFilter,
 	sink *recordSink,
 	plans *compiledFileFilterPlans,
+	matched *matchedBatches,
 ) (err error) {
 	var (
 		testRowGroups any
@@ -2853,6 +2897,11 @@ func (as *arrowScan) processRecordsWithPlans(
 			tester.FullyDeleted = fullyDeleted
 		}
 		tester.RowFilter = rowGroupFilter
+		if matched != nil {
+			tester.AllMatch = newParquetRowGroupStrictEvaluator(matched.plan.strictFilter)
+			tester.AllMatchFieldIDs = matched.plan.strictFieldIDs
+			tester.Matched = &matched.spans
+		}
 		testRowGroups = tester
 	}
 
@@ -2881,6 +2930,9 @@ func (as *arrowScan) processRecordsWithPlans(
 		}
 
 		prev = rec
+		if matched != nil {
+			matched.advance(prev.NumRows())
+		}
 		for _, f := range pipeline {
 			prev, err = f(prev)
 			if err != nil {
@@ -3224,11 +3276,16 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		}
 	}
 
+	var recordPlan *compiledFileFilterPlan
 	if filterPlans != nil && (readSchema == iceSchema || filterPlans.record == nil || len(filterPlans.record.extracts) == 0) {
-		filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
+		recordPlan = filterPlans.record
 	} else {
-		filterFunc, dropFile, err = as.getRecordFilter(ctx, readSchema, rowFilter)
+		recordPlan, err = as.compileRecordPlan(readSchema, rowFilter)
+		if err != nil {
+			return err
+		}
 	}
+	filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, recordPlan)
 	if err != nil {
 		return err
 	}
@@ -3246,7 +3303,15 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		return err
 	}
 
+	var matched *matchedBatches
 	if filterFunc != nil {
+		// Earlier steps only drop rows when the read schema is the file's, so
+		// the filter then sees the values the row-group statistics describe.
+		if readSchema == iceSchema && recordPlan.strictFilter != nil &&
+			task.Value.File.FileFormat() == iceberg.ParquetFile {
+			matched = &matchedBatches{plan: recordPlan}
+			filterFunc = matched.filter(filterFunc)
+		}
 		pipeline = append(pipeline, filterFunc)
 	}
 
@@ -3281,7 +3346,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, fullyDeleted, rowGroupFilter, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, fullyDeleted, rowGroupFilter, sink, filterPlans, matched)
 
 	return err
 }
@@ -3410,7 +3475,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, enrichedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, nil, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, nil, sink, filterPlans, nil)
 
 	return err
 }

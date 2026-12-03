@@ -51,6 +51,10 @@ type compiledFileFilterPlan struct {
 	recordFilter      expr.Expression
 	extensionRegistry *expr.ExtensionRegistry
 	dropFile          bool
+	// strictFilter is the record filter with NOT rewritten, for proving from
+	// row-group statistics that every row matches. Nil with variant extracts.
+	strictFilter   iceberg.BooleanExpression
+	strictFieldIDs []int
 
 	// extracts are variant sub-path terms materialized as synthetic derived
 	// columns for the record filter; applied per-batch by extractResidualFilter.
@@ -436,6 +440,14 @@ func compileFileFilterPlan(
 	}
 	plan.recordFilter = recordFilter
 	plan.extensionRegistry = extSet
+	if len(extracts) == 0 {
+		// The proof is optional: a filter it cannot handle is evaluated per row.
+		if strict, err := iceberg.RewriteNotExpr(boundFilter); err == nil {
+			if ids, err := iceberg.ExtractFieldIDs(strict); err == nil {
+				plan.strictFilter, plan.strictFieldIDs = strict, ids
+			}
+		}
+	}
 
 	return plan, nil
 }

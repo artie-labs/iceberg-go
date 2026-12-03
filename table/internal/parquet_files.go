@@ -2293,6 +2293,14 @@ type ParquetRowGroupTester struct {
 	// group before the full projection is read. Groups where it matches no row
 	// are skipped. It may return nil.
 	RowFilter func() *RowGroupRowFilter
+	// AllMatch, if set, reports whether a row group's statistics, given the leaf
+	// columns of AllMatchFieldIDs, prove that every row matches the record filter.
+	AllMatch         func(*metadata.RowGroupMetaData, []int) bool
+	AllMatchFieldIDs []int
+	// Matched, if non-nil, is reset and then filled with the spans of surviving
+	// groups that AllMatch proves, adjacent spans merged. Positions count only
+	// the rows of surviving groups, in the order the reader emits them.
+	Matched *[]RowGroupSpan
 }
 
 // RowGroupRowFilter is a row filter that reads only its own leaf columns.
@@ -2314,12 +2322,12 @@ type RowGroupSpan struct {
 // filter or delete check.
 func (t *ParquetRowGroupTester) prunes() bool {
 	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 ||
-		t.FullyDeleted != nil || t.RowFilter != nil
+		t.FullyDeleted != nil || t.RowFilter != nil || t.AllMatch != nil
 }
 
 // RowGroupChecker applies a ParquetRowGroupTester's statistics, dictionary and
 // bloom filter checks to the row groups of one Parquet file. It ignores the
-// tester's range, Survivors and FullyDeleted. It is not safe for concurrent
+// tester's range, Survivors, Matched and FullyDeleted. It is not safe for concurrent
 // use, because the statistics evaluator keeps per-row-group state.
 type RowGroupChecker struct {
 	tester           *ParquetRowGroupTester
@@ -2329,6 +2337,7 @@ type RowGroupChecker struct {
 	dictionaryPreds  map[int][]int
 	dictionaryReader *file.Reader
 	bfReader         *metadata.BloomFilterReader
+	allMatchCols     []int
 }
 
 // NewRowGroupChecker returns a checker of rdr's row groups. cols are the leaf
@@ -2337,8 +2346,13 @@ type RowGroupChecker struct {
 func NewRowGroupChecker(tester *ParquetRowGroupTester, rdr *file.Reader, cols []int) *RowGroupChecker {
 	c := &RowGroupChecker{tester: tester, fileMeta: rdr.MetaData(), cols: cols}
 	if (tester.StatsFn != nil && len(tester.StatsFieldIDs) > 0) ||
-		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 {
+		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 || tester.AllMatch != nil {
 		c.fieldIDToColIdx = buildFieldIDToColIdx(c.fileMeta)
+	}
+	for _, fieldID := range tester.AllMatchFieldIDs {
+		if colIdx, ok := c.fieldIDToColIdx[fieldID]; ok {
+			c.allMatchCols = append(c.allMatchCols, colIdx)
+		}
 	}
 	if tester.StatsFn != nil && tester.StatsFieldIDs != nil {
 		statsCols := make([]int, 0, len(tester.StatsFieldIDs))
@@ -2392,6 +2406,19 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 	}
 
 	return true, nil
+}
+
+// allMatch reports whether rg's statistics prove that every row matches the
+// record filter. It is false when a filter column has no field ID in the file.
+func (c *RowGroupChecker) allMatch(rg int, rgMeta *metadata.RowGroupMetaData) bool {
+	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
+		return false
+	}
+	if rgMeta == nil {
+		rgMeta = c.fileMeta.RowGroup(rg)
+	}
+
+	return c.tester.AllMatch(rgMeta, c.allMatchCols)
 }
 
 type wrapPqArrowReader struct {
@@ -2529,6 +2556,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		if rowGroupTester.Survivors != nil {
 			*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
 		}
+		var proven []bool
+		if rowGroupTester.Matched != nil {
+			proven = make([]bool, numRg)
+		}
 
 		rangeStart := rowGroupTester.Start
 		rangeEnd := rangeStart + rowGroupTester.Length
@@ -2580,6 +2611,9 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 				*rowGroupTester.Survivors = append(*rowGroupTester.Survivors,
 					RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
 			}
+			if proven != nil {
+				proven[rg] = checker.allMatch(rg, rgMeta)
+			}
 		}
 
 		if rowGroupTester.RowFilter != nil && rowFilterPays(fileMeta, cols, nil, rgList) {
@@ -2590,6 +2624,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 					return nil, err
 				}
 			}
+		}
+
+		if proven != nil {
+			*rowGroupTester.Matched = matchedSpans((*rowGroupTester.Matched)[:0], fileMeta, rgList, proven)
 		}
 
 		// No group was skipped: emitted rows are contiguous from zero, so drop
@@ -2604,6 +2642,25 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	}
 
 	return w.GetRecordReader(ctx, cols, rgList)
+}
+
+// matchedSpans appends to spans the proven groups of rgList, in emitted-row
+// positions, adjacent spans merged.
+func matchedSpans(spans []RowGroupSpan, meta *metadata.FileMetaData, rgList []int, proven []bool) []RowGroupSpan {
+	var readRows int64
+	for _, rg := range rgList {
+		numRows := meta.RowGroups[rg].GetNumRows()
+		if proven[rg] {
+			if n := len(spans); n > 0 && spans[n-1].FirstRowPos+spans[n-1].NumRows == readRows {
+				spans[n-1].NumRows += numRows
+			} else {
+				spans = append(spans, RowGroupSpan{FirstRowPos: readRows, NumRows: numRows})
+			}
+		}
+		readRows += numRows
+	}
+
+	return spans
 }
 
 // rowFilterMinSkipBytes is the least average compressed size of the columns
