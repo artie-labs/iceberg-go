@@ -173,7 +173,7 @@ func startRecordFeeder(ctx context.Context, itr iter.Seq2[arrow.RecordBatch, err
 }
 
 func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.Context, inputRecordsCh <-chan arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
-	cache := &writerCache{}
+	cache := newPartitionMapNode()
 	for {
 		select {
 		case <-ctx.Done():
@@ -194,7 +194,7 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 // processRecord partitions a single record batch and writes sub-batches to
 // the appropriate rolling data writers. The record is released when this
 // function returns, bounding Arrow memory to one batch per fanout worker.
-func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, cache *writerCache, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
+func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, cache *partitionMapNode, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
 	defer record.Release()
 
 	partitions, err := p.getPartitions(record)
@@ -233,16 +233,29 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 
 // writerFor formats the partition path and asks the factory only when the
 // cache has no live writer for the partition.
-func (p *partitionedFanoutWriter) writerFor(ctx context.Context, cache *writerCache, part *partitionInfo, dataFilesChannel chan<- iceberg.DataFile) (*RollingDataWriter, error) {
-	if writer := cache.get(part.partitionRec); writer != nil {
-		return writer, nil
+func (p *partitionedFanoutWriter) writerFor(ctx context.Context, cache *partitionMapNode, part *partitionInfo, dataFilesChannel chan<- iceberg.DataFile) (*RollingDataWriter, error) {
+	node := cache
+	for _, value := range part.partitionRec[:len(part.partitionRec)-1] {
+		child, ok := node.child(value)
+		if !ok {
+			child = newPartitionMapNode()
+			node.setChild(ownedKey(value), child)
+		}
+		node = child.(*partitionMapNode)
+	}
+
+	last := part.partitionRec[len(part.partitionRec)-1]
+	if child, ok := node.child(last); ok {
+		if writer := child.(*RollingDataWriter); !writer.unregistered.Load() {
+			return writer, nil
+		}
 	}
 
 	writer, err := p.writerFactory.getOrCreateRollingDataWriter(ctx, p.partitionPath(part.partitionRec), part.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
 	if err != nil {
 		return nil, err
 	}
-	cache.put(part.partitionRec, writer)
+	node.setChild(ownedKey(last), writer)
 
 	return writer, nil
 }
@@ -703,7 +716,7 @@ func bindPartitionTransform(transform iceberg.Transform, sourceType iceberg.Type
 // Each key is the partition value at that level of the tree, and the key hierarchy
 // is in the order of the partition spec.
 // The value is a *partitionMapNode, or at the last level a *partitionInfo
-// (grouping) or a *RollingDataWriter (writerCache).
+// (grouping) or a *RollingDataWriter (writerFor).
 type partitionMapNode struct {
 	children       map[any]any
 	int32Children  map[int32]any
@@ -823,54 +836,6 @@ func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo [
 	n.partitionCount++
 
 	return partVal
-}
-
-// writerCache maps partition tuples to writers for one fanout worker, keyed
-// the same way as partitionMapNode.
-type writerCache struct {
-	root partitionMapNode
-}
-
-func (c *writerCache) get(partitionRec partitionRecord) *RollingDataWriter {
-	if len(partitionRec) == 0 {
-		return nil
-	}
-
-	node := &c.root
-	for _, part := range partitionRec[:len(partitionRec)-1] {
-		child, _ := node.child(part)
-		next, ok := child.(*partitionMapNode)
-		if !ok {
-			return nil
-		}
-		node = next
-	}
-
-	child, _ := node.child(partitionRec[len(partitionRec)-1])
-	writer, ok := child.(*RollingDataWriter)
-	if !ok || writer.unregistered.Load() {
-		return nil
-	}
-
-	return writer
-}
-
-func (c *writerCache) put(partitionRec partitionRecord, writer *RollingDataWriter) {
-	if len(partitionRec) == 0 {
-		return
-	}
-
-	node := &c.root
-	for _, part := range partitionRec[:len(partitionRec)-1] {
-		child, _ := node.child(part)
-		next, ok := child.(*partitionMapNode)
-		if !ok {
-			next = newPartitionMapNode()
-			node.setChild(ownedKey(part), next)
-		}
-		node = next
-	}
-	node.setChild(ownedKey(partitionRec[len(partitionRec)-1]), writer)
 }
 
 // ownedKey copies string values, which can point into an Arrow buffer that is

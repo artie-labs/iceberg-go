@@ -62,13 +62,19 @@ func newWriterCacheFixture(tb testing.TB, partitionCount int) (*partitionedFanou
 func TestFanoutWriterCache(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("reuses writer across batches", func(t *testing.T) {
+	t.Run("reuses writer across batches with string keys copied out of the batch", func(t *testing.T) {
 		p, parts := newWriterCacheFixture(t, 1)
-		cache := &writerCache{}
-		first, err := p.writerFor(ctx, cache, parts[0], nil)
+		buf := []byte(parts[0].partitionRec[1].(string))
+		batchPart := &partitionInfo{
+			partitionRec:    partitionRecord{parts[0].partitionRec[0], unsafe.String(&buf[0], len(buf))},
+			partitionValues: parts[0].partitionValues,
+		}
+		cache := newPartitionMapNode()
+		first, err := p.writerFor(ctx, cache, batchPart, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
+		copy(buf, "zzzzzzzz")
 		p.writerFactory.writers.Store(first.key, &RollingDataWriter{key: first.key, factory: p.writerFactory})
 
 		second, err := p.writerFor(ctx, cache, parts[0], nil)
@@ -82,7 +88,7 @@ func TestFanoutWriterCache(t *testing.T) {
 
 	t.Run("goes back to the factory once the writer is unregistered", func(t *testing.T) {
 		p, parts := newWriterCacheFixture(t, 1)
-		cache := &writerCache{}
+		cache := newPartitionMapNode()
 		first, err := p.writerFor(ctx, cache, parts[0], nil)
 		if err != nil {
 			t.Fatal(err)
@@ -97,18 +103,6 @@ func TestFanoutWriterCache(t *testing.T) {
 		}
 		if second != replacement {
 			t.Fatal("unregistered writer was returned from the cache")
-		}
-	})
-
-	t.Run("keeps string keys after the batch buffer changes", func(t *testing.T) {
-		buf := []byte("aaaabbbb")
-		cache := &writerCache{}
-		writer := &RollingDataWriter{}
-		cache.put(partitionRecord{unsafe.String(&buf[0], 4), unsafe.String(&buf[4], 4)}, writer)
-		copy(buf, "zzzzzzzz")
-
-		if got := cache.get(partitionRecord{"aaaa", "bbbb"}); got != writer {
-			t.Fatal("cached string key changed with the batch buffer")
 		}
 	})
 }
@@ -131,7 +125,7 @@ func BenchmarkFanoutWriterLookup(b *testing.B) {
 				}
 			})
 			b.Run("cached", func(b *testing.B) {
-				cache := &writerCache{}
+				cache := newPartitionMapNode()
 				b.ReportAllocs()
 				for b.Loop() {
 					for _, part := range parts {
