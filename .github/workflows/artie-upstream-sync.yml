@@ -23,12 +23,13 @@ name: artie-upstream-sync
 #
 # Off until these repository variables are set:
 #   UPSTREAM_SYNC_BASE   branch to sync into, e.g. artie/v0.8.0. It must declare
-#                        this fork's module path, and its artie-go,
-#                        artie-integration and artie-license workflows must
-#                        accept workflow_dispatch.
+#                        this fork's module path.
 #   UPSTREAM_SYNC_START  upstream commit already contained in that branch
-# Also turn on "Allow GitHub Actions to create and approve pull requests" in
-# Settings > Actions > General.
+# and this repository secret is set:
+#   UPSTREAM_SYNC_TOKEN  fine-grained token for this repository only, with
+#                        Contents, Pull requests and Issues read and write.
+#                        PRs opened with it start the pull_request workflows,
+#                        which GITHUB_TOKEN PRs don't.
 # Scheduled runs use this file from the default branch, and the script comes
 # from the same ref.
 on:
@@ -51,11 +52,9 @@ jobs:
     if: vars.UPSTREAM_SYNC_BASE != '' && vars.UPSTREAM_SYNC_START != ''
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
-      actions: write
+      contents: read
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
       BASE: ${{ vars.UPSTREAM_SYNC_BASE }}
       START: ${{ vars.UPSTREAM_SYNC_START }}
     steps:
@@ -119,8 +118,3 @@ jobs:
 
         gh pr create --repo "$GITHUB_REPOSITORY" --draft --base "$BASE" --head "$BRANCH" \
           --title "$(git log -1 --format=%s)" --body "$body" --label "$labels"
-
-        # PRs opened with GITHUB_TOKEN start no pull_request runs, so dispatch CI on the branch.
-        for wf in artie-go.yml artie-integration.yml artie-license.yml artie-oracle.yml artie-bench.yml; do
-          gh workflow run "$wf" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
-        done
