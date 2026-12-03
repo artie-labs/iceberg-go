@@ -144,17 +144,18 @@ func (fs noManifestReadsIO) Open(ctx context.Context, name string) (iceio.File, 
 func scanTaskFiles(tasks []FileScanTask) []string {
 	out := make([]string, 0, len(tasks))
 	for _, task := range tasks {
-		s := task.File.FilePath()
+		var s strings.Builder
+		s.WriteString(task.File.FilePath())
 		for _, f := range task.DeleteFiles {
-			s += " pos:" + f.FilePath()
+			s.WriteString(" pos:" + f.FilePath())
 		}
 		for _, f := range task.EqualityDeleteFiles {
-			s += " eq:" + f.FilePath()
+			s.WriteString(" eq:" + f.FilePath())
 		}
 		for _, f := range task.DeletionVectorFiles {
-			s += " dv:" + f.FilePath()
+			s.WriteString(" dv:" + f.FilePath())
 		}
-		out = append(out, s)
+		out = append(out, s.String())
 	}
 	slices.Sort(out)
 
