@@ -90,8 +90,8 @@ func (w *slowCloseWriter) Close() error {
 }
 
 // openPartitionWriters makes a factory on fs with one open writer per
-// partition, each holding one row. outputCh has room for every data file.
-func openPartitionWriters(tb testing.TB, fs iceio.WriteFileIO, partitions int) (*writerFactory, chan iceberg.DataFile) {
+// partition, each holding one row.
+func openPartitionWriters(tb testing.TB, fs iceio.WriteFileIO, partitions int) *writerFactory {
 	tb.Helper()
 
 	arrSchema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true}}, nil)
@@ -130,7 +130,7 @@ func openPartitionWriters(tb testing.TB, fs iceio.WriteFileIO, partitions int) (
 		require.NoError(tb, writer.Add(record))
 	}
 
-	return factory, outputCh
+	return factory
 }
 
 func BenchmarkWriterFactoryCloseAll(b *testing.B) {
@@ -139,7 +139,7 @@ func BenchmarkWriterFactoryCloseAll(b *testing.B) {
 			fs := &slowCloseFS{delay: 2 * time.Millisecond}
 			for b.Loop() {
 				b.StopTimer()
-				factory, _ := openPartitionWriters(b, fs, partitions)
+				factory := openPartitionWriters(b, fs, partitions)
 				b.StartTimer()
 				if err := factory.closeAll(); err != nil {
 					b.Fatal(err)

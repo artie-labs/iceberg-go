@@ -1270,7 +1270,7 @@ func (s *RollingDataWriterTestSuite) TestCloseAllFinalizesWritersConcurrently() 
 
 	s.Run("overlaps closes up to twice the write workers", func() {
 		fs := &slowCloseFS{release: make(chan struct{})}
-		factory, _ := openPartitionWriters(s.T(), fs, limit+3)
+		factory := openPartitionWriters(s.T(), fs, limit+3)
 		factory.writeWorkers = workers
 
 		done := make(chan error, 1)
@@ -1295,7 +1295,7 @@ func (s *RollingDataWriterTestSuite) TestCloseAllFinalizesWritersConcurrently() 
 
 	s.Run("returns the first error in writer order and closes every writer", func() {
 		fs := &slowCloseFS{delay: time.Millisecond, failOn: "/p00"}
-		factory, _ := openPartitionWriters(s.T(), fs, limit+3)
+		factory := openPartitionWriters(s.T(), fs, limit+3)
 		factory.writeWorkers = workers
 
 		err := factory.closeAll()
