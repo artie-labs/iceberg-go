@@ -129,6 +129,7 @@ func (p *partitionedFanoutWriter) partitionPath(data partitionRecord) string {
 // the specified number of workers. The returned iterator yields the data files written
 // by the fanout process.
 func (p *partitionedFanoutWriter) Write(ctx context.Context, workers int) iter.Seq2[iceberg.DataFile, error] {
+	p.writerFactory.writeWorkers = workers
 	inputRecordsCh := make(chan arrow.RecordBatch, workers)
 	outputDataFilesCh := make(chan iceberg.DataFile, workers)
 
