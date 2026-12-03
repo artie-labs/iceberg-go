@@ -18,6 +18,7 @@
 package table
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -68,6 +69,9 @@ type producerImpl interface {
 // snapshot and each rebuild. Staged manifests are deleted only after a commit
 // lands, and a failed commit deletes only what its rebuilds wrote.
 type writtenManifests struct {
+	// list and listData are the last manifest list written and its bytes.
+	list         string
+	listData     []byte
 	stagedList   string
 	staged       map[string]struct{}
 	unreferenced []string
@@ -87,6 +91,13 @@ func (w *writtenManifests) stage(list string, referenced, added []string) {
 			w.staged[path] = struct{}{}
 			w.unreferenced = append(w.unreferenced, path)
 		}
+	}
+}
+
+func (w *writtenManifests) recordList(list string, data *bytes.Buffer) {
+	w.list, w.listData = list, nil
+	if data != nil {
+		w.listData = data.Bytes()
 	}
 }
 
@@ -162,7 +173,7 @@ func (fa *fastAppendFiles) parentDependentManifests(ctx context.Context, parent 
 		return nil, nil
 	}
 
-	return parent.Manifests(ctx, fa.base.io)
+	return fa.base.txn.manifestCache().manifests(ctx, *parent, fa.base.io)
 }
 
 // validate is a no-op for fastAppendFiles: appends are commutative
@@ -423,7 +434,7 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 		return result, nil
 	}
 
-	manifestList, err := parent.Manifests(ctx, of.base.io)
+	manifestList, err := of.base.txn.manifestCache().manifests(ctx, *parent, of.base.io)
 	if err != nil {
 		return result, err
 	}
@@ -1546,7 +1557,7 @@ func (sp *snapshotProducer) checkRemovedFiles(ctx context.Context, parent *Snaps
 		return sp.missingDataError(present, missingData)
 	}
 
-	manifests, err := parent.Manifests(ctx, sp.io)
+	manifests, err := sp.txn.manifestCache().manifests(ctx, *parent, sp.io)
 	if err != nil {
 		return nil, err
 	}
@@ -1616,6 +1627,16 @@ func (sp *snapshotProducer) commit(ctx context.Context) (_ []Update, _ []Require
 	return sp.commitManifests(ctx, newManifests, addedContent)
 }
 
+// manifestListBuffer returns a buffer for a copy of the manifest list bytes,
+// or nil when the table cache is off or the list is too large to cache.
+func (sp *snapshotProducer) manifestListBuffer(manifests int) *bytes.Buffer {
+	if sp.txn.manifestCache() == nil || manifests > snapshotManifestCacheManifestLimit {
+		return nil
+	}
+
+	return new(bytes.Buffer)
+}
+
 func writeManifestListFile(
 	ctx context.Context,
 	fs iceio.WriteFileIO,
@@ -1626,10 +1647,15 @@ func writeManifestListFile(
 	firstRowID int64,
 	parentSnapshotID *int64,
 	manifests []iceberg.ManifestFile,
+	data *bytes.Buffer,
 ) (addedRows int64, err error) {
 	out, err := fs.Create(ctx, path)
 	if err != nil {
 		return 0, err
+	}
+	var dst io.Writer = out
+	if data != nil {
+		dst = io.MultiWriter(out, data)
 	}
 
 	defer func() {
@@ -1642,11 +1668,11 @@ func writeManifestListFile(
 	var writer *iceberg.ManifestListWriter
 	switch version {
 	case 1:
-		writer, err = iceberg.NewManifestListWriterV1(out, snapshotID, parentSnapshotID)
+		writer, err = iceberg.NewManifestListWriterV1(dst, snapshotID, parentSnapshotID)
 	case 2:
-		writer, err = iceberg.NewManifestListWriterV2(out, snapshotID, sequenceNumber, parentSnapshotID)
+		writer, err = iceberg.NewManifestListWriterV2(dst, snapshotID, sequenceNumber, parentSnapshotID)
 	case 3:
-		writer, err = iceberg.NewManifestListWriterV3(out, snapshotID, sequenceNumber, firstRowID, parentSnapshotID)
+		writer, err = iceberg.NewManifestListWriterV3(dst, snapshotID, sequenceNumber, firstRowID, parentSnapshotID)
 	default:
 		return 0, fmt.Errorf("unsupported manifest version: %d", version)
 	}
@@ -1702,6 +1728,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 	if sp.txn.meta.formatVersion == 3 {
 		firstRowID = sp.txn.meta.NextRowID()
 	}
+	listData := sp.manifestListBuffer(len(newManifests))
 	addedRows, err = writeManifestListFile(
 		ctx,
 		sp.io,
@@ -1712,11 +1739,13 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 		firstRowID,
 		parentSnapshot,
 		newManifests,
+		listData,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 	sp.txn.recordStagedFile(manifestListFilePath)
+	sp.written.recordList(manifestListFilePath, listData)
 	sp.written.stage(manifestListFilePath, sp.writtenPaths(newManifests), sp.writtenPaths(addedContent))
 
 	snapshot := Snapshot{
@@ -1864,6 +1893,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 				}
 			}
 		}
+		listData := sp.manifestListBuffer(len(combined))
 		addedRows, writeErr := writeManifestListFile(
 			rebuildCtx,
 			fio,
@@ -1874,11 +1904,13 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 			firstRowID,
 			parentID,
 			combined,
+			listData,
 		)
 		if writeErr != nil {
 			return nil, fmt.Errorf("rebuild manifest list: write: %w", writeErr)
 		}
 		sp.txn.recordStagedFile(manifestListPath)
+		sp.written.recordList(manifestListPath, listData)
 
 		rebuilt := capturedSnapshot
 		rebuilt.ManifestList = manifestListPath

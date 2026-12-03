@@ -941,6 +941,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 
 				return nil, ccErr
 			}
+			cc.manifestCache = t.manifestCache
 			for _, v := range co.validators {
 				if vErr := v(cc); vErr != nil {
 					// Conflicts and duplicate live paths end the transaction, as
@@ -1006,6 +1007,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	}
 
 	deleteOldMetadata(fs, t.metadata, newMeta)
+	primeCommittedManifestLists(ctx, t.manifestCache, newMeta, updates)
 
 	// Emit a commit report on success. Prefer the just-committed branch head
 	// over the table's current snapshot so commits to a non-default branch

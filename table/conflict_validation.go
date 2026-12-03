@@ -205,6 +205,7 @@ type conflictContext struct {
 
 	// Parsed manifest-list descriptors are also shared across validators.
 	manifestLists map[int64]conflictManifestList
+	manifestCache *snapshotManifestCache
 }
 
 type conflictManifestList struct {
@@ -409,7 +410,7 @@ func (c *conflictContext) manifestsFor(snap Snapshot) ([]iceberg.ManifestFile, e
 		return cached.manifests, cached.err
 	}
 
-	manifests, err := snap.Manifests(c.ctx, c.fs)
+	manifests, err := c.manifestCache.manifests(c.ctx, snap, c.fs)
 	c.manifestLists[snap.SnapshotID] = conflictManifestList{manifests: manifests, err: err}
 
 	return manifests, err
@@ -693,7 +694,7 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	removed := make(map[string]struct{})
 	for _, su := range chain {
 		id := su.Snapshot.SnapshotID
-		manifests, err := su.Snapshot.Manifests(ctx, fs)
+		manifests, err := t.manifestCache().manifests(ctx, *su.Snapshot, fs)
 		if err != nil {
 			return nil, fmt.Errorf("iterating data files removed by staged snapshot %d: %w", id, err)
 		}

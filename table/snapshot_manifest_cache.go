@@ -18,6 +18,7 @@
 package table
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"iter"
@@ -327,6 +328,69 @@ func readSnapshotManifestSet(
 	}
 
 	return newSnapshotManifestSet(manifests), nil
+}
+
+// manifests reads a snapshot's manifest list through the cache and returns a
+// slice the caller owns. A nil cache reads the list directly.
+func (c *snapshotManifestCache) manifests(ctx context.Context, snapshot Snapshot, fio iceio.IO) ([]iceberg.ManifestFile, error) {
+	if c == nil {
+		return snapshot.Manifests(ctx, fio)
+	}
+	set, err := c.get(ctx, snapshot, func(loadCtx context.Context) (snapshotManifestSet, error) {
+		manifests, err := snapshot.Manifests(loadCtx, fio)
+		if err != nil {
+			return snapshotManifestSet{}, err
+		}
+
+		return newSnapshotManifestSet(manifests), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return set.allManifests(), nil
+}
+
+// prime caches a snapshot's manifest list from the bytes written to its
+// manifest list file, so the next commit on this table does not read it back.
+func (c *snapshotManifestCache) prime(ctx context.Context, snapshot Snapshot, data []byte) {
+	if c == nil || len(data) == 0 {
+		return
+	}
+	_, _ = c.get(ctx, snapshot, func(context.Context) (snapshotManifestSet, error) {
+		manifests, err := iceberg.ReadManifestList(bytes.NewReader(data))
+		if err != nil {
+			return snapshotManifestSet{}, err
+		}
+
+		return newSnapshotManifestSet(manifests), nil
+	})
+}
+
+func (t *Transaction) manifestCache() *snapshotManifestCache {
+	if t == nil || t.tbl == nil {
+		return nil
+	}
+
+	return t.tbl.manifestCache
+}
+
+// primeCommittedManifestLists caches the manifest lists of committed snapshots
+// whose landed manifest list is the one this commit wrote.
+func primeCommittedManifestLists(ctx context.Context, cache *snapshotManifestCache, meta Metadata, updates []Update) {
+	if cache == nil || meta == nil {
+		return
+	}
+	for _, u := range updates {
+		su, ok := u.(*addSnapshotUpdate)
+		if !ok || su.written == nil || su.written.list != su.Snapshot.ManifestList {
+			continue
+		}
+		if landed := meta.SnapshotByID(su.Snapshot.SnapshotID); landed != nil && landed.ManifestList == su.written.list {
+			cache.prime(ctx, *landed, su.written.listData)
+		}
+		su.written.listData = nil
+	}
 }
 
 // ManifestProvider reads snapshots' manifest lists through a table's shared,
