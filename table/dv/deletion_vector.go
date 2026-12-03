@@ -358,9 +358,9 @@ func readDVRanges(r io.ReaderAt, dvFiles []iceberg.DataFile) ([]*RoaringPosition
 	return bitmaps, nil
 }
 
-// bareDVWarned records the bare (non-Puffin) DV files already reported, so a
-// snapshot with thousands of such files logs each path once.
-var bareDVWarned sync.Map
+// bareDVWarnOnce logs the first bare (non-Puffin) DV file read by the process,
+// so a snapshot with thousands of such files logs one line.
+var bareDVWarnOnce sync.Once
 
 // readBareDVs reads deletion vectors from an open file that is not a Puffin
 // container, addressed directly by the manifest's content_offset /
@@ -369,16 +369,15 @@ var bareDVWarned sync.Map
 // prefix and no Puffin header or footer. The blob's type, referenced data file
 // and cardinality property cannot be cross-checked here.
 func readBareDVs(f iceio.File, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
-	filePath := dvFiles[0].FilePath()
 	bitmaps, err := readDVsAtOffsets(f, dvFiles)
 	if err != nil {
 		return nil, fmt.Errorf("not a Puffin container; direct read: %w", err)
 	}
 
-	if _, seen := bareDVWarned.LoadOrStore(filePath, struct{}{}); !seen {
+	bareDVWarnOnce.Do(func() {
 		slog.Warn("DV file is not a Puffin container; reading deletion-vector-v1 blobs directly at content_offset, footer metadata validation skipped",
-			"dv_file", filePath)
-	}
+			"dv_file", dvFiles[0].FilePath())
+	})
 
 	return bitmaps, nil
 }

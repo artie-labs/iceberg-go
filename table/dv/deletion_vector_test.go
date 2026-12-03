@@ -28,6 +28,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -1041,6 +1042,52 @@ func TestReadDVBareBlobWithoutPuffinContainer(t *testing.T) {
 		require.Len(t, bitmaps, 2)
 		assert.True(t, bitmaps[0].Contains(7))
 		assert.Equal(t, int64(2), bitmaps[1].Cardinality())
+	})
+}
+
+type sameFileIO struct{ path string }
+
+func (s sameFileIO) Open(ctx context.Context, _ string) (iceio.File, error) {
+	return iceio.LocalFS{}.Open(ctx, s.path)
+}
+func (s sameFileIO) Remove(context.Context, string) error { return nil }
+
+// Why: a long-running process reads many distinct bare DV files over time.
+// Condition: ReadDV is called for 20,000 distinct bare DV file paths.
+// Assertion: the live heap does not grow with the number of distinct paths.
+func TestReadDVBareBlobDoesNotRetainPaths(t *testing.T) {
+	t.Run("distinct paths", func(t *testing.T) {
+		bm := NewRoaringPositionBitmap()
+		bm.Set(3)
+		data, err := SerializeDV(bm)
+		require.NoError(t, err)
+		dir := t.TempDir()
+		path := filepath.Join(dir, "deletion_vector.bin")
+		require.NoError(t, os.WriteFile(path, append([]byte{0x01}, data...), 0o644))
+
+		fs := sameFileIO{path: path}
+		offset, size := int64(1), int64(len(data))
+		read := func(i int) {
+			name := fmt.Sprintf("%s/deletion_vector_%08d-0000-0000-0000-000000000000.bin", dir, i)
+			_, err := ReadDV(t.Context(), fs, newDVTestFile(name, 1, &offset, &size))
+			require.NoError(t, err)
+		}
+		heap := func() int64 {
+			runtime.GC()
+			runtime.GC()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+
+			return int64(ms.HeapAlloc)
+		}
+
+		read(-1)
+		before := heap()
+		for i := range 20000 {
+			read(i)
+		}
+		growth := heap() - before
+		assert.Less(t, growth, int64(1<<20), "live heap grew by %d bytes", growth)
 	})
 }
 
