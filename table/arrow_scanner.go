@@ -186,6 +186,7 @@ func readAllDeleteFiles(ctx context.Context, fs iceio.IO, tasks []FileScanTask, 
 // a loader must not be reused for a retry with a different context.
 type lazyPositionDeleteLoader struct {
 	fs      iceio.IO
+	cache   *DeleteBitmapCache
 	files   map[string]*lazyPositionDeleteFile
 	indexes []positionDeleteTaskIndex
 
@@ -346,12 +347,19 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 
 	cached.once.Do(func() {
 		defer cached.loaded.Store(true)
+		if bitmaps, ok := l.cache.get(cached.dataFile, cached.targets); ok {
+			cached.bitmaps = bitmaps
+
+			return
+		}
 		cached.bitmaps, cached.err = readPositionDeleteBitmapsForPaths(
 			ctx, l.fs, cached.dataFile, cached.targets)
 		if cached.err != nil {
 			cached.bitmaps = nil
 			cached.err = fmt.Errorf("read position deletes from %s: %w",
 				cached.dataFile.FilePath(), cached.err)
+		} else {
+			l.cache.put(cached.dataFile, cached.targets, cached.bitmaps)
 		}
 	})
 	if cached.err != nil {
@@ -1652,6 +1660,8 @@ type arrowScan struct {
 	// arrowBatchSize, when positive, overrides the table's
 	// read.parquet.batch-size property for this scan's reads.
 	arrowBatchSize int
+	// deleteBitmapCache, when set, keeps position-delete bitmaps across scans.
+	deleteBitmapCache *DeleteBitmapCache
 	// limitedReadProps, when set, are the table properties for data-file
 	// reads with the batch size shrunk to fit a small row limit.
 	limitedReadProps iceberg.Properties
@@ -3830,6 +3840,9 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	equalityDeleteLoader.addFieldIDs(invariants.projectedIDs)
 
 	positionDeleteLoader := newLazyPositionDeleteLoader(as.fs, tasks)
+	if positionDeleteLoader != nil {
+		positionDeleteLoader.cache = as.deleteBitmapCache
+	}
 	if as.added != nil {
 		if err := as.prepareAddedDeleteLoaders(invariants); err != nil {
 			positionDeleteLoader.release()

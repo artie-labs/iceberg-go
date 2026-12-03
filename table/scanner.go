@@ -577,6 +577,8 @@ type Scan struct {
 	// map cannot silently drop it.
 	arrowBatchSize int
 
+	deleteBitmapCache *DeleteBitmapCache
+
 	// readRecords is a scan-local reader seam; nil uses (*arrowScan).GetRecords.
 	// Tests can wrap it to observe the task slice handed to the Arrow reader.
 	readRecords func(*arrowScan, context.Context, []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error)
@@ -2426,6 +2428,7 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		concurrency:        scan.concurrency,
 		unordered:          scan.unordered,
 		arrowBatchSize:     scan.arrowBatchSize,
+		deleteBitmapCache:  scan.deleteBitmapCache,
 	}, readTasks, releasePlanIO, nil
 }
 

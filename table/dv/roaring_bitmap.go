@@ -211,6 +211,17 @@ func (b *RoaringPositionBitmap) Cardinality() int64 {
 	return c
 }
 
+// SizeInBytes estimates the memory held by the bitmap, including a fixed
+// overhead for the bitmap and for each 32-bit key.
+func (b *RoaringPositionBitmap) SizeInBytes() int64 {
+	size := int64(200)
+	for _, bm := range b.bitmaps {
+		size += 144 + int64(bm.GetSizeInBytes())
+	}
+
+	return size
+}
+
 // Serialize writes in the Iceberg portable format (little-endian):
 //   - bitmap count (8 bytes, LE): number of non-empty bitmaps
 //   - for each bitmap in ascending key order: key (4 bytes, LE) + roaring portable data
