@@ -91,6 +91,7 @@ func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, 
 }
 
 type s3HTTPClientKey struct {
+	hasProxy       bool
 	proxy          string
 	connectTimeout time.Duration
 }
@@ -121,6 +122,7 @@ func s3HTTPClientFromProps(props map[string]string) (*s3HTTPClient, error) {
 		if proxyURL, err = url.Parse(proxy); err != nil {
 			return nil, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
 		}
+		key.hasProxy = true
 		key.proxy = proxyURL.String()
 	}
 	if hasTimeout {
@@ -266,10 +268,12 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 
 	if awscfg.HTTPClient == nil {
 		awscfg.HTTPClient = defaultS3HTTPClient
-	} else if shared, err := s3HTTPClientFromProps(props); err == nil && shared != nil && awscfg.HTTPClient == shared.buildable {
+	} else if b, ok := awscfg.HTTPClient.(*awshttp.BuildableClient); ok {
 		// The SDK clones a BuildableClient's transport for non-legacy defaults
 		// modes, so hand it the frozen client.
-		awscfg.HTTPClient = shared.frozen
+		if shared, err := s3HTTPClientFromProps(props); err == nil && shared != nil && b == shared.buildable {
+			awscfg.HTTPClient = shared.frozen
+		}
 	}
 
 	if remoteSigningEnabled(props) {
