@@ -219,3 +219,99 @@ func BenchmarkInclusiveMetricsUnfiltered(b *testing.B) {
 		})
 	}
 }
+
+func wideStatsSchemaAndFiles(tb testing.TB, columns, files int) (*iceberg.Schema, func() []iceberg.DataFile) {
+	tb.Helper()
+
+	fields := make([]iceberg.NestedField, columns)
+	valueCounts := make(map[int]int64, columns)
+	nullCounts := make(map[int]int64, columns)
+	lowerBounds := make(map[int][]byte, columns)
+	upperBounds := make(map[int][]byte, columns)
+	for i := range columns {
+		id := i + 1
+		fields[i] = iceberg.NestedField{ID: id, Name: fmt.Sprintf("c%d", id), Type: iceberg.PrimitiveTypes.Int64}
+		valueCounts[id] = 100
+		nullCounts[id] = int64(i % 2)
+		lower, err := iceberg.NewLiteral(int64(i)).MarshalBinary()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		upper, err := iceberg.NewLiteral(int64(i + 100)).MarshalBinary()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		lowerBounds[id], upperBounds[id] = lower, upper
+	}
+
+	build := func() []iceberg.DataFile {
+		out := make([]iceberg.DataFile, files)
+		for i := range out {
+			builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+				fmt.Sprintf("mem://f-%d.parquet", i), iceberg.ParquetFile, nil, nil, nil, 100, 1024)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			out[i] = builder.ValueCounts(valueCounts).NullValueCounts(nullCounts).
+				LowerBoundValues(lowerBounds).UpperBoundValues(upperBounds).Build()
+		}
+
+		return out
+	}
+
+	return iceberg.NewSchema(0, fields...), build
+}
+
+// BenchmarkInclusiveMetricsWideFile evaluates a one-column filter against
+// freshly decoded files with many columns, as scan planning does. The
+// then_full_stats case also reads all stats after the eval, as strict
+// evaluation of a matched file does.
+func BenchmarkInclusiveMetricsWideFile(b *testing.B) {
+	for _, columns := range []int{10, 100, 500} {
+		for _, tc := range []struct {
+			name      string
+			bound     int64
+			fullStats bool
+		}{
+			{"match", 10, false},
+			{"reject", 500, false},
+			{"match_then_full_stats", 10, true},
+		} {
+			b.Run(fmt.Sprintf("columns=%d/%s", columns, tc.name), func(b *testing.B) {
+				const batch = 256
+				schema, build := wideStatsSchemaAndFiles(b, columns, batch)
+				eval, err := newInclusiveMetricsEvaluator(schema, iceberg.GreaterThan(iceberg.Reference("c1"), tc.bound), true, false)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; {
+					b.StopTimer()
+					files := build()
+					b.StartTimer()
+					for _, file := range files {
+						if i == b.N {
+							break
+						}
+						match, err := eval(file)
+						if err != nil {
+							b.Fatal(err)
+						}
+						if match != (tc.bound < 100) {
+							b.Fatalf("unexpected match %v", match)
+						}
+						if tc.fullStats {
+							_, _, _, lower, _ := dataFileStats(file)
+							if len(lower) != columns {
+								b.Fatal("missing bounds")
+							}
+						}
+						i++
+					}
+				}
+			})
+		}
+	}
+}

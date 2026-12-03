@@ -17,7 +17,11 @@
 
 package iceberg
 
-import "github.com/artie-labs/iceberg-go/internal"
+import (
+	"slices"
+
+	"github.com/artie-labs/iceberg-go/internal"
+)
 
 // DataFileStatsRef returns statistics maps owned by the data file. The token
 // restricts this zero-copy accessor to trusted in-module callers; the public
@@ -42,6 +46,47 @@ func (d *dataFile) DataFileStatsRef(_ internal.DataFileRef) (
 	d.initColumnStatsData()
 
 	return d.valCntMap, d.nullCntMap, d.nanCntMap, d.lowerBoundMap, d.upperBoundMap
+}
+
+// DataFileStatsForFieldsRef copies the stats of the given field IDs from the
+// decoded stats slices into a pooled scratch, so a filter on a few columns does
+// not build maps for every column. It returns nil once the full maps exist;
+// callers then use DataFileStatsRef.
+func (d *dataFile) DataFileStatsForFieldsRef(_ internal.DataFileRef, ids []int) *internal.StatsScratch {
+	if d.columnStatsInit.Load() {
+		return nil
+	}
+
+	s := internal.GetStatsScratch()
+	s.ValueCounts = pickColMap(d.ValCounts, ids, s.ValueCounts)
+	s.NullCounts = pickColMap(d.NullCounts, ids, s.NullCounts)
+	s.NaNCounts = pickColMap(d.NaNCounts, ids, s.NaNCounts)
+	s.LowerBounds = pickColMap(d.LowerBounds, ids, s.LowerBounds)
+	s.UpperBounds = pickColMap(d.UpperBounds, ids, s.UpperBounds)
+
+	return s
+}
+
+func pickColMap[V any](c *[]colMap[int, V], ids []int, dst map[int]V) map[int]V {
+	if c == nil {
+		return nil
+	}
+
+	if dst == nil {
+		dst = make(map[int]V, len(ids))
+	} else {
+		clear(dst)
+	}
+	for _, e := range *c {
+		if slices.Contains(ids, e.Key) {
+			dst[e.Key] = e.Value
+			if len(dst) == len(ids) {
+				break
+			}
+		}
+	}
+
+	return dst
 }
 
 // DataFileSplitOffsetsRef returns the data file's split offsets without

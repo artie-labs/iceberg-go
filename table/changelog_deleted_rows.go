@@ -337,7 +337,7 @@ func equalityRowsMatched(ctx context.Context, r arrow.RecordBatch, eqDeleteSets 
 			for _, enc := range encoders {
 				enc(&keyBuf, row)
 			}
-			if _, ok := eqDel.keys[bufString(&keyBuf)]; ok {
+			if eqDel.contains(bufString(&keyBuf)) {
 				matched[row] = true
 			}
 		}
