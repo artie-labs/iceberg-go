@@ -39,11 +39,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 func TestPositionDeletePartitionedFanoutWriterProcessBatch(t *testing.T) {
-	t.Parallel()
-
 	testCases := []struct {
 		name                   string
 		pathToPartitionContext map[string]partitionContext
@@ -94,6 +93,8 @@ func TestPositionDeletePartitionedFanoutWriterProcessBatch(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
 			ctx := tc.ctx
 			if ctx == nil {
 				ctx = t.Context()
@@ -141,6 +142,7 @@ func TestPositionDeletePartitionedFanoutWriterProcessBatch(t *testing.T) {
 				withContentType(iceberg.EntryContentPosDeletes),
 				withFactoryFileSchema(iceberg.PositionalDeleteSchema))
 			require.NoError(t, err)
+			defer factory.abortAll()
 			writer := newPositionDeletePartitionedFanoutWriter(latestMeta, tc.pathToPartitionContext, nil, factory)
 
 			dataFileCh := make(chan iceberg.DataFile, 10)
