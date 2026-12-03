@@ -1739,6 +1739,110 @@ func (m *inclusiveMetricsEval) VisitBBoxNotIntersects(iceberg.BoundTerm, iceberg
 	return rowsMightMatch
 }
 
+// inclusiveMetricsStats returns the manifest metric maps that the inclusive
+// metrics evaluator reads for expr. Keep it in step with the Visit methods of
+// inclusiveMetricsEval: a missing map only loses pruning, never rows.
+func inclusiveMetricsStats(s *iceberg.Schema, expr iceberg.BooleanExpression, caseSensitive bool) (iceberg.ManifestStats, error) {
+	if expr == nil || expr.Equals(iceberg.AlwaysTrue{}) {
+		return 0, nil
+	}
+
+	rewritten, err := iceberg.RewriteNotExpr(expr)
+	if err != nil {
+		return 0, err
+	}
+
+	bound, err := iceberg.BindExpr(s, rewritten, caseSensitive)
+	if err != nil {
+		return 0, err
+	}
+
+	return iceberg.VisitExpr(bound, inclusiveMetricsStatsVisitor{})
+}
+
+type inclusiveMetricsStatsVisitor struct{}
+
+func (inclusiveMetricsStatsVisitor) VisitTrue() iceberg.ManifestStats  { return 0 }
+func (inclusiveMetricsStatsVisitor) VisitFalse() iceberg.ManifestStats { return 0 }
+func (inclusiveMetricsStatsVisitor) VisitNot(c iceberg.ManifestStats) iceberg.ManifestStats {
+	return c
+}
+
+func (inclusiveMetricsStatsVisitor) VisitAnd(l, r iceberg.ManifestStats) iceberg.ManifestStats {
+	return l | r
+}
+
+func (inclusiveMetricsStatsVisitor) VisitOr(l, r iceberg.ManifestStats) iceberg.ManifestStats {
+	return l | r
+}
+
+func (inclusiveMetricsStatsVisitor) VisitUnbound(iceberg.UnboundPredicate) iceberg.ManifestStats {
+	return iceberg.ManifestStatsAll
+}
+
+func (inclusiveMetricsStatsVisitor) VisitBound(pred iceberg.BoundPredicate) iceberg.ManifestStats {
+	const (
+		counts = iceberg.ManifestStatsValueCounts | iceberg.ManifestStatsNullValueCounts
+		lower  = iceberg.ManifestStatsLowerBounds
+		upper  = iceberg.ManifestStatsUpperBounds
+	)
+
+	t := pred.Term()
+	if isTransformedTerm(t) {
+		return 0
+	}
+	_, extract := t.(iceberg.BoundExtract)
+	var nan iceberg.ManifestStats
+	switch t.Ref().Field().Type.(type) {
+	case iceberg.Float32Type, iceberg.Float64Type:
+		nan = iceberg.ManifestStatsNaNValueCounts
+	}
+	if extract {
+		nan = iceberg.ManifestStatsNaNValueCounts
+	}
+
+	switch pred.Op() {
+	case iceberg.OpNEQ, iceberg.OpNotIn, iceberg.OpBBoxNotIntersects:
+		return 0
+	case iceberg.OpIsNull:
+		if extract {
+			return 0
+		}
+
+		return iceberg.ManifestStatsNullValueCounts
+	case iceberg.OpNotNull:
+		return counts
+	case iceberg.OpIsNan:
+		if extract {
+			return 0
+		}
+
+		return counts | iceberg.ManifestStatsNaNValueCounts
+	case iceberg.OpNotNan:
+		if extract {
+			return 0
+		}
+
+		return iceberg.ManifestStatsValueCounts | iceberg.ManifestStatsNaNValueCounts
+	case iceberg.OpLT, iceberg.OpLTEQ:
+		return counts | nan | lower
+	case iceberg.OpGT, iceberg.OpGTEQ:
+		return counts | nan | upper
+	case iceberg.OpEQ, iceberg.OpIn:
+		return counts | nan | lower | upper
+	case iceberg.OpStartsWith, iceberg.OpBBoxIntersects:
+		return counts | lower | upper
+	case iceberg.OpNotStartsWith:
+		if extract {
+			return 0
+		}
+
+		return iceberg.ManifestStatsNullValueCounts | lower | upper
+	default:
+		return iceberg.ManifestStatsAll
+	}
+}
+
 func newStrictMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpression,
 	caseSensitive bool, includeEmptyFiles bool,
 ) (func(iceberg.DataFile) (bool, error), error) {
