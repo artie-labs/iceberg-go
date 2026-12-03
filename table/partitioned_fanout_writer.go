@@ -702,7 +702,8 @@ func bindPartitionTransform(transform iceberg.Transform, sourceType iceberg.Type
 //
 // Each key is the partition value at that level of the tree, and the key hierarchy
 // is in the order of the partition spec.
-// The value is either a *partitionMapNode or a *partitionInfo.
+// The value is a *partitionMapNode, or at the last level a *partitionInfo
+// (grouping) or a *RollingDataWriter (writerCache).
 type partitionMapNode struct {
 	children       map[any]any
 	int32Children  map[int32]any
@@ -865,11 +866,21 @@ func (c *writerCache) put(partitionRec partitionRecord, writer *RollingDataWrite
 		next, ok := child.(*partitionMapNode)
 		if !ok {
 			next = newPartitionMapNode()
-			node.setChild(part, next)
+			node.setChild(ownedKey(part), next)
 		}
 		node = next
 	}
-	node.setChild(partitionRec[len(partitionRec)-1], writer)
+	node.setChild(ownedKey(partitionRec[len(partitionRec)-1]), writer)
+}
+
+// ownedKey copies string values, which can point into an Arrow buffer that is
+// released or reused after the batch.
+func ownedKey(part any) any {
+	if s, ok := part.(string); ok {
+		return strings.Clone(s)
+	}
+
+	return part
 }
 
 const maxInitialPartitionRowCapacity = 128

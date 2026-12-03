@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"unsafe"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/artie-labs/iceberg-go"
@@ -96,6 +97,18 @@ func TestFanoutWriterCache(t *testing.T) {
 		}
 		if second != replacement {
 			t.Fatal("unregistered writer was returned from the cache")
+		}
+	})
+
+	t.Run("keeps string keys after the batch buffer changes", func(t *testing.T) {
+		buf := []byte("aaaabbbb")
+		cache := &writerCache{}
+		writer := &RollingDataWriter{}
+		cache.put(partitionRecord{unsafe.String(&buf[0], 4), unsafe.String(&buf[4], 4)}, writer)
+		copy(buf, "zzzzzzzz")
+
+		if got := cache.get(partitionRecord{"aaaa", "bbbb"}); got != writer {
+			t.Fatal("cached string key changed with the batch buffer")
 		}
 	})
 }
