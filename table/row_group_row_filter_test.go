@@ -20,7 +20,9 @@ package table
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -118,6 +120,18 @@ func TestScanRowFilterSkipsRowGroups(t *testing.T) {
 		require.Equal(t, []int64{10005, 30006}, got)
 	})
 
+	t.Run("stops checking after a skip and keeps deletes aligned", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.parquet")
+		data := writeRowFilterParquet(t, path, 6, rowFilterTestGroupRows)
+		dvFile := writeDeletionVector(t, path, []int64{50005})
+		scan := newRowFilterScan(t, iceberg.IsIn(iceberg.Reference("key"),
+			int64(10005), int64(20005), int64(30005), int64(40005), int64(50005)))
+
+		got := scanIDs(t, scan, []FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{dvFile}}})
+
+		require.Equal(t, []int64{10005, 20005, 30005, 40005}, got)
+	})
+
 	t.Run("no group matches", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "data.parquet")
 		data := writeRowFilterParquet(t, path, 4, rowFilterTestGroupRows)
@@ -138,6 +152,32 @@ func TestScanRowFilterSkipsRowGroups(t *testing.T) {
 		n := int64(rowFilterTestGroupRows)
 		require.Equal(t, []int64{0, n, 2 * n, 3 * n}, got)
 	})
+
+	for _, coalesce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reads only the filter column of skipped groups, coalesce=%t", coalesce), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "data.parquet")
+			data := writeRowFilterParquet(t, path, 4, rowFilterTestGroupRows)
+			content, err := os.ReadFile(path)
+			require.NoError(t, err)
+			rio := &remoteIO{MemFS: iceio.NewMemFS()}
+			require.NoError(t, rio.WriteFile(t.Context(), path, content))
+			bytesRead := func(filter iceberg.BooleanExpression) ([]int64, int64) {
+				scan := newRowFilterScan(t, filter)
+				scan.fs = rio
+				scan.options = iceberg.Properties{ParquetCoalesceReadsKey: strconv.FormatBool(coalesce)}
+				before := rio.bytes.Load()
+				ids := scanIDs(t, scan, []FileScanTask{{File: data}})
+
+				return ids, rio.bytes.Load() - before
+			}
+
+			all, allBytes := bytesRead(iceberg.AlwaysTrue{})
+			require.Len(t, all, 4*rowFilterTestGroupRows)
+			got, filteredBytes := bytesRead(iceberg.EqualTo(iceberg.Reference("key"), int64(2*rowFilterTestGroupRows+5)))
+			require.Equal(t, []int64{2*rowFilterTestGroupRows + 5}, got)
+			require.Less(t, 2*filteredBytes, allBytes)
+		})
+	}
 }
 
 func BenchmarkArrowScanSelectiveRowFilter(b *testing.B) {
@@ -147,6 +187,11 @@ func BenchmarkArrowScanSelectiveRowFilter(b *testing.B) {
 	)
 	path := filepath.Join(b.TempDir(), "data.parquet")
 	data := writeRowFilterParquet(b, path, groups, rowsPerGroup)
+	// Keys of the second to last row of every group but the first.
+	var lateKeys []int64
+	for g := 1; g < groups; g++ {
+		lateKeys = append(lateKeys, int64((g+1)*rowsPerGroup-2))
+	}
 	for _, tc := range []struct {
 		name     string
 		filter   iceberg.BooleanExpression
@@ -154,6 +199,7 @@ func BenchmarkArrowScanSelectiveRowFilter(b *testing.B) {
 	}{
 		{name: "one_group_matches", filter: iceberg.EqualTo(iceberg.Reference("key"), int64(5*rowsPerGroup+7)), wantRows: 1},
 		{name: "every_group_matches", filter: iceberg.EqualTo(iceberg.Reference("key"), int64(0)), wantRows: groups},
+		{name: "first_group_misses", filter: iceberg.IsIn(iceberg.Reference("key"), lateKeys...), wantRows: groups - 1},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			scan := newRowFilterScan(b, tc.filter)

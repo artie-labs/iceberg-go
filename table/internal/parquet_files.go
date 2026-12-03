@@ -2642,22 +2642,27 @@ func columnChunkBytes(rgMeta *metadata.RowGroupMetaData, cols []int) int64 {
 }
 
 // prefilterRowGroups drops the groups of rgList where rf matches no row, and
-// their spans from survivors. If the first two groups both match, it keeps the
-// rest unchecked, since the filter is then unlikely to skip enough to pay.
+// their spans from survivors. Once at least two groups matched and fewer than
+// a third of the checked groups were skipped, it keeps the rest unchecked,
+// since the filter is then unlikely to skip enough to pay.
 func (w wrapPqArrowReader) prefilterRowGroups(
 	ctx context.Context, rf *RowGroupRowFilter, rgList []int, survivors *[]RowGroupSpan,
 ) ([]int, error) {
-	if w.coalescer != nil {
-		w.coalescer.plan(w.ParquetReader().MetaData(), rf.Cols, rgList)
-	}
-
 	kept := rgList[:0]
+	planned := 0
 	for i, rg := range rgList {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
-		match := len(kept) == i && len(kept) >= 2
+		skipped := i - len(kept)
+		match := len(kept) >= 2 && len(kept) > 2*skipped
 		if !match {
+			// Plan only the groups that are sure to be checked, so read-ahead
+			// does not fetch filter columns past the point the checks stop.
+			if w.coalescer != nil && i >= planned {
+				planned = min(len(rgList), i+max(2, 2*skipped+1)-len(kept))
+				w.coalescer.plan(w.ParquetReader().MetaData(), rf.Cols, rgList[i:planned])
+			}
 			var err error
 			if match, err = w.rowGroupMatches(ctx, rf, rg); err != nil {
 				return nil, err

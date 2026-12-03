@@ -3111,10 +3111,11 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	}
 
 	// The filter is checked on raw file columns, so only when no step before it
-	// changes column values.
+	// changes column values. With a row limit the scan may stop after a few
+	// batches, so checking every group first would cost more than it saves.
 	var rowGroupFilter func() *tblutils.RowGroupRowFilter
 	if filterFunc != nil && filterPlans != nil && filterPlans.record != nil && len(filterPlans.record.extracts) == 0 &&
-		readSchema == iceSchema && as.added == nil && task.Value.File.FileFormat() == iceberg.ParquetFile {
+		readSchema == iceSchema && as.added == nil && as.rowLimit < 0 && task.Value.File.FileFormat() == iceberg.ParquetFile {
 		rowGroupFilter = func() *tblutils.RowGroupRowFilter { return as.rowGroupRowFilter(ctx, rdr, invariants) }
 	}
 
