@@ -71,6 +71,7 @@ type partitionFieldInfo struct {
 	sourceType  iceberg.Type
 	columnPath  []int
 	valueAt     func(arrow.Array, int) (any, error)
+	keys        *partitionKeyBinder
 }
 
 type partitionExtractionPlan struct {
@@ -367,6 +368,9 @@ func newPartitionExtractionPlan(spec iceberg.PartitionSpec, schema *iceberg.Sche
 			columnPath:  columnPath,
 			valueAt:     bindPartitionValue(sourceField.Transform, sourceType),
 		}
+		if len(columnPath) == 1 {
+			partitionFieldsInfo[i].keys = bindPartitionKeys(sourceField.Transform, sourceType, recordSchema.Field(columnPath[0]).Type)
+		}
 	}
 
 	return &partitionExtractionPlan{
@@ -509,7 +513,8 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 	}
 
 	partitionMap := newPartitionMapNode()
-	partitionRec := make(partitionRecord, len(p.fields))
+	keys := make([]partitionKey, len(p.fields))
+	batchKeys := make([]func(int) partitionKey, len(p.fields))
 	var previousPartition *partitionInfo
 
 	// we track these separately to avoid traversing the chain for top level fields.
@@ -520,6 +525,9 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 		case 0: // an empty (nil) path means the source field isn't in the schema
 		case 1:
 			topLevelColumns[i] = record.Column(fieldInfo.columnPath[0])
+			if fieldInfo.keys != nil {
+				batchKeys[i] = fieldInfo.keys.bind(topLevelColumns[i])
+			}
 		default:
 			chain, err := resolveColumnChain(record, fieldInfo.columnPath)
 			if err != nil {
@@ -540,14 +548,20 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 			case topLevelColumns[i] != nil:
 				col = topLevelColumns[i]
 				if row > 0 && sameAdjacentPartitionSource(col, int(row)) {
-					// partitionRec[i] already contains this source's transformed value.
+					// keys[i] already contains this source's transformed value.
+					continue
+				}
+				if batchKeys[i] != nil {
+					unchanged = false
+					keys[i] = batchKeys[i](int(row))
+
 					continue
 				}
 				ok = !col.IsNull(int(row))
 			case columnChains[i] != nil:
 				col, ok = leafColumnAt(columnChains[i], int(row))
 			default:
-				partitionRec[i] = nil
+				keys[i] = partitionKey{}
 
 				continue
 			}
@@ -566,9 +580,9 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 					)
 				}
 
-				partitionRec[i] = value
+				keys[i] = partitionKey{v: value}
 			} else {
-				partitionRec[i] = nil
+				keys[i] = partitionKey{}
 			}
 		}
 
@@ -579,7 +593,7 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 		}
 
 		// Get or create partition info for this partition key
-		partVal := partitionMap.getOrCreate(partitionRec, p.fields, record.NumRows())
+		partVal := partitionMap.getOrCreateKeys(keys, p.fields, record.NumRows())
 		partVal.rows = append(partVal.rows, row)
 		previousPartition = partVal
 	}
@@ -762,16 +776,45 @@ func (n *partitionMapNode) setChild(part, child any) {
 	}
 }
 
-// getOrCreate navigates the tree and returns the partitionInfo for the given partition key,
+func (n *partitionMapNode) keyChild(key *partitionKey) (any, bool) {
+	switch key.kind {
+	case partitionKeyAny:
+		return n.child(key.v)
+	case partitionKeyInt:
+		child, found := n.int64Children[key.i]
+
+		return child, found
+	case partitionKeyString:
+		child, found := n.stringChildren[key.s]
+
+		return child, found
+	}
+
+	return nil, false
+}
+
+func (n *partitionMapNode) setKeyChild(key partitionKey, child any) {
+	switch key.kind {
+	case partitionKeyInt:
+		n.setChild(key.i, child)
+	case partitionKeyString:
+		n.setChild(key.s, child)
+	default:
+		n.setChild(key.v, child)
+	}
+}
+
+// getOrCreateKeys navigates the tree and returns the partitionInfo for the given partition keys,
 // creating nodes along the way if they don't exist
-func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo []partitionFieldInfo, numRows int64) *partitionInfo {
+func (n *partitionMapNode) getOrCreateKeys(keys []partitionKey, fieldInfo []partitionFieldInfo, numRows int64) *partitionInfo {
 	// Navigate through all but the last partition field.
 	node := n
-	for _, part := range partitionRec[:len(partitionRec)-1] {
-		val, ok := node.child(part)
+	for i := range keys[:len(keys)-1] {
+		key := &keys[i]
+		val, ok := node.keyChild(key)
 		if !ok {
 			newNode := newPartitionMapNode()
-			node.setChild(part, newNode)
+			node.setKeyChild(*key, newNode)
 			node = newNode
 		} else {
 			node = val.(*partitionMapNode)
@@ -779,20 +822,26 @@ func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo [
 	}
 
 	// Last level stores the actual partitionInfo.
-	lastPart := partitionRec[len(partitionRec)-1]
-	child, _ := node.child(lastPart)
+	lastKey := &keys[len(keys)-1]
+	child, _ := node.keyChild(lastKey)
 	partVal, ok := child.(*partitionInfo)
 	if ok {
 		return partVal
 	}
 
-	// First time seeing this partition - create partitionValues map
-	partitionValues := make(map[int]any, len(partitionRec))
-
-	// Copy partitionRec values so they don't get overwritten
-	partRecCopy := make(partitionRecord, len(partitionRec))
-	for i := range partitionRec {
-		value := clonePartitionValue(partitionRec[i])
+	// First time seeing this partition: box and copy the values so they don't get overwritten.
+	partitionValues := make(map[int]any, len(keys))
+	partRecCopy := make(partitionRecord, len(keys))
+	for i, key := range keys {
+		var value any
+		switch key.kind {
+		case partitionKeyInt:
+			value = fieldInfo[i].keys.box(key.i)
+		case partitionKeyString:
+			value = key.s
+		default:
+			value = clonePartitionValue(key.v)
+		}
 		partitionValues[fieldInfo[i].fieldID] = value
 		partRecCopy[i] = value
 	}
@@ -802,7 +851,7 @@ func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo [
 		partitionValues: partitionValues,
 		partitionRec:    partRecCopy,
 	}
-	node.setChild(lastPart, partVal)
+	node.setKeyChild(*lastKey, partVal)
 	n.partitionCount++
 
 	return partVal
