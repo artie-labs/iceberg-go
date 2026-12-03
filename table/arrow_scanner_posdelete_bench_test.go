@@ -331,6 +331,76 @@ func BenchmarkGroupPosDeletesByFilePath(b *testing.B) {
 	}
 }
 
+// Position delete files are sorted by (file_path, pos), so rows for one data
+// file arrive as one run.
+func BenchmarkGroupPosDeletesByFilePathSorted(b *testing.B) {
+	const (
+		numRows        = 1_000_000
+		filePathChunks = 64
+		posChunks      = 65
+	)
+	mem := memory.DefaultAllocator
+	ctx := compute.WithAllocator(context.Background(), mem)
+
+	for _, numPaths := range []int{1, 100, 1_000, 10_000} {
+		pathNames := make([]string, numPaths)
+		for i := range numPaths {
+			pathNames[i] = fmt.Sprintf("s3://bucket/table/data/%05d.parquet", i)
+		}
+		filePaths := make([]string, numRows)
+		indexes := make([]int32, numRows)
+		positions := make([]int64, numRows)
+		for i := range numRows {
+			pathIdx := i * numPaths / numRows
+			filePaths[i] = pathNames[pathIdx]
+			indexes[i] = int32(pathIdx)
+			positions[i] = int64(i)
+		}
+
+		posChunkArrs := makeInt64Chunks(mem, positions, posChunks)
+		posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, posChunkArrs)
+
+		stringChunks := makeStringChunks(mem, filePaths, filePathChunks)
+		stringCol := arrow.NewChunked(arrow.BinaryTypes.String, stringChunks)
+
+		dictType := &arrow.DictionaryType{
+			IndexType: arrow.PrimitiveTypes.Int32,
+			ValueType: arrow.BinaryTypes.String,
+		}
+		dictionary := stringArray(mem, pathNames...)
+		boundaries := benchmarkChunkBoundaries(numRows, filePathChunks)
+		dictChunks := make([]arrow.Array, filePathChunks)
+		for i := range filePathChunks {
+			chunkIndexes := int32Array(mem, indexes[boundaries[i]:boundaries[i+1]]...)
+			dictChunks[i] = array.NewDictionaryArray(dictType, chunkIndexes, dictionary)
+			chunkIndexes.Release()
+		}
+		dictionary.Release()
+		dictCol := arrow.NewChunked(dictType, dictChunks)
+
+		for _, layout := range []struct {
+			name string
+			col  *arrow.Chunked
+		}{
+			{name: "string", col: stringCol},
+			{name: "dictionary", col: dictCol},
+		} {
+			b.Run(fmt.Sprintf("rows=%d/paths=%d/layout=%s", numRows, numPaths, layout.name), func(b *testing.B) {
+				benchmarkGroupPosDeletesByFilePath(b, ctx, layout.col, posCol, groupPosDeletesByFilePath)
+			})
+		}
+
+		for _, col := range []*arrow.Chunked{posCol, stringCol, dictCol} {
+			col.Release()
+		}
+		for _, chunks := range [][]arrow.Array{posChunkArrs, stringChunks, dictChunks} {
+			for _, chunk := range chunks {
+				chunk.Release()
+			}
+		}
+	}
+}
+
 func benchmarkGroupPosDeletesByFilePath(
 	b *testing.B,
 	ctx context.Context,
