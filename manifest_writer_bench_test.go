@@ -125,3 +125,21 @@ func manifestWriterBenchmarkData(b *testing.B, entryCount int) (*Schema, Partiti
 
 	return schema, spec, snapshotID, entries
 }
+
+func BenchmarkNewManifestWriter(b *testing.B) {
+	schema, spec, snapshotID, entries := manifestWriterBenchmarkData(b, 1)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		writer, err := NewManifestWriter(2, io.Discard, spec, schema, snapshotID)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := writer.Add(entries[0]); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := writer.ToManifestFile("manifest.avro", 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
