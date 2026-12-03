@@ -20,15 +20,29 @@ package internal
 import (
 	"bytes"
 	"compress/flate"
+	"io"
 	"sync"
 
 	"github.com/twmb/avro/ocf"
 )
 
-var deflateWriters = sync.Pool{New: func() any {
-	w, _ := flate.NewWriter(nil, flate.DefaultCompression)
+// pooledDeflater forwards flate output to dst, so a pooled flate.Writer needs
+// one Reset per block and holds no buffer while pooled. Writers go back to the
+// pool already reset.
+type pooledDeflater struct {
+	fw  *flate.Writer
+	dst io.Writer
+}
 
-	return w
+func (d *pooledDeflater) Write(p []byte) (int, error) {
+	return d.dst.Write(p)
+}
+
+var deflaters = sync.Pool{New: func() any {
+	d := &pooledDeflater{}
+	d.fw, _ = flate.NewWriter(d, flate.DefaultCompression)
+
+	return d
 }}
 
 // DeflateCodec is ocf.DeflateCodec(flate.DefaultCompression) with pooled
@@ -45,14 +59,15 @@ func NewDeflateCodec() *DeflateCodec {
 
 func (c *DeflateCodec) Compress(src []byte) ([]byte, error) {
 	c.buf.Reset()
-	w := deflateWriters.Get().(*flate.Writer)
-	w.Reset(&c.buf)
-	_, err := w.Write(src)
+	d := deflaters.Get().(*pooledDeflater)
+	d.dst = &c.buf
+	_, err := d.fw.Write(src)
 	if err == nil {
-		err = w.Close()
+		err = d.fw.Close()
 	}
-	w.Reset(nil)
-	deflateWriters.Put(w)
+	d.dst = nil
+	d.fw.Reset(d)
+	deflaters.Put(d)
 
 	return c.buf.Bytes(), err
 }
