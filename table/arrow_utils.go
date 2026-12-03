@@ -1488,9 +1488,10 @@ func toRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schem
 
 // writeProjection converts write-path batches to the file schema. When the
 // input already has the target names, types and field IDs (metadata aside),
-// it rewraps the input columns instead of running the schema visitor, and
-// relabels nested columns whose field metadata differs. The decision is
-// cached per input schema pointer.
+// it rewraps the input columns instead of running the schema visitor. Nested
+// columns are reused as they are: their nested field metadata may differ from
+// the target type, but the Parquet writer takes field IDs from the target
+// schema. The decision is cached per input schema pointer.
 type writeProjection struct {
 	requested, provided *iceberg.Schema
 	target              *arrow.Schema
@@ -1498,7 +1499,6 @@ type writeProjection struct {
 
 	lastInput *arrow.Schema
 	reuse     bool
-	relabel   []int
 }
 
 func (p *writeProjection) project(ctx context.Context, batch arrow.RecordBatch) (arrow.RecordBatch, error) {
@@ -1506,51 +1506,12 @@ func (p *writeProjection) project(ctx context.Context, batch arrow.RecordBatch) 
 		p.lastInput = batch.Schema()
 		p.reuse = !arrowSchemaEqual(p.lastInput, p.target) &&
 			canReuseProjection(p.requested, p.provided, p.lastInput, p.target, true)
-		p.relabel = nil
-		if p.reuse {
-			for i, f := range p.target.Fields() {
-				if !arrow.TypeEqual(p.lastInput.Field(i).Type, f.Type, arrow.CheckMetadata()) {
-					p.relabel = append(p.relabel, i)
-				}
-			}
-		}
 	}
-	if !p.reuse {
-		return toRequestedSchema(ctx, p.requested, p.provided, batch, p.opts, p.target)
-	}
-	if len(p.relabel) == 0 {
+	if p.reuse {
 		return array.NewRecordBatch(p.target, batch.Columns(), batch.NumRows()), nil
 	}
 
-	cols := slices.Clone(batch.Columns())
-	for _, i := range p.relabel {
-		data := retypeArrayData(cols[i].Data(), p.target.Field(i).Type)
-		cols[i] = array.MakeFromData(data)
-		data.Release()
-		defer cols[i].Release()
-	}
-
-	return array.NewRecordBatch(p.target, cols, batch.NumRows()), nil
-}
-
-// retypeArrayData returns data with type dst, sharing its buffers. dst must
-// have the same layout as data's type, differing only in nested field metadata.
-func retypeArrayData(data arrow.ArrayData, dst arrow.DataType) arrow.ArrayData {
-	nested, ok := dst.(arrow.NestedType)
-	if !ok {
-		data.Retain()
-
-		return data
-	}
-
-	fields := nested.Fields()
-	children := make([]arrow.ArrayData, len(data.Children()))
-	for i, child := range data.Children() {
-		children[i] = retypeArrayData(child, fields[i].Type)
-		defer children[i].Release()
-	}
-
-	return array.NewData(dst, data.Len(), data.Buffers(), children, data.NullN(), data.Offset())
+	return toRequestedSchema(ctx, p.requested, p.provided, batch, p.opts, p.target)
 }
 
 func arrowSchemaEqual(left, right *arrow.Schema) bool {
