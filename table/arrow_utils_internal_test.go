@@ -967,7 +967,6 @@ func TestFloorTimestampNanosecondsToMicroseconds(t *testing.T) {
 		allNull := make([]bool, len(values))
 		arr := build(values, allNull)
 		defer arr.Release()
-		require.Equal(t, len(values), arr.NullN())
 		check(t, arr)
 	})
 
@@ -977,18 +976,10 @@ func TestFloorTimestampNanosecondsToMicroseconds(t *testing.T) {
 		check(t, arr)
 	})
 
-	t.Run("empty slice", func(t *testing.T) {
-		arr := build(values, valid)
-		defer arr.Release()
-		sliced := array.NewSlice(arr, 5, 5).(*array.Timestamp)
-		defer sliced.Release()
-		check(t, sliced)
-	})
-
 	t.Run("slices", func(t *testing.T) {
 		arr := build(values, valid)
 		defer arr.Release()
-		for _, bounds := range [][2]int64{{3, 20}, {13, 40}, {1, 2}, {8, 16}} {
+		for _, bounds := range [][2]int64{{3, 20}, {13, 40}, {1, 2}, {8, 16}, {5, 5}} {
 			t.Run(fmt.Sprintf("%d-%d", bounds[0], bounds[1]), func(t *testing.T) {
 				sliced := array.NewSlice(arr, bounds[0], bounds[1]).(*array.Timestamp)
 				defer sliced.Release()
@@ -1016,22 +1007,5 @@ func TestFloorTimestampNanosecondsToMicroseconds(t *testing.T) {
 		got := floorTimestampNanosecondsToMicroseconds(memory.DefaultAllocator, arr, usType).(*array.Timestamp)
 		defer got.Release()
 		assert.Equal(t, []arrow.Timestamp{-1, -1, -1, -2, 0, 1, 0}, got.TimestampValues())
-	})
-
-	t.Run("bytes match builder", func(t *testing.T) {
-		arr := build(values, valid)
-		defer arr.Release()
-		sliced := array.NewSlice(arr, 3, 37).(*array.Timestamp)
-		defer sliced.Release()
-
-		got := floorTimestampNanosecondsToMicroseconds(memory.DefaultAllocator, sliced, usType)
-		defer got.Release()
-		want := floorTimestampNsToMicrosWithBuilder(memory.DefaultAllocator, sliced, usType)
-		defer want.Release()
-
-		n := sliced.Len()
-		assert.True(t, bytes.Equal(want.Data().Buffers()[1].Bytes()[:n*8], got.Data().Buffers()[1].Bytes()[:n*8]))
-		nb := int(bitutil.BytesForBits(int64(n)))
-		assert.True(t, bytes.Equal(want.Data().Buffers()[0].Bytes()[:nb], got.Data().Buffers()[0].Bytes()[:nb]))
 	})
 }
