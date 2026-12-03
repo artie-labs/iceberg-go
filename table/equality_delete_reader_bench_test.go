@@ -92,34 +92,30 @@ func BenchmarkReadEqualityDeleteFile(b *testing.B) {
 			dataFileBuilder.EqualityFieldIDs([]int{1, 2})
 			dataFile := dataFileBuilder.Build()
 
-			for _, benchmark := range []struct {
-				name string
-				read func(context.Context, iceio.IO, *iceberg.Schema, iceberg.NameMapping, iceberg.DataFile, []int) (set[string], []string, error)
-			}{
-				{name: "streamed-projection", read: func(ctx context.Context, fs iceio.IO, schema *iceberg.Schema, nameMapping iceberg.NameMapping, dataFile iceberg.DataFile, fieldIDs []int) (set[string], []string, error) {
-					deleteSet, err := readEqualityDeleteFile(ctx, fs, schema, nameMapping, dataFile, fieldIDs)
+			b.Run("streamed-projection", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					deleteSet, err := readEqualityDeleteFile(context.Background(), iceio.LocalFS{}, tableSchema, nil, dataFile, []int{1, 2})
 					if err != nil {
-						return nil, nil, err
+						b.Fatal(err)
 					}
-
-					return deleteSet.encodedKeys(), deleteSet.colNames, nil
-				}},
-				{name: "materialized-table", read: readEqualityDeleteFileMaterialized},
-			} {
-				b.Run(benchmark.name, func(b *testing.B) {
-					b.ReportAllocs()
-					b.ResetTimer()
-					for b.Loop() {
-						keys, _, err := benchmark.read(context.Background(), iceio.LocalFS{}, tableSchema, nil, dataFile, []int{1, 2})
-						if err != nil {
-							b.Fatal(err)
-						}
-						if len(keys) != numRows {
-							b.Fatalf("got %d keys, want %d", len(keys), numRows)
-						}
+					if deleteSet.size() != numRows {
+						b.Fatalf("got %d keys, want %d", deleteSet.size(), numRows)
 					}
-				})
-			}
+				}
+			})
+			b.Run("materialized-table", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					keys, _, err := readEqualityDeleteFileMaterialized(context.Background(), iceio.LocalFS{}, tableSchema, nil, dataFile, []int{1, 2})
+					if err != nil {
+						b.Fatal(err)
+					}
+					if len(keys) != numRows {
+						b.Fatalf("got %d keys, want %d", len(keys), numRows)
+					}
+				}
+			})
 
 			for _, col := range []struct {
 				name    string

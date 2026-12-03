@@ -1659,6 +1659,28 @@ func newTypedEqualityDeleteKeys(fieldTypes []iceberg.Type, fieldRefs []arrowFiel
 
 const nullEqualityKey = "\x00"
 
+// typedIndex sets *index once: to the index read from the delete file, or to
+// a new index filled from the encoded keys. It stays nil when a key does not
+// fit, so the caller uses the generic path.
+func typedIndex[T typedEqualityDeleteKeys](e *equalityDeleteSet, once *sync.Once, index *T, newIndex func(size int) T) T {
+	once.Do(func() {
+		if e.typed != nil {
+			*index, _ = e.typed.(T)
+
+			return
+		}
+		result := newIndex(len(e.keys))
+		for key := range e.keys {
+			if !result.add(key) {
+				return
+			}
+		}
+		*index = result
+	})
+
+	return *index
+}
+
 func newEncodedEqualityKeys(size int, hasNull bool) set[string] {
 	keys := make(set[string], size+1)
 	if hasNull {
@@ -1681,30 +1703,36 @@ type singleInt64EqualityDeleteSet struct {
 	hasNull bool
 }
 
-func (s *singleInt64EqualityDeleteSet) add(key string) bool {
+func (s *singleInt64EqualityDeleteSet) decode(key string) (value uint64, isNull, ok bool) {
 	switch {
 	case key == nullEqualityKey:
-		s.hasNull = true
+		return 0, true, true
 	case len(key) == 9 && key[0] == 1:
-		s.keys[binary.BigEndian.Uint64([]byte(key[1:]))] = struct{}{}
-	default:
-		return false
+		return binary.BigEndian.Uint64([]byte(key[1:])), false, true
 	}
 
-	return true
+	return 0, false, false
+}
+
+func (s *singleInt64EqualityDeleteSet) add(key string) bool {
+	value, isNull, ok := s.decode(key)
+	if isNull {
+		s.hasNull = true
+	} else if ok {
+		s.keys[value] = struct{}{}
+	}
+
+	return ok
 }
 
 func (s *singleInt64EqualityDeleteSet) contains(key string) bool {
-	switch {
-	case key == nullEqualityKey:
+	value, isNull, ok := s.decode(key)
+	if isNull {
 		return s.hasNull
-	case len(key) == 9 && key[0] == 1:
-		_, ok := s.keys[binary.BigEndian.Uint64([]byte(key[1:]))]
-
-		return ok
 	}
+	_, found := s.keys[value]
 
-	return false
+	return ok && found
 }
 
 func (s *singleInt64EqualityDeleteSet) size() int { return countWithNull(len(s.keys), s.hasNull) }
@@ -1740,41 +1768,9 @@ func (e *equalityDeleteSet) singleInt64Set(fileSchema *iceberg.Schema) *singleIn
 		return nil
 	}
 
-	e.singleInt64Once.Do(func() {
-		if e.typed != nil {
-			e.singleInt64, _ = e.typed.(*singleInt64EqualityDeleteSet)
-
-			return
-		}
-		result := &singleInt64EqualityDeleteSet{
-			keys: make(set[uint64], len(e.keys)),
-		}
-		for key := range e.keys {
-			if len(key) == 1 && key[0] == 0 {
-				result.hasNull = true
-
-				continue
-			}
-			if len(key) != 9 || key[0] != 1 {
-				// Unexpected key formats must keep using the generic path.
-				return
-			}
-
-			value := uint64(key[1])<<56 |
-				uint64(key[2])<<48 |
-				uint64(key[3])<<40 |
-				uint64(key[4])<<32 |
-				uint64(key[5])<<24 |
-				uint64(key[6])<<16 |
-				uint64(key[7])<<8 |
-				uint64(key[8])
-			result.keys[value] = struct{}{}
-		}
-
-		e.singleInt64 = result
+	return typedIndex(e, &e.singleInt64Once, &e.singleInt64, func(size int) *singleInt64EqualityDeleteSet {
+		return &singleInt64EqualityDeleteSet{keys: make(set[uint64], size)}
 	})
-
-	return e.singleInt64
 }
 
 // singleInt32EqualityDeleteSet avoids encoding one key buffer per data row.
@@ -1784,30 +1780,36 @@ type singleInt32EqualityDeleteSet struct {
 	hasNull bool
 }
 
-func (s *singleInt32EqualityDeleteSet) add(key string) bool {
+func (s *singleInt32EqualityDeleteSet) decode(key string) (value uint32, isNull, ok bool) {
 	switch {
 	case key == nullEqualityKey:
-		s.hasNull = true
+		return 0, true, true
 	case len(key) == 5 && key[0] == 1:
-		s.keys[binary.BigEndian.Uint32([]byte(key[1:]))] = struct{}{}
-	default:
-		return false
+		return binary.BigEndian.Uint32([]byte(key[1:])), false, true
 	}
 
-	return true
+	return 0, false, false
+}
+
+func (s *singleInt32EqualityDeleteSet) add(key string) bool {
+	value, isNull, ok := s.decode(key)
+	if isNull {
+		s.hasNull = true
+	} else if ok {
+		s.keys[value] = struct{}{}
+	}
+
+	return ok
 }
 
 func (s *singleInt32EqualityDeleteSet) contains(key string) bool {
-	switch {
-	case key == nullEqualityKey:
+	value, isNull, ok := s.decode(key)
+	if isNull {
 		return s.hasNull
-	case len(key) == 5 && key[0] == 1:
-		_, ok := s.keys[binary.BigEndian.Uint32([]byte(key[1:]))]
-
-		return ok
 	}
+	_, found := s.keys[value]
 
-	return false
+	return ok && found
 }
 
 func (s *singleInt32EqualityDeleteSet) size() int { return countWithNull(len(s.keys), s.hasNull) }
@@ -1839,31 +1841,9 @@ func (e *equalityDeleteSet) singleInt32Set(fileSchema *iceberg.Schema) *singleIn
 		return nil
 	}
 
-	e.singleInt32Once.Do(func() {
-		if e.typed != nil {
-			e.singleInt32, _ = e.typed.(*singleInt32EqualityDeleteSet)
-
-			return
-		}
-		result := &singleInt32EqualityDeleteSet{
-			keys: make(set[uint32], len(e.keys)),
-		}
-		for key := range e.keys {
-			if len(key) == 1 && key[0] == 0 {
-				result.hasNull = true
-
-				continue
-			}
-			if len(key) != 5 || key[0] != 1 {
-				// An unexpected encoding must use the generic path.
-				return
-			}
-			result.keys[binary.BigEndian.Uint32([]byte(key[1:]))] = struct{}{}
-		}
-		e.singleInt32 = result
+	return typedIndex(e, &e.singleInt32Once, &e.singleInt32, func(size int) *singleInt32EqualityDeleteSet {
+		return &singleInt32EqualityDeleteSet{keys: make(set[uint32], size)}
 	})
-
-	return e.singleInt32
 }
 
 type singleBytesEqualityDeleteSet struct {
@@ -1871,35 +1851,39 @@ type singleBytesEqualityDeleteSet struct {
 	hasNull bool
 }
 
-// add copies the value, so key may alias a reused buffer.
-func (s *singleBytesEqualityDeleteSet) add(key string) bool {
+// decode returns a substring of key, so the value aliases key's bytes.
+func (s *singleBytesEqualityDeleteSet) decode(key string) (value string, isNull, ok bool) {
 	switch {
 	case key == nullEqualityKey:
-		s.hasNull = true
+		return "", true, true
 	case len(key) >= 5 && key[0] == 1 &&
 		int(binary.BigEndian.Uint32([]byte(key[1:5]))) == len(key)-5:
-		if _, ok := s.keys[key[5:]]; !ok {
-			s.keys[strings.Clone(key[5:])] = struct{}{}
-		}
-	default:
-		return false
+		return key[5:], false, true
 	}
 
-	return true
+	return "", false, false
+}
+
+// add copies the value, so key may alias a reused buffer.
+func (s *singleBytesEqualityDeleteSet) add(key string) bool {
+	value, isNull, ok := s.decode(key)
+	if isNull {
+		s.hasNull = true
+	} else if _, found := s.keys[value]; ok && !found {
+		s.keys[strings.Clone(value)] = struct{}{}
+	}
+
+	return ok
 }
 
 func (s *singleBytesEqualityDeleteSet) contains(key string) bool {
-	switch {
-	case key == nullEqualityKey:
+	value, isNull, ok := s.decode(key)
+	if isNull {
 		return s.hasNull
-	case len(key) >= 5 && key[0] == 1 &&
-		int(binary.BigEndian.Uint32([]byte(key[1:5]))) == len(key)-5:
-		_, ok := s.keys[key[5:]]
-
-		return ok
 	}
+	_, found := s.keys[value]
 
-	return false
+	return ok && found
 }
 
 func (s *singleBytesEqualityDeleteSet) size() int { return countWithNull(len(s.keys), s.hasNull) }
@@ -1933,32 +1917,9 @@ func (e *equalityDeleteSet) singleBytesSet(fileSchema *iceberg.Schema) *singleBy
 		return nil
 	}
 
-	e.singleBytesOnce.Do(func() {
-		if e.typed != nil {
-			e.singleBytes, _ = e.typed.(*singleBytesEqualityDeleteSet)
-
-			return
-		}
-		result := &singleBytesEqualityDeleteSet{
-			keys: make(set[string], len(e.keys)),
-		}
-		for key := range e.keys {
-			if len(key) == 1 && key[0] == 0 {
-				result.hasNull = true
-
-				continue
-			}
-			if len(key) < 5 || key[0] != 1 ||
-				int(binary.BigEndian.Uint32([]byte(key[1:5]))) != len(key)-5 {
-				return
-			}
-			// A substring retains the immutable encoded key's backing bytes.
-			result.keys[key[5:]] = struct{}{}
-		}
-		e.singleBytes = result
+	return typedIndex(e, &e.singleBytesOnce, &e.singleBytes, func(size int) *singleBytesEqualityDeleteSet {
+		return &singleBytesEqualityDeleteSet{keys: make(set[string], size)}
 	})
-
-	return e.singleBytes
 }
 
 type equalityDeleteMask struct {
