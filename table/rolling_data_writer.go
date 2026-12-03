@@ -354,6 +354,10 @@ type RollingDataWriter struct {
 	// that will ever reach recordCh.
 	sendMu      sync.RWMutex
 	noMoreSends bool
+
+	// unregistered is set once the writer leaves factory.writers, so cached
+	// references know to go back to the factory.
+	unregistered atomic.Bool
 }
 
 func (w *writerFactory) recordQueueCapacity() int {
@@ -449,7 +453,7 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	defer r.wg.Done()
 	defer close(r.errorCh)
-	defer r.factory.writers.CompareAndDelete(r.key, r)
+	defer r.unregister()
 
 	alloc := compute.GetAllocator(r.ctx)
 
@@ -801,9 +805,14 @@ func (r *RollingDataWriter) abort() {
 	r.closeInput()
 }
 
+func (r *RollingDataWriter) unregister() {
+	r.unregistered.Store(true)
+	r.factory.writers.CompareAndDelete(r.key, r)
+}
+
 func (r *RollingDataWriter) closeAndWait() error {
 	r.closeInput()
-	r.factory.writers.CompareAndDelete(r.key, r)
+	r.unregister()
 	r.wg.Wait()
 
 	if err := <-r.errorCh; err != nil {
@@ -819,7 +828,7 @@ func (r *RollingDataWriter) closeAndWait() error {
 
 func (r *RollingDataWriter) abortAndWait() {
 	r.abort()
-	r.factory.writers.CompareAndDelete(r.key, r)
+	r.unregister()
 	r.wg.Wait()
 }
 

@@ -173,6 +173,7 @@ func startRecordFeeder(ctx context.Context, itr iter.Seq2[arrow.RecordBatch, err
 }
 
 func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.Context, inputRecordsCh <-chan arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
+	cache := &writerCache{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -183,7 +184,7 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 				return nil
 			}
 
-			if err := p.processRecord(ctx, writerCtx, record, dataFilesChannel); err != nil {
+			if err := p.processRecord(ctx, writerCtx, cache, record, dataFilesChannel); err != nil {
 				return err
 			}
 		}
@@ -193,7 +194,7 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 // processRecord partitions a single record batch and writes sub-batches to
 // the appropriate rolling data writers. The record is released when this
 // function returns, bounding Arrow memory to one batch per fanout worker.
-func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
+func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, cache *writerCache, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
 	defer record.Release()
 
 	partitions, err := p.getPartitions(record)
@@ -213,8 +214,7 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 			return err
 		}
 
-		partitionPath := p.partitionPath(val.partitionRec)
-		rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, val.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+		rollingDataWriter, err := p.writerFor(writerCtx, cache, val, dataFilesChannel)
 		if err != nil {
 			partitionRecord.Release()
 
@@ -229,6 +229,22 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 	}
 
 	return nil
+}
+
+// writerFor formats the partition path and asks the factory only when the
+// cache has no live writer for the partition.
+func (p *partitionedFanoutWriter) writerFor(ctx context.Context, cache *writerCache, part *partitionInfo, dataFilesChannel chan<- iceberg.DataFile) (*RollingDataWriter, error) {
+	if writer := cache.get(part.partitionRec); writer != nil {
+		return writer, nil
+	}
+
+	writer, err := p.writerFactory.getOrCreateRollingDataWriter(ctx, p.partitionPath(part.partitionRec), part.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+	if err != nil {
+		return nil, err
+	}
+	cache.put(part.partitionRec, writer)
+
+	return writer, nil
 }
 
 func (p *partitionedFanoutWriter) yieldDataFiles(fanoutWorkers *errgroup.Group, inputRecordsCh <-chan arrow.RecordBatch, outputDataFilesCh chan iceberg.DataFile, cancel context.CancelFunc) iter.Seq2[iceberg.DataFile, error] {
@@ -806,6 +822,54 @@ func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo [
 	n.partitionCount++
 
 	return partVal
+}
+
+// writerCache maps partition tuples to writers for one fanout worker, keyed
+// the same way as partitionMapNode.
+type writerCache struct {
+	root partitionMapNode
+}
+
+func (c *writerCache) get(partitionRec partitionRecord) *RollingDataWriter {
+	if len(partitionRec) == 0 {
+		return nil
+	}
+
+	node := &c.root
+	for _, part := range partitionRec[:len(partitionRec)-1] {
+		child, _ := node.child(part)
+		next, ok := child.(*partitionMapNode)
+		if !ok {
+			return nil
+		}
+		node = next
+	}
+
+	child, _ := node.child(partitionRec[len(partitionRec)-1])
+	writer, ok := child.(*RollingDataWriter)
+	if !ok || writer.unregistered.Load() {
+		return nil
+	}
+
+	return writer
+}
+
+func (c *writerCache) put(partitionRec partitionRecord, writer *RollingDataWriter) {
+	if len(partitionRec) == 0 {
+		return
+	}
+
+	node := &c.root
+	for _, part := range partitionRec[:len(partitionRec)-1] {
+		child, _ := node.child(part)
+		next, ok := child.(*partitionMapNode)
+		if !ok {
+			next = newPartitionMapNode()
+			node.setChild(part, next)
+		}
+		node = next
+	}
+	node.setChild(partitionRec[len(partitionRec)-1], writer)
 }
 
 const maxInitialPartitionRowCapacity = 128
