@@ -1206,20 +1206,40 @@ func floorTimestampNanosecondsToMicroseconds(
 	vals *array.Timestamp,
 	targetType *arrow.TimestampType,
 ) arrow.Array {
-	bldr := array.NewTimestampBuilder(mem, targetType)
-	defer bldr.Release()
+	n := vals.Len()
+	values := memory.NewResizableBuffer(mem)
+	defer values.Release()
+	values.Resize(arrow.TimestampTraits.BytesRequired(n))
 
-	for i := range vals.Len() {
-		if vals.IsNull(i) {
-			bldr.AppendNull()
-
-			continue
-		}
-
-		bldr.Append(arrow.Timestamp(internal.FloorDiv(int64(vals.Value(i)), int64(1_000))))
+	out := arrow.TimestampTraits.CastFromBytes(values.Bytes())
+	for i, v := range vals.TimestampValues() {
+		out[i] = arrow.Timestamp(internal.FloorDiv(int64(v), 1_000))
 	}
 
-	return bldr.NewArray()
+	nulls := 0
+	if len(vals.NullBitmapBytes()) > 0 {
+		nulls = vals.NullN()
+	}
+
+	var validity *memory.Buffer
+	if nulls > 0 {
+		validity = memory.NewResizableBuffer(mem)
+		defer validity.Release()
+		validity.Resize(int(bitutil.BytesForBits(int64(n))))
+		bits := validity.Bytes()
+		clear(bits)
+		bitutil.CopyBitmap(vals.NullBitmapBytes(), vals.Data().Offset(), n, bits, 0)
+		for i := range out {
+			if !bitutil.BitIsSet(bits, i) {
+				out[i] = 0
+			}
+		}
+	}
+
+	data := array.NewData(targetType, n, []*memory.Buffer{validity, values}, nil, nulls, 0)
+	defer data.Release()
+
+	return array.NewTimestampData(data)
 }
 
 func (a *arrowProjectionVisitor) constructField(field iceberg.NestedField, arrowType arrow.DataType) arrow.Field {
@@ -2505,7 +2525,7 @@ func positionDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 // positionDeleteRecordsToDataFilesDV produces deletion-vector Puffin output
 // for v3+ tables. Each row's data file path must have an entry in
 // partitionContextByFilePath: the (specID, partitionData) is captured on
-// DVWriter.Load/AddPosition and lands on the output DataFile manifest entry, mirroring
+// DVWriter.Load/Add and lands on the output DataFile manifest entry, mirroring
 // Java's BaseDVFileWriter, which keys deletes by (path, spec, partition).
 // A missing entry is a programming error (the caller failed to pre-register
 // every data file targeted by the delete) and surfaces as an error rather
@@ -2525,6 +2545,7 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 		// allows at most one DV per data file.
 		hasEntries := false
 		loaded := make(map[string]struct{}, len(args.existingDVs))
+		var kept []int64
 		for batch, err := range args.itr {
 			if err != nil {
 				yield(nil, err)
@@ -2532,28 +2553,52 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 				return
 			}
 
-			filePaths := batch.Column(0).(*array.String)
-			positions := batch.Column(1).(*array.Int64)
+			filePaths, err := tblutils.FilePathValues(batch.Column(0))
+			if err != nil {
+				yield(nil, err)
 
-			for i := range batch.NumRows() {
-				filePath := filePaths.Value(int(i))
+				return
+			}
+			positions := batch.Column(1).(*array.Int64).Int64Values()
+
+			// Rows arrive grouped by file path, so resolve each run of equal
+			// paths once and add its positions in bulk.
+			for start, end := 0, 0; start < len(positions); start = end {
+				filePath := filePaths.Value(start)
+				end = start + 1
+				for end < len(positions) && filePaths.Value(end) == filePath {
+					end++
+				}
+
 				pCtx, ok := partitionContextByFilePath[filePath]
 				if !ok {
 					yield(nil, fmt.Errorf("unexpected missing partition context for path %s", filePath))
 
 					return
 				}
-				position := positions.Value(int(i))
+				run := positions[start:end]
 				if seed, ok := args.existingDVs[filePath]; ok {
-					if position >= 0 && seed.Contains(uint64(position)) {
+					kept = slices.Grow(kept[:0], len(run))
+					for _, position := range run {
+						if position < 0 || !seed.Contains(uint64(position)) {
+							kept = append(kept, position)
+						}
+					}
+					if len(kept) == 0 {
 						continue
 					}
+					run = kept
 					if _, ok := loaded[filePath]; !ok {
 						writer.Load(filePath, seed, pCtx.specID, pCtx.partitionData)
 						loaded[filePath] = struct{}{}
 					}
 				}
-				if err := writer.AddPosition(filePath, position, pCtx.specID, pCtx.partitionData); err != nil {
+				if len(run) == 1 {
+					err = writer.AddPosition(filePath, run[0], pCtx.specID, pCtx.partitionData)
+				} else {
+					err = writer.Add(filePath, run, pCtx.specID, pCtx.partitionData)
+				}
+				if err != nil {
 					yield(nil, err)
 
 					return

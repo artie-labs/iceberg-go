@@ -27,7 +27,7 @@ import (
 // addUnsortedSortOrder gives a metadata builder the unsorted default order
 // so v2+ "default sort order id must be set" validation passes. Position-
 // delete writes in these tests do not depend on sort order.
-func addUnsortedSortOrder(t *testing.T, mb *MetadataBuilder) {
+func addUnsortedSortOrder(t testing.TB, mb *MetadataBuilder) {
 	t.Helper()
 	so := UnsortedSortOrder
 	require.NoError(t, mb.AddSortOrder(&so))
@@ -38,7 +38,7 @@ func clonePositionalDeleteSchema() *iceberg.Schema {
 	return iceberg.NewSchema(iceberg.PositionalDeleteSchema.ID, iceberg.PositionalDeleteSchema.Fields()...)
 }
 
-func newPositionDeleteUnpartitionedMetadata(t *testing.T, formatVersion int) *MetadataBuilder {
+func newPositionDeleteUnpartitionedMetadata(t testing.TB, formatVersion int) *MetadataBuilder {
 	t.Helper()
 	mb, err := NewMetadataBuilder(formatVersion)
 	require.NoError(t, err)

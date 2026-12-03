@@ -42,8 +42,10 @@ const (
 	ReadSplitTargetSizeDefault = 128 * 1024 * 1024 // 128 MiB
 
 	// ReadManifestListCacheEnabledKey controls reuse of decoded snapshot
-	// manifest lists across scans of a table handle. Disable it to avoid
-	// retaining manifest descriptors between operations.
+	// manifest lists across scans and commits of a table handle. Commits also
+	// keep the manifest list they write so the next commit does not read it
+	// back. Disable it to avoid retaining manifest descriptors between
+	// operations.
 	ReadManifestListCacheEnabledKey     = "read.manifest-list-cache.enabled"
 	ReadManifestListCacheEnabledDefault = true
 

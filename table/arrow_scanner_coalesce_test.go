@@ -42,6 +42,7 @@ type remoteIO struct {
 	*iceio.MemFS
 	latency time.Duration
 	reads   atomic.Int64
+	bytes   atomic.Int64
 }
 
 type remoteFile struct {
@@ -64,6 +65,7 @@ func (r *remoteIO) Open(ctx context.Context, name string) (iceio.File, error) {
 
 func (f remoteFile) ReadAt(p []byte, off int64) (int, error) {
 	f.io.reads.Add(1)
+	f.io.bytes.Add(int64(len(p)))
 	time.Sleep(f.io.latency)
 
 	return f.File.ReadAt(p, off)

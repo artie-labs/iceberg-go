@@ -735,6 +735,11 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	staged := stagedManifestLists(updates)
 	rebuiltLists := make(map[string]struct{}) // manifest lists this call's rebuilds wrote
 	defer func() {
+		var landed Metadata
+		if committed {
+			landed = newMeta
+		}
+		primeCommittedManifestLists(t.manifestCache, landed, updates)
 		if !cleanupOrphans {
 			return
 		}
@@ -941,6 +946,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 
 				return nil, ccErr
 			}
+			cc.manifestCache = t.manifestCache
 			for _, v := range co.validators {
 				if vErr := v(cc); vErr != nil {
 					// Conflicts and duplicate live paths end the transaction, as
@@ -1492,6 +1498,19 @@ func WithMaxConcurrency(n int) ScanOption {
 func WithUnordered() ScanOption {
 	return func(scan *Scan) {
 		scan.unordered = true
+	}
+}
+
+// WithDeleteBitmapCache lets the scan reuse position-delete bitmaps from
+// cache, and adds the bitmaps it loads. Share one cache between scans to
+// skip reading the same delete files again. A nil cache is ignored.
+func WithDeleteBitmapCache(cache *DeleteBitmapCache) ScanOption {
+	if cache == nil {
+		return noopOption
+	}
+
+	return func(scan *Scan) {
+		scan.deleteBitmapCache = cache
 	}
 }
 

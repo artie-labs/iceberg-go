@@ -81,6 +81,32 @@ func TestManifestEntryCache(t *testing.T) {
 		}
 	})
 
+	t.Run("row filters that read different stats share one decode", func(t *testing.T) {
+		ctx := context.Background()
+		tbl := skippedFilesTestTable(t, nil)
+		tbl.manifestEntryCache = newManifestEntryCache(1000)
+		id := iceberg.Reference("id")
+		_, err := tbl.Scan(WithRowFilter(iceberg.GreaterThan(id, int32(5)))).planFiles(ctx, true)
+		require.NoError(t, err)
+		keys := tbl.manifestEntryCache.complete.Len()
+
+		baseFS, err := tbl.fsF(ctx)
+		require.NoError(t, err)
+		tbl.fsF = testFSF(noManifestReadsIO{baseFS})
+		for _, filter := range []iceberg.BooleanExpression{
+			iceberg.LessThan(id, int32(15)),
+			iceberg.EqualTo(id, int32(7)),
+			iceberg.IsNull(id),
+			iceberg.NotNull(id),
+		} {
+			t.Run(filter.String(), func(t *testing.T) {
+				_, err := tbl.Scan(WithRowFilter(filter)).planFiles(ctx, true)
+				require.NoError(t, err)
+				assert.Equal(t, keys, tbl.manifestEntryCache.complete.Len())
+			})
+		}
+	})
+
 	t.Run("empty manifests use one slot", func(t *testing.T) {
 		c := newManifestEntryCache(1)
 		c.put(manifestEntryCacheKey{location: "a"}, nil)

@@ -2289,6 +2289,26 @@ type ParquetRowGroupTester struct {
 	// given the absolute position of its first row and its row count. Such groups
 	// are skipped before any column is read.
 	FullyDeleted func(firstRowPos, numRows int64) bool
+	// RowFilter, if set, builds a filter that is checked on each surviving row
+	// group before the full projection is read. Groups where it matches no row
+	// are skipped. It may return nil.
+	RowFilter func() *RowGroupRowFilter
+	// AllMatch, if set, reports whether a row group's statistics, given the leaf
+	// columns of AllMatchFieldIDs, prove that every row matches the record filter.
+	AllMatch         func(*metadata.RowGroupMetaData, []int) bool
+	AllMatchFieldIDs []int
+	// Matched, if non-nil, is reset and then filled with the spans of surviving
+	// groups that AllMatch proves, adjacent spans merged. Positions count only
+	// the rows of surviving groups, in the order the reader emits them.
+	Matched *[]RowGroupSpan
+}
+
+// RowGroupRowFilter is a row filter that reads only its own leaf columns.
+type RowGroupRowFilter struct {
+	// Cols are the leaf columns the filter reads.
+	Cols []int
+	// Match counts the rows of a batch of Cols that match the filter.
+	Match func(arrow.RecordBatch) (int64, error)
 }
 
 // RowGroupSpan locates a surviving row group within the data file: the absolute
@@ -2301,12 +2321,13 @@ type RowGroupSpan struct {
 // prunes reports whether the tester has any statistics, dictionary, bloom
 // filter or delete check.
 func (t *ParquetRowGroupTester) prunes() bool {
-	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 || t.FullyDeleted != nil
+	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 ||
+		t.FullyDeleted != nil || t.RowFilter != nil || t.AllMatch != nil
 }
 
 // RowGroupChecker applies a ParquetRowGroupTester's statistics, dictionary and
 // bloom filter checks to the row groups of one Parquet file. It ignores the
-// tester's range, Survivors and FullyDeleted. It is not safe for concurrent
+// tester's range, Survivors, Matched and FullyDeleted. It is not safe for concurrent
 // use, because the statistics evaluator keeps per-row-group state.
 type RowGroupChecker struct {
 	tester           *ParquetRowGroupTester
@@ -2316,6 +2337,7 @@ type RowGroupChecker struct {
 	dictionaryPreds  map[int][]int
 	dictionaryReader *file.Reader
 	bfReader         *metadata.BloomFilterReader
+	allMatchCols     []int
 }
 
 // NewRowGroupChecker returns a checker of rdr's row groups. cols are the leaf
@@ -2324,8 +2346,13 @@ type RowGroupChecker struct {
 func NewRowGroupChecker(tester *ParquetRowGroupTester, rdr *file.Reader, cols []int) *RowGroupChecker {
 	c := &RowGroupChecker{tester: tester, fileMeta: rdr.MetaData(), cols: cols}
 	if (tester.StatsFn != nil && len(tester.StatsFieldIDs) > 0) ||
-		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 {
+		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 || tester.AllMatch != nil {
 		c.fieldIDToColIdx = buildFieldIDToColIdx(c.fileMeta)
+	}
+	for _, fieldID := range tester.AllMatchFieldIDs {
+		if colIdx, ok := c.fieldIDToColIdx[fieldID]; ok {
+			c.allMatchCols = append(c.allMatchCols, colIdx)
+		}
 	}
 	if tester.StatsFn != nil && tester.StatsFieldIDs != nil {
 		statsCols := make([]int, 0, len(tester.StatsFieldIDs))
@@ -2379,6 +2406,19 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 	}
 
 	return true, nil
+}
+
+// allMatch reports whether rg's statistics prove that every row matches the
+// record filter. It is false when a filter column has no field ID in the file.
+func (c *RowGroupChecker) allMatch(rg int, rgMeta *metadata.RowGroupMetaData) bool {
+	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
+		return false
+	}
+	if rgMeta == nil {
+		rgMeta = c.fileMeta.RowGroup(rg)
+	}
+
+	return c.tester.AllMatch(rgMeta, c.allMatchCols)
 }
 
 type wrapPqArrowReader struct {
@@ -2516,6 +2556,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		if rowGroupTester.Survivors != nil {
 			*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
 		}
+		var proven []bool
+		if rowGroupTester.Matched != nil {
+			proven = make([]bool, numRg)
+		}
 
 		rangeStart := rowGroupTester.Start
 		rangeEnd := rangeStart + rowGroupTester.Length
@@ -2567,6 +2611,23 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 				*rowGroupTester.Survivors = append(*rowGroupTester.Survivors,
 					RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
 			}
+			if proven != nil {
+				proven[rg] = checker.allMatch(rg, rgMeta)
+			}
+		}
+
+		if rowGroupTester.RowFilter != nil && rowFilterPays(fileMeta, cols, nil, rgList) {
+			if rf := rowGroupTester.RowFilter(); rf != nil && rowFilterPays(fileMeta, cols, rf.Cols, rgList) {
+				var err error
+				rgList, err = w.prefilterRowGroups(ctx, rf, rgList, rowGroupTester.Survivors)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		if proven != nil {
+			*rowGroupTester.Matched = matchedSpans((*rowGroupTester.Matched)[:0], fileMeta, rgList, proven)
 		}
 
 		// No group was skipped: emitted rows are contiguous from zero, so drop
@@ -2581,6 +2642,137 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	}
 
 	return w.GetRecordReader(ctx, cols, rgList)
+}
+
+// matchedSpans appends to spans the proven groups of rgList, in emitted-row
+// positions, adjacent spans merged.
+func matchedSpans(spans []RowGroupSpan, meta *metadata.FileMetaData, rgList []int, proven []bool) []RowGroupSpan {
+	var readRows int64
+	for _, rg := range rgList {
+		numRows := meta.RowGroups[rg].GetNumRows()
+		if proven[rg] {
+			if n := len(spans); n > 0 && spans[n-1].FirstRowPos+spans[n-1].NumRows == readRows {
+				spans[n-1].NumRows += numRows
+			} else {
+				spans = append(spans, RowGroupSpan{FirstRowPos: readRows, NumRows: numRows})
+			}
+		}
+		readRows += numRows
+	}
+
+	return spans
+}
+
+// rowFilterMinSkipBytes is the least average compressed size of the columns
+// outside the filter, per row group, for which the filter is checked first.
+// Below it, setting up the extra read costs more than skipping saves.
+const rowFilterMinSkipBytes = 1 << 20
+
+// rowFilterBatchSize is the batch size, in rows, of the filter column reads.
+const rowFilterBatchSize = 8192
+
+// rowFilterPays reports whether reading the filter columns of rgList first is
+// cheap next to the full projection: under a third of its compressed bytes,
+// with at least rowFilterMinSkipBytes per group left to skip. Nil filterCols
+// checks only the size of the projection.
+func rowFilterPays(meta *metadata.FileMetaData, cols, filterCols, rgList []int) bool {
+	if len(rgList) == 0 || (cols != nil && len(filterCols) >= len(cols)) {
+		return false
+	}
+
+	cols = orAll(cols, meta.Schema.NumColumns())
+	var filterBytes, allBytes int64
+	for _, rg := range rgList {
+		chunks := meta.RowGroups[rg].GetColumns()
+		for _, c := range filterCols {
+			if m := chunks[c].GetMetaData(); m != nil {
+				filterBytes += m.TotalCompressedSize
+			}
+		}
+		for _, c := range cols {
+			if m := chunks[c].GetMetaData(); m != nil {
+				allBytes += m.TotalCompressedSize
+			}
+		}
+	}
+
+	return filterBytes*3 < allBytes && allBytes-filterBytes >= rowFilterMinSkipBytes*int64(len(rgList))
+}
+
+// prefilterRowGroups drops the groups of rgList where rf matches no row, and
+// their spans from survivors. It keeps the rest unchecked once a checked batch
+// matched in over half its rows, or at least two groups matched and fewer than
+// a third of the checked groups were skipped, since the filter is then
+// unlikely to skip enough to pay.
+func (w wrapPqArrowReader) prefilterRowGroups(
+	ctx context.Context, rf *RowGroupRowFilter, rgList []int, survivors *[]RowGroupSpan,
+) ([]int, error) {
+	mem := w.dictionaryMem
+	if mem == nil {
+		mem = memory.DefaultAllocator
+	}
+	// A small batch lets a group that matches stop after its first rows.
+	fr, err := pqarrow.NewFileReader(w.ParquetReader(), pqarrow.ArrowReadProperties{BatchSize: rowFilterBatchSize}, mem)
+	if err != nil {
+		return nil, err
+	}
+
+	kept := rgList[:0]
+	planned := 0
+	dense := false
+	for i, rg := range rgList {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		skipped := i - len(kept)
+		match := dense || (len(kept) >= 2 && len(kept) > 2*skipped)
+		if !match {
+			// Plan only the groups that are sure to be checked, so read-ahead
+			// does not fetch filter columns past the point the checks stop.
+			if w.coalescer != nil && i >= planned {
+				planned = min(len(rgList), i+max(2, 2*skipped+1)-len(kept))
+				w.coalescer.plan(w.ParquetReader().MetaData(), rf.Cols, rgList[i:planned])
+			}
+			if match, dense, err = rowGroupMatches(ctx, fr, rf, rg); err != nil {
+				return nil, err
+			}
+		}
+		if !match {
+			continue
+		}
+		if survivors != nil {
+			(*survivors)[len(kept)] = (*survivors)[i]
+		}
+		kept = append(kept, rg)
+	}
+	if survivors != nil {
+		*survivors = (*survivors)[:len(kept)]
+	}
+
+	return kept, nil
+}
+
+// rowGroupMatches reports whether any row of group rg matches rf, and whether
+// the first batch with a match matched in over half its rows.
+func rowGroupMatches(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (match, dense bool, err error) {
+	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	if err != nil {
+		return false, false, err
+	}
+	defer rr.Release()
+
+	for rr.Next() {
+		rec := rr.RecordBatch()
+		n, err := rf.Match(rec)
+		if err != nil || n > 0 {
+			return n > 0, 2*n > rec.NumRows(), err
+		}
+	}
+	if err := rr.Err(); err != nil && !errors.Is(err, io.EOF) {
+		return false, false, err
+	}
+
+	return false, false, nil
 }
 
 // nonClosingReaderAtSeeker gives a temporary Parquet reader access to a shared

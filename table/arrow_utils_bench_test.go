@@ -21,6 +21,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 )
 
@@ -74,4 +77,32 @@ func benchmarkMetricsSchema(fieldCount int) *iceberg.Schema {
 	}
 
 	return iceberg.NewSchema(0, fields...)
+}
+
+func BenchmarkFloorTimestampNanosToMicros(b *testing.B) {
+	const n = 64 * 1024
+	target := &arrow.TimestampType{Unit: arrow.Microsecond}
+	for _, nullEvery := range []int{0, 10} {
+		b.Run(fmt.Sprintf("null_every=%d", nullEvery), func(b *testing.B) {
+			bldr := array.NewTimestampBuilder(memory.DefaultAllocator, &arrow.TimestampType{Unit: arrow.Nanosecond})
+			defer bldr.Release()
+			for i := range n {
+				if nullEvery > 0 && i%nullEvery == 0 {
+					bldr.AppendNull()
+
+					continue
+				}
+				bldr.Append(arrow.Timestamp(int64(i)*1_234_567 - n*600_000))
+			}
+			vals := bldr.NewTimestampArray()
+			defer vals.Release()
+
+			b.SetBytes(n * 8)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				floorTimestampNanosecondsToMicroseconds(memory.DefaultAllocator, vals, target).Release()
+			}
+		})
+	}
 }

@@ -33,9 +33,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/config"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrWriterClosed is returned when records are added to a writer after its
@@ -87,6 +89,10 @@ type writerFactory struct {
 	// recordBufferSize overrides the rolling writers' record channel
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
+
+	// writeWorkers is the fanout worker count of the write; closeAll sizes
+	// its limit from it. Non-positive uses config.EnvConfig.MaxWorkers.
+	writeWorkers int
 
 	writers            sync.Map
 	nextCount          func() (int, bool)
@@ -354,6 +360,10 @@ type RollingDataWriter struct {
 	// that will ever reach recordCh.
 	sendMu      sync.RWMutex
 	noMoreSends bool
+
+	// unregistered is set once the writer leaves factory.writers, so cached
+	// references know to go back to the factory.
+	unregistered atomic.Bool
 }
 
 func (w *writerFactory) recordQueueCapacity() int {
@@ -449,7 +459,7 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	defer r.wg.Done()
 	defer close(r.errorCh)
-	defer r.factory.writers.CompareAndDelete(r.key, r)
+	defer r.unregister()
 
 	alloc := compute.GetAllocator(r.ctx)
 
@@ -806,9 +816,14 @@ func (r *RollingDataWriter) abort() {
 	r.closeInput()
 }
 
+func (r *RollingDataWriter) unregister() {
+	r.unregistered.Store(true)
+	r.factory.writers.CompareAndDelete(r.key, r)
+}
+
 func (r *RollingDataWriter) closeAndWait() error {
 	r.closeInput()
-	r.factory.writers.CompareAndDelete(r.key, r)
+	r.unregister()
 	r.wg.Wait()
 
 	if err := <-r.errorCh; err != nil {
@@ -824,21 +839,47 @@ func (r *RollingDataWriter) closeAndWait() error {
 
 func (r *RollingDataWriter) abortAndWait() {
 	r.abort()
-	r.factory.writers.CompareAndDelete(r.key, r)
+	r.unregister()
 	r.wg.Wait()
 }
 
+// closeAll finalizes up to closeLimit writers at a time, so the last row
+// group and upload of each partition overlap instead of running one after
+// another. It returns the first error in writer order.
 func (w *writerFactory) closeAll() error {
 	defer w.stopCount()
 	writers := w.writerList()
-	var err error
-	for _, writer := range writers {
-		if closeErr := writer.closeAndWait(); closeErr != nil && err == nil {
-			err = closeErr
+	errs := make([]error, len(writers))
+	var g errgroup.Group
+	g.SetLimit(w.closeLimit())
+	for i, writer := range writers {
+		g.Go(func() error {
+			errs[i] = writer.closeAndWait()
+
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
 
-	return err
+	return nil
+}
+
+// closeLimit is twice the write workers. A final close mixes CPU (encode and
+// compress the last row group) with waiting on the upload, so two closes per
+// worker keep the CPUs busy while others wait. Each in-flight close holds a
+// row group, so fewer write workers also means less close-phase memory.
+func (w *writerFactory) closeLimit() int {
+	workers := w.writeWorkers
+	if workers <= 0 {
+		workers = config.EnvConfig.MaxWorkers
+	}
+
+	return max(1, workers*2)
 }
 
 func (w *writerFactory) abortAll() {
