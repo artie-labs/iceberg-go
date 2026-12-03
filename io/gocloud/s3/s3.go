@@ -326,6 +326,36 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	return bucket, nil
 }
 
+const (
+	minS3MultipartPartSize        = 5 << 20
+	defaultS3MultipartPartSize    = 8 << 20
+	defaultS3MultipartConcurrency = 8
+)
+
+// s3WriterOptions sets the multipart part size and upload concurrency. With
+// the transfer manager default of 5 parts at a time, large data files wait on
+// uploads. Each multipart upload holds (concurrency+1) part buffers, so the
+// defaults keep 8 MiB parts and raise only the concurrency.
+func s3WriterOptions(props map[string]string) (*blob.WriterOptions, error) {
+	opts := &blob.WriterOptions{BufferSize: defaultS3MultipartPartSize, MaxConcurrency: defaultS3MultipartConcurrency}
+	if v, ok := props[io.S3MultipartPartSize]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < minS3MultipartPartSize {
+			return nil, fmt.Errorf("invalid %s %q: must be an integer of at least %d", io.S3MultipartPartSize, v, minS3MultipartPartSize)
+		}
+		opts.BufferSize = n
+	}
+	if v, ok := props[io.S3MultipartNumThreads]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("invalid %s %q: must be a positive integer", io.S3MultipartNumThreads, v)
+		}
+		opts.MaxConcurrency = n
+	}
+
+	return opts, nil
+}
+
 // awsChecksumSetupInputContextID is the ID of the SDK middleware that records
 // which input checksum algorithm the SDK should compute for itself. That context
 // value drives the SDK-computed checksum: the x-amz-checksum-* header it derives

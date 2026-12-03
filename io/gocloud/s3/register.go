@@ -38,7 +38,12 @@ func init() {
 			return nil, err
 		}
 
-		return blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...)), nil
+		writerOpts, err := s3WriterOptions(props)
+		if err != nil {
+			return nil, err
+		}
+
+		return blobfs.NewWithWriterOptions(ctx, bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...), writerOpts), nil
 	}
 
 	for _, scheme := range schemes.S3 {

@@ -36,6 +36,12 @@ const (
 	S3ForceVirtualAddressing = "s3.force-virtual-addressing"
 	S3ClientRegion           = "client.region"
 	S3CompatMode             = "s3.compat-mode"
+	// S3MultipartPartSize is the part size in bytes of multipart uploads.
+	// The minimum is 5 MiB.
+	S3MultipartPartSize = "s3.multipart.part-size-bytes"
+	// S3MultipartNumThreads is the number of parts that one upload sends at
+	// the same time. Each upload holds about (num-threads+1) parts in memory.
+	S3MultipartNumThreads = "s3.multipart.num-threads"
 )
 
 // Constants for GCS configuration options
