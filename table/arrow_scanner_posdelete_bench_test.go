@@ -342,10 +342,15 @@ func BenchmarkGroupPosDeletesByFilePathSorted(b *testing.B) {
 	mem := memory.DefaultAllocator
 	ctx := compute.WithAllocator(context.Background(), mem)
 
-	for _, numPaths := range []int{1, 100, 1_000, 10_000} {
+	// 250k and 1M paths give runs of 4 rows and 1 row.
+	for _, numPaths := range []int{1, 100, 1_000, 10_000, 250_000, 1_000_000} {
 		pathNames := make([]string, numPaths)
 		for i := range numPaths {
-			pathNames[i] = fmt.Sprintf("s3://bucket/table/data/%05d.parquet", i)
+			pathNames[i] = fmt.Sprintf("s3://bucket/table/data/%07d.parquet", i)
+		}
+		everyTenth := make(map[string]struct{})
+		for i := 0; i < numPaths; i += 10 {
+			everyTenth[pathNames[i]] = struct{}{}
 		}
 		filePaths := make([]string, numRows)
 		indexes := make([]int32, numRows)
@@ -385,9 +390,19 @@ func BenchmarkGroupPosDeletesByFilePathSorted(b *testing.B) {
 			{name: "string", col: stringCol},
 			{name: "dictionary", col: dictCol},
 		} {
-			b.Run(fmt.Sprintf("rows=%d/paths=%d/layout=%s", numRows, numPaths, layout.name), func(b *testing.B) {
-				benchmarkGroupPosDeletesByFilePath(b, ctx, layout.col, posCol, groupPosDeletesByFilePath)
-			})
+			for _, targets := range []struct {
+				name string
+				set  map[string]struct{}
+			}{
+				{name: "none"},
+				{name: "tenth", set: everyTenth},
+				{name: "absent", set: map[string]struct{}{"s3://bucket/table/data/absent.parquet": {}}},
+			} {
+				name := fmt.Sprintf("rows=%d/paths=%d/layout=%s/targets=%s", numRows, numPaths, layout.name, targets.name)
+				b.Run(name, func(b *testing.B) {
+					benchmarkGroupPosDeletesByFilePath(b, ctx, layout.col, posCol, groupPosDeletesForTargets(targets.set))
+				})
+			}
 		}
 
 		for _, col := range []*arrow.Chunked{posCol, stringCol, dictCol} {
@@ -398,6 +413,19 @@ func BenchmarkGroupPosDeletesByFilePathSorted(b *testing.B) {
 				chunk.Release()
 			}
 		}
+	}
+}
+
+func groupPosDeletesForTargets(targets map[string]struct{}) func(context.Context, *arrow.Chunked, *arrow.Chunked) (map[string]*arrow.Chunked, error) {
+	return func(ctx context.Context, filePathCol, posCol *arrow.Chunked) (map[string]*arrow.Chunked, error) {
+		acc := newPosDeleteAccumulator(ctx, targets)
+		if err := acc.appendChunked(ctx, filePathCol, posCol); err != nil {
+			acc.release()
+
+			return nil, err
+		}
+
+		return acc.finish(), nil
 	}
 }
 
