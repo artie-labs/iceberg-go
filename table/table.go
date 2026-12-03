@@ -462,83 +462,84 @@ func (t Table) AllManifests(ctx context.Context) iter.Seq2[iceberg.ManifestFile,
 	type list = tblutils.Enumerated[[]iceberg.ManifestFile]
 	snapshots := t.metadata.Snapshots()
 	n := len(snapshots)
-	workCtx, cancel := context.WithCancel(ctx)
-	jobs := make(chan int)
-	// This buffer lets workers finish after an early consumer stop. The result
-	// channel created below still retains all snapshot results, so this is not a
-	// memory bound; all remote reads are bounded by allManifestsMaxWorkers.
-	ch := make(chan list, allManifestsWorkerCount(n))
-	workers := allManifestsWorkerCount(n)
-	g, groupCtx := errgroup.WithContext(workCtx)
-	manifestFS := sharedSnapshotManifestFSF(t.fsF)
-
-	for range workers {
-		g.Go(func() error {
-			for {
-				select {
-				case <-groupCtx.Done():
-					return groupCtx.Err()
-				case i, ok := <-jobs:
-					if !ok {
-						return nil
-					}
-
-					manifestSet, err := t.manifestSetWithFSF(groupCtx, snapshots[i], manifestFS)
-					if err != nil {
-						return err
-					}
-					manifests := manifestSet.borrowAllManifests()
-
-					select {
-					case ch <- list{Index: i, Value: manifests, Last: i == n-1}:
-					case <-groupCtx.Done():
-						return groupCtx.Err()
-					}
-				}
-			}
-		})
-	}
-
-	go func() {
-		defer close(jobs)
-		for i := range snapshots {
-			select {
-			case jobs <- i:
-			case <-groupCtx.Done():
-				return
-			}
-		}
-	}()
-
-	errch := make(chan error, 1)
-	go func() {
-		defer close(errch)
-		defer close(ch)
-		if err := g.Wait(); err != nil {
-			errch <- err
-		}
-	}()
-
-	results := tblutils.MakeSequencedChan(uint(n), ch,
-		func(left, right *list) bool {
-			switch {
-			case left.Index < 0:
-				return true
-			case right.Index < 0:
-				return false
-			default:
-				return left.Index < right.Index
-			}
-		}, func(prev, next *list) bool {
-			if prev.Index < 0 {
-				return next.Index == 0
-			}
-
-			return next.Index == prev.Index+1
-		}, list{Index: -1})
 
 	return func(yield func(iceberg.ManifestFile, error) bool) {
+		workCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
+		jobs := make(chan int)
+		// This buffer lets workers finish after an early consumer stop. The result
+		// channel created below still retains all snapshot results, so this is not a
+		// memory bound; all remote reads are bounded by allManifestsMaxWorkers.
+		ch := make(chan list, allManifestsWorkerCount(n))
+		workers := allManifestsWorkerCount(n)
+		g, groupCtx := errgroup.WithContext(workCtx)
+		manifestFS := sharedSnapshotManifestFSF(t.fsF)
+
+		for range workers {
+			g.Go(func() error {
+				for {
+					select {
+					case <-groupCtx.Done():
+						return groupCtx.Err()
+					case i, ok := <-jobs:
+						if !ok {
+							return nil
+						}
+
+						manifestSet, err := t.manifestSetWithFSF(groupCtx, snapshots[i], manifestFS)
+						if err != nil {
+							return err
+						}
+						manifests := manifestSet.borrowAllManifests()
+
+						select {
+						case ch <- list{Index: i, Value: manifests, Last: i == n-1}:
+						case <-groupCtx.Done():
+							return groupCtx.Err()
+						}
+					}
+				}
+			})
+		}
+
+		go func() {
+			defer close(jobs)
+			for i := range snapshots {
+				select {
+				case jobs <- i:
+				case <-groupCtx.Done():
+					return
+				}
+			}
+		}()
+
+		errch := make(chan error, 1)
+		go func() {
+			defer close(errch)
+			defer close(ch)
+			if err := g.Wait(); err != nil {
+				errch <- err
+			}
+		}()
+
+		results := tblutils.MakeSequencedChan(uint(n), ch,
+			func(left, right *list) bool {
+				switch {
+				case left.Index < 0:
+					return true
+				case right.Index < 0:
+					return false
+				default:
+					return left.Index < right.Index
+				}
+			}, func(prev, next *list) bool {
+				if prev.Index < 0 {
+					return next.Index == 0
+				}
+
+				return next.Index == prev.Index+1
+			}, list{Index: -1})
+
 		defer func() {
 			// drain channels if we exited early
 			go func() {
