@@ -548,40 +548,25 @@ func TestInclusiveMetricsFieldLookupMatchesFullStats(t *testing.T) {
 			want, err := eval(&publicStatsDataFile{DataFile: build()[0]})
 			require.NoError(t, err)
 
-			// First eval picks fields, second builds the full maps, third reuses them.
 			file := build()[0]
 			require.Implements(t, (*internal.DataFileStatsForFieldsRef)(nil), file)
-			for range 3 {
-				got, err := eval(file)
-				require.NoError(t, err)
-				assert.Equal(t, want, got)
-			}
-		})
-	}
-}
-
-func TestInclusiveMetricsFieldLookupConcurrentFirstEval(t *testing.T) {
-	schema, build := wideStatsSchemaAndFiles(t, 20, 1)
-	for _, expr := range fieldLookupTestExprs() {
-		t.Run(expr.String(), func(t *testing.T) {
-			eval, err := newInclusiveMetricsEvaluator(schema, expr, true, false)
-			require.NoError(t, err)
-
-			want, err := eval(&publicStatsDataFile{DataFile: build()[0]})
-			require.NoError(t, err)
-
-			for range 10 {
-				file := build()[0]
-				var wg sync.WaitGroup
-				for range 8 {
-					wg.Go(func() {
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					for range 3 {
 						got, err := eval(file)
 						assert.NoError(t, err)
 						assert.Equal(t, want, got)
-					})
-				}
-				wg.Wait()
+					}
+				})
 			}
+			wg.Wait()
+
+			// Once the full maps exist, eval reads them instead.
+			file.ValueCounts()
+			got, err := eval(file)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
 		})
 	}
 }

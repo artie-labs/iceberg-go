@@ -50,10 +50,10 @@ func (d *dataFile) DataFileStatsRef(_ internal.DataFileRef) (
 
 // DataFileStatsForFieldsRef copies the stats of the given field IDs from the
 // decoded stats slices into a pooled scratch, so a filter on a few columns does
-// not build maps for every column. It returns nil once the full maps exist or
-// the file is read a second time; callers then use DataFileStatsRef.
+// not build maps for every column. It returns nil once the full maps exist;
+// callers then use DataFileStatsRef.
 func (d *dataFile) DataFileStatsForFieldsRef(_ internal.DataFileRef, ids []int) *internal.StatsScratch {
-	if d.columnStatsInit.Load() || d.statsLookups.Add(1) > 1 {
+	if d.columnStatsInit.Load() {
 		return nil
 	}
 
@@ -80,6 +80,9 @@ func pickColMap[V any](c *[]colMap[int, V], ids []int, dst map[int]V) map[int]V 
 	for _, e := range *c {
 		if slices.Contains(ids, e.Key) {
 			dst[e.Key] = e.Value
+			if len(dst) == len(ids) {
+				break
+			}
 		}
 	}
 

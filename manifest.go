@@ -2694,7 +2694,6 @@ type dataFile struct {
 	initPartition   sync.Once
 	initColumnStats sync.Once
 	columnStatsInit atomic.Bool
-	statsLookups    atomic.Uint32
 }
 
 func (d *dataFile) initPartitionData() {

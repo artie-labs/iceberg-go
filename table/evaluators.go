@@ -967,14 +967,15 @@ func newInclusiveMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpress
 		return nil, err
 	}
 
-	var collector boundPredicateCollector
-	_, _ = iceberg.VisitExpr(bound, &collector)
+	fieldIDs, err := iceberg.ExtractFieldIDs(bound)
+	if err != nil {
+		return nil, err
+	}
 	m := &inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              bound,
-		sortedInSets:      collector.sets,
+		sortedInSets:      collectSortedInSets(bound),
 	}
-	fieldIDs := collector.fieldIDs
 	if len(fieldIDs) > maxStatsLookupFields {
 		return m.Eval, nil
 	}
@@ -1024,41 +1025,18 @@ type inclusiveMetricsEval struct {
 // one before reading full stats maps is cheaper.
 const maxStatsLookupFields = 8
 
-// boundPredicateCollector collects the field IDs that bound predicates read
-// and the sorted literals of IN predicates.
-type boundPredicateCollector struct {
-	sets     map[iceberg.BoundPredicate][]iceberg.Literal
-	fieldIDs []int
+type sortedInSetCollector struct {
+	sets map[iceberg.BoundPredicate][]iceberg.Literal
 }
 
-func (c *boundPredicateCollector) VisitTrue() struct{} {
-	return struct{}{}
-}
+func (c *sortedInSetCollector) VisitTrue() struct{}                            { return struct{}{} }
+func (c *sortedInSetCollector) VisitFalse() struct{}                           { return struct{}{} }
+func (c *sortedInSetCollector) VisitNot(struct{}) struct{}                     { return struct{}{} }
+func (c *sortedInSetCollector) VisitAnd(struct{}, struct{}) struct{}           { return struct{}{} }
+func (c *sortedInSetCollector) VisitOr(struct{}, struct{}) struct{}            { return struct{}{} }
+func (c *sortedInSetCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} { return struct{}{} }
 
-func (c *boundPredicateCollector) VisitFalse() struct{} {
-	return struct{}{}
-}
-
-func (c *boundPredicateCollector) VisitNot(struct{}) struct{} {
-	return struct{}{}
-}
-
-func (c *boundPredicateCollector) VisitAnd(struct{}, struct{}) struct{} {
-	return struct{}{}
-}
-
-func (c *boundPredicateCollector) VisitOr(struct{}, struct{}) struct{} {
-	return struct{}{}
-}
-
-func (c *boundPredicateCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} {
-	return struct{}{}
-}
-
-func (c *boundPredicateCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
-	if id := pred.Ref().Field().ID; !slices.Contains(c.fieldIDs, id) {
-		c.fieldIDs = append(c.fieldIDs, id)
-	}
+func (c *sortedInSetCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
 	setPred, ok := pred.(iceberg.BoundSetPredicate)
 	if !ok {
 		return struct{}{}
@@ -1087,7 +1065,7 @@ func (c *boundPredicateCollector) VisitBound(pred iceberg.BoundPredicate) struct
 }
 
 func collectSortedInSets(expr iceberg.BooleanExpression) map[iceberg.BoundPredicate][]iceberg.Literal {
-	var collector boundPredicateCollector
+	var collector sortedInSetCollector
 	_, _ = iceberg.VisitExpr(expr, &collector)
 
 	return collector.sets
