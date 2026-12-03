@@ -51,6 +51,10 @@ var ErrWriterClosed = errors.New("writer is closed")
 // [WithRecordBatchBufferSize].
 const rollingDataWriterQueueCapacity = 64
 
+// rollCloseSlots caps how many rolled files a factory finalizes in the
+// background at once. Each holds its last row group in memory until done.
+const rollCloseSlots = 2
+
 // writerFactory manages the creation and lifecycle of RollingDataWriter instances
 // for different partitions, providing shared configuration and coordination
 // across all writers in a partitioned write operation.
@@ -89,6 +93,10 @@ type writerFactory struct {
 	// recordBufferSize overrides the rolling writers' record channel
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
+
+	// rollCloses holds one token per rolled file being finalized in the
+	// background. Nil finalizes every file inline.
+	rollCloses chan struct{}
 
 	// writeWorkers is the fanout worker count of the write; closeAll sizes
 	// its limit from it. Non-positive uses config.EnvConfig.MaxWorkers.
@@ -218,6 +226,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
+		rollCloses:       make(chan struct{}, rollCloseSlots),
 	}
 	for _, apply := range opts {
 		if err := apply(f); err != nil {
@@ -466,6 +475,19 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	var currentWriter tblutils.FileWriter
 	var fileArrowSchema *arrow.Schema // per-file shredded schema; nil => factory default
 
+	// rolled reports the result of the rolled file being finalized in the
+	// background, if any.
+	var rolled chan error
+	waitRolled := func() error {
+		if rolled == nil {
+			return nil
+		}
+		err := <-rolled
+		rolled = nil
+
+		return err
+	}
+
 	// Set only when stream reaches the end of its input and finalizes without
 	// error. The cleanup defer uses it to skip cancelling ctx on the success
 	// path — cancellation is an error-exit signal that unblocks parked senders,
@@ -496,12 +518,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	// closed.
 	defer func() {
 		if rec := recover(); rec != nil {
-			switch e := rec.(type) {
-			case error:
-				r.sendError(fmt.Errorf("panic during rolling data file writing: %w", e))
-			default:
-				r.sendError(fmt.Errorf("panic during rolling data file writing: %v", e))
-			}
+			r.sendError(rollingPanicError(rec))
 		}
 		releaseBuf()
 		if currentWriter != nil {
@@ -516,7 +533,11 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		// noMoreSends makes the buffered set final, and the drain releases it.
 		// recordCh is not closed here: another goroutine may close it via
 		// closeInput (the drain's !ok case ends the loop then), and closing
-		// under a live sender could panic.
+		// under a live sender could panic. A pending rolled file is joined
+		// before the cancel so it finishes as an inline close would have.
+		if err := waitRolled(); err != nil {
+			r.sendError(err)
+		}
 		if !exitedCleanly {
 			r.cancel()
 		}
@@ -536,8 +557,20 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		}
 	}()
 
-	closeWriter := func() error {
+	closeWriter := func(roll bool) error {
+		// One background close per writer keeps its files in order.
+		if err := waitRolled(); err != nil {
+			return err
+		}
 		if currentWriter == nil {
+			return nil
+		}
+		if roll && r.factory.tryRollClose() {
+			rolled = r.closeRolled(currentWriter, outputDataFilesCh)
+			currentWriter = nil
+			fileArrowSchema = nil
+			bootstrapping = r.factory.shredEnabled
+
 			return nil
 		}
 		df, err := currentWriter.Close()
@@ -592,7 +625,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		}
 
 		if allowRoll && currentWriter.BytesWritten() >= r.factory.targetFileSize {
-			return closeWriter()
+			return closeWriter(true)
 		}
 
 		return nil
@@ -627,7 +660,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 			}
 		}
 		if currentWriter != nil && currentWriter.BytesWritten() >= r.factory.targetFileSize {
-			return closeWriter()
+			return closeWriter(true)
 		}
 
 		return nil
@@ -644,7 +677,25 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 			TableProperties:   r.factory.tableProps,
 		},
 	}
-	for record := range r.recordCh {
+	for {
+		var record arrow.RecordBatch
+		var ok bool
+		select {
+		case record, ok = <-r.recordCh:
+		case err := <-rolled:
+			// A rolled file failed: stop now, as an inline close would.
+			rolled = nil
+			if err != nil {
+				r.sendError(err)
+
+				return
+			}
+
+			continue
+		}
+		if !ok {
+			break
+		}
 		converted, err := projection.project(r.ctx, record)
 		record.Release()
 		if err != nil {
@@ -738,7 +789,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 			return
 		}
 	}
-	if err := closeWriter(); err != nil {
+	if err := closeWriter(false); err != nil {
 		r.sendError(err)
 
 		return
@@ -793,6 +844,45 @@ func inferShreddingFromBatches(buf []arrow.RecordBatch, limit int) map[int]arrow
 	}
 
 	return inferred
+}
+
+func (w *writerFactory) tryRollClose() bool {
+	select {
+	case w.rollCloses <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeRolled finalizes fw in the background so the next file can start, and
+// sends its data file to out. The returned channel gets the close error.
+func (r *RollingDataWriter) closeRolled(fw tblutils.FileWriter, out chan<- iceberg.DataFile) chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-r.factory.rollCloses }()
+		defer func() {
+			if rec := recover(); rec != nil {
+				_ = fw.Abort()
+				done <- rollingPanicError(rec)
+			}
+		}()
+		df, err := fw.Close()
+		if err == nil {
+			out <- df
+		}
+		done <- err
+	}()
+
+	return done
+}
+
+func rollingPanicError(rec any) error {
+	if e, ok := rec.(error); ok {
+		return fmt.Errorf("panic during rolling data file writing: %w", e)
+	}
+
+	return fmt.Errorf("panic during rolling data file writing: %v", rec)
 }
 
 func (r *RollingDataWriter) sendError(err error) {
