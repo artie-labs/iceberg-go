@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	stdio "io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1067,11 +1068,18 @@ func TestNonCompatModeStillSendsChecksums(t *testing.T) {
 
 func TestLoadFSReusesConnections(t *testing.T) {
 	tests := []struct {
-		name         string
-		defaultsMode string
+		name           string
+		defaultsMode   string
+		connectTimeout string
+		proxy          bool
 	}{
 		{name: "legacy defaults mode"},
 		{name: "standard defaults mode", defaultsMode: "standard"},
+		{name: "connect timeout", connectTimeout: "5"},
+		{name: "connect timeout standard defaults mode", defaultsMode: "standard", connectTimeout: "5"},
+		{name: "proxy", proxy: true},
+		{name: "proxy standard defaults mode", defaultsMode: "standard", proxy: true},
+		{name: "proxy and connect timeout", proxy: true, connectTimeout: "5"},
 	}
 
 	for _, tt := range tests {
@@ -1092,6 +1100,12 @@ func TestLoadFSReusesConnections(t *testing.T) {
 				io.S3Region:          "us-east-1",
 				io.S3AccessKeyID:     "key",
 				io.S3SecretAccessKey: "secret",
+			}
+			if tt.connectTimeout != "" {
+				props[io.S3ConnectTimeout] = tt.connectTimeout
+			}
+			if tt.proxy {
+				props[io.S3ProxyURI] = srv.URL
 			}
 
 			before := countReadLoops()
@@ -1114,6 +1128,52 @@ func TestLoadFSReusesConnections(t *testing.T) {
 			assert.LessOrEqual(t, countReadLoops()-before, 1)
 		})
 	}
+}
+
+func TestLoadFSEmptyProxyDoesNotShareClient(t *testing.T) {
+	t.Run("empty proxy then no proxy", func(t *testing.T) {
+		t.Setenv("AWS_DEFAULTS_MODE", "")
+		t.Setenv("AWS_MAX_ATTEMPTS", "1")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "5")
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("hello"))
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		read := func(extra map[string]string) (string, error) {
+			props := map[string]string{
+				io.S3EndpointURL:     srv.URL,
+				io.S3Region:          "us-east-1",
+				io.S3AccessKeyID:     "key",
+				io.S3SecretAccessKey: "secret",
+			}
+			maps.Copy(props, extra)
+
+			fs, err := io.LoadFS(t.Context(), props, "s3://bucket/key")
+			if err != nil {
+				return "", err
+			}
+			f, err := fs.Open(t.Context(), "s3://bucket/key")
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+			data, err := stdio.ReadAll(f)
+
+			return string(data), err
+		}
+
+		_, err := read(map[string]string{io.S3ProxyURI: "", io.S3ConnectTimeout: "7"})
+		require.Error(t, err)
+
+		data, err := read(map[string]string{io.S3ConnectTimeout: "7"})
+		require.NoError(t, err)
+		assert.Equal(t, "hello", data)
+	})
 }
 
 func countReadLoops() int {
