@@ -18,7 +18,6 @@
 package dv
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -257,13 +256,15 @@ func (b *RoaringPositionBitmap) serializedSize() uint64 {
 
 // DeserializeRoaringPositionBitmap reads a bitmap from the Iceberg portable format.
 // Format: [count] { [key][bitmap] } .....{[key_n][bitmap_n]}
+//
+// The returned bitmap shares memory with data, so data must not be modified
+// while the bitmap or any bitmap merged from it is in use. Mutating the
+// returned bitmap copies the affected containers and leaves data unchanged.
 func DeserializeRoaringPositionBitmap(data []byte) (*RoaringPositionBitmap, error) {
-	r := bytes.NewReader(data)
-
-	var count uint64
-	if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
-		return nil, fmt.Errorf("read bitmap count: %w", err)
+	if len(data) < 8 {
+		return nil, fmt.Errorf("read bitmap count: %w", io.ErrUnexpectedEOF)
 	}
+	count := binary.LittleEndian.Uint64(data)
 	if count > maxBitmapCount {
 		return nil, fmt.Errorf("bitmap count %d exceeds maximum allowed %d", count, maxBitmapCount)
 	}
@@ -271,28 +272,30 @@ func DeserializeRoaringPositionBitmap(data []byte) (*RoaringPositionBitmap, erro
 	b := &RoaringPositionBitmap{
 		bitmaps: make(map[uint32]*roaring.Bitmap, count),
 	}
+	off := 8
 	var lastKey uint32
-	hasLastKey := false
 
 	for i := range count {
-		var key uint32
-		if err := binary.Read(r, binary.LittleEndian, &key); err != nil {
-			return nil, fmt.Errorf("read key %d: %w", i, err)
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("read key %d: %w", i, io.ErrUnexpectedEOF)
 		}
-		if hasLastKey && key <= lastKey {
+		key := binary.LittleEndian.Uint32(data[off:])
+		off += 4
+		if i > 0 && key <= lastKey {
 			return nil, fmt.Errorf("keys must be ascending: got %d after %d", key, lastKey)
 		}
 
 		bm := roaring.New()
-		if _, err := bm.ReadFrom(r); err != nil {
+		n, err := bm.FromBuffer(data[off:])
+		if err != nil {
 			return nil, fmt.Errorf("read bitmap for key %d: %w", key, err)
 		}
+		off += int(n)
 		b.bitmaps[key] = bm
 		lastKey = key
-		hasLastKey = true
 	}
-	if r.Len() != 0 {
-		return nil, fmt.Errorf("trailing data after bitmaps: %d bytes", r.Len())
+	if off != len(data) {
+		return nil, fmt.Errorf("trailing data after bitmaps: %d bytes", len(data)-off)
 	}
 
 	return b, nil

@@ -454,6 +454,63 @@ func TestDeserializeDVAllContainerTypes(t *testing.T) {
 	assert.True(t, bm.Contains((uint64(1)<<32)|131073))
 }
 
+// Why: a deserialized DV shares memory with its input buffer, so mutating it
+// must copy containers instead of writing into the buffer.
+// Condition: a DV with array, run and bitmap containers in two buckets,
+// changed through every RoaringPositionBitmap mutator.
+// Assertion: the input buffer is unchanged and the bitmap has the new positions.
+func TestDeserializeDVMutationsLeaveInputUnchanged(t *testing.T) {
+	data := readDVTestData(t, "all-container-types-position-index.bin")
+	snapshot := bytes.Clone(data)
+	positions := []uint64{6, 65536, 131072, 1<<32 | 11}
+
+	for _, tt := range []struct {
+		name   string
+		mutate func(*RoaringPositionBitmap)
+	}{
+		{name: "set", mutate: func(bm *RoaringPositionBitmap) {
+			for _, pos := range positions {
+				bm.Set(pos)
+			}
+		}},
+		{name: "set range", mutate: func(bm *RoaringPositionBitmap) {
+			for _, pos := range positions {
+				bm.SetRange(pos, pos+1)
+			}
+		}},
+		{name: "or into deserialized", mutate: func(bm *RoaringPositionBitmap) {
+			other := NewRoaringPositionBitmap()
+			for _, pos := range positions {
+				other.Set(pos)
+			}
+			bm.Or(other)
+		}},
+		{name: "or into fresh then set", mutate: func(bm *RoaringPositionBitmap) {
+			merged := NewRoaringPositionBitmap()
+			merged.Or(bm)
+			for _, pos := range positions {
+				merged.Set(pos)
+			}
+			*bm = *merged
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bm, err := DeserializeDV(data, -1)
+			require.NoError(t, err)
+
+			tt.mutate(bm)
+			_, err = SerializeDV(bm)
+			require.NoError(t, err)
+
+			assert.Equal(t, snapshot, data)
+			assert.Equal(t, int64(132561+len(positions)), bm.Cardinality())
+			for _, pos := range positions {
+				assert.True(t, bm.Contains(pos))
+			}
+		})
+	}
+}
+
 // Why: validates DV decoding with values that span both small and large 32-bit ranges in a single key.
 // Condition: Java-produced DV with positions [100, 101, 2147483747, 2147483748].
 // Assertion: cardinality is 4, all positions present, adjacent unset positions absent.

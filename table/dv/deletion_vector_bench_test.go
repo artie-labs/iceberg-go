@@ -73,6 +73,58 @@ func BenchmarkSerializeDV(b *testing.B) {
 	}
 }
 
+var benchmarkDeserializedDV *RoaringPositionBitmap
+
+func BenchmarkDeserializeDV(b *testing.B) {
+	for _, tt := range []struct {
+		name  string
+		build func(*RoaringPositionBitmap)
+	}{
+		{name: "array-1k", build: func(bm *RoaringPositionBitmap) {
+			for i := range uint64(1_000) {
+				bm.Set(i * 1_024)
+			}
+		}},
+		{name: "array-100k", build: func(bm *RoaringPositionBitmap) {
+			for i := range uint64(100_000) {
+				bm.Set(i * 32)
+			}
+		}},
+		{name: "bitmap-1m", build: func(bm *RoaringPositionBitmap) {
+			for i := range uint64(1_000_000) {
+				bm.Set(i * 4)
+			}
+		}},
+		{name: "runs-4-buckets", build: func(bm *RoaringPositionBitmap) {
+			for key := range uint64(4) {
+				for i := range uint64(1_000) {
+					start := key<<32 + i*10_000
+					bm.SetRange(start, start+5_000)
+				}
+			}
+		}},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			bitmap := NewRoaringPositionBitmap()
+			tt.build(bitmap)
+			data, err := SerializeDV(bitmap)
+			if err != nil {
+				b.Fatal(err)
+			}
+			want := bitmap.Cardinality()
+
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				benchmarkDeserializedDV, err = DeserializeDV(data, want)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkReadDVs(b *testing.B) {
 	for _, numDVs := range []int{2, 16, 64} {
 		b.Run(fmt.Sprintf("dvs=%d", numDVs), func(b *testing.B) {
