@@ -28,11 +28,12 @@ import (
 	"github.com/twmb/avro"
 )
 
-// defaultSchemaCacheSize is the initial capacity of dataFileSchemaCache.
-// 8192 covers a few thousand active tables (each contributing 1–3 entries
-// for its partition spec × format version) which is what a long-running
-// consumer like a server-side compaction service typically sees.
-// SetSchemaCacheSize tunes this at runtime.
+// defaultSchemaCacheSize is the initial capacity of dataFileSchemaCache,
+// which NewManifestWriter and the DataFile codec share. Entries are keyed
+// by partition shape and format version, not by table, so all
+// unpartitioned tables share one entry per version. Each entry retains
+// about 100 KiB, so a full cache holds up to about 1 GiB. SetSchemaCacheSize
+// tunes this at runtime.
 const defaultSchemaCacheSize = 8192
 
 func init() {
@@ -280,13 +281,14 @@ func mustNewSchemaCache(size int) *lru.Cache[dataFileSchemaCacheKey, *dataFileSc
 }
 
 // SetSchemaCacheSize resizes the manifest-entry schema cache used by
-// the DataFile codec. The default capacity is sized for a few thousand
-// active partition specs; long-running consumers with larger working
-// sets (e.g. a compaction service touching many tables) should raise
-// it. Existing entries are preserved on grow; on shrink, least-recently
-// used entries are evicted down to the new size. Safe to call concurrently
-// with codec operations: the underlying golang-lru/v2 cache serializes Resize
-// against Get/Add through the same mutex.
+// NewManifestWriter and the DataFile codec. Each entry retains about
+// 100 KiB. Processes with many distinct partition shapes can raise it
+// to avoid rebuilding schemas, or lower it to bound memory. A miss
+// rebuilds and reparses the schema. Existing entries are preserved on
+// grow; on shrink, least-recently used entries are evicted down to the
+// new size. Safe to call concurrently with codec operations
+// and NewManifestWriter: the underlying golang-lru/v2 cache serializes
+// Resize against Get/Add through the same mutex.
 func SetSchemaCacheSize(size int) error {
 	if size <= 0 {
 		return fmt.Errorf("iceberg: SetSchemaCacheSize: size must be positive, got %d", size)
