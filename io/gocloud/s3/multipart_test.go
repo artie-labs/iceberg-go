@@ -114,7 +114,7 @@ func writeToFakeS3(tb testing.TB, fake *fakeMultipartS3, opts *blob.WriterOption
 
 func TestS3WriterOptions(t *testing.T) {
 	t.Run("writer options reach the multipart upload", func(t *testing.T) {
-		fake := &fakeMultipartS3{latency: 50 * time.Millisecond, bytesPerSec: 1 << 30}
+		fake := &fakeMultipartS3{latency: 500 * time.Millisecond, bytesPerSec: 1 << 30}
 		writeToFakeS3(t, fake, &blob.WriterOptions{BufferSize: 5 << 20, MaxConcurrency: 3}, bytes.Repeat([]byte{1}, 40<<20))
 
 		require.Len(t, fake.partSizes, 8)
@@ -125,7 +125,7 @@ func TestS3WriterOptions(t *testing.T) {
 	})
 
 	t.Run("LoadFS sends more than 5 parts at a time", func(t *testing.T) {
-		fake := &fakeMultipartS3{latency: 50 * time.Millisecond, bytesPerSec: 1 << 30}
+		fake := &fakeMultipartS3{latency: 500 * time.Millisecond, bytesPerSec: 1 << 30}
 		srv := httptest.NewServer(fake)
 		defer srv.Close()
 		fsys, err := io.LoadFS(t.Context(), fakeS3Props(srv.URL), "s3://bucket/data")
