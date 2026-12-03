@@ -1070,3 +1070,64 @@ func TestConflictManifestIOStopsCachingAtByteLimit(t *testing.T) {
 	assert.NotContains(t, cache.files, manifestPath)
 	assert.Equal(t, int64(maxConflictManifestCacheBytes-1), cache.cachedBytes)
 }
+
+func TestConflictValidationSkipsManifestsSnapshotDidNotWrite(t *testing.T) {
+	tio := newTrackingCallsIO()
+	dir := filepath.ToSlash(t.TempDir())
+	baseID, appendID, rewriteID := int64(1), int64(2), int64(3)
+	basePath := filepath.Join(dir, "base-manifest.avro")
+	appendPath := filepath.Join(dir, "append-manifest.avro")
+	rewritePath := filepath.Join(dir, "rewrite-manifest.avro")
+	appendListPath := filepath.Join(dir, "append-list.avro")
+	rewriteListPath := filepath.Join(dir, "rewrite-list.avro")
+	appendedData := filepath.Join(dir, "appended.parquet")
+
+	baseMF := writeManifest(t, tio.trackingIO, baseID, 1, basePath, filepath.Join(dir, "base.parquet"))
+	appendMF := writeManifest(t, tio.trackingIO, appendID, 2, appendPath, appendedData)
+	writeManifestList(t, tio.trackingIO, appendID, appendListPath, []iceberg.ManifestFile{appendMF, baseMF})
+
+	// A rewrite_manifests snapshot carries both files as EXISTING entries that
+	// keep their original snapshot IDs, in a manifest stamped with its own ID.
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	var buf bytes.Buffer
+	cnt := &internal.CountingWriter{W: &buf}
+	writer, err := iceberg.NewManifestWriter(2, cnt, *iceberg.UnpartitionedSpec, schema, rewriteID)
+	require.NoError(t, err)
+	for _, mf := range []iceberg.ManifestFile{appendMF, baseMF} {
+		for entry, err := range mf.Entries(t.Context(), tio.trackingIO, false) {
+			require.NoError(t, err)
+			require.NoError(t, writer.Existing(entry))
+		}
+	}
+	rewriteMF, err := writer.ToManifestFile(rewritePath, cnt.Count)
+	require.NoError(t, err)
+	require.NoError(t, tio.trackingIO.WriteFile(t.Context(), rewritePath, buf.Bytes()))
+	writeManifestList(t, tio.trackingIO, rewriteID, rewriteListPath, []iceberg.ManifestFile{rewriteMF})
+
+	ctx := &conflictContext{
+		ctx: t.Context(),
+		fs:  &conflictValidationStatIO{trackingCallsIO: tio},
+		concurrent: []Snapshot{
+			{SnapshotID: rewriteID, ManifestList: rewriteListPath},
+			{SnapshotID: appendID, ManifestList: appendListPath},
+		},
+	}
+	var visited []string
+	require.NoError(t, ctx.forEachAddedEntry(iceberg.ManifestContentData, func(snap Snapshot, entry iceberg.ManifestEntry) error {
+		assert.Equal(t, appendID, snap.SnapshotID)
+		visited = append(visited, entry.DataFile().FilePath())
+
+		return nil
+	}))
+
+	t.Run("finds the added file", func(t *testing.T) {
+		assert.Equal(t, []string{appendedData}, visited)
+	})
+	t.Run("does not read manifests the snapshot did not write", func(t *testing.T) {
+		assert.Equal(t, 1, tio.openCount[appendPath])
+		assert.Zero(t, tio.openCount[basePath])
+		assert.Zero(t, tio.openCount[rewritePath])
+	})
+}

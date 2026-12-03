@@ -481,16 +481,18 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 	}, nil
 }
 
-// forEachEntryInSnapshot visits entries in the selected manifest content
-// whose status matches includeStatus and whose entry snapshot ID matches
-// snap. Entry snapshot IDs provide attribution across manifest rewrites,
-// which may carry entries from an earlier snapshot in a newer manifest.
+// forEachEntryInSnapshot visits the ADDED entries, plus the DELETED entries
+// when withDeleted is set, that snap wrote in the selected manifest content.
+// Writers stamp ADDED and DELETED entries with the ID of the snapshot that
+// writes the manifest, so only manifests snap wrote can hold them; manifests
+// it inherited are skipped without reading. A manifest rewrite may still carry
+// entries from an earlier snapshot, so each entry's snapshot ID is checked too.
 //
 // The visitor returns early if the callback returns a non-nil error.
 func (c *conflictContext) forEachEntryInSnapshot(
 	snap Snapshot,
 	content iceberg.ManifestContent,
-	includeStatus func(iceberg.ManifestEntryStatus) bool,
+	withDeleted bool,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
 	manifests, err := c.manifestsFor(snap)
@@ -501,12 +503,18 @@ func (c *conflictContext) forEachEntryInSnapshot(
 		if content >= 0 && mf.ManifestContent() != content {
 			continue
 		}
+		if mf.SnapshotID() != snap.SnapshotID || (!mf.HasAddedFiles() && (!withDeleted || mf.DeletedDataFiles() == 0)) {
+			continue
+		}
 
 		for entry, err := range mf.Entries(c.ctx, c.manifestReadIO(), false) {
 			if err != nil {
 				return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
 			}
-			if entry.SnapshotID() != snap.SnapshotID || !includeStatus(entry.Status()) {
+			if entry.SnapshotID() != snap.SnapshotID {
+				continue
+			}
+			if status := entry.Status(); status != iceberg.EntryStatusADDED && (!withDeleted || status != iceberg.EntryStatusDELETED) {
 				continue
 			}
 			if err := visit(snap, entry); err != nil {
@@ -519,12 +527,10 @@ func (c *conflictContext) forEachEntryInSnapshot(
 }
 
 // forEachAddedEntry visits every ADDED entry attributed to a concurrent
-// snapshot. A manifest rewrite may carry an entry from an earlier snapshot,
-// so attribution uses the entry snapshot ID instead of the manifest snapshot ID.
+// snapshot.
 func (c *conflictContext) forEachAddedEntry(content iceberg.ManifestContent, visit func(Snapshot, iceberg.ManifestEntry) error) error {
 	for _, snap := range c.concurrent {
-		if err := c.forEachEntryInSnapshot(snap, content,
-			func(status iceberg.ManifestEntryStatus) bool { return status == iceberg.EntryStatusADDED }, visit); err != nil {
+		if err := c.forEachEntryInSnapshot(snap, content, false, visit); err != nil {
 			return err
 		}
 	}
@@ -540,9 +546,7 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 	content iceberg.ManifestContent,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
-	return c.forEachEntryInSnapshot(snap, content, func(status iceberg.ManifestEntryStatus) bool {
-		return status == iceberg.EntryStatusADDED || status == iceberg.EntryStatusDELETED
-	}, visit)
+	return c.forEachEntryInSnapshot(snap, content, true, visit)
 }
 
 // validateDataFilesExist verifies that every file path in
@@ -822,7 +826,8 @@ func validateAddedDataFilesMatchingFilter(
 			return fmt.Errorf("loading manifests for concurrent snapshot %d: %w", snap.SnapshotID, err)
 		}
 		for _, mf := range manifests {
-			if mf.ManifestContent() != iceberg.ManifestContentData {
+			// Only manifests snap wrote can hold its ADDED entries.
+			if mf.ManifestContent() != iceberg.ManifestContentData || mf.SnapshotID() != snap.SnapshotID || !mf.HasAddedFiles() {
 				continue
 			}
 

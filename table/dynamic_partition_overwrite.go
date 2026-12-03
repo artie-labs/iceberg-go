@@ -170,6 +170,9 @@ func validateDynamicOverwriteConflicts(
 			return fmt.Errorf("dynamic partition overwrite: concurrent manifests for snapshot %d: %w", snapshot.SnapshotID, err)
 		}
 		for _, manifest := range manifests {
+			if manifest.SnapshotID() != snapshot.SnapshotID || (!manifest.HasAddedFiles() && manifest.DeletedDataFiles() == 0) {
+				continue
+			}
 			for entry, err := range manifest.Entries(cc.ctx, cc.manifestReadIO(), false) {
 				if err != nil {
 					return fmt.Errorf("dynamic partition overwrite: read concurrent manifest %s: %w", manifest.FilePath(), err)
