@@ -30,9 +30,12 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/require"
@@ -369,8 +372,76 @@ func writeIDEqualityDeletes(tb testing.TB, path string, ids ...int64) iceberg.Da
 	return builder.EqualityFieldIDs([]int{1}).Build()
 }
 
+var rowFilterTypedFileSchema = iceberg.NewSchema(0,
+	iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	iceberg.NestedField{ID: 2, Name: "i", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+	iceberg.NestedField{ID: 3, Name: "f", Type: iceberg.PrimitiveTypes.Float32, Required: true},
+	iceberg.NestedField{ID: 4, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp, Required: true},
+	iceberg.NestedField{ID: 5, Name: "tsns", Type: iceberg.PrimitiveTypes.TimestampNs, Required: true},
+	iceberg.NestedField{ID: 6, Name: "dec", Type: iceberg.MustDecimalTypeOf(10, 2), Required: true},
+	iceberg.NestedField{ID: 7, Name: "v", Type: iceberg.VariantType{}, Required: true},
+	iceberg.NestedField{ID: 8, Name: "payload", Type: iceberg.PrimitiveTypes.String, Required: true},
+)
+
+// rowFilterTypedTableSchema promotes i to long and f to double.
+var rowFilterTypedTableSchema = func() *iceberg.Schema {
+	fields := rowFilterTypedFileSchema.Fields()
+	fields[1].Type = iceberg.PrimitiveTypes.Int64
+	fields[2].Type = iceberg.PrimitiveTypes.Float64
+
+	return iceberg.NewSchema(0, fields...)
+}()
+
+// rowFilterTypedTS is the timestamp, in microseconds, of row i.
+func rowFilterTypedTS(i int) int64 { return 1_700_000_000_000_000 + int64(i)*1000 }
+
+// writeRowFilterTypedParquet writes 4 groups whose values all grow with the
+// row id, without statistics or dictionaries.
+func writeRowFilterTypedParquet(tb testing.TB, path string) iceberg.DataFile {
+	tb.Helper()
+
+	arrSchema, err := SchemaToArrowSchema(rowFilterTypedFileSchema, nil, true, false)
+	require.NoError(tb, err)
+	bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrSchema)
+	defer bldr.Release()
+	padding := strings.Repeat("x", 120)
+	n := 4 * rowFilterTestGroupRows
+	for i := range n {
+		bldr.Field(0).(*array.Int64Builder).Append(int64(i))
+		bldr.Field(1).(*array.Int32Builder).Append(int32(i))
+		bldr.Field(2).(*array.Float32Builder).Append(float32(i))
+		bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(rowFilterTypedTS(i)))
+		bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(rowFilterTypedTS(i) * 1000))
+		bldr.Field(5).(*array.Decimal128Builder).Append(decimal128.FromI64(int64(i)))
+		var vb variant.Builder
+		require.NoError(tb, vb.Append(map[string]any{"a": int64(i)}))
+		v, err := vb.Build()
+		require.NoError(tb, err)
+		bldr.Field(6).(*extensions.VariantBuilder).Append(v)
+		bldr.Field(7).(*array.StringBuilder).Append(fmt.Sprintf("%d-%s", i, padding))
+	}
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+
+	fo, err := iceio.LocalFS{}.Create(context.Background(), path)
+	require.NoError(tb, err)
+	props := parquet.NewWriterProperties(
+		parquet.WithMaxRowGroupLength(rowFilterTestGroupRows),
+		parquet.WithDictionaryDefault(false),
+		parquet.WithStats(false),
+	)
+	require.NoError(tb, pqarrow.WriteTable(tbl, fo, rowFilterTestGroupRows, props, pqarrow.DefaultWriterProps()))
+
+	return &mockDataFile{path: path, contentType: iceberg.EntryContentData, format: iceberg.ParquetFile, count: int64(n)}
+}
+
 func TestScanRowFilterShapesMatchRowByRow(t *testing.T) {
-	const hot = 2 * rowFilterTestGroupRows
+	const (
+		groupRows = rowFilterTestGroupRows
+		hot       = 2 * groupRows
+	)
 	notZero := iceberg.NotEqualTo(iceberg.Reference("n"), int64(0))
 	notZeroWant := func(r rowFilterShapeRow, _ int) bool { return r.inHot2 && !r.nNull }
 
@@ -381,6 +452,7 @@ func TestScanRowFilterShapesMatchRowByRow(t *testing.T) {
 		caseInsensitive bool
 		nameMapping     bool
 		deletes         bool
+		typed           bool
 	}{
 		{name: "not equal drops nulls", filter: notZero, want: notZeroWant},
 		{
@@ -430,26 +502,76 @@ func TestScanRowFilterShapesMatchRowByRow(t *testing.T) {
 			name: "position and equality deletes after skipped groups", filter: notZero, deletes: true,
 			want: func(r rowFilterShapeRow, id int) bool { return notZeroWant(r, id) && id != hot+8 && id != hot+9 },
 		},
+		{
+			name: "int promoted to long", typed: true,
+			filter: iceberg.GreaterThanEqual(iceberg.Reference("i"), int64(3*groupRows)),
+			want:   func(_ rowFilterShapeRow, id int) bool { return id >= 3*groupRows },
+		},
+		{
+			name: "float promoted to double", typed: true,
+			filter: iceberg.LessThan(iceberg.Reference("f"), float64(groupRows)-0.5),
+			want:   func(_ rowFilterShapeRow, id int) bool { return id < groupRows },
+		},
+		{
+			name: "timestamp bound between groups", typed: true,
+			filter: iceberg.GreaterThan(iceberg.Reference("ts"), iceberg.Timestamp(rowFilterTypedTS(2*groupRows-1)+500)),
+			want:   func(_ rowFilterShapeRow, id int) bool { return id >= 2*groupRows },
+		},
+		{
+			name: "timestamp_ns bound between groups", typed: true,
+			filter: iceberg.LessThanEqual(iceberg.Reference("tsns"), iceberg.TimestampNano(rowFilterTypedTS(groupRows)*1000-1)),
+			want:   func(_ rowFilterShapeRow, id int) bool { return id < groupRows },
+		},
+		{
+			name: "decimal", typed: true,
+			filter: iceberg.GreaterThan(iceberg.Reference("dec"),
+				iceberg.Decimal{Val: decimal128.FromI64(int64(3*groupRows + 5)), Scale: 2}),
+			want: func(_ rowFilterShapeRow, id int) bool { return id > 3*groupRows+5 },
+		},
+		{
+			name: "variant extract", typed: true,
+			filter: iceberg.LiteralPredicate(iceberg.OpGTEQ, iceberg.Extract("v", "$.a", iceberg.PrimitiveTypes.Int64),
+				iceberg.NewLiteral(int64(3*groupRows))),
+			want: func(_ rowFilterShapeRow, id int) bool { return id >= 3*groupRows },
+		},
+		{
+			name: "or matching different groups", typed: true,
+			filter: iceberg.NewOr(iceberg.EqualTo(iceberg.Reference("i"), int64(groupRows+3)),
+				iceberg.EqualTo(iceberg.Reference("i"), int64(3*groupRows+4))),
+			want: func(_ rowFilterShapeRow, id int) bool { return id == groupRows+3 || id == 3*groupRows+4 },
+		},
+		{
+			name: "not", typed: true,
+			filter: iceberg.NewNot(iceberg.LessThan(iceberg.Reference("i"), int64(3*groupRows))),
+			want:   func(_ rowFilterShapeRow, id int) bool { return id >= 3*groupRows },
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "data.parquet")
-			data := writeRowFilterShapeParquet(t, path, !tc.nameMapping)
+			tableSchema := rowFilterShapeTableSchema
+			var data iceberg.DataFile
+			if tc.typed {
+				tableSchema = rowFilterTypedTableSchema
+				data = writeRowFilterTypedParquet(t, path)
+			} else {
+				data = writeRowFilterShapeParquet(t, path, !tc.nameMapping)
+			}
 			props := iceberg.Properties{PropertyFormatVersion: "3"}
 			if tc.nameMapping {
 				mapping, err := json.Marshal(rowFilterShapeTableSchema.NameMapping())
 				require.NoError(t, err)
 				props[DefaultNameMappingKey] = string(mapping)
 			}
-			meta, err := NewMetadata(rowFilterShapeTableSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, t.TempDir(), props)
+			meta, err := NewMetadata(tableSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, t.TempDir(), props)
 			require.NoError(t, err)
 			caseSensitive := !tc.caseInsensitive
-			bound, err := iceberg.BindExpr(rowFilterShapeTableSchema, tc.filter, caseSensitive)
+			bound, err := iceberg.BindExpr(tableSchema, tc.filter, caseSensitive)
 			require.NoError(t, err)
 			scan := &arrowScan{
 				fs:              iceio.LocalFS{},
 				metadata:        meta,
-				scanSchema:      rowFilterShapeTableSchema,
-				projectedSchema: rowFilterShapeTableSchema,
+				scanSchema:      tableSchema,
+				projectedSchema: tableSchema,
 				boundRowFilter:  bound,
 				caseSensitive:   caseSensitive,
 				rowLimit:        -1,
