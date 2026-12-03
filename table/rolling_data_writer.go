@@ -528,12 +528,13 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		// noMoreSends makes the buffered set final, and the drain releases it.
 		// recordCh is not closed here: another goroutine may close it via
 		// closeInput (the drain's !ok case ends the loop then), and closing
-		// under a live sender could panic.
-		if !exitedCleanly {
-			r.cancel()
-		}
+		// under a live sender could panic. A pending rolled file is joined
+		// before the cancel so it finishes as an inline close would have.
 		if err := waitRolled(); err != nil {
 			r.sendError(err)
+		}
+		if !exitedCleanly {
+			r.cancel()
 		}
 		r.sendMu.Lock()
 		defer r.sendMu.Unlock()
@@ -660,7 +661,25 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		return nil
 	}
 
-	for record := range r.recordCh {
+	for {
+		var record arrow.RecordBatch
+		var ok bool
+		select {
+		case record, ok = <-r.recordCh:
+		case err := <-rolled:
+			// A rolled file failed: stop now, as an inline close would.
+			rolled = nil
+			if err != nil {
+				r.sendError(err)
+
+				return
+			}
+
+			continue
+		}
+		if !ok {
+			break
+		}
 		converted, err := toRequestedSchema(r.ctx, r.factory.fileSchema,
 			r.factory.taskSchema, record, SchemaOptions{
 				DowncastTimestamp: true,
@@ -835,7 +854,11 @@ func (r *RollingDataWriter) closeRolled(fw tblutils.FileWriter, out chan<- icebe
 		defer func() {
 			if rec := recover(); rec != nil {
 				_ = fw.Abort()
-				done <- fmt.Errorf("panic during rolling data file writing: %v", rec)
+				if e, ok := rec.(error); ok {
+					done <- fmt.Errorf("panic during rolling data file writing: %w", e)
+				} else {
+					done <- fmt.Errorf("panic during rolling data file writing: %v", rec)
+				}
 			}
 		}()
 		df, err := fw.Close()

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,6 +72,47 @@ func (w *uploadOnCloseWriter) Close() error {
 	}
 
 	return nil
+}
+
+// overlapFS records whether the first file was still closing when the second
+// file was created, which only happens when the first close runs in the
+// background.
+type overlapFS struct {
+	iceio.LocalFS
+
+	secondCreated chan struct{}
+	overlapped    atomic.Bool
+}
+
+func (f *overlapFS) Create(ctx context.Context, name string) (iceio.FileWriter, error) {
+	w, err := f.LocalFS.Create(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case strings.HasSuffix(name, "-00001.parquet"):
+		return &overlapWriter{FileWriter: w, fs: f}, nil
+	case strings.HasSuffix(name, "-00002.parquet"):
+		close(f.secondCreated)
+	}
+
+	return w, nil
+}
+
+type overlapWriter struct {
+	iceio.FileWriter
+
+	fs *overlapFS
+}
+
+func (w *overlapWriter) Close() error {
+	select {
+	case <-w.fs.secondCreated:
+		w.fs.overlapped.Store(true)
+	case <-time.After(5 * time.Second):
+	}
+
+	return w.FileWriter.Close()
 }
 
 var rollTestSchema = arrow.NewSchema([]arrow.Field{
@@ -159,6 +201,17 @@ func TestRollingDataWriterBackgroundRollClose(t *testing.T) {
 			require.True(t, strings.HasSuffix(df.FilePath(), fmt.Sprintf("-%05d.parquet", i+1)), df.FilePath())
 			require.EqualValues(t, 100, df.Count())
 		}
+	})
+
+	t.Run("closes a rolled file while the next file is written", func(t *testing.T) {
+		fs := &overlapFS{secondCreated: make(chan struct{})}
+		factory := newRollTestFactory(t, fs, 1)
+		defer factory.stopCount()
+
+		files, err := writeRolled(factory, record, 3)
+		require.NoError(t, err)
+		require.Len(t, files, 3)
+		require.True(t, fs.overlapped.Load())
 	})
 
 	t.Run("returns the error of a rolled file", func(t *testing.T) {
