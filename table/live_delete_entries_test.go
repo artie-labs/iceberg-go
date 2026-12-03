@@ -60,9 +60,7 @@ func (f *deleteManifestIO) Open(ctx context.Context, name string) (iceio.File, e
 func writeDeleteManifests(tb testing.TB, mem *iceio.MemFS, liveCount, deadCount, perManifest int) Snapshot {
 	tb.Helper()
 
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-	)
+	schema := simpleSchema()
 	spec := *iceberg.UnpartitionedSpec
 	snapshotID := int64(1)
 	seq := int64(1)
@@ -136,10 +134,9 @@ func TestLiveDeleteEntries(t *testing.T) {
 		for _, err := range snap.liveDeleteEntries(t.Context(), fs) {
 			require.NoError(t, err)
 		}
-		for _, path := range fs.opened {
-			require.NotContains(t, path, "dead-")
-		}
-		require.Len(t, fs.opened, 3)
+		require.ElementsMatch(t, []string{
+			"mem://metadata/snap.avro", "mem://metadata/live-00.avro", "mem://metadata/live-01.avro",
+		}, fs.opened)
 	})
 
 	t.Run("returns read errors", func(t *testing.T) {
@@ -163,10 +160,7 @@ func BenchmarkReadDeletesLiveManifests(b *testing.B) {
 	mem := iceio.NewMemFS()
 	snap := writeDeleteManifests(b, mem, 32, 8, 50)
 
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-	)
-	meta, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, "mem://table",
+	meta, err := NewMetadata(simpleSchema(), iceberg.UnpartitionedSpec, UnsortedSortOrder, "mem://table",
 		iceberg.Properties{PropertyFormatVersion: "2"})
 	require.NoError(b, err)
 	builder, err := MetadataBuilderFromBase(meta, "")

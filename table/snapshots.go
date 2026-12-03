@@ -571,16 +571,14 @@ func (s Snapshot) entries(ctx context.Context, fio iceio.IO, manifestContent ice
 	}
 }
 
-// maxConcurrentDeleteManifestReads bounds how many delete manifests
-// liveDeleteEntries reads at the same time.
-const maxConcurrentDeleteManifestReads = 8
-
 // liveDeleteEntries yields the live entries of the snapshot's delete
 // manifests in manifest order, like entries(ctx, fio, ManifestContentDeletes, true).
-// It reads up to maxConcurrentDeleteManifestReads manifests at a time and
-// skips manifests with no added or existing files, which hold only DELETED
-// entries. No read is in flight while it yields.
+// It reads up to 8 manifests at a time and skips manifests with no added or
+// existing files, which hold only DELETED entries. No read is in flight while
+// it yields.
 func (s Snapshot) liveDeleteEntries(ctx context.Context, fio iceio.IO) iter.Seq2[iceberg.ManifestEntry, error] {
+	const maxConcurrentManifests = 8
+
 	return func(yield func(iceberg.ManifestEntry, error) bool) {
 		manifests, err := s.Manifests(ctx, fio)
 		if err != nil {
@@ -597,7 +595,7 @@ func (s Snapshot) liveDeleteEntries(ctx context.Context, fio iceio.IO) iter.Seq2
 			}
 		}
 
-		for window := range slices.Chunk(live, maxConcurrentDeleteManifestReads) {
+		for window := range slices.Chunk(live, maxConcurrentManifests) {
 			read := make([][]iceberg.ManifestEntry, len(window))
 			g, gctx := errgroup.WithContext(ctx)
 			for i, m := range window {
