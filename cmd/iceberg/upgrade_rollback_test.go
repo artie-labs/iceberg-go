@@ -32,6 +32,7 @@ import (
 	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 func TestSpecURL(t *testing.T) {
@@ -773,7 +774,7 @@ type exitSentinel struct{}
 // is re-exec'd with icebergCLISubprocessEnv set, it runs the real CLI main()
 // instead of the test suite, letting tests assert end-to-end behavior such as
 // argument-validation ordering relative to catalog initialization. In the normal
-// (non-subprocess) case it just runs the tests.
+// (non-subprocess) case it runs the tests and fails on leaked goroutines.
 func TestMain(m *testing.M) {
 	if os.Getenv(icebergCLISubprocessEnv) == "1" {
 		main()
@@ -781,7 +782,7 @@ func TestMain(m *testing.M) {
 		return
 	}
 
-	os.Exit(m.Run())
+	goleak.VerifyTestMain(m)
 }
 
 const icebergCLISubprocessEnv = "ICEBERG_CLI_TEST_SUBPROCESS"
