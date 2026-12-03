@@ -105,6 +105,18 @@ func BenchmarkKeepMaskForRange(b *testing.B) {
 				bitmap.SetRange(63<<16, 63<<16+2_000)
 			},
 		},
+		{
+			// 16384 containers ahead of the range.
+			name: "array_clusters_3_chunks_deep", start: 1<<30 + 2_311, length: batchSize,
+			setup: func(bitmap *RoaringPositionBitmap) {
+				for pos := uint64(0); pos < 1<<30; pos += 1 << 16 {
+					bitmap.Set(pos)
+				}
+				bitmap.SetRange(1<<30+2_311, 1<<30+6_311)
+				bitmap.SetRange(1<<30+1<<16, 1<<30+1<<16+4_000)
+				bitmap.SetRange(1<<30+2<<16, 1<<30+2<<16+2_000)
+			},
+		},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			bitmap := NewRoaringPositionBitmap()
