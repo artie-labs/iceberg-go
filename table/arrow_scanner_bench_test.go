@@ -847,3 +847,43 @@ func BenchmarkArrowScanRowLimit(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkArrowScanOneTaskReadAhead scans one file with a row filter. With
+// idle workers (concurrency above the task count) the next batch is decoded
+// while the filter runs on the current one.
+func BenchmarkArrowScanOneTaskReadAhead(b *testing.B) {
+	metadata, fs, tasks, _, _ := benchmarkSplitParquetScanWithRowGroups(b, 8, 131072)
+	filter, err := iceberg.BindExpr(metadata.CurrentSchema(),
+		iceberg.NotEqualTo(iceberg.Reference("payload"), "payload-1"), true)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	for _, concurrency := range []int{1, 8} {
+		b.Run(fmt.Sprintf("concurrency_%d", concurrency), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				scan := &arrowScan{
+					fs:              fs,
+					metadata:        metadata,
+					scanSchema:      metadata.CurrentSchema(),
+					projectedSchema: metadata.CurrentSchema(),
+					boundRowFilter:  filter,
+					caseSensitive:   true,
+					rowLimit:        -1,
+					concurrency:     concurrency,
+				}
+				_, records, err := scan.GetRecords(context.Background(), tasks)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for record, err := range records {
+					if err != nil {
+						b.Fatal(err)
+					}
+					record.Release()
+				}
+			}
+		})
+	}
+}
