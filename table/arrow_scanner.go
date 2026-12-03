@@ -3017,25 +3017,13 @@ func canReuseProjection(requested, fileSchema *iceberg.Schema, input, output *ar
 	// Cheap Arrow checks first, so input that does not qualify is rejected
 	// before the Iceberg schema walk.
 	for i, field := range fields {
-		if _, primitive := field.Type.(iceberg.PrimitiveType); !primitive && !allowNested {
-			return false
-		}
 		source, target := input.Field(i), output.Field(i)
 		if source.Name != field.Name || target.Name != field.Name ||
 			!arrow.TypeEqual(source.Type, target.Type) || len(input.FieldIndices(field.Name)) != 1 {
 			return false
 		}
-	}
-
-	for i, field := range fields {
-		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
-		if !ok || fileField.Name != field.Name || !sameFileType(fileSchema, field.Type, fileField.Type) {
-			return false
-		}
-
-		source := input.Field(i)
-		_, primitive := field.Type.(iceberg.PrimitiveType)
-		if !primitive && !reusableNested(source.Type, output.Field(i).Type) {
+		if _, primitive := field.Type.(iceberg.PrimitiveType); !primitive &&
+			(!allowNested || !reusableNested(source.Type, target.Type)) {
 			return false
 		}
 		if id, ok := source.Metadata.GetValue(ArrowParquetFieldIDKey); ok {
@@ -3043,6 +3031,13 @@ func canReuseProjection(requested, fileSchema *iceberg.Schema, input, output *ar
 			if err != nil || parsed != field.ID {
 				return false
 			}
+		}
+	}
+
+	for _, field := range fields {
+		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
+		if !ok || fileField.Name != field.Name || !sameFileType(fileSchema, field.Type, fileField.Type) {
+			return false
 		}
 	}
 

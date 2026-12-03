@@ -252,10 +252,10 @@ const nestedWriteRows = `[
 ]`
 
 func TestWriteProjectionNested(t *testing.T) {
-	table := nestedWriteSchema()
-	plain, err := SchemaToArrowSchemaWithOptions(table, ArrowSchemaOptions{})
+	requested := nestedWriteSchema()
+	plain, err := SchemaToArrowSchemaWithOptions(requested, ArrowSchemaOptions{})
 	require.NoError(t, err)
-	withIDs, err := SchemaToArrowSchemaWithOptions(table, ArrowSchemaOptions{IncludeFieldIDs: true})
+	withIDs, err := SchemaToArrowSchemaWithOptions(requested, ArrowSchemaOptions{IncludeFieldIDs: true})
 	require.NoError(t, err)
 	withField := func(sc *arrow.Schema, i int, f arrow.Field) *arrow.Schema {
 		fields := sc.Fields()
@@ -314,34 +314,27 @@ func TestWriteProjectionNested(t *testing.T) {
 			defer mem.AssertSize(t, 0)
 			ctx := compute.WithAllocator(t.Context(), mem)
 
-			requested, inputSchema := table, tt.input
-			target, err := SchemaToArrowSchemaWithOptions(requested, ArrowSchemaOptions{IncludeFieldIDs: true})
-			require.NoError(t, err)
-			provided, err := ArrowSchemaToIcebergWithOptions(inputSchema, ArrowToIcebergOptions{
+			provided, err := ArrowSchemaToIcebergWithOptions(tt.input, ArrowToIcebergOptions{
 				NameMapping: requested.NameMapping(),
 				TableSchema: requested,
 			})
 			require.NoError(t, err)
 
-			full, _, err := array.RecordFromJSON(mem, inputSchema, strings.NewReader(nestedWriteRows))
+			full, _, err := array.RecordFromJSON(mem, tt.input, strings.NewReader(nestedWriteRows))
 			require.NoError(t, err)
 			defer full.Release()
 			batch := full.NewSlice(tt.offset, full.NumRows())
 			defer batch.Release()
 
 			opts := SchemaOptions{DowncastTimestamp: true, IncludeFieldIDs: true, UseWriteDefault: true}
-			p := writeProjection{requested: requested, provided: provided, target: target, opts: opts}
-			got, gotErr := p.project(ctx, batch)
+			p := writeProjection{requested: requested, provided: provided, target: withIDs, opts: opts}
+			got, err := p.project(ctx, batch)
+			require.NoError(t, err)
+			defer got.Release()
 			require.Equal(t, tt.wantReuse, p.reuse)
 
-			want, wantErr := toRequestedSchema(ctx, requested, provided, batch, opts, target)
-			if wantErr != nil {
-				require.Error(t, gotErr)
-
-				return
-			}
-			require.NoError(t, gotErr)
-			defer got.Release()
+			want, err := toRequestedSchema(ctx, requested, provided, batch, opts, withIDs)
+			require.NoError(t, err)
 			defer want.Release()
 
 			require.True(t, array.RecordEqual(want, got))
