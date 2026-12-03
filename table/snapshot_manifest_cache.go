@@ -391,7 +391,7 @@ func (c *snapshotManifestCache) manifests(ctx context.Context, snapshot Snapshot
 // next commit on this table decodes them instead of reading the file back.
 // The bytes count against the descriptor budget and are dropped on eviction.
 func (c *snapshotManifestCache) prime(snapshot Snapshot, data []byte, count int) {
-	if c == nil || len(data) == 0 {
+	if c == nil {
 		return
 	}
 	key := snapshotManifestCacheKeyFor(snapshot)
@@ -414,17 +414,13 @@ func (t *Transaction) manifestCache() *snapshotManifestCache {
 // parentManifests reads a parent snapshot's manifest list. Only snapshots
 // committed to the table go through the table cache, not staged ones.
 func (t *Transaction) parentManifests(ctx context.Context, parent Snapshot, fio iceio.IO) ([]iceberg.ManifestFile, error) {
-	cache := t.manifestCache()
-	if cache != nil {
-		if t.tbl.metadata == nil {
-			return parent.Manifests(ctx, fio)
-		}
-		if s := t.tbl.metadata.SnapshotByID(parent.SnapshotID); s == nil || s.ManifestList != parent.ManifestList {
-			cache = nil
+	if cache := t.manifestCache(); cache != nil && t.tbl.metadata != nil {
+		if s := t.tbl.metadata.SnapshotByID(parent.SnapshotID); s != nil && s.ManifestList == parent.ManifestList {
+			return cache.manifests(ctx, parent, fio)
 		}
 	}
 
-	return cache.manifests(ctx, parent, fio)
+	return parent.Manifests(ctx, fio)
 }
 
 // primeCommittedManifestLists primes the cache with the manifest lists of
