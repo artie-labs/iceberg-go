@@ -174,6 +174,7 @@ func startRecordFeeder(ctx context.Context, itr iter.Seq2[arrow.RecordBatch, err
 }
 
 func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.Context, inputRecordsCh <-chan arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
+	cache := newPartitionMapNode()
 	for {
 		select {
 		case <-ctx.Done():
@@ -184,7 +185,7 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 				return nil
 			}
 
-			if err := p.processRecord(ctx, writerCtx, record, dataFilesChannel); err != nil {
+			if err := p.processRecord(ctx, writerCtx, cache, record, dataFilesChannel); err != nil {
 				return err
 			}
 		}
@@ -194,7 +195,7 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 // processRecord partitions a single record batch and writes sub-batches to
 // the appropriate rolling data writers. The record is released when this
 // function returns, bounding Arrow memory to one batch per fanout worker.
-func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
+func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, cache *partitionMapNode, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
 	defer record.Release()
 
 	partitions, err := p.getPartitions(record)
@@ -214,8 +215,7 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 			return err
 		}
 
-		partitionPath := p.partitionPath(val.partitionRec)
-		rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, val.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+		rollingDataWriter, err := p.writerFor(writerCtx, cache, val, dataFilesChannel)
 		if err != nil {
 			partitionRecord.Release()
 
@@ -230,6 +230,35 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 	}
 
 	return nil
+}
+
+// writerFor formats the partition path and asks the factory only when the
+// cache has no live writer for the partition.
+func (p *partitionedFanoutWriter) writerFor(ctx context.Context, cache *partitionMapNode, part *partitionInfo, dataFilesChannel chan<- iceberg.DataFile) (*RollingDataWriter, error) {
+	node := cache
+	for _, value := range part.partitionRec[:len(part.partitionRec)-1] {
+		child, ok := node.child(value)
+		if !ok {
+			child = newPartitionMapNode()
+			node.setChild(ownedKey(value), child)
+		}
+		node = child.(*partitionMapNode)
+	}
+
+	last := part.partitionRec[len(part.partitionRec)-1]
+	if child, ok := node.child(last); ok {
+		if writer := child.(*RollingDataWriter); !writer.unregistered.Load() {
+			return writer, nil
+		}
+	}
+
+	writer, err := p.writerFactory.getOrCreateRollingDataWriter(ctx, p.partitionPath(part.partitionRec), part.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+	if err != nil {
+		return nil, err
+	}
+	node.setChild(ownedKey(last), writer)
+
+	return writer, nil
 }
 
 func (p *partitionedFanoutWriter) yieldDataFiles(fanoutWorkers *errgroup.Group, inputRecordsCh <-chan arrow.RecordBatch, outputDataFilesCh chan iceberg.DataFile, cancel context.CancelFunc) iter.Seq2[iceberg.DataFile, error] {
@@ -700,7 +729,8 @@ func bindPartitionTransform(transform iceberg.Transform, sourceType iceberg.Type
 //
 // Each key is the partition value at that level of the tree, and the key hierarchy
 // is in the order of the partition spec.
-// The value is either a *partitionMapNode or a *partitionInfo.
+// The value is a *partitionMapNode, or at the last level a *partitionInfo
+// (grouping) or a *RollingDataWriter (writerFor).
 type partitionMapNode struct {
 	children       map[any]any
 	int32Children  map[int32]any
@@ -853,6 +883,16 @@ func (n *partitionMapNode) getOrCreateKeys(keys []partitionKey, fieldInfo []part
 	n.partitionCount++
 
 	return partVal
+}
+
+// ownedKey copies string values, which can point into an Arrow buffer that is
+// released or reused after the batch.
+func ownedKey(part any) any {
+	if s, ok := part.(string); ok {
+		return strings.Clone(s)
+	}
+
+	return part
 }
 
 const maxInitialPartitionRowCapacity = 128
