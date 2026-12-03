@@ -1067,11 +1067,17 @@ func TestNonCompatModeStillSendsChecksums(t *testing.T) {
 
 func TestLoadFSReusesConnections(t *testing.T) {
 	tests := []struct {
-		name         string
-		defaultsMode string
+		name           string
+		defaultsMode   string
+		connectTimeout string
+		proxy          bool
 	}{
 		{name: "legacy defaults mode"},
 		{name: "standard defaults mode", defaultsMode: "standard"},
+		{name: "connect timeout", connectTimeout: "5"},
+		{name: "connect timeout standard defaults mode", defaultsMode: "standard", connectTimeout: "5"},
+		{name: "proxy", proxy: true},
+		{name: "proxy and connect timeout", proxy: true, connectTimeout: "5"},
 	}
 
 	for _, tt := range tests {
@@ -1092,6 +1098,12 @@ func TestLoadFSReusesConnections(t *testing.T) {
 				io.S3Region:          "us-east-1",
 				io.S3AccessKeyID:     "key",
 				io.S3SecretAccessKey: "secret",
+			}
+			if tt.connectTimeout != "" {
+				props[io.S3ConnectTimeout] = tt.connectTimeout
+			}
+			if tt.proxy {
+				props[io.S3ProxyURI] = srv.URL
 			}
 
 			before := countReadLoops()
