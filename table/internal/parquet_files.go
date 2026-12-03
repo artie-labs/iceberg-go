@@ -2623,6 +2623,7 @@ func rowFilterPays(meta *metadata.FileMetaData, cols, filterCols, rgList []int) 
 		return false
 	}
 
+	cols = orAll(cols, meta.Schema.NumColumns())
 	var filterBytes, allBytes int64
 	for _, rg := range rgList {
 		chunks := meta.RowGroups[rg].GetColumns()
@@ -2631,7 +2632,7 @@ func rowFilterPays(meta *metadata.FileMetaData, cols, filterCols, rgList []int) 
 				filterBytes += m.TotalCompressedSize
 			}
 		}
-		for _, c := range orAll(cols, len(chunks)) {
+		for _, c := range cols {
 			if m := chunks[c].GetMetaData(); m != nil {
 				allBytes += m.TotalCompressedSize
 			}
