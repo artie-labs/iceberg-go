@@ -1031,12 +1031,29 @@ type boundPredicateCollector struct {
 	fieldIDs []int
 }
 
-func (c *boundPredicateCollector) VisitTrue() struct{}                            { return struct{}{} }
-func (c *boundPredicateCollector) VisitFalse() struct{}                           { return struct{}{} }
-func (c *boundPredicateCollector) VisitNot(struct{}) struct{}                     { return struct{}{} }
-func (c *boundPredicateCollector) VisitAnd(struct{}, struct{}) struct{}           { return struct{}{} }
-func (c *boundPredicateCollector) VisitOr(struct{}, struct{}) struct{}            { return struct{}{} }
-func (c *boundPredicateCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} { return struct{}{} }
+func (c *boundPredicateCollector) VisitTrue() struct{} {
+	return struct{}{}
+}
+
+func (c *boundPredicateCollector) VisitFalse() struct{} {
+	return struct{}{}
+}
+
+func (c *boundPredicateCollector) VisitNot(struct{}) struct{} {
+	return struct{}{}
+}
+
+func (c *boundPredicateCollector) VisitAnd(struct{}, struct{}) struct{} {
+	return struct{}{}
+}
+
+func (c *boundPredicateCollector) VisitOr(struct{}, struct{}) struct{} {
+	return struct{}{}
+}
+
+func (c *boundPredicateCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} {
+	return struct{}{}
+}
 
 func (c *boundPredicateCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
 	if id := pred.Ref().Field().ID; !slices.Contains(c.fieldIDs, id) {
