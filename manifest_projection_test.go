@@ -72,12 +72,12 @@ func TestManifestEntryProjectionWhitelistCoversDataFileSchema(t *testing.T) {
 			for _, dataField := range field.Type.Fields {
 				_, tagged := dataFileFields[dataField.Name]
 				assert.True(t, tagged, "v%d field %q is missing from dataFile", version, dataField.Name)
-				if !manifestScanDataFileField(dataField.Name, false) {
+				if !manifestScanDataFileField(dataField.Name, 0) {
 					_, optional := optionalFields[dataField.Name]
 					assert.True(t, optional, "v%d field %q is silently omitted by projection", version, dataField.Name)
 				}
 				if _, stats := statsFields[dataField.Name]; stats {
-					assert.True(t, manifestScanDataFileField(dataField.Name, true),
+					assert.True(t, manifestScanDataFileField(dataField.Name, ManifestStatsAll),
 						"v%d optional stats field %q is not retained when requested", version, dataField.Name)
 				}
 			}
@@ -86,7 +86,7 @@ func TestManifestEntryProjectionWhitelistCoversDataFileSchema(t *testing.T) {
 	}
 
 	for name := range dataFileFields {
-		if manifestScanDataFileField(name, false) {
+		if manifestScanDataFileField(name, 0) {
 			continue
 		}
 		_, optional := optionalFields[name]
@@ -182,6 +182,22 @@ func TestManifestEntryProjectionDropsTransientStats(t *testing.T) {
 	assert.Equal(t, map[int][]byte{1: {0x01}}, withStats.DataFile().LowerBoundValues())
 	assert.Equal(t, map[int][]byte{1: {0x03}}, withStats.DataFile().UpperBoundValues())
 	assert.Empty(t, withStats.DataFile().ColumnSizes())
+
+	t.Run("stats subset", func(t *testing.T) {
+		subsetReader, err := NewManifestReaderWithProjection(
+			manifest, bytes.NewReader(manifestBytes.Bytes()),
+			ManifestEntryProjection{Stats: ManifestStatsNullValueCounts | ManifestStatsUpperBounds},
+		)
+		require.NoError(t, err)
+		subset, err := subsetReader.ReadEntry()
+		require.NoError(t, err)
+		require.NoError(t, subsetReader.Close())
+		assert.Equal(t, map[int]int64{1: 0}, subset.DataFile().NullValueCounts())
+		assert.Equal(t, map[int][]byte{1: {0x03}}, subset.DataFile().UpperBoundValues())
+		assert.Empty(t, subset.DataFile().ValueCounts())
+		assert.Empty(t, subset.DataFile().NaNValueCounts())
+		assert.Empty(t, subset.DataFile().LowerBoundValues())
+	})
 }
 
 func TestManifestEntryProjectionSupportsManifestVersionsAndDeletes(t *testing.T) {

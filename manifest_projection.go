@@ -29,11 +29,27 @@ import (
 	"github.com/twmb/avro"
 )
 
+// ManifestStats is a set of the column metric maps that a projected manifest
+// read decodes.
+type ManifestStats uint8
+
+const (
+	ManifestStatsValueCounts ManifestStats = 1 << iota
+	ManifestStatsNullValueCounts
+	ManifestStatsNaNValueCounts
+	ManifestStatsLowerBounds
+	ManifestStatsUpperBounds
+
+	ManifestStatsAll = ManifestStatsValueCounts | ManifestStatsNullValueCounts |
+		ManifestStatsNaNValueCounts | ManifestStatsLowerBounds | ManifestStatsUpperBounds
+)
+
 // ManifestEntryProjection selects the optional data-file fields decoded while
 // reading a manifest. The fields needed to build a scan task are always read.
 // When IncludePruningStats is true, the metric maps used for pruning are also
 // read: value_counts, null_value_counts, nan_value_counts, lower_bounds, and
-// upper_bounds. column_sizes and deprecated distinct_counts remain omitted.
+// upper_bounds. Otherwise Stats selects a subset of those maps.
+// column_sizes and deprecated distinct_counts remain omitted.
 //
 // A projected read is intended for planning paths that use statistics
 // transiently. Callers that need the complete DataFile metadata should use
@@ -44,13 +60,22 @@ import (
 // ErrInvalidArgument, even when IncludePruningStats is true.
 type ManifestEntryProjection struct {
 	IncludePruningStats bool
+	Stats               ManifestStats
+}
+
+func (p ManifestEntryProjection) stats() ManifestStats {
+	if p.IncludePruningStats {
+		return ManifestStatsAll
+	}
+
+	return p.Stats & ManifestStatsAll
 }
 
 const manifestEntryProjectionCacheSize = 256
 
 type manifestEntryProjectionCacheKey struct {
-	writerSchema        string
-	includePruningStats bool
+	writerSchema string
+	stats        ManifestStats
 }
 
 var manifestEntryProjectionCache = func() *lru.Cache[manifestEntryProjectionCacheKey, *avro.Schema] {
@@ -117,8 +142,8 @@ func projectedManifestEntrySchema(
 		// avro.Schema.String returns the original header JSON; it is an O(1)
 		// accessor, not a serialization. The bounded cache retains at most one
 		// copy of each writer-schema string per projection mode.
-		writerSchema:        writerSchema.String(),
-		includePruningStats: projection.IncludePruningStats,
+		writerSchema: writerSchema.String(),
+		stats:        projection.stats(),
 	}
 	if cached, ok := manifestEntryProjectionCache.Get(key); ok {
 		return cached, nil
@@ -143,7 +168,7 @@ func projectedManifestEntrySchema(
 
 		fields := make([]avro.SchemaField, 0, len(dataFile.Fields))
 		for _, field := range dataFile.Fields {
-			if manifestScanDataFileField(field.Name, projection.IncludePruningStats) {
+			if manifestScanDataFileField(field.Name, key.stats) {
 				fields = append(fields, field)
 			}
 		}
@@ -165,15 +190,23 @@ func projectedManifestEntrySchema(
 	return projected, nil
 }
 
-func manifestScanDataFileField(name string, includePruningStats bool) bool {
+func manifestScanDataFileField(name string, stats ManifestStats) bool {
 	switch name {
 	case "content", "file_path", "file_format", "partition", "record_count",
 		"file_size_in_bytes", "block_size_in_bytes", "key_metadata", "split_offsets", "equality_ids",
 		"sort_order_id", "first_row_id", "referenced_data_file", "content_offset",
 		"content_size_in_bytes":
 		return true
-	case "value_counts", "null_value_counts", "nan_value_counts", "lower_bounds", "upper_bounds":
-		return includePruningStats
+	case "value_counts":
+		return stats&ManifestStatsValueCounts != 0
+	case "null_value_counts":
+		return stats&ManifestStatsNullValueCounts != 0
+	case "nan_value_counts":
+		return stats&ManifestStatsNaNValueCounts != 0
+	case "lower_bounds":
+		return stats&ManifestStatsLowerBounds != 0
+	case "upper_bounds":
+		return stats&ManifestStatsUpperBounds != 0
 	default:
 		// column_sizes and distinct_counts are not needed to build or read a
 		// FileScanTask.

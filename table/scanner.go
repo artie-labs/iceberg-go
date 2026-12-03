@@ -1374,12 +1374,24 @@ func (scan *Scan) collectManifestEntriesWithSchemaOptionsAndMinSequenceNum(
 	return entries, nil
 }
 
-func (scan *Scan) dataManifestProjection(retainDataFileStats bool) (iceberg.ManifestEntryProjection, bool) {
-	includePruningStats := retainDataFileStats ||
-		(scan.rowFilter != nil && !scan.rowFilter.Equals(iceberg.AlwaysTrue{}))
-	dropColumnStats := includePruningStats && !retainDataFileStats
+// dataManifestProjection decodes all metric maps when equality deletes need
+// them, and otherwise only the maps the row filter reads, which are dropped
+// once the entry has been filtered. The entry cache keys on the projection, so
+// with a cache every row filter decodes all maps and shares one cached decode.
+func (scan *Scan) dataManifestProjection(
+	schema *iceberg.Schema, retainDataFileStats bool,
+) (iceberg.ManifestEntryProjection, bool, error) {
+	hasFilter := scan.rowFilter != nil && !scan.rowFilter.Equals(iceberg.AlwaysTrue{})
+	if retainDataFileStats || (hasFilter && scan.manifestEntryCache != nil) {
+		return iceberg.ManifestEntryProjection{IncludePruningStats: true}, !retainDataFileStats, nil
+	}
 
-	return iceberg.ManifestEntryProjection{IncludePruningStats: includePruningStats}, dropColumnStats
+	stats, err := inclusiveMetricsStats(schema, scan.rowFilter, scan.caseSensitive)
+	if err != nil {
+		return iceberg.ManifestEntryProjection{}, false, err
+	}
+
+	return iceberg.ManifestEntryProjection{Stats: stats}, stats != 0, nil
 }
 
 func splitManifestList(manifestList []iceberg.ManifestFile) (dataManifests, deleteManifests []iceberg.ManifestFile) {
@@ -1481,6 +1493,19 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 		taskBuffer = make([]FileScanTask, totalCapacity)
 	}
 
+	var projection *iceberg.ManifestEntryProjection
+	dropColumnStats := false
+	if projectScanColumns {
+		p, drop, err := scan.dataManifestProjection(schema, retainDataFileStats)
+		if err != nil {
+			return nil, err
+		}
+		projection, dropColumnStats = &p, drop
+	}
+	// Statistics are needed while filtering and matching deletes, but are
+	// transient for the task returned to Arrow readers.
+	stripTaskColumnStats := projection != nil && projection.IncludePruningStats && !dropColumnStats
+
 	concurrencyLimit := min(scan.concurrency, len(manifestList))
 	manifestIO := newManifestIOBatch(scan.ioF, concurrencyLimit)
 	g, gctx := errgroup.WithContext(ctx)
@@ -1517,15 +1542,6 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 				tasks = make([]FileScanTask, 0,
 					max(0, int(manifest.AddedDataFiles())+int(manifest.ExistingDataFiles())))
 			}
-			var projection *iceberg.ManifestEntryProjection
-			dropColumnStats := false
-			stripTaskColumnStats := false
-			if projectScanColumns {
-				var p iceberg.ManifestEntryProjection
-				p, dropColumnStats = scan.dataManifestProjection(retainDataFileStats)
-				stripTaskColumnStats = p.IncludePruningStats && !dropColumnStats
-				projection = &p
-			}
 			var skipped int64
 			countedPartEval := countRejections(partEval, &skipped)
 			countedMetricsEval := countRejections(metricsEval, &skipped)
@@ -1541,8 +1557,6 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 					return err
 				}
 				if stripTaskColumnStats {
-					// Statistics are needed while filtering and matching deletes, but
-					// are transient for the task returned to Arrow readers.
 					task.File = iceberg.DataFileWithoutColumnStats(task.File)
 				}
 				tasks = append(tasks, task)
