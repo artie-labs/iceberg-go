@@ -56,6 +56,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uptrace/bun/driver/sqliteshim"
+	"go.uber.org/goleak"
 )
 
 var tableSchemaNested = iceberg.NewSchemaWithIdentifiers(1,
@@ -310,6 +311,16 @@ func (s *SqliteCatalogTestSuite) getCatalogSqlite() *sqlcat.Catalog {
 	s.Require().NoError(err)
 
 	return cat.(*sqlcat.Catalog)
+}
+
+func (s *SqliteCatalogTestSuite) TestHelpersCloseDB() {
+	opts := goleak.IgnoreCurrent()
+	s.Run("helpers", func() {
+		s.getCatalogMemory()
+		s.getCatalogSqlite()
+		s.getDB()
+	})
+	goleak.VerifyNone(s.T(), opts)
 }
 
 func (s *SqliteCatalogTestSuite) TestSqlCatalogType() {
