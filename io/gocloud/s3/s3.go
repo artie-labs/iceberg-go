@@ -326,11 +326,18 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	return bucket, nil
 }
 
-// s3WriterOptions raises the parts that one multipart upload sends at a time
-// from the transfer manager default of 5 to 8. Only a large write burst (64 MiB
-// or more) gains from it. Each multipart upload holds (concurrency+1) part
-// buffers of 8 MiB, so files of 16 MiB and more use 24 MiB more memory.
-var s3WriterOptions = &blob.WriterOptions{MaxConcurrency: 8}
+func s3WriterOptions(props map[string]string) (*blob.WriterOptions, error) {
+	v, ok := props[io.S3MultipartNumThreads]
+	if !ok {
+		return &blob.WriterOptions{}, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return nil, fmt.Errorf("invalid %s %q: must be a positive integer", io.S3MultipartNumThreads, v)
+	}
+
+	return &blob.WriterOptions{MaxConcurrency: n}, nil
+}
 
 // awsChecksumSetupInputContextID is the ID of the SDK middleware that records
 // which input checksum algorithm the SDK should compute for itself. That context

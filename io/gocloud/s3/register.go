@@ -33,12 +33,17 @@ import (
 
 func init() {
 	factory := func(ctx context.Context, parsed *url.URL, props map[string]string) (io.IO, error) {
+		writerOpts, err := s3WriterOptions(props)
+		if err != nil {
+			return nil, err
+		}
+
 		bucket, err := createS3Bucket(ctx, parsed, props)
 		if err != nil {
 			return nil, err
 		}
 
-		return blobfs.NewWithWriterOptions(ctx, bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...), s3WriterOptions), nil
+		return blobfs.NewWithWriterOptions(ctx, bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...), writerOpts), nil
 	}
 
 	for _, scheme := range schemes.S3 {
