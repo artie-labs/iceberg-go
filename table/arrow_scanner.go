@@ -2810,14 +2810,9 @@ func (as *arrowScan) processRecordsWithPlans(
 		// task's Last record to release the following tasks' records, so emit
 		// an empty batch just like the dropFile path does; without it every
 		// record queued behind this task is silently discarded on close.
-		var emptySchema *arrow.Schema
-		emptySchema, err = SchemaToArrowSchema(as.projectedSchema, nil, false, as.useLargeTypes)
-		if err != nil {
+		if err = as.sendEmptyLast(sink, task, idx); err != nil {
 			return err
 		}
-		sink.send(enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
-			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: idx, Last: true,
-		}, Task: task})
 	}
 
 	if recRdr.Err() != nil && recRdr.Err() != io.EOF {
@@ -2902,6 +2897,43 @@ func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output
 	return true
 }
 
+func (as *arrowScan) sendEmptyLast(sink *recordSink, task tblutils.Enumerated[FileScanTask], idx int) error {
+	emptySchema, err := SchemaToArrowSchema(as.projectedSchema, nil, false, as.useLargeTypes)
+	if err != nil {
+		return err
+	}
+	sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
+		Value: array.NewRecordBatch(emptySchema, nil, 0), Index: idx, Last: true,
+	}})
+
+	return nil
+}
+
+// deletesCoverFile reports whether the task's deletes remove every row the
+// manifest counts, so the file need not be opened. It trusts the manifest row
+// count: unlike the row-group skip, rows past a stale count are not returned.
+// Scans that collect changelog rows always read the file. Scans that project
+// row metadata, such as lineage rewrites, also read it; this is conservative,
+// not needed for correctness.
+func (as *arrowScan) deletesCoverFile(file iceberg.DataFile, posDeletes, dvBitmap *dv.RoaringPositionBitmap) bool {
+	count := file.Count()
+	if as.added != nil || file.FileFormat() != iceberg.ParquetFile || count <= 0 {
+		return false
+	}
+	for _, id := range []int{iceberg.RowIDFieldID, iceberg.LastUpdatedSequenceNumberFieldID, iceberg.FilePathFieldID, iceberg.RowPositionFieldID} {
+		if _, ok := as.projectedSchema.FindFieldByID(id); ok {
+			return false
+		}
+	}
+	// A deletion vector supersedes position deletes, as in recordsFromTask.
+	bitmap := posDeletes
+	if dvBitmap != nil && !dvBitmap.IsEmpty() {
+		bitmap = dvBitmap
+	}
+
+	return bitmap != nil && bitmap.Cardinality() >= count && bitmap.ContainsAllInRange(0, uint64(count))
+}
+
 func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], sink *recordSink, positionalDeleteBitmap *dv.RoaringPositionBitmap, dvBitmap *dv.RoaringPositionBitmap, eqDeleteSets []*equalityDeleteSet, invariants *arrowScanInvariants) (err error) {
 	defer func() {
 		if err != nil {
@@ -2931,6 +2963,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	projectionEqSets := make([]*equalityDeleteSet, 0, len(eqDeleteSets)+len(addedEq))
 	projectionEqSets = append(projectionEqSets, eqDeleteSets...)
 	projectionEqSets = append(projectionEqSets, addedEq...)
+
+	if as.deletesCoverFile(task.Value.File, positionalDeleteBitmap, dvBitmap) {
+		return as.sendEmptyLast(sink, task, 0)
+	}
 
 	iceSchema, colIndices, rdr, err = as.prepareToRead(ctx, task.Value.File, invariants, projectionEqSets)
 	if err != nil {
@@ -3092,16 +3128,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	}
 
 	if dropFile {
-		var emptySchema *arrow.Schema
-		emptySchema, err = SchemaToArrowSchema(as.projectedSchema, nil, false, as.useLargeTypes)
-		if err != nil {
-			return err
-		}
-		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
-			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
-		}})
-
-		return err
+		return as.sendEmptyLast(sink, task, 0)
 	}
 
 	if filterFunc != nil {

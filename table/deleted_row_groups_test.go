@@ -19,8 +19,10 @@ package table
 
 import (
 	"context"
+	"io/fs"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -218,6 +220,146 @@ func TestScanSkipsFullyDeletedRowGroups(t *testing.T) {
 
 		require.Equal(t, append(positionRange(0, 10), positionRange(20, 40)...), got)
 	})
+}
+
+func TestScanSkipsFullyDeletedFiles(t *testing.T) {
+	// The fully deleted file does not exist, so the scan fails if it opens it.
+	missingFile := func(dir string) iceberg.DataFile {
+		return &mockDataFile{path: filepath.Join(dir, "missing.parquet"), contentType: iceberg.EntryContentData, format: iceberg.ParquetFile, count: 40}
+	}
+
+	t.Run("deletion vector covers a file, next file partly deleted", func(t *testing.T) {
+		dir := t.TempDir()
+		deleted := missingFile(dir)
+		keptPath := filepath.Join(dir, "kept.parquet")
+		kept := writeGroupedIDParquet(t, keptPath, 2, 10, 20)
+
+		got := scanIDs(t, newDeletedRowGroupsScan(t), []FileScanTask{
+			{File: deleted, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(t, deleted.FilePath(), positionRange(0, 40))}},
+			{File: kept, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(t, keptPath, []int64{3})}},
+		})
+
+		require.Equal(t, slices.Delete(positionRange(0, 20), 3, 4), got)
+	})
+
+	t.Run("position deletes cover a file, next file partly deleted", func(t *testing.T) {
+		dir := t.TempDir()
+		deleted := missingFile(dir)
+		keptPath := filepath.Join(dir, "kept.parquet")
+		kept := writeGroupedIDParquet(t, keptPath, 2, 10, 20)
+
+		got := scanIDs(t, newDeletedRowGroupsScan(t), []FileScanTask{
+			{File: deleted, DeleteFiles: []iceberg.DataFile{writePositionDeletes(t, deleted.FilePath(), positionRange(0, 40))}},
+			{File: kept, DeleteFiles: []iceberg.DataFile{writePositionDeletes(t, keptPath, []int64{3})}},
+		})
+
+		require.Equal(t, slices.Delete(positionRange(0, 20), 3, 4), got)
+	})
+
+	t.Run("zero row count still reads the file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.parquet")
+		data := writeGroupedIDParquet(t, path, 2, 10, 0)
+
+		got := scanIDs(t, newDeletedRowGroupsScan(t),
+			[]FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(t, path, positionRange(0, 20))}}})
+
+		require.Equal(t, positionRange(0, 20), got)
+	})
+
+	t.Run("enough deletes with a gap still reads the file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.parquet")
+		data := writeGroupedIDParquet(t, path, 2, 10, 20)
+		deletes := append(positionRange(0, 10), positionRange(11, 21)...)
+
+		got := scanIDs(t, newDeletedRowGroupsScan(t),
+			[]FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(t, path, deletes)}}})
+
+		require.Equal(t, []int64{10}, got)
+	})
+
+	t.Run("deletion vector over a stale row count drops the rows past it", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.parquet")
+		data := writeGroupedIDParquet(t, path, 4, 10, 20)
+
+		got := scanIDs(t, newDeletedRowGroupsScan(t),
+			[]FileScanTask{{File: data, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(t, path, positionRange(0, 20))}}})
+
+		require.Empty(t, got)
+	})
+
+	t.Run("position deletes over a stale row count drop the rows past it", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.parquet")
+		data := writeGroupedIDParquet(t, path, 4, 10, 20)
+
+		got := scanIDs(t, newDeletedRowGroupsScan(t),
+			[]FileScanTask{{File: data, DeleteFiles: []iceberg.DataFile{writePositionDeletes(t, path, positionRange(0, 20))}}})
+
+		require.Empty(t, got)
+	})
+
+	t.Run("non-Parquet file is still opened", func(t *testing.T) {
+		deleted := missingFile(t.TempDir())
+		deleted.(*mockDataFile).format = iceberg.OrcFile
+
+		err := scanErr(newDeletedRowGroupsScan(t), []FileScanTask{
+			{File: deleted, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(t, deleted.FilePath(), positionRange(0, 40))}},
+		})
+
+		require.ErrorContains(t, err, "unsupported data file format")
+	})
+
+	t.Run("row lineage projection still opens the file", func(t *testing.T) {
+		deleted := missingFile(t.TempDir())
+		scan := newDeletedRowGroupsScan(t)
+		scan.projectedSchema = iceberg.SchemaWithRowLineage(scan.projectedSchema)
+
+		err := scanErr(scan, []FileScanTask{
+			{File: deleted, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(t, deleted.FilePath(), positionRange(0, 40))}},
+		})
+
+		require.ErrorIs(t, err, fs.ErrNotExist)
+	})
+}
+
+func scanErr(scan *arrowScan, tasks []FileScanTask) error {
+	_, records, err := scan.GetRecords(context.Background(), tasks)
+	if err != nil {
+		return err
+	}
+	for rec, err := range records {
+		if err != nil {
+			return err
+		}
+		rec.Release()
+	}
+
+	return nil
+}
+
+// BenchmarkArrowScanFullyDeletedFiles scans many small files whose deletes
+// cover every row, next to one partly deleted file.
+func BenchmarkArrowScanFullyDeletedFiles(b *testing.B) {
+	const (
+		files  = 64
+		rows   = 1024
+		partly = files - 1
+	)
+	dir := b.TempDir()
+	dvTasks := make([]FileScanTask, 0, files)
+	posTasks := make([]FileScanTask, 0, files)
+	for i := range files {
+		path := filepath.Join(dir, strconv.Itoa(i)+".parquet")
+		data := writeGroupedIDParquet(b, path, 1, rows, rows)
+		deletes := positionRange(0, rows)
+		if i == partly {
+			deletes = positionRange(0, rows/2)
+		}
+		dvTasks = append(dvTasks, FileScanTask{File: data, DeletionVectorFiles: []iceberg.DataFile{writeDeletionVector(b, path, deletes)}})
+		posTasks = append(posTasks, FileScanTask{File: data, DeleteFiles: []iceberg.DataFile{writePositionDeletes(b, path, deletes)}})
+	}
+
+	b.Run("dv", func(b *testing.B) { benchmarkScanRows(b, dvTasks, rows/2) })
+	b.Run("pos", func(b *testing.B) { benchmarkScanRows(b, posTasks, rows/2) })
 }
 
 func BenchmarkArrowScanFullyDeletedRowGroups(b *testing.B) {
