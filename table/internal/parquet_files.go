@@ -2285,6 +2285,10 @@ type ParquetRowGroupTester struct {
 	// file. It lets callers reconstruct each emitted row's original position even
 	// when pruning skips groups. Set to nil when no group is skipped.
 	Survivors *[]RowGroupSpan
+	// FullyDeleted, if set, reports whether every row in a row group is deleted,
+	// given the absolute position of its first row and its row count. Such groups
+	// are skipped before any column is read.
+	FullyDeleted func(firstRowPos, numRows int64) bool
 }
 
 // RowGroupSpan locates a surviving row group within the data file: the absolute
@@ -2294,16 +2298,16 @@ type RowGroupSpan struct {
 	NumRows     int64
 }
 
-// prunes reports whether the tester has any statistics, dictionary or bloom
-// filter check.
+// prunes reports whether the tester has any statistics, dictionary, bloom
+// filter or delete check.
 func (t *ParquetRowGroupTester) prunes() bool {
-	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0
+	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 || t.FullyDeleted != nil
 }
 
 // RowGroupChecker applies a ParquetRowGroupTester's statistics, dictionary and
 // bloom filter checks to the row groups of one Parquet file. It ignores the
-// tester's range and Survivors. It is not safe for concurrent use, because the
-// statistics evaluator keeps per-row-group state.
+// tester's range, Survivors and FullyDeleted. It is not safe for concurrent
+// use, because the statistics evaluator keeps per-row-group state.
 type RowGroupChecker struct {
 	tester           *ParquetRowGroupTester
 	fileMeta         *metadata.FileMetaData
@@ -2542,6 +2546,9 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 					offset = parquetRowGroupSplitOffset(rgMeta)
 				}
 				use = offset >= rangeStart && offset < rangeEnd
+			}
+			if use && rowGroupTester.FullyDeleted != nil && rowGroupTester.FullyDeleted(pos, numRows) {
+				use = false
 			}
 			if use {
 				var err error

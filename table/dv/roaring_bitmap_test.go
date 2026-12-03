@@ -757,3 +757,32 @@ func TestRoaringBitmapPositionsEarlyBreak(t *testing.T) {
 
 	assert.Equal(t, []uint64{10}, got)
 }
+
+func TestRoaringPositionBitmapContainsAllInRange(t *testing.T) {
+	const bucket = uint64(1) << 32
+	b := NewRoaringPositionBitmap()
+	b.SetRange(10, 20)
+	b.SetRange(bucket-5, bucket+5)
+	b.Set(2*bucket - 1)
+	b.Set(3 * bucket)
+	b.SetRange(5*bucket-1, 6*bucket+1)
+
+	for _, tc := range []struct {
+		name       string
+		start, end uint64
+		want       bool
+	}{
+		{name: "full range", start: 10, end: 20, want: true},
+		{name: "sub range", start: 12, end: 15, want: true},
+		{name: "one position missing", start: 10, end: 21, want: false},
+		{name: "empty range", start: 15, end: 15, want: false},
+		{name: "straddles bucket boundary", start: bucket - 5, end: bucket + 5, want: true},
+		{name: "missing middle bucket", start: 2*bucket - 1, end: 3*bucket + 1, want: false},
+		{name: "full middle bucket", start: 5*bucket - 1, end: 6*bucket + 1, want: true},
+		{name: "no bucket", start: 8 * bucket, end: 8*bucket + 1, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, b.ContainsAllInRange(tc.start, tc.end))
+		})
+	}
+}

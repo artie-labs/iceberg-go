@@ -19,9 +19,11 @@ package table
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go/table/dv"
@@ -99,4 +101,72 @@ func TestDeletionVectorPrunedBatchSkipsCleanRows(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []int64{52, 54}, secondOut.Column(0).(*array.Int64).Int64Values())
 	secondOut.Release()
+}
+
+func TestRowPositionCursorKeepMaskMatchesNext(t *testing.T) {
+	bitmap := dv.NewRoaringPositionBitmap()
+	for _, pos := range []uint64{3, 9, 10, 11, 21, 39, 41, 1<<32 + 1} {
+		bitmap.Set(pos)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		spans   []internal.RowGroupSpan
+		batches []int64
+		limit   int64
+	}{
+		{name: "no spans", batches: []int64{5, 7, 30}, limit: math.MaxInt64},
+		{
+			name:    "batch straddles non-adjacent spans at odd offsets",
+			spans:   []internal.RowGroupSpan{{FirstRowPos: 1, NumRows: 5}, {FirstRowPos: 9, NumRows: 3}, {FirstRowPos: 20, NumRows: 7}},
+			batches: []int64{3, 7, 5},
+			limit:   math.MaxInt64,
+		},
+		{
+			name:    "stale row count inside a run",
+			spans:   []internal.RowGroupSpan{{FirstRowPos: 1, NumRows: 5}, {FirstRowPos: 9, NumRows: 30}},
+			batches: []int64{4, 20, 11},
+			limit:   15,
+		},
+		{
+			name:    "reads past the last span",
+			spans:   []internal.RowGroupSpan{{FirstRowPos: 2, NumRows: 3}, {FirstRowPos: 38, NumRows: 2}},
+			batches: []int64{4, 6},
+			limit:   math.MaxInt64,
+		},
+		{
+			name:    "run crosses a 32-bit bucket",
+			spans:   []internal.RowGroupSpan{{FirstRowPos: 0, NumRows: 2}, {FirstRowPos: 1<<32 - 3, NumRows: 6}},
+			batches: []int64{5, 3},
+			limit:   math.MaxInt64,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &rowPositionSource{spans: tc.spans}
+			expected, actual := src.cursor(), src.cursor()
+			for _, n := range tc.batches {
+				want := make([]bool, n)
+				deleted := false
+				for i := range want {
+					want[i] = deletionVectorKeepsRow(bitmap, tc.limit, expected.next())
+					deleted = deleted || !want[i]
+				}
+
+				mask := actual.keepMask(bitmap, n, tc.limit)
+				if !deleted {
+					require.Nil(t, mask)
+
+					continue
+				}
+				require.Len(t, mask, int(bitutil.BytesForBits(n)))
+				for i, keep := range want {
+					require.Equal(t, keep, bitutil.BitIsSet(mask, i), "row %d", i)
+				}
+				for i := int(n); i < len(mask)*8; i++ {
+					require.False(t, bitutil.BitIsSet(mask, i), "padding bit %d", i)
+				}
+			}
+			require.Equal(t, expected.next(), actual.next())
+		})
+	}
 }
