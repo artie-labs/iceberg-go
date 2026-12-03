@@ -1508,8 +1508,10 @@ func toRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schem
 
 // writeProjection converts write-path batches to the file schema. When the
 // input already has the target names, types and field IDs (metadata aside),
-// it rewraps the input columns instead of running the schema visitor. The
-// decision is cached per input schema pointer.
+// it rewraps the input columns instead of running the schema visitor. Nested
+// columns are reused as they are: their nested field metadata may differ from
+// the target type, but the Parquet writer takes field IDs from the target
+// schema. The decision is cached per input schema pointer.
 type writeProjection struct {
 	requested, provided *iceberg.Schema
 	target              *arrow.Schema
@@ -1523,7 +1525,7 @@ func (p *writeProjection) project(ctx context.Context, batch arrow.RecordBatch) 
 	if batch.Schema() != p.lastInput {
 		p.lastInput = batch.Schema()
 		p.reuse = !arrowSchemaEqual(p.lastInput, p.target) &&
-			canReuseFlatProjection(p.requested, p.provided, p.lastInput, p.target)
+			canReuseProjection(p.requested, p.provided, p.lastInput, p.target, true)
 	}
 	if p.reuse {
 		return array.NewRecordBatch(p.target, batch.Columns(), batch.NumRows()), nil

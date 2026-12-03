@@ -18,15 +18,22 @@
 package table
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	pqschema "github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/artie-labs/iceberg-go"
+	icebergio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/require"
 )
 
@@ -205,4 +212,222 @@ func TestWriteProjectionRecomputesOnSchemaChange(t *testing.T) {
 			require.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, out.Column(0).DataType()))
 		})
 	}
+}
+
+func nestedWriteSchema() *iceberg.Schema {
+	return iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "point", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+			{ID: 5, Name: "x", Type: iceberg.PrimitiveTypes.Float64, Required: true},
+			{ID: 6, Name: "label", Type: iceberg.PrimitiveTypes.String, Doc: "point label"},
+		}}},
+		iceberg.NestedField{ID: 3, Name: "events", Type: &iceberg.ListType{
+			ElementID: 7,
+			Element: &iceberg.StructType{FieldList: []iceberg.NestedField{
+				{ID: 8, Name: "at", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+				{ID: 9, Name: "kind", Type: iceberg.PrimitiveTypes.String},
+			}},
+		}},
+		iceberg.NestedField{ID: 4, Name: "tags", Type: &iceberg.MapType{
+			KeyID: 10, KeyType: iceberg.PrimitiveTypes.String,
+			ValueID: 11, ValueType: iceberg.PrimitiveTypes.String,
+		}},
+	)
+}
+
+const nestedWriteRows = `[
+	{"id": 1, "point": {"x": 1.5, "label": "a"}, "events": [{"at": 10, "kind": "k"}], "tags": [{"key": "a", "value": "b"}]},
+	{"id": 2, "point": null, "events": null, "tags": null},
+	{"id": 3, "point": {"x": 2.5, "label": null}, "events": [], "tags": []},
+	{"id": 4, "point": {"x": 3.5, "label": "d"}, "events": [{"at": 11, "kind": null}, {"at": 12, "kind": "z"}], "tags": [{"key": "c", "value": null}]}
+]`
+
+func TestWriteProjectionNested(t *testing.T) {
+	requested := nestedWriteSchema()
+	plain, err := SchemaToArrowSchemaWithOptions(requested, ArrowSchemaOptions{})
+	require.NoError(t, err)
+	withIDs, err := SchemaToArrowSchemaWithOptions(requested, ArrowSchemaOptions{IncludeFieldIDs: true})
+	require.NoError(t, err)
+	withField := func(sc *arrow.Schema, i int, f arrow.Field) *arrow.Schema {
+		fields := sc.Fields()
+		fields[i] = f
+
+		return arrow.NewSchema(fields, nil)
+	}
+	point := func(x arrow.Field, rest ...arrow.Field) arrow.Field {
+		return arrow.Field{Name: "point", Type: arrow.StructOf(append([]arrow.Field{x}, rest...)...), Nullable: true}
+	}
+	label := arrow.Field{Name: "label", Type: arrow.BinaryTypes.String, Nullable: true}
+	nestedIDsOnly := withIDs.Fields()
+	for i := range nestedIDsOnly {
+		nestedIDsOnly[i].Metadata = arrow.Metadata{}
+	}
+
+	idMeta := func(id string) arrow.Metadata {
+		return arrow.NewMetadata([]string{ArrowParquetFieldIDKey}, []string{id})
+	}
+
+	tests := []struct {
+		name      string
+		input     *arrow.Schema
+		offset    int64
+		wantReuse bool
+	}{
+		{name: "struct, list and map", input: plain, wantReuse: true},
+		{name: "nulls with offset", input: plain, offset: 1, wantReuse: true},
+		{name: "matching nested field ids", input: arrow.NewSchema(nestedIDsOnly, nil), wantReuse: true},
+		{
+			name: "wrong nested field id",
+			input: withField(withIDs, 1, point(
+				arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Float64, Metadata: idMeta("6")},
+				arrow.Field{Name: "label", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: idMeta("5")})),
+		},
+		{
+			name:  "nested type promotion",
+			input: withField(plain, 1, point(arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Float32}, label)),
+		},
+		{
+			name:  "missing nested field",
+			input: withField(plain, 1, point(arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Float64})),
+		},
+		{
+			name: "large list",
+			input: withField(plain, 2, arrow.Field{
+				Name: "events", Nullable: true,
+				Type: arrow.LargeListOf(plain.Field(2).Type.(*arrow.ListType).Elem()),
+			}),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			ctx := compute.WithAllocator(t.Context(), mem)
+
+			provided, err := ArrowSchemaToIcebergWithOptions(tt.input, ArrowToIcebergOptions{
+				NameMapping: requested.NameMapping(),
+				TableSchema: requested,
+			})
+			require.NoError(t, err)
+
+			full, _, err := array.RecordFromJSON(mem, tt.input, strings.NewReader(nestedWriteRows))
+			require.NoError(t, err)
+			defer full.Release()
+			batch := full.NewSlice(tt.offset, full.NumRows())
+			defer batch.Release()
+
+			opts := SchemaOptions{DowncastTimestamp: true, IncludeFieldIDs: true, UseWriteDefault: true}
+			p := writeProjection{requested: requested, provided: provided, target: withIDs, opts: opts}
+			got, err := p.project(ctx, batch)
+			require.NoError(t, err)
+			defer got.Release()
+			require.Equal(t, tt.wantReuse, p.reuse)
+
+			want, err := toRequestedSchema(ctx, requested, provided, batch, opts, withIDs)
+			require.NoError(t, err)
+			defer want.Release()
+
+			require.True(t, array.RecordEqual(want, got))
+			require.True(t, arrowSchemaEqual(want.Schema(), got.Schema()))
+		})
+	}
+}
+
+func TestReusableNested(t *testing.T) {
+	tests := []struct {
+		name string
+		typ  arrow.DataType
+		want bool
+	}{
+		{name: "struct of leaves", typ: arrow.StructOf(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int64}), want: true},
+		{name: "extension in struct", typ: arrow.StructOf(arrow.Field{Name: "u", Type: extensions.NewUUIDType()})},
+		{name: "extension in list", typ: arrow.ListOf(extensions.NewUUIDType())},
+		{
+			name: "dictionary in list",
+			typ:  arrow.ListOf(&arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, reusableNested(tt.typ, tt.typ))
+		})
+	}
+}
+
+func TestWriteRecordsNestedFieldIDs(t *testing.T) {
+	t.Run("sliced batch keeps field ids and values", func(t *testing.T) {
+		schema := nestedWriteSchema()
+		input, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{})
+		require.NoError(t, err)
+		full, _, err := array.RecordFromJSON(memory.DefaultAllocator, input, strings.NewReader(nestedWriteRows))
+		require.NoError(t, err)
+		defer full.Release()
+		batch := full.NewSlice(1, full.NumRows())
+		defer batch.Release()
+
+		loc := filepath.ToSlash(t.TempDir())
+		spec := iceberg.NewPartitionSpec()
+		meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, loc, iceberg.Properties{})
+		require.NoError(t, err)
+		tbl := New(Identifier{"test", "nested"}, meta, filepath.Join(loc, "metadata", "v1.metadata.json"),
+			func(context.Context) (icebergio.IO, error) { return icebergio.LocalFS{}, nil }, nil)
+
+		records := func(yield func(arrow.RecordBatch, error) bool) {
+			batch.Retain()
+			yield(batch, nil)
+		}
+		var files []iceberg.DataFile
+		for df, err := range WriteRecords(t.Context(), tbl, input, records) {
+			require.NoError(t, err)
+			files = append(files, df)
+		}
+		require.Len(t, files, 1)
+		require.EqualValues(t, 3, files[0].Count())
+
+		rdr, err := file.OpenParquetFile(files[0].FilePath(), false)
+		require.NoError(t, err)
+		defer rdr.Close()
+
+		got := map[string]int32{}
+		var walk func(prefix string, n pqschema.Node)
+		walk = func(prefix string, n pqschema.Node) {
+			path := prefix + n.Name()
+			if n.FieldID() >= 0 {
+				got[path] = n.FieldID()
+			}
+			if g, ok := n.(*pqschema.GroupNode); ok {
+				for i := range g.NumFields() {
+					walk(path+".", g.Field(i))
+				}
+			}
+		}
+		root := rdr.MetaData().Schema.Root()
+		for i := range root.NumFields() {
+			walk("", root.Field(i))
+		}
+		require.Equal(t, map[string]int32{
+			"id": 1, "point": 2, "events": 3, "tags": 4, "point.x": 5, "point.label": 6,
+			"events.list.element": 7, "events.list.element.at": 8, "events.list.element.kind": 9,
+			"tags.key_value.key": 10, "tags.key_value.value": 11,
+		}, got)
+
+		fr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+		require.NoError(t, err)
+		tab, err := fr.ReadTable(t.Context())
+		require.NoError(t, err)
+		defer tab.Release()
+		require.EqualValues(t, batch.NumRows(), tab.NumRows())
+		for c := range int(tab.NumCols()) {
+			gotCol, err := array.Concatenate(tab.Column(c).Data().Chunks(), memory.DefaultAllocator)
+			require.NoError(t, err)
+			defer gotCol.Release()
+			wantJSON, err := batch.Column(c).MarshalJSON()
+			require.NoError(t, err)
+			gotJSON, err := gotCol.MarshalJSON()
+			require.NoError(t, err)
+			require.JSONEq(t, string(wantJSON), string(gotJSON), "column %s", tab.Schema().Field(c).Name)
+		}
+	})
 }

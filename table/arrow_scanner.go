@@ -3049,6 +3049,13 @@ func pruningFilterHasMissingInitialDefault(
 // promotions, defaults, and changed column ordering. A matching Arrow type alone
 // is not enough: the file field ID and Iceberg type must also agree.
 func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output *arrow.Schema) bool {
+	return canReuseProjection(requested, fileSchema, input, output, false)
+}
+
+// canReuseProjection is canReuseFlatProjection that, with allowNested, also
+// accepts struct, list and map columns whose Arrow layout already matches the
+// output. Such columns may still carry the input's nested field metadata.
+func canReuseProjection(requested, fileSchema *iceberg.Schema, input, output *arrow.Schema, allowNested bool) bool {
 	if requested == nil || fileSchema == nil || input == nil || output == nil {
 		return false
 	}
@@ -3058,18 +3065,16 @@ func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output
 		return false
 	}
 
+	// Cheap Arrow checks first, so input that does not qualify is rejected
+	// before the Iceberg schema walk.
 	for i, field := range fields {
-		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
-			return false
-		}
-		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
-		if !ok || fileField.Name != field.Name || !fileField.Type.Equals(field.Type) {
-			return false
-		}
-
 		source, target := input.Field(i), output.Field(i)
 		if source.Name != field.Name || target.Name != field.Name ||
 			!arrow.TypeEqual(source.Type, target.Type) || len(input.FieldIndices(field.Name)) != 1 {
+			return false
+		}
+		if _, primitive := field.Type.(iceberg.PrimitiveType); !primitive &&
+			(!allowNested || !reusableNested(source.Type, target.Type)) {
 			return false
 		}
 		if id, ok := source.Metadata.GetValue(ArrowParquetFieldIDKey); ok {
@@ -3077,6 +3082,65 @@ func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output
 			if err != nil || parsed != field.ID {
 				return false
 			}
+		}
+	}
+
+	for _, field := range fields {
+		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
+		if !ok || fileField.Name != field.Name || !sameFileType(fileSchema, field.Type, fileField.Type) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sameFileType reports whether the file type matches the requested type with
+// no promotion, and every nested requested field exists in the file schema
+// under the same ID and name. Docs, defaults and nullability may differ: the
+// projection takes those from the requested schema.
+func sameFileType(fileSchema *iceberg.Schema, requested, file iceberg.Type) bool {
+	nested, ok := requested.(iceberg.NestedType)
+	if !ok {
+		return file.Equals(requested)
+	}
+	if requested.Type() != file.Type() {
+		return false
+	}
+	for _, field := range nested.Fields() {
+		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
+		if !ok || fileField.Name != field.Name || !sameFileType(fileSchema, field.Type, fileField.Type) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// reusableNested reports whether src, already TypeEqual to dst, is built only
+// of structs, lists, maps and plain leaves, and any field IDs it carries match
+// dst.
+func reusableNested(src, dst arrow.DataType) bool {
+	switch src.ID() {
+	case arrow.STRUCT, arrow.LIST, arrow.LARGE_LIST, arrow.MAP:
+	case arrow.EXTENSION, arrow.DICTIONARY:
+		return false
+	default:
+		_, nested := src.(arrow.NestedType)
+
+		return !nested
+	}
+
+	srcFields, dstFields := src.(arrow.NestedType).Fields(), dst.(arrow.NestedType).Fields()
+	for i, f := range srcFields {
+		if id, ok := f.Metadata.GetValue(ArrowParquetFieldIDKey); ok {
+			want, _ := dstFields[i].Metadata.GetValue(ArrowParquetFieldIDKey)
+			if id != want {
+				return false
+			}
+		}
+		if !reusableNested(f.Type, dstFields[i].Type) {
+			return false
 		}
 	}
 
