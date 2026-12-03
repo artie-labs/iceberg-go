@@ -116,7 +116,7 @@ func TestEqualityDeleteMetadataAcceptsDistinctSamePathFiles(t *testing.T) {
 				require.Len(t, perTask[0], 1)
 				require.Len(t, perTask[len(tasks)-1], 1)
 				assert.Same(t, perTask[0][0], perTask[len(tasks)-1][0])
-				assert.Equal(t, firstSet.encodedKeys(), perTask[0][0].encodedKeys())
+				assert.Equal(t, firstSet, perTask[0][0])
 				assert.Equal(t, int64(uniqueFiles), fs.attempts.Load())
 				assert.Equal(t, int64(uniqueFiles), fs.opens.Load())
 			})

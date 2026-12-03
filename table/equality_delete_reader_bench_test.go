@@ -40,17 +40,8 @@ import (
 )
 
 func BenchmarkReadEqualityDeleteFile(b *testing.B) {
-	for _, tc := range []struct{ numRows, dups int }{
-		{numRows: 10_000, dups: 1},
-		{numRows: 100_000, dups: 1},
-		{numRows: 100_000, dups: 4},
-	} {
-		numRows := tc.numRows
-		name := fmt.Sprintf("rows=%d", numRows)
-		if tc.dups > 1 {
-			name += fmt.Sprintf(",dups=%d", tc.dups)
-		}
-		b.Run(name, func(b *testing.B) {
+	for _, numRows := range []int{10_000, 100_000} {
+		b.Run(fmt.Sprintf("rows=%d", numRows), func(b *testing.B) {
 			tableSchema := iceberg.NewSchema(0,
 				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
 				iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
@@ -69,8 +60,8 @@ func BenchmarkReadEqualityDeleteFile(b *testing.B) {
 			payloadBuilder := builder.Field(2).(*array.StringBuilder)
 			payload := strings.Repeat("payload-", 64)
 			for i := range numRows {
-				idBuilder.Append(int64(i / tc.dups))
-				nameBuilder.Append(fmt.Sprintf("user-%08d", i/tc.dups))
+				idBuilder.Append(int64(i))
+				nameBuilder.Append(fmt.Sprintf("user-%08d", i))
 				payloadBuilder.Append(payload)
 			}
 			rec := builder.NewRecordBatch()
@@ -123,8 +114,8 @@ func BenchmarkReadEqualityDeleteFile(b *testing.B) {
 						if err != nil {
 							b.Fatal(err)
 						}
-						if len(keys) != numRows/tc.dups {
-							b.Fatalf("got %d keys, want %d", len(keys), numRows/tc.dups)
+						if len(keys) != numRows {
+							b.Fatalf("got %d keys, want %d", len(keys), numRows)
 						}
 					}
 				})

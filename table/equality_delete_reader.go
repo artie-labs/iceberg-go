@@ -53,9 +53,9 @@ var ErrConflictingEqualityDeleteMetadata = errors.New("conflicting equality dele
 // used to look them up in data records. Each set corresponds to one
 // group of equality field IDs — delete files with different field IDs
 // produce separate sets. Key material and metadata are immutable after
-// construction; derived typed indexes and encoded keys are built once and
-// shared safely. Read keys through encodedKeys and size, since a set read
-// straight into a typed index has no encoded keys until one is needed.
+// construction; derived typed indexes are built once and shared safely.
+// A set read straight into a typed index has no encoded keys, so use size
+// and contains rather than keys.
 // Typed indexes retain additional map storage alongside keys for the lifetime
 // of the set. Do not copy the set after the first use of an index.
 //
@@ -66,7 +66,6 @@ var ErrConflictingEqualityDeleteMetadata = errors.New("conflicting equality dele
 type equalityDeleteSet struct {
 	keys       set[string]
 	typed      typedEqualityDeleteKeys
-	keysOnce   sync.Once
 	fileSets   []*equalityDeleteSet
 	fieldIDs   []int
 	colNames   []string
@@ -1170,17 +1169,14 @@ func (e *equalityDeleteSet) size() int {
 	return len(e.keys)
 }
 
-// encodedKeys returns the generic encoded keys, building them from the typed
-// index on first use.
-func (e *equalityDeleteSet) encodedKeys() set[string] {
-	if e.typed == nil {
-		return e.keys
+// contains reports whether the set holds an encoded key.
+func (e *equalityDeleteSet) contains(key string) bool {
+	if e.typed != nil {
+		return e.typed.contains(key)
 	}
-	e.keysOnce.Do(func() {
-		e.keys = e.typed.encode()
-	})
+	_, ok := e.keys[key]
 
-	return e.keys
+	return ok
 }
 
 // expandEqualityDeleteSets replaces each combined set with the sets of its
@@ -1286,7 +1282,7 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 		return nil, err
 	}
 
-	// Stream projected batches directly into the encoded key set. The reader
+	// Stream projected batches directly into the key set. The reader
 	// owns the current record and releases it before producing the next one.
 	recRdr, err := rdr.GetRecords(ctx, colIndices, nil)
 	if err != nil {
@@ -1640,6 +1636,7 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 // reports false for a key whose encoding the index cannot hold.
 type typedEqualityDeleteKeys interface {
 	add(key string) bool
+	contains(key string) bool
 	size() int
 	encode() set[string]
 }
@@ -1695,6 +1692,19 @@ func (s *singleInt64EqualityDeleteSet) add(key string) bool {
 	}
 
 	return true
+}
+
+func (s *singleInt64EqualityDeleteSet) contains(key string) bool {
+	switch {
+	case key == nullEqualityKey:
+		return s.hasNull
+	case len(key) == 9 && key[0] == 1:
+		_, ok := s.keys[binary.BigEndian.Uint64([]byte(key[1:]))]
+
+		return ok
+	}
+
+	return false
 }
 
 func (s *singleInt64EqualityDeleteSet) size() int { return countWithNull(len(s.keys), s.hasNull) }
@@ -1787,6 +1797,19 @@ func (s *singleInt32EqualityDeleteSet) add(key string) bool {
 	return true
 }
 
+func (s *singleInt32EqualityDeleteSet) contains(key string) bool {
+	switch {
+	case key == nullEqualityKey:
+		return s.hasNull
+	case len(key) == 5 && key[0] == 1:
+		_, ok := s.keys[binary.BigEndian.Uint32([]byte(key[1:]))]
+
+		return ok
+	}
+
+	return false
+}
+
 func (s *singleInt32EqualityDeleteSet) size() int { return countWithNull(len(s.keys), s.hasNull) }
 
 func (s *singleInt32EqualityDeleteSet) encode() set[string] {
@@ -1863,6 +1886,20 @@ func (s *singleBytesEqualityDeleteSet) add(key string) bool {
 	}
 
 	return true
+}
+
+func (s *singleBytesEqualityDeleteSet) contains(key string) bool {
+	switch {
+	case key == nullEqualityKey:
+		return s.hasNull
+	case len(key) >= 5 && key[0] == 1 &&
+		int(binary.BigEndian.Uint32([]byte(key[1:5]))) == len(key)-5:
+		_, ok := s.keys[key[5:]]
+
+		return ok
+	}
+
+	return false
 }
 
 func (s *singleBytesEqualityDeleteSet) size() int { return countWithNull(len(s.keys), s.hasNull) }
@@ -2305,7 +2342,6 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 			if err != nil {
 				return nil, err
 			}
-			keys := eqDel.encodedKeys()
 
 			for row := range numRows {
 				if mask.bits != nil && !bitutil.BitIsSet(mask.bits, row) {
@@ -2318,7 +2354,7 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 					enc(&keyBuf, row)
 				}
 
-				if _, deleted := keys[bufString(&keyBuf)]; !deleted {
+				if !eqDel.contains(bufString(&keyBuf)) {
 					continue
 				}
 

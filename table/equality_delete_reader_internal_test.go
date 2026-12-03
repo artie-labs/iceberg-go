@@ -20,12 +20,14 @@ package table
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1581,6 +1583,74 @@ func TestProcessEqualityDeletesAppliesEveryFileOfCombinedSet(t *testing.T) {
 		assert.NotNil(t, file.singleInt64, "each file's own int64 index must be used")
 	}
 	assert.Nil(t, combined.singleInt64)
+}
+
+// encodedKeys returns the generic encoded keys of e, typed or not.
+func (e *equalityDeleteSet) encodedKeys() set[string] {
+	if e.typed != nil {
+		return e.typed.encode()
+	}
+
+	return e.keys
+}
+
+func TestTypedEqualityDeleteKeys(t *testing.T) {
+	int64Key := func(v int64) string { return string(binary.BigEndian.AppendUint64([]byte{1}, uint64(v))) }
+	int32Key := func(v int32) string { return string(binary.BigEndian.AppendUint32([]byte{1}, uint32(v))) }
+	bytesKey := func(v string) string {
+		return string(binary.BigEndian.AppendUint32([]byte{1}, uint32(len(v)))) + v
+	}
+
+	for _, tt := range []struct {
+		name    string
+		keys    typedEqualityDeleteKeys
+		added   []string
+		absent  []string
+		invalid []string
+	}{
+		{
+			name:    "int64",
+			keys:    &singleInt64EqualityDeleteSet{keys: set[uint64]{}},
+			added:   []string{int64Key(7), int64Key(-1), nullEqualityKey},
+			absent:  []string{int64Key(8)},
+			invalid: []string{"", int32Key(7), "\x02" + int64Key(7)[1:]},
+		},
+		{
+			name:    "int32",
+			keys:    &singleInt32EqualityDeleteSet{keys: set[uint32]{}},
+			added:   []string{int32Key(7), int32Key(-1), nullEqualityKey},
+			absent:  []string{int32Key(8)},
+			invalid: []string{"", int64Key(7), "\x02" + int32Key(7)[1:]},
+		},
+		{
+			name:    "bytes",
+			keys:    &singleBytesEqualityDeleteSet{keys: set[string]{}},
+			added:   []string{bytesKey("a"), bytesKey(""), nullEqualityKey},
+			absent:  []string{bytesKey("b")},
+			invalid: []string{"", bytesKey("a")[:5], bytesKey("ab")[:6]},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, key := range tt.added {
+				require.True(t, tt.keys.add(key))
+			}
+			for _, key := range tt.invalid {
+				assert.False(t, tt.keys.add(key))
+			}
+
+			encoded := tt.keys.encode()
+			want := set[string]{}
+			for _, key := range tt.added {
+				want[key] = struct{}{}
+			}
+			assert.Equal(t, want, encoded)
+			assert.Equal(t, len(want), tt.keys.size())
+			for _, key := range slices.Concat(tt.added, tt.absent, tt.invalid) {
+				_, ok := encoded[key]
+				assert.Equal(t, ok, tt.keys.contains(key), "%x", key)
+			}
+		})
+	}
 }
 
 // allEqualityDeleteKeys returns the keys of every delete file in s.
