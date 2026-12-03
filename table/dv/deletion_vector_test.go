@@ -25,7 +25,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -1058,10 +1057,6 @@ func (s sameFileIO) Remove(context.Context, string) error { return nil }
 // Assertion: the live heap does not grow with the number of distinct paths.
 func TestReadDVBareBlobDoesNotRetainPaths(t *testing.T) {
 	t.Run("distinct paths", func(t *testing.T) {
-		prev := slog.Default()
-		slog.SetDefault(slog.New(slog.DiscardHandler))
-		t.Cleanup(func() { slog.SetDefault(prev) })
-
 		bm := NewRoaringPositionBitmap()
 		bm.Set(3)
 		data, err := SerializeDV(bm)
