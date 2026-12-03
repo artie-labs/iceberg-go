@@ -134,12 +134,12 @@ func TestScanAllMatchKeepsFilterTypeErrors(t *testing.T) {
 		{Name: "x", Type: &arrow.TimestampType{Unit: arrow.Millisecond}, Nullable: true, Metadata: fieldID("2")},
 	}, nil)
 	data := writeAllMatchParquet(t, arrowSchema, `[
-		{"id": 0, "x": 1000}, {"id": 1, "x": 1001}, {"id": 2, "x": 1002}, {"id": 3, "x": 1003},
-		{"id": 4, "x": 1004}, {"id": 5, "x": 1005}, {"id": 6, "x": 1006}, {"id": 7, "x": 1007}
+		{"id": 0, "x": "1000"}, {"id": 1, "x": "1001"}, {"id": 2, "x": "1002"}, {"id": 3, "x": "1003"},
+		{"id": 4, "x": "1004"}, {"id": 5, "x": "1005"}, {"id": 6, "x": "1006"}, {"id": 7, "x": "1007"}
 	]`)
 
 	t.Run("timestamp in milliseconds", func(t *testing.T) {
 		_, err := scanAllMatch(t, schema, iceberg.LessThan(iceberg.Reference("x"), int64(500000)), 4, FileScanTask{File: data})
-		require.Error(t, err)
+		require.ErrorContains(t, err, "timestamp[ms]")
 	})
 }
