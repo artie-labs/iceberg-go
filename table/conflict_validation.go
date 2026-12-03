@@ -208,6 +208,7 @@ type conflictContext struct {
 
 	// Parsed manifest-list descriptors are also shared across validators.
 	manifestLists map[int64]conflictManifestList
+	manifestCache *snapshotManifestCache
 }
 
 type conflictManifestList struct {
@@ -424,7 +425,7 @@ func (c *conflictContext) manifestsFor(snap Snapshot) ([]iceberg.ManifestFile, e
 		return cached.manifests, cached.err
 	}
 
-	manifests, err := snap.Manifests(c.ctx, c.fs)
+	manifests, err := c.manifestCache.manifests(c.ctx, snap, c.fs)
 	c.manifestLists[snap.SnapshotID] = conflictManifestList{manifests: manifests, err: err}
 
 	return manifests, err
