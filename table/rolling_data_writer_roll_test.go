@@ -144,6 +144,7 @@ func newRollTestFactory(tb testing.TB, fs iceio.WriteFileIO, targetFileSize int6
 		},
 	}, metaBuilder, icebergSchema, targetFileSize)
 	require.NoError(tb, err)
+	tb.Cleanup(factory.stopCount)
 
 	return factory
 }
@@ -162,8 +163,8 @@ func buildRollTestRecord(rows int) arrow.RecordBatch {
 	return bldr.NewRecordBatch()
 }
 
-// writeRolled writes batches through one rolling writer with a 1 byte target,
-// so every batch rolls to its own file, and returns the data files in order.
+// writeRolled writes batches through one rolling writer and returns its data
+// files in order. With a 1 byte target every batch rolls to its own file.
 func writeRolled(factory *writerFactory, record arrow.RecordBatch, batches int) ([]iceberg.DataFile, error) {
 	outputCh := make(chan iceberg.DataFile, batches+1)
 	writer := factory.newRollingDataWriter(context.Background(), "", nil, outputCh, factory.currentSpec)
@@ -189,35 +190,23 @@ func TestRollingDataWriterBackgroundRollClose(t *testing.T) {
 	record := buildRollTestRecord(100)
 	defer record.Release()
 
-	t.Run("keeps rolled files in order", func(t *testing.T) {
-		fs := &uploadOnCloseFS{delay: time.Millisecond}
+	t.Run("closes a rolled file while the next file is written, in order", func(t *testing.T) {
+		fs := &overlapFS{secondCreated: make(chan struct{})}
 		factory := newRollTestFactory(t, fs, 1)
-		defer factory.stopCount()
 
-		files, err := writeRolled(factory, record, 6)
+		files, err := writeRolled(factory, record, 3)
 		require.NoError(t, err)
-		require.Len(t, files, 6)
+		require.True(t, fs.overlapped.Load())
+		require.Len(t, files, 3)
 		for i, df := range files {
 			require.True(t, strings.HasSuffix(df.FilePath(), fmt.Sprintf("-%05d.parquet", i+1)), df.FilePath())
 			require.EqualValues(t, 100, df.Count())
 		}
 	})
 
-	t.Run("closes a rolled file while the next file is written", func(t *testing.T) {
-		fs := &overlapFS{secondCreated: make(chan struct{})}
-		factory := newRollTestFactory(t, fs, 1)
-		defer factory.stopCount()
-
-		files, err := writeRolled(factory, record, 3)
-		require.NoError(t, err)
-		require.Len(t, files, 3)
-		require.True(t, fs.overlapped.Load())
-	})
-
 	t.Run("returns the error of a rolled file", func(t *testing.T) {
 		fs := &uploadOnCloseFS{failSuffix: "-00002.parquet"}
 		factory := newRollTestFactory(t, fs, 1)
-		defer factory.stopCount()
 
 		_, err := writeRolled(factory, record, 6)
 		require.ErrorContains(t, err, "upload failed")
@@ -233,7 +222,6 @@ func BenchmarkRollingDataWriterRoll(b *testing.B) {
 		b.Run(fmt.Sprintf("close_delay_%s", delay), func(b *testing.B) {
 			fs := &uploadOnCloseFS{delay: delay}
 			factory := newRollTestFactory(b, fs, 1)
-			defer factory.stopCount()
 
 			for b.Loop() {
 				files, err := writeRolled(factory, record, batches)

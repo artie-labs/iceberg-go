@@ -508,12 +508,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	// closed.
 	defer func() {
 		if rec := recover(); rec != nil {
-			switch e := rec.(type) {
-			case error:
-				r.sendError(fmt.Errorf("panic during rolling data file writing: %w", e))
-			default:
-				r.sendError(fmt.Errorf("panic during rolling data file writing: %v", e))
-			}
+			r.sendError(rollingPanicError(rec))
 		}
 		releaseBuf()
 		if currentWriter != nil {
@@ -854,11 +849,7 @@ func (r *RollingDataWriter) closeRolled(fw tblutils.FileWriter, out chan<- icebe
 		defer func() {
 			if rec := recover(); rec != nil {
 				_ = fw.Abort()
-				if e, ok := rec.(error); ok {
-					done <- fmt.Errorf("panic during rolling data file writing: %w", e)
-				} else {
-					done <- fmt.Errorf("panic during rolling data file writing: %v", rec)
-				}
+				done <- rollingPanicError(rec)
 			}
 		}()
 		df, err := fw.Close()
@@ -869,6 +860,14 @@ func (r *RollingDataWriter) closeRolled(fw tblutils.FileWriter, out chan<- icebe
 	}()
 
 	return done
+}
+
+func rollingPanicError(rec any) error {
+	if e, ok := rec.(error); ok {
+		return fmt.Errorf("panic during rolling data file writing: %w", e)
+	}
+
+	return fmt.Errorf("panic during rolling data file writing: %v", rec)
 }
 
 func (r *RollingDataWriter) sendError(err error) {
