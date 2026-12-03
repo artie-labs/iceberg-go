@@ -27,6 +27,10 @@ name: artie-upstream-automerge
 # merged. A PR labeled conflict is left alone. A PR with a failed run gets the
 # needs-human label; re-running the failed job to green merges it.
 #
+# A PR whose head lacks the current base tip is rebased instead of merged, so
+# only what CI tested against the current base lands. A conflicting rebase
+# gets needs-human.
+#
 # This job reads PR and run state through the API. It never checks out or runs
 # PR code, so the secrets workflow_run exposes stay safe.
 on:
@@ -90,6 +94,20 @@ jobs:
         fi
         if [ -n "$pending" ]; then
           echo "Waiting on:$pending"
+          exit 0
+        fi
+
+        # Merge only what CI tested: the head must contain the current base
+        # tip. When the base has moved, rebase instead, which reruns CI and
+        # brings this job back with fresh results.
+        base=$(gh pr view "$pr" --repo "$REPO" --json baseRefName --jq .baseRefName)
+        behind=$(gh api "repos/$REPO/compare/$base...$SHA" --jq .behind_by)
+        if [ "$behind" != 0 ]; then
+          echo "$BRANCH is $behind commits behind $base: rebasing to rerun CI"
+          if ! gh pr update-branch "$pr" --repo "$REPO" --rebase; then
+            gh label create needs-human --repo "$REPO" --color b60205 --force
+            gh api -X POST "repos/$REPO/issues/$pr/labels" -f 'labels[]=needs-human' >/dev/null
+          fi
           exit 0
         fi
 

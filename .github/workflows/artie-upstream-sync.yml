@@ -77,9 +77,11 @@ jobs:
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         git remote add upstream https://github.com/apache/iceberg-go.git
         git fetch -q upstream main
-        # Upstream commits whose sync PR was closed without merging.
+        # Upstream commits whose sync PR is closed, merged or not. A merged
+        # PR with no changes lands no commit, so its Upstream-Commit trailer
+        # never reaches the base and the trailer alone would pick it again.
         SKIP=$(gh pr list --repo "$GITHUB_REPOSITORY" --label upstream-sync --state closed --limit 1000 \
-          --json headRefName,mergedAt --jq '.[] | select(.mergedAt == null) | .headRefName | ltrimstr("artie/upstream-")' | tr '\n' ' ')
+          --json headRefName --jq '.[].headRefName | ltrimstr("artie/upstream-")' | tr '\n' ' ')
         export SKIP
         cp dev/artie-upstream-sync.sh "$RUNNER_TEMP/"
         "$RUNNER_TEMP/artie-upstream-sync.sh" >> "$GITHUB_OUTPUT"
