@@ -2423,3 +2423,12 @@ func (s *FanoutWriterTestSuite) TestGetArrowValueAsIcebergLiteralTime64() {
 	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
 	s.Contains(err.Error(), "time64[ns]")
 }
+
+func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo []partitionFieldInfo, numRows int64) *partitionInfo {
+	keys := make([]partitionKey, len(partitionRec))
+	for i, value := range partitionRec {
+		keys[i].v = value
+	}
+
+	return n.getOrCreateKeys(keys, fieldInfo, numRows)
+}
