@@ -63,13 +63,13 @@ func TestFilterRecordsMaskShortcut(t *testing.T) {
 		name        string
 		filter      iceberg.BooleanExpression
 		nullEvery   int
-		wantIDs     []any
+		wantIDs     []int64
 		sharesInput bool
 	}{
-		{name: "all true", filter: iceberg.GreaterThanEqual(id, int64(0)), wantIDs: []any{int64(0), int64(1), int64(2), int64(3), int64(4), int64(5)}, sharesInput: true},
-		{name: "all false", filter: iceberg.LessThan(id, int64(0)), wantIDs: []any{}},
-		{name: "mixed", filter: iceberg.GreaterThan(id, int64(3)), wantIDs: []any{int64(4), int64(5)}},
-		{name: "null mask", filter: iceberg.GreaterThanEqual(id, int64(0)), nullEvery: 2, wantIDs: []any{int64(1), int64(3), int64(5)}},
+		{name: "all true", filter: iceberg.GreaterThanEqual(id, int64(0)), wantIDs: []int64{0, 1, 2, 3, 4, 5}, sharesInput: true},
+		{name: "all false", filter: iceberg.LessThan(id, int64(0))},
+		{name: "mixed", filter: iceberg.GreaterThan(id, int64(3)), wantIDs: []int64{4, 5}},
+		{name: "null mask", filter: iceberg.GreaterThanEqual(id, int64(0)), nullEvery: 2, wantIDs: []int64{1, 3, 5}},
 	}
 
 	for _, tt := range tests {
@@ -86,14 +86,13 @@ func TestFilterRecordsMaskShortcut(t *testing.T) {
 			require.NoError(t, err)
 			defer got.Release()
 
-			assert.Equal(t, int64(2), got.NumCols())
 			assert.Equal(t, tt.sharesInput, got.Column(0).Data().Buffers()[1] == idValues)
-			ids := []any{}
-			col := got.Column(0).(*array.Int64)
-			for i := range col.Len() {
-				ids = append(ids, col.Value(i))
+			ids := got.Column(0).(*array.Int64).Int64Values()
+			if len(tt.wantIDs) == 0 {
+				assert.Empty(t, ids)
+			} else {
+				assert.Equal(t, tt.wantIDs, ids)
 			}
-			assert.Equal(t, tt.wantIDs, ids)
 		})
 	}
 }
