@@ -1821,17 +1821,11 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 		return nil, fmt.Errorf("unsupported manifest version: %d", version)
 	}
 
-	sc, err := partitionTypeToAvroSchema(spec.PartitionType(schema))
+	fileSchema, fieldMaps, err := manifestEntrySchemaFor(spec, schema, version)
 	if err != nil {
 		return nil, err
 	}
 
-	fileSchema, err := internal.NewManifestEntrySchema(sc, version)
-	if err != nil {
-		return nil, err
-	}
-
-	fieldMaps := getFieldIDMap(fileSchema)
 	partitionStats, partitionStatsErr := newPartitionSummaryStats(spec, schema)
 
 	w := &ManifestWriter{
