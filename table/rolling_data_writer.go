@@ -633,14 +633,19 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		return nil
 	}
 
+	projection := writeProjection{
+		requested: r.factory.fileSchema,
+		provided:  r.factory.taskSchema,
+		target:    r.factory.arrowSchema,
+		opts: SchemaOptions{
+			DowncastTimestamp: true,
+			IncludeFieldIDs:   true,
+			UseWriteDefault:   true,
+			TableProperties:   r.factory.tableProps,
+		},
+	}
 	for record := range r.recordCh {
-		converted, err := toRequestedSchema(r.ctx, r.factory.fileSchema,
-			r.factory.taskSchema, record, SchemaOptions{
-				DowncastTimestamp: true,
-				IncludeFieldIDs:   true,
-				UseWriteDefault:   true,
-				TableProperties:   r.factory.tableProps,
-			}, r.factory.arrowSchema)
+		converted, err := projection.project(r.ctx, record)
 		record.Release()
 		if err != nil {
 			r.sendError(err)

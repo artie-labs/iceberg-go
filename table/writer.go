@@ -217,10 +217,15 @@ func (w *defaultDataFileWriter) writeFile(ctx context.Context, partitionValues m
 			task.SortOrderID)
 	}
 
+	projection := writeProjection{
+		requested: w.fileSchema,
+		provided:  task.Schema,
+		target:    w.invariants.arrowSchema,
+		opts:      w.invariants.schemaOpts,
+	}
 	batches := make([]arrow.RecordBatch, len(task.Batches))
 	for i, b := range task.Batches {
-		rec, err := toRequestedSchema(ctx, w.fileSchema,
-			task.Schema, b, w.invariants.schemaOpts, w.invariants.arrowSchema)
+		rec, err := projection.project(ctx, b)
 		if err != nil {
 			return nil, err
 		}
