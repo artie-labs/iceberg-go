@@ -296,3 +296,85 @@ func newConflictValidationBenchmarkContext(b *testing.B, entryCount int) *confli
 		},
 	}
 }
+
+// BenchmarkConflictValidationInheritedManifests models concurrent appends to a
+// table with existing manifests: every concurrent manifest list carries the
+// base manifests and the earlier concurrent ones next to its own.
+func BenchmarkConflictValidationInheritedManifests(b *testing.B) {
+	for _, tc := range []struct{ baseManifests, concurrent int }{
+		{baseManifests: 16, concurrent: 4},
+		{baseManifests: 64, concurrent: 8},
+	} {
+		b.Run(fmt.Sprintf("base=%d/concurrent=%d", tc.baseManifests, tc.concurrent), func(b *testing.B) {
+			fs, concurrent := newInheritedManifestsBenchmark(b, tc.baseManifests, tc.concurrent, 500)
+			visit := func(Snapshot, iceberg.ManifestEntry) error { return nil }
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				ctx := &conflictContext{ctx: context.Background(), fs: fs, concurrent: concurrent}
+				if err := ctx.forEachAddedEntry(iceberg.ManifestContentData, visit); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(fs.opens)/float64(b.N), "backend-opens/op")
+		})
+	}
+}
+
+func newInheritedManifestsBenchmark(b *testing.B, baseManifests, concurrent, entriesPerManifest int) (*conflictValidationBenchmarkIO, []Snapshot) {
+	b.Helper()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	spec := *iceberg.UnpartitionedSpec
+	memFS := iceio.NewMemFS()
+	writeManifest := func(snapshotID int64, n int) iceberg.ManifestFile {
+		entries := make([]iceberg.ManifestEntry, entriesPerManifest)
+		for i := range entries {
+			dataFile, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData,
+				fmt.Sprintf("data-%d-%d.parquet", n, i), iceberg.ParquetFile, nil, nil, nil, 1, 1024)
+			if err != nil {
+				b.Fatal(err)
+			}
+			entries[i] = iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, dataFile.Build()).
+				DataSequenceNumber(snapshotID).
+				Build()
+		}
+		path := fmt.Sprintf("mem://inherited-manifests/manifest-%d.avro", n)
+		var buf bytes.Buffer
+		if _, err := iceberg.WriteManifest(path, &buf, 2, spec, schema, snapshotID, entries); err != nil {
+			b.Fatal(err)
+		}
+		if err := memFS.WriteFile(context.Background(), path, buf.Bytes()); err != nil {
+			b.Fatal(err)
+		}
+
+		return iceberg.NewManifestBuilder(2, path, int64(buf.Len()), 0, snapshotID).
+			SequenceNumber(snapshotID, snapshotID).
+			AddedFiles(int32(entriesPerManifest)).
+			Build()
+	}
+
+	var manifests []iceberg.ManifestFile
+	for n := range baseManifests {
+		manifests = append(manifests, writeManifest(1, n))
+	}
+	snapshots := make([]Snapshot, concurrent)
+	for i := range snapshots {
+		snapshotID := int64(i + 2)
+		manifests = append([]iceberg.ManifestFile{writeManifest(snapshotID, baseManifests+i)}, manifests...)
+		listPath := fmt.Sprintf("mem://inherited-manifests/list-%d.avro", snapshotID)
+		var buf bytes.Buffer
+		if err := iceberg.WriteManifestList(2, &buf, snapshotID, nil, &snapshotID, 0, manifests); err != nil {
+			b.Fatal(err)
+		}
+		if err := memFS.WriteFile(context.Background(), listPath, buf.Bytes()); err != nil {
+			b.Fatal(err)
+		}
+		snapshots[i] = Snapshot{SnapshotID: snapshotID, ManifestList: listPath}
+	}
+
+	return &conflictValidationBenchmarkIO{IO: memFS}, snapshots
+}
