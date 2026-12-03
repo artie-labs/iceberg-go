@@ -34,6 +34,7 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
 	"github.com/artie-labs/iceberg-go/catalog/sql"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/table/stats"
 	"github.com/google/uuid"
@@ -711,4 +712,41 @@ func TestComputeNDVsUsesSnapshotSchema(t *testing.T) {
 	// The new column is not in the analyzed snapshot's schema.
 	_, err = tbl.ComputeNDVs(ctx, 0, "extra")
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+}
+
+type ndvRemotePlanCatalog struct {
+	table.CatalogIO
+	planIO *ndvRecordingPlanIO
+}
+
+func (c *ndvRemotePlanCatalog) SupportsRemoteScanPlanning() bool { return true }
+
+func (c *ndvRemotePlanCatalog) PlanFiles(context.Context, table.ScanPlanningRequest) (table.ScanPlanningResult, error) {
+	return table.ScanPlanningResult{IO: c.planIO}, nil
+}
+
+type ndvRecordingPlanIO struct {
+	closed int
+}
+
+func (p *ndvRecordingPlanIO) Load(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+
+func (p *ndvRecordingPlanIO) Close() error {
+	p.closed++
+
+	return nil
+}
+
+func TestComputeNDVsClosesRemotePlan(t *testing.T) {
+	base, ctx := ndvTestTable(t, "ndv_remote_plan")
+	planIO := &ndvRecordingPlanIO{}
+	tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(),
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		&ndvRemotePlanCatalog{planIO: planIO},
+		table.WithScanPlanningDirective(string(table.ScanPlanningDirectiveServer), true))
+
+	_, err := tbl.ComputeNDVs(ctx, base.CurrentSnapshot().SnapshotID)
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, planIO.closed)
 }
