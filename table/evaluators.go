@@ -18,7 +18,9 @@
 package table
 
 import (
+	"cmp"
 	"encoding"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -1380,6 +1382,99 @@ func (m *inclusiveMetricsEval) boundFor(t iceberg.BoundTerm, raw []byte) (iceber
 	return lit, true
 }
 
+// cmpBound compares the file bound raw for term t with lit. ok is false when
+// there is no bound, and nan is true when the bound is NaN.
+func (m *inclusiveMetricsEval) cmpBound(t iceberg.BoundTerm, raw []byte, lit iceberg.Literal) (c int, nan, ok bool) {
+	if raw == nil {
+		return 0, false, false
+	}
+	if _, isExtract := t.(iceberg.BoundExtract); !isExtract {
+		if c, nan, ok := cmpRawBound(t.Ref().Field().Type, raw, lit); ok {
+			return c, nan, true
+		}
+	}
+
+	bound, ok := m.boundFor(t, raw)
+	if !ok {
+		return 0, false, false
+	}
+	if m.isNan(bound) {
+		return 0, true, true
+	}
+
+	return getPredicateCmpLiteral(bound)(bound, lit), false, true
+}
+
+// cmpRawBound compares a fixed-width bound with lit without decoding the
+// bound into a Literal. ok is false when the fast path does not apply.
+func cmpRawBound(typ iceberg.Type, raw []byte, lit iceberg.Literal) (c int, nan, ok bool) {
+	switch typ.(type) {
+	case iceberg.Int32Type:
+		if v, isLit := lit.(iceberg.Int32Literal); isLit && len(raw) == 4 {
+			return cmp.Compare(int32(binary.LittleEndian.Uint32(raw)), int32(v)), false, true
+		}
+	case iceberg.DateType:
+		if v, isLit := lit.(iceberg.DateLiteral); isLit && len(raw) == 4 {
+			return cmp.Compare(int32(binary.LittleEndian.Uint32(raw)), int32(v)), false, true
+		}
+	case iceberg.Int64Type:
+		if v, isLit := lit.(iceberg.Int64Literal); isLit {
+			return cmpRawInt64(raw, int64(v))
+		}
+	case iceberg.TimeType:
+		if v, isLit := lit.(iceberg.TimeLiteral); isLit && len(raw) == 8 {
+			return cmpRawInt64(raw, int64(v))
+		}
+	case iceberg.TimestampType, iceberg.TimestampTzType:
+		if v, isLit := lit.(iceberg.TimestampLiteral); isLit && len(raw) == 8 {
+			return cmpRawInt64(raw, int64(v))
+		}
+	case iceberg.TimestampNsType, iceberg.TimestampTzNsType:
+		if v, isLit := lit.(iceberg.TimestampNsLiteral); isLit && len(raw) == 8 {
+			return cmpRawInt64(raw, int64(v))
+		}
+	case iceberg.Float32Type:
+		if v, isLit := lit.(iceberg.Float32Literal); isLit && len(raw) == 4 {
+			return cmpRawFloat(math.Float32frombits(binary.LittleEndian.Uint32(raw)), float32(v), v.Comparator())
+		}
+	case iceberg.Float64Type:
+		v, isLit := lit.(iceberg.Float64Literal)
+		switch {
+		case !isLit:
+		case len(raw) == 8:
+			return cmpRawFloat(math.Float64frombits(binary.LittleEndian.Uint64(raw)), float64(v), v.Comparator())
+		case len(raw) == 4:
+			// Old float bounds keep their 4-byte encoding after promotion to double.
+			return cmpRawFloat(float64(math.Float32frombits(binary.LittleEndian.Uint32(raw))), float64(v), v.Comparator())
+		}
+	}
+
+	return 0, false, false
+}
+
+func cmpRawInt64(raw []byte, v int64) (int, bool, bool) {
+	switch len(raw) {
+	case 8:
+		return cmp.Compare(int64(binary.LittleEndian.Uint64(raw)), v), false, true
+	case 4:
+		// Old int bounds keep their 4-byte encoding after promotion to long.
+		return cmp.Compare(int64(int32(binary.LittleEndian.Uint32(raw))), v), false, true
+	}
+
+	return 0, false, false
+}
+
+func cmpRawFloat[T float32 | float64](bound, v T, compare iceberg.Comparator[T]) (int, bool, bool) {
+	if math.IsNaN(float64(bound)) {
+		return 0, true, true
+	}
+	if bound == 0 && v == 0 {
+		return 0, false, true
+	}
+
+	return compare(bound, v), false, true
+}
+
 func (m *inclusiveMetricsEval) VisitLess(t iceberg.BoundTerm, lit iceberg.Literal) bool {
 	fieldID := t.Ref().Field().ID
 
@@ -1387,15 +1482,9 @@ func (m *inclusiveMetricsEval) VisitLess(t iceberg.BoundTerm, lit iceberg.Litera
 		return rowsCannotMatch
 	}
 
-	if lowerBound, ok := m.boundFor(t, m.lowerBounds[fieldID]); ok {
-		if m.isNan(lowerBound) {
-			// nan indicates unreliable bounds
-			return rowsMightMatch
-		}
-
-		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) >= 0 {
-			return rowsCannotMatch
-		}
+	// a nan bound indicates unreliable bounds
+	if c, nan, ok := m.cmpBound(t, m.lowerBounds[fieldID], lit); ok && !nan && c >= 0 {
+		return rowsCannotMatch
 	}
 
 	return rowsMightMatch
@@ -1408,15 +1497,8 @@ func (m *inclusiveMetricsEval) VisitLessEqual(t iceberg.BoundTerm, lit iceberg.L
 		return rowsCannotMatch
 	}
 
-	if lowerBound, ok := m.boundFor(t, m.lowerBounds[fieldID]); ok {
-		if m.isNan(lowerBound) {
-			// nan indicates unreliable bounds
-			return rowsMightMatch
-		}
-
-		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) > 0 {
-			return rowsCannotMatch
-		}
+	if c, nan, ok := m.cmpBound(t, m.lowerBounds[fieldID], lit); ok && !nan && c > 0 {
+		return rowsCannotMatch
 	}
 
 	return rowsMightMatch
@@ -1429,14 +1511,8 @@ func (m *inclusiveMetricsEval) VisitGreater(t iceberg.BoundTerm, lit iceberg.Lit
 		return rowsCannotMatch
 	}
 
-	if upperBound, ok := m.boundFor(t, m.upperBounds[fieldID]); ok {
-		if getPredicateCmpLiteral(upperBound)(upperBound, lit) <= 0 {
-			if m.isNan(upperBound) {
-				return rowsMightMatch
-			}
-
-			return rowsCannotMatch
-		}
+	if c, nan, ok := m.cmpBound(t, m.upperBounds[fieldID], lit); ok && !nan && c <= 0 {
+		return rowsCannotMatch
 	}
 
 	return rowsMightMatch
@@ -1449,14 +1525,8 @@ func (m *inclusiveMetricsEval) VisitGreaterEqual(t iceberg.BoundTerm, lit iceber
 		return rowsCannotMatch
 	}
 
-	if upperBound, ok := m.boundFor(t, m.upperBounds[fieldID]); ok {
-		if getPredicateCmpLiteral(upperBound)(upperBound, lit) < 0 {
-			if m.isNan(upperBound) {
-				return rowsMightMatch
-			}
-
-			return rowsCannotMatch
-		}
+	if c, nan, ok := m.cmpBound(t, m.upperBounds[fieldID], lit); ok && !nan && c < 0 {
+		return rowsCannotMatch
 	}
 
 	return rowsMightMatch
@@ -1469,24 +1539,17 @@ func (m *inclusiveMetricsEval) VisitEqual(t iceberg.BoundTerm, lit iceberg.Liter
 		return rowsCannotMatch
 	}
 
-	if lowerBound, ok := m.boundFor(t, m.lowerBounds[fieldID]); ok {
-		if m.isNan(lowerBound) {
+	if c, nan, ok := m.cmpBound(t, m.lowerBounds[fieldID], lit); ok {
+		if nan {
 			return rowsMightMatch
 		}
-
-		if getPredicateCmpLiteral(lowerBound)(lowerBound, lit) == 1 {
+		if c == 1 {
 			return rowsCannotMatch
 		}
 	}
 
-	if upperBound, ok := m.boundFor(t, m.upperBounds[fieldID]); ok {
-		if m.isNan(upperBound) {
-			return rowsMightMatch
-		}
-
-		if getPredicateCmpLiteral(upperBound)(upperBound, lit) == -1 {
-			return rowsCannotMatch
-		}
+	if c, nan, ok := m.cmpBound(t, m.upperBounds[fieldID], lit); ok && !nan && c == -1 {
+		return rowsCannotMatch
 	}
 
 	return rowsMightMatch
