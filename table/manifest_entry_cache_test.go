@@ -23,7 +23,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
@@ -102,24 +104,43 @@ func TestManifestEntryCache(t *testing.T) {
 		assert.Equal(t, 2, c.size)
 	})
 
-	t.Run("concurrent misses share one decode", func(t *testing.T) {
-		c := newManifestEntryCache(2)
-		key := manifestEntryCacheKey{location: "a"}
-		_, ok, load := c.get(t.Context(), key)
-		require.False(t, ok)
-		require.NotNil(t, load)
+	t.Run("a miss during an in-flight decode shares it", func(t *testing.T) {
+		base, manifest := entryCacheTestManifest(t)
+		synctest.Test(t, func(t *testing.T) {
+			c := newManifestEntryCache(100)
+			fs := &gatedOpenIO{IO: base, path: manifest.FilePath(), release: make(chan struct{})}
+			owner := collectManifestEntries(t, c, fs, manifest, -1)
+			synctest.Wait()
+			waiter := collectManifestEntries(t, c, fs, manifest, -1)
+			synctest.Wait()
+			assert.EqualValues(t, 1, fs.opens.Load())
 
-		waiter := make(chan []iceberg.ManifestEntry)
-		go func() {
-			entries, ok, load := c.get(t.Context(), key)
-			assert.True(t, ok)
-			assert.Nil(t, load)
-			waiter <- entries
-		}()
-		entries := []iceberg.ManifestEntry{nil}
-		c.finish(key, load, entries, true)
-		assert.Equal(t, entries, <-waiter)
-		assert.True(t, c.complete.Contains(key))
+			close(fs.release)
+			want := <-owner
+			require.NotEmpty(t, want)
+			assert.Equal(t, want, <-waiter)
+			assert.EqualValues(t, 1, fs.opens.Load())
+			assert.Equal(t, 1, c.complete.Len())
+		})
+	})
+
+	t.Run("a waiter decodes itself when the owner stops early", func(t *testing.T) {
+		base, manifest := entryCacheTestManifest(t)
+		synctest.Test(t, func(t *testing.T) {
+			c := newManifestEntryCache(100)
+			fs := &gatedOpenIO{IO: base, path: manifest.FilePath(), release: make(chan struct{})}
+			owner := collectManifestEntries(t, c, fs, manifest, 1)
+			synctest.Wait()
+			waiter := collectManifestEntries(t, c, fs, manifest, -1)
+			synctest.Wait()
+
+			close(fs.release)
+			assert.Len(t, <-owner, 1)
+			assert.Len(t, <-waiter, expectedManifestEntries(manifest, true))
+			assert.EqualValues(t, 2, fs.opens.Load())
+			assert.Zero(t, c.complete.Len())
+			assert.Empty(t, c.loads)
+		})
 	})
 
 	t.Run("disabled unless configured", func(t *testing.T) {
@@ -127,6 +148,58 @@ func TestManifestEntryCache(t *testing.T) {
 		assert.Nil(t, newManifestEntryCacheForConfig(iceberg.Properties{IOManifestEntryCacheMaxEntriesKey: "0"}))
 		assert.NotNil(t, newManifestEntryCacheForConfig(iceberg.Properties{IOManifestEntryCacheMaxEntriesKey: "10"}))
 	})
+}
+
+func entryCacheTestManifest(t *testing.T) (iceio.IO, iceberg.ManifestFile) {
+	tbl := skippedFilesTestTable(t, nil)
+	fs, err := tbl.fsF(t.Context())
+	require.NoError(t, err)
+	manifests, err := tbl.CurrentSnapshot().Manifests(t.Context(), fs)
+	require.NoError(t, err)
+	for _, m := range manifests {
+		if m.ManifestContent() == iceberg.ManifestContentData && expectedManifestEntries(m, true) > 1 {
+			return fs, m
+		}
+	}
+	t.Fatal("no data manifest with more than one entry")
+
+	return nil, nil
+}
+
+// collectManifestEntries reads up to limit entries (all when limit < 0) in a goroutine.
+func collectManifestEntries(t *testing.T, c *manifestEntryCache, fs iceio.IO, manifest iceberg.ManifestFile, limit int,
+) <-chan []iceberg.ManifestEntry {
+	out := make(chan []iceberg.ManifestEntry, 1)
+	go func() {
+		var entries []iceberg.ManifestEntry
+		for entry, err := range c.manifestEntries(t.Context(), fs, manifest, true, iceberg.ManifestEntryProjection{}) {
+			assert.NoError(t, err)
+			entries = append(entries, entry)
+			if len(entries) == limit {
+				break
+			}
+		}
+		out <- entries
+	}()
+
+	return out
+}
+
+// gatedOpenIO counts opens of one file and holds each until release is closed.
+type gatedOpenIO struct {
+	iceio.IO
+	path    string
+	release chan struct{}
+	opens   atomic.Int32
+}
+
+func (fs *gatedOpenIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	if name == fs.path {
+		fs.opens.Add(1)
+		<-fs.release
+	}
+
+	return fs.IO.Open(ctx, name)
 }
 
 // noManifestReadsIO fails every manifest open, so planning only succeeds when
