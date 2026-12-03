@@ -461,7 +461,14 @@ func (t Table) manifestSetWithFSF(
 
 // AllManifests returns the manifests referenced by the table's snapshots.
 // Tables without snapshots return an empty sequence without resolving file IO.
+// No goroutines start and no context is derived until the iterator is ranged.
 func (t Table) AllManifests(ctx context.Context) iter.Seq2[iceberg.ManifestFile, error] {
+	return func(yield func(iceberg.ManifestFile, error) bool) {
+		t.startAllManifests(ctx)(yield)
+	}
+}
+
+func (t Table) startAllManifests(ctx context.Context) iter.Seq2[iceberg.ManifestFile, error] {
 	type list = tblutils.Enumerated[[]iceberg.ManifestFile]
 	snapshots := t.metadata.Snapshots()
 	n := len(snapshots)
