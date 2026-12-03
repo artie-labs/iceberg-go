@@ -171,13 +171,16 @@ func newSnapshotManifestCacheForMetadata(meta Metadata) *snapshotManifestCache {
 
 // Decoded manifest lists are immutable per snapshot, so a refreshed or
 // committed table keeps them while it is the same table and caching is on.
-func reuseSnapshotManifestCache(previous *snapshotManifestCache, prevMeta, meta Metadata) *snapshotManifestCache {
-	if previous != nil && prevMeta != nil && meta != nil && prevMeta.TableUUID() == meta.TableUUID() &&
-		meta.Properties().GetBool(ReadManifestListCacheEnabledKey, ReadManifestListCacheEnabledDefault) {
+func reuseSnapshotManifestCache(previous, configured *snapshotManifestCache, sameTable bool) *snapshotManifestCache {
+	if sameTable && previous != nil && configured != nil {
 		return previous
 	}
 
-	return newSnapshotManifestCacheForMetadata(meta)
+	return configured
+}
+
+func sameTableUUID(a, b Metadata) bool {
+	return a != nil && b != nil && a.TableUUID() == b.TableUUID()
 }
 
 func (c *snapshotManifestCache) get(

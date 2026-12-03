@@ -293,7 +293,8 @@ func (t *Table) Refresh(ctx context.Context) error {
 		}
 	}
 
-	t.manifestCache = reuseSnapshotManifestCache(t.manifestCache, t.metadata, fresh.metadata)
+	t.manifestCache = reuseSnapshotManifestCache(t.manifestCache,
+		newSnapshotManifestCacheForMetadata(fresh.metadata), sameTableUUID(t.metadata, fresh.metadata))
 	t.metadata = fresh.metadata
 	t.fsF = fresh.fsF
 	t.metadataLocation = fresh.metadataLocation
@@ -1037,7 +1038,7 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 		WithSavedConfig(t.savedConfig),
 		WithSnapshotHistoryLimitedToRefs(t.snapshotHistoryRefsOnly),
 	)
-	next.manifestCache = reuseSnapshotManifestCache(t.manifestCache, t.metadata, meta)
+	next.manifestCache = reuseSnapshotManifestCache(t.manifestCache, next.manifestCache, sameTableUUID(t.metadata, meta))
 	next.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, next.manifestContentCache)
 
 	return next

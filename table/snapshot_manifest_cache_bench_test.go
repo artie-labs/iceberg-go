@@ -86,19 +86,18 @@ func BenchmarkPlanFilesSnapshotManifestCache(b *testing.B) {
 
 func BenchmarkManifestListAfterRefresh(b *testing.B) {
 	for _, manifestCount := range []int{1_000, 10_000} {
-		for _, newSnapshot := range []bool{false, true} {
-			for _, readParent := range []bool{false, true} {
-				if readParent && !newSnapshot {
-					continue
-				}
-				name := fmt.Sprintf("manifests=%d/unchanged", manifestCount)
-				if newSnapshot {
-					name = fmt.Sprintf("manifests=%d/new-snapshot/read-parent=%t", manifestCount, readParent)
-				}
-				b.Run(name, func(b *testing.B) {
-					benchmarkManifestListAfterRefresh(b, manifestCount, newSnapshot, readParent)
-				})
-			}
+		for _, tc := range []struct {
+			name        string
+			newSnapshot bool
+			readParent  bool
+		}{
+			{"unchanged", false, false},
+			{"new-snapshot", true, false},
+			{"new-snapshot/read-parent", true, true},
+		} {
+			b.Run(fmt.Sprintf("manifests=%d/%s", manifestCount, tc.name), func(b *testing.B) {
+				benchmarkManifestListAfterRefresh(b, manifestCount, tc.newSnapshot, tc.readParent)
+			})
 		}
 	}
 }
