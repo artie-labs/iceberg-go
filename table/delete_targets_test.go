@@ -23,23 +23,20 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/require"
 )
 
-// openCountingIO counts opens and sleeps on each one.
+// openCountingIO counts opens.
 type openCountingIO struct {
 	iceio.IO
-	latency time.Duration
-	opens   atomic.Int64
+	opens atomic.Int64
 }
 
 func (f *openCountingIO) Open(ctx context.Context, name string) (iceio.File, error) {
 	f.opens.Add(1)
-	time.Sleep(f.latency)
 
 	return f.IO.Open(ctx, name)
 }
@@ -213,35 +210,4 @@ func TestClassifyLiveDeletesForFiles(t *testing.T) {
 			}
 		})
 	}
-}
-
-// BenchmarkReadDeletesForTargetFiles reads the deletes for two data files in a table of 128 partitions over two specs,
-// each with its own delete manifest of 50 deletion vectors, with 1ms per open: all reads every manifest, pruned two.
-func BenchmarkReadDeletesForTargetFiles(b *testing.B) {
-	values := make([]any, 64)
-	for i := range values {
-		values[i] = int32(i)
-	}
-	f := newDeleteTargetsFixture(b, values, 50)
-	f.fs.latency = time.Millisecond
-	files := []iceberg.DataFile{f.target(b, 0, int32(7), 0).DataFile(), f.target(b, 1, int32(7), 1).DataFile()}
-
-	run := func(b *testing.B, read func() (classifiedManifestEntries, error)) {
-		b.ReportAllocs()
-		f.fs.opens.Store(0)
-		for b.Loop() {
-			if _, err := read(); err != nil {
-				b.Fatal(err)
-			}
-		}
-		b.ReportMetric(float64(f.fs.opens.Load())/float64(b.N), "opens/op")
-	}
-	b.Run("all", func(b *testing.B) {
-		run(b, func() (classifiedManifestEntries, error) { return f.txn.classifyLiveDeletes(b.Context(), f.fs) })
-	})
-	b.Run("pruned", func(b *testing.B) {
-		run(b, func() (classifiedManifestEntries, error) {
-			return f.txn.classifyLiveDeletesForFiles(b.Context(), f.fs, files)
-		})
-	})
 }

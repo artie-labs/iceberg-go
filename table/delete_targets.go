@@ -27,7 +27,9 @@ const maxPrunedPartitionsPerSpec = 256
 
 // deleteTargets selects the deletion vectors and position deletes that can apply to a set of data files.
 // Like Java's DeleteFileIndex with a PartitionSet, it relies on a position delete or deletion vector having
-// the spec and partition of its data file. Whenever a check is inconclusive, it keeps the manifest or entry.
+// the spec and partition of its data file, as the spec requires. A deletion vector stamped with another spec or
+// partition is not found, so a delete writes a second live deletion vector for its file. Whenever a check is
+// inconclusive, it keeps the manifest or entry.
 type deleteTargets struct {
 	meta       *MetadataBuilder
 	paths      map[string]struct{}

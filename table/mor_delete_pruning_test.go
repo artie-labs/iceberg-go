@@ -233,6 +233,42 @@ func TestV3MergeOnReadDoubleDeletePartitionedMergesDeletionVectors(t *testing.T)
 		"ids 1,2 (x) and 4,5 (y) must be deleted and none may resurrect")
 }
 
+// A delete after a spec change must still find the deletion vector of an old-spec file.
+func TestV3MergeOnReadDeleteAfterSpecEvolutionMergesDeletionVector(t *testing.T) {
+	tests := []struct {
+		name   string
+		evolve func(*table.UpdateSpec) *table.UpdateSpec
+	}{
+		{name: "add identity", evolve: func(us *table.UpdateSpec) *table.UpdateSpec { return us.AddIdentity("id") }},
+		{name: "add bucket", evolve: func(us *table.UpdateSpec) *table.UpdateSpec {
+			return us.AddField("id", iceberg.BucketTransform{NumBuckets: 4}, "id_bucket")
+		}},
+		{name: "to unpartitioned", evolve: func(us *table.UpdateSpec) *table.UpdateSpec { return us.RemoveField("category") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tbl := appendRows(t, newPartitionedMergeOnReadTestTableVersion(t, "3"),
+				`[{"id":1,"category":"x"},{"id":2,"category":"x"},{"id":3,"category":"x"},{"id":4,"category":"x"},`+
+					`{"id":5,"category":"y"},{"id":6,"category":"y"}]`)
+			tbl = deleteID(t, tbl, 1)
+
+			evolve := tbl.NewTransaction()
+			require.NoError(t, tt.evolve(evolve.UpdateSpec(true)).Commit())
+			tbl, err := evolve.Commit(t.Context())
+			require.NoError(t, err)
+
+			tbl = deleteID(t, tbl, 2)
+			require.Equal(t, 1, liveDVCount(t, tbl))
+			require.Equal(t, []int64{3, 4, 5, 6}, idsInTable(t, tbl))
+
+			tbl = appendRows(t, tbl, `[{"id":7,"category":"x"},{"id":8,"category":"x"},{"id":9,"category":"y"}]`)
+			tbl = deleteID(t, tbl, 7)
+			tbl = deleteID(t, tbl, 3)
+			require.Equal(t, []int64{4, 5, 6, 8, 9}, idsInTable(t, tbl))
+		})
+	}
+}
+
 // newPartitionedMergeOnReadTestTable builds a v3 merge-on-read table partitioned
 // by identity(category) so distinct category values land in distinct data files.
 func newPartitionedMergeOnReadTestTable(t *testing.T) *table.Table {
