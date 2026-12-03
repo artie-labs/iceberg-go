@@ -1483,6 +1483,19 @@ func WithUnordered() ScanOption {
 	}
 }
 
+// WithDeleteBitmapCache lets the scan reuse position-delete bitmaps from
+// cache, and adds the bitmaps it loads. Share one cache between scans to
+// skip reading the same delete files again. A nil cache is ignored.
+func WithDeleteBitmapCache(cache *DeleteBitmapCache) ScanOption {
+	if cache == nil {
+		return noopOption
+	}
+
+	return func(scan *Scan) {
+		scan.deleteBitmapCache = cache
+	}
+}
+
 // WithOptions sets scan options. Parquet page limits in opts override table
 // properties for this scan without changing saved metadata.
 func WithOptions(opts iceberg.Properties) ScanOption {
