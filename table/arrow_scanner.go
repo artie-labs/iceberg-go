@@ -2912,9 +2912,6 @@ func (as *arrowScan) sendEmptyLast(sink *recordSink, task tblutils.Enumerated[Fi
 // deletesCoverFile reports whether the task's deletes remove every row the
 // manifest counts, so the file need not be opened. It trusts the manifest row
 // count: unlike the row-group skip, rows past a stale count are not returned.
-// Scans that collect changelog rows always read the file. Scans that project
-// row metadata, such as lineage rewrites, also read it; this is conservative,
-// not needed for correctness.
 func (as *arrowScan) deletesCoverFile(file iceberg.DataFile, posDeletes, dvBitmap *dv.RoaringPositionBitmap) bool {
 	count := file.Count()
 	if as.added != nil || file.FileFormat() != iceberg.ParquetFile || count <= 0 {
@@ -2931,7 +2928,7 @@ func (as *arrowScan) deletesCoverFile(file iceberg.DataFile, posDeletes, dvBitma
 		bitmap = dvBitmap
 	}
 
-	return bitmap != nil && bitmap.Cardinality() >= count && bitmap.ContainsAllInRange(0, uint64(count))
+	return bitmap != nil && bitmap.ContainsAllInRange(0, uint64(count))
 }
 
 func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], sink *recordSink, positionalDeleteBitmap *dv.RoaringPositionBitmap, dvBitmap *dv.RoaringPositionBitmap, eqDeleteSets []*equalityDeleteSet, invariants *arrowScanInvariants) (err error) {
