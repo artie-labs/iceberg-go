@@ -84,38 +84,95 @@ func BenchmarkPlanFilesSnapshotManifestCache(b *testing.B) {
 	}
 }
 
-func BenchmarkManifestListAfterCommit(b *testing.B) {
-	const manifestListPath = "mem://row-limit-benchmark/metadata/snap-1.avro"
-
+func BenchmarkManifestListAfterRefresh(b *testing.B) {
 	for _, manifestCount := range []int{1_000, 10_000} {
-		b.Run(fmt.Sprintf("manifests=%d", manifestCount), func(b *testing.B) {
-			tbl := newRowLimitPlanningBenchmarkTable(b, manifestCount)
-			baseFS, err := tbl.fsF(b.Context())
+		for _, newSnapshot := range []bool{false, true} {
+			for _, readParent := range []bool{false, true} {
+				if readParent && !newSnapshot {
+					continue
+				}
+				name := fmt.Sprintf("manifests=%d/unchanged", manifestCount)
+				if newSnapshot {
+					name = fmt.Sprintf("manifests=%d/new-snapshot/read-parent=%t", manifestCount, readParent)
+				}
+				b.Run(name, func(b *testing.B) {
+					benchmarkManifestListAfterRefresh(b, manifestCount, newSnapshot, readParent)
+				})
+			}
+		}
+	}
+}
+
+func benchmarkManifestListAfterRefresh(b *testing.B, manifestCount int, newSnapshot, readParent bool) {
+	tbl := newRowLimitPlanningBenchmarkTable(b, manifestCount)
+	baseFS, err := tbl.fsF(b.Context())
+	if err != nil {
+		b.Fatal(err)
+	}
+	mem := baseFS.(*trackingIO)
+	listBytes := mem.files["mem://row-limit-benchmark/metadata/snap-1.avro"]
+	if _, err := tbl.ManifestProvider().Manifests(b.Context(), *tbl.CurrentSnapshot()); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		meta := tbl.metadata
+		if newSnapshot {
+			b.StopTimer()
+			meta = appendBenchmarkSnapshot(b, mem, meta, int64(i+2), listBytes)
+			b.StartTimer()
+		}
+		parent := *tbl.CurrentSnapshot()
+		tbl = tbl.withMetadata(meta, tbl.metadataLocation)
+		provider := tbl.ManifestProvider()
+		manifests, err := provider.Manifests(b.Context(), *tbl.CurrentSnapshot())
+		if err != nil {
+			b.Fatal(err)
+		}
+		snapshotManifestCacheBenchmarkSink = countManifests(manifests)
+		if readParent {
+			manifests, err := provider.Manifests(b.Context(), parent)
 			if err != nil {
 				b.Fatal(err)
 			}
-			fs := &snapshotManifestCacheBenchmarkIO{IO: baseFS, opens: make(map[string]int)}
-			tbl.fsF = testFSF(fs)
-			snapshot := *tbl.CurrentSnapshot()
-			if _, err := tbl.ManifestProvider().Manifests(b.Context(), snapshot); err != nil {
-				b.Fatal(err)
-			}
-			fs.opens[manifestListPath] = 0
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
-				tbl = tbl.withMetadata(tbl.metadata, tbl.metadataLocation)
-				manifests, err := tbl.ManifestProvider().Manifests(b.Context(), snapshot)
-				if err != nil {
-					b.Fatal(err)
-				}
-				snapshotManifestCacheBenchmarkSink = countManifests(manifests)
-			}
-			b.StopTimer()
-			b.ReportMetric(float64(fs.opens[manifestListPath])/float64(b.N), "manifest-list-opens")
-		})
+			snapshotManifestCacheBenchmarkSink += countManifests(manifests)
+		}
 	}
+}
+
+func appendBenchmarkSnapshot(b *testing.B, mem *trackingIO, meta Metadata, snapshotID int64, listBytes []byte) Metadata {
+	listPath := fmt.Sprintf("mem://row-limit-benchmark/metadata/snap-%d.avro", snapshotID)
+	if err := mem.WriteFile(b.Context(), listPath, listBytes); err != nil {
+		b.Fatal(err)
+	}
+	builder, err := MetadataBuilderFromBase(meta, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	parent := meta.CurrentSnapshot()
+	schemaID := meta.CurrentSchema().ID
+	if err := builder.AddSnapshot(&Snapshot{
+		SnapshotID:       snapshotID,
+		ParentSnapshotID: &parent.SnapshotID,
+		SequenceNumber:   meta.LastSequenceNumber() + 1,
+		TimestampMs:      parent.TimestampMs + 1,
+		ManifestList:     listPath,
+		Summary:          &Summary{Operation: OpAppend},
+		SchemaID:         &schemaID,
+	}); err != nil {
+		b.Fatal(err)
+	}
+	if err := builder.SetSnapshotRef(MainBranch, snapshotID, BranchRef); err != nil {
+		b.Fatal(err)
+	}
+	next, err := builder.Build()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	return next
 }
 
 type snapshotManifestCacheBenchmarkIO struct {
