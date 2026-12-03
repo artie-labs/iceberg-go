@@ -548,7 +548,8 @@ non-positive/unparsable size limits.
 The manifest-list cache retains at most 64 snapshots and 32,768 manifest
 descriptors in total per table handle. These are count limits, not byte limits:
 memory use also depends on manifest paths, partition summaries, and key metadata.
-Refreshing the table replaces its manifest-list cache.
+Refreshing or committing keeps the manifest-list cache while the table UUID is
+unchanged and the cache stays enabled.
 
 The optional manifest-content cache is separate. It stores immutable raw manifest
 bytes and still decodes, projects, and filters entries independently for each

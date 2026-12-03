@@ -82,17 +82,17 @@ func newManifestContentCacheForConfig(config iceberg.Properties) *manifestConten
 		return nil
 	}
 
-	expirationIntervalMs, ok := manifestContentCacheConfigInt64(config,
+	expirationIntervalMs, ok := cacheConfigInt64(config, "manifest content cache",
 		IOManifestCacheExpirationIntervalMsKey, IOManifestCacheExpirationIntervalMsDefault)
 	if !ok {
 		return nil
 	}
-	maxTotalBytes, ok := manifestContentCacheConfigInt64(config,
+	maxTotalBytes, ok := cacheConfigInt64(config, "manifest content cache",
 		IOManifestCacheMaxTotalBytesKey, IOManifestCacheMaxTotalBytesDefault)
 	if !ok {
 		return nil
 	}
-	maxContentLength, ok := manifestContentCacheConfigInt64(config,
+	maxContentLength, ok := cacheConfigInt64(config, "manifest content cache",
 		IOManifestCacheMaxContentLengthKey, IOManifestCacheMaxContentLengthDefault)
 	if !ok {
 		return nil
@@ -107,14 +107,14 @@ func newManifestContentCacheForConfig(config iceberg.Properties) *manifestConten
 	return newManifestContentCache(expirationIntervalMs, maxTotalBytes, maxContentLength)
 }
 
-func manifestContentCacheConfigInt64(config iceberg.Properties, key string, fallback int64) (int64, bool) {
+func cacheConfigInt64(config iceberg.Properties, cacheName, key string, fallback int64) (int64, bool) {
 	raw, ok := config[key]
 	if !ok {
 		return fallback, true
 	}
 	value, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
-		log.Printf("Warning: disabling manifest content cache: invalid %s=%q: %v", key, raw, err)
+		log.Printf("Warning: disabling %s: invalid %s=%q: %v", cacheName, key, raw, err)
 
 		return 0, false
 	}

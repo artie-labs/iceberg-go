@@ -60,9 +60,7 @@ func (b *equalityDeletePositionBuffer) addPositions(positions []int64) {
 	if b.bitmap == nil {
 		b.bitmap = dv.NewRoaringPositionBitmap()
 	}
-	for _, position := range positions {
-		b.bitmap.Set(uint64(position))
-	}
+	_ = b.bitmap.SetInt64s(positions)
 }
 
 // EqualityDeleteToDVResult summarizes an equality-delete conversion.

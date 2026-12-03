@@ -232,19 +232,50 @@ func TestSnapshotManifestCacheBoundsManifestDescriptors(t *testing.T) {
 	assert.Zero(t, cache.completeManifestCount)
 }
 
-func TestTableRefreshReplacesSnapshotManifestCache(t *testing.T) {
+func TestTableRefreshAndCommitKeepSnapshotManifestCache(t *testing.T) {
 	meta, err := NewMetadata(simpleSchema(), iceberg.UnpartitionedSpec, UnsortedSortOrder,
 		"mem://snapshot-manifest-cache-refresh", nil)
 	require.NoError(t, err)
-	old := New(Identifier{"db", "snapshot-manifest-cache-refresh"}, meta, "old.json",
-		testFSF(iceio.NewMemFS()), nil)
-	fresh := New(Identifier{"db", "snapshot-manifest-cache-refresh"}, meta, "new.json",
-		testFSF(iceio.NewMemFS()), nil)
-	old.cat = &snapshotManifestRefreshCatalog{fresh: fresh}
-	oldCache := old.manifestCache
+	newTable := func(meta Metadata) *Table {
+		return New(Identifier{"db", "snapshot-manifest-cache-refresh"}, meta, "metadata.json",
+			testFSF(iceio.NewMemFS()), nil)
+	}
 
-	require.NoError(t, old.Refresh(context.Background()))
-	assert.NotSame(t, oldCache, old.manifestCache)
+	t.Run("refresh", func(t *testing.T) {
+		tbl := newTable(meta)
+		fresh := newTable(meta)
+		tbl.cat = &snapshotManifestRefreshCatalog{fresh: fresh}
+		oldCache := tbl.manifestCache
+
+		require.NoError(t, tbl.Refresh(t.Context()))
+		assert.Same(t, oldCache, tbl.manifestCache)
+		assert.NotSame(t, fresh.manifestCache, tbl.manifestCache)
+	})
+
+	t.Run("commit", func(t *testing.T) {
+		tbl := newTable(meta)
+		assert.Same(t, tbl.manifestCache, tbl.withMetadata(meta, "next.json").manifestCache)
+	})
+
+	t.Run("different table uuid", func(t *testing.T) {
+		other, err := NewMetadata(simpleSchema(), iceberg.UnpartitionedSpec, UnsortedSortOrder,
+			"mem://snapshot-manifest-cache-refresh", nil)
+		require.NoError(t, err)
+		require.NotEqual(t, meta.TableUUID(), other.TableUUID())
+		tbl := newTable(meta)
+		next := tbl.withMetadata(other, "next.json")
+		assert.NotNil(t, next.manifestCache)
+		assert.NotSame(t, tbl.manifestCache, next.manifestCache)
+	})
+
+	t.Run("cache disabled", func(t *testing.T) {
+		builder, err := MetadataBuilderFromBase(meta, "")
+		require.NoError(t, err)
+		require.NoError(t, builder.SetProperties(iceberg.Properties{ReadManifestListCacheEnabledKey: "false"}))
+		disabled, err := builder.Build()
+		require.NoError(t, err)
+		assert.Nil(t, newTable(meta).withMetadata(disabled, "next.json").manifestCache)
+	})
 }
 
 type snapshotManifestRefreshCatalog struct {

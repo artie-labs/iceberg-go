@@ -487,26 +487,23 @@ func BenchmarkProcessPositionalDeletes(b *testing.B) {
 	}
 }
 
-var collectPosDeletePositionsBenchmarkSink int
-
-func BenchmarkCollectPosDeletePositions(b *testing.B) {
+func BenchmarkCollectPosDeletes(b *testing.B) {
 	for _, tc := range []struct {
-		name            string
-		numRows         int
-		numChunks       int
-		uniquePositions int
+		name      string
+		numRows   int
+		numChunks int
+		position  func(i int) int64
 	}{
-		{name: "rows=1K/chunks=1/unique", numRows: 1_000, numChunks: 1, uniquePositions: 1_000},
-		{name: "rows=100K/chunks=4/unique", numRows: 100_000, numChunks: 4, uniquePositions: 100_000},
-		{name: "rows=1M/chunks=16/unique", numRows: 1_000_000, numChunks: 16, uniquePositions: 1_000_000},
-		{name: "rows=1K/chunks=1/duplicate", numRows: 1_000, numChunks: 1, uniquePositions: 1},
-		{name: "rows=100K/chunks=4/duplicate", numRows: 100_000, numChunks: 4, uniquePositions: 1},
-		{name: "rows=1M/chunks=16/duplicate", numRows: 1_000_000, numChunks: 16, uniquePositions: 1},
+		{name: "rows=8/sorted", numRows: 8, numChunks: 1, position: func(i int) int64 { return int64(i) }},
+		{name: "rows=1M/chunks=16/sorted", numRows: 1_000_000, numChunks: 16, position: func(i int) int64 { return int64(i) }},
+		{name: "rows=1M/chunks=16/duplicate", numRows: 1_000_000, numChunks: 16, position: func(int) int64 { return 0 }},
+		{name: "rows=1M/chunks=16/shuffled", numRows: 1_000_000, numChunks: 16, position: func(i int) int64 { return int64(i*7919) % 1_000_000 }},
+		{name: "rows=1M/two-buckets", numRows: 1_000_000, numChunks: 4, position: func(i int) int64 { return 1<<32 - 500_000 + int64(i) }},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			values := make([]int64, tc.numRows)
 			for i := range values {
-				values[i] = int64(i % tc.uniquePositions)
+				values[i] = tc.position(i)
 			}
 			chunks := makeInt64Chunks(memory.DefaultAllocator, values, tc.numChunks)
 			posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, chunks)
@@ -517,15 +514,22 @@ func BenchmarkCollectPosDeletePositions(b *testing.B) {
 				}
 			}()
 
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				deletes, err := collectPosDeletePositions(positionDeletes{posCol})
-				if err != nil {
-					b.Fatal(err)
+			b.Run("positions", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := collectPosDeletePositions(positionDeletes{posCol}); err != nil {
+						b.Fatal(err)
+					}
 				}
-				collectPosDeletePositionsBenchmarkSink = len(deletes)
-			}
+			})
+			b.Run("bitmap", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := collectPosDeleteBitmap(positionDeletes{posCol}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		})
 	}
 }

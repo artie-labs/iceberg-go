@@ -125,11 +125,7 @@ func (w *DVWriter) Add(dataFilePath string, positions []int64, specID int32, par
 
 	entry := w.getOrCreateEntry(dataFilePath, specID, partitionData)
 
-	for _, pos := range positions {
-		entry.bitmap.Set(uint64(pos))
-	}
-
-	return nil
+	return entry.bitmap.SetInt64s(positions)
 }
 
 // AddPosition accumulates one position to delete for a given data file.
