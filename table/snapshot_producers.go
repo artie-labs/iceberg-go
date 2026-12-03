@@ -602,8 +602,16 @@ func (m *manifestMergeManager) createManifest(specID int, bin []iceberg.Manifest
 		return writerErr
 	}
 
-	for _, manifest := range bin {
-		for entry, iterErr := range m.snap.iterManifestEntries(m.operationContext(), manifest, false) {
+	ctx := m.operationContext()
+	i := 0
+	for content, fetchErr := range prefetchManifests(ctx, m.snap.io, bin) {
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		manifest := bin[i]
+		i++
+		fs := &prefetchedManifestIO{IO: m.snap.io, path: manifest.FilePath(), content: content}
+		for entry, iterErr := range manifest.Entries(ctx, fs, false) {
 			if iterErr != nil {
 				return nil, iterErr
 			}
