@@ -44,8 +44,12 @@ jobs:
       fail-fast: false
       matrix:
         spark:
-          - { version: "3.5", setup: "integration-setup" }
-          - { version: "4.0", setup: "integration-setup-spark4" }
+          - { version: "3.5", setup: "integration-setup", image: "pyiceberg-spark", dockerfile: "Dockerfile" }
+          - { version: "4.0", setup: "integration-setup-spark4", image: "pyiceberg-spark4", dockerfile: "Dockerfile.spark4" }
+        # TestSparkIntegration alone takes as long as everything else, so it
+        # gets its own leg, which only needs Spark and its dependencies.
+        part: [spark, rest]
+    name: integration ${{ matrix.part }} (Spark ${{ matrix.spark.version }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,7 +73,18 @@ jobs:
             go-integration-
 
       - name: Integration setup (Spark ${{ matrix.spark.version }})
+        if: matrix.part == 'rest'
         run: make ${{ matrix.spark.setup }}
+
+      - name: Start Spark ${{ matrix.spark.version }}
+        if: matrix.part == 'spark'
+        env:
+          SPARK_IMAGE: ${{ matrix.spark.image }}
+          SPARK_DOCKERFILE: ${{ matrix.spark.dockerfile }}
+        run: |
+          mkdir -p /tmp/iceberg-hadoop-warehouse
+          docker compose -f internal/recipe/docker-compose.yml up -d --build --wait spark-iceberg
+          docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py
 
       - name: Setup environment variables
         run: |
@@ -83,13 +98,20 @@ jobs:
           AWS_REGION: "us-east-1"
           SPARK_CONTAINER_ID: "${{ env.SPARK_CONTAINER_ID }}"
           DOCKER_API_VER: "${{ env.DOCKER_API_VER }}"
+          PART: ${{ matrix.part }}
+        # The rest leg runs every integration-test prerequisite but
+        # integration-spark, read from the Makefile so new targets are not missed.
         run: |
-          make integration-test
+          if [ "$PART" = spark ]; then
+            make integration-spark
+          else
+            make $(sed -n 's/^integration-test://p' Makefile | tr ' ' '\n' | grep -vx 'integration-spark' | tr '\n' ' ')
+          fi
 
       # Polaris does not depend on Spark, so the external REST catalog
       # conformance suite runs on one matrix leg only.
       - name: Run external REST catalog conformance tests (Apache Polaris)
-        if: ${{ matrix.spark.version == '3.5' }}
+        if: ${{ matrix.spark.version == '3.5' && matrix.part == 'rest' }}
         env:
           REST_CATALOG_NESTED_NAMESPACES: "true"
         run: |
@@ -103,7 +125,7 @@ jobs:
           docker logs iceberg-go-polaris || true
 
       - name: Save Go module and build cache
-        if: github.ref == 'refs/heads/artie/v0.8.0'
+        if: github.ref == 'refs/heads/artie/v0.8.0' && matrix.spark.version == '3.5' && matrix.part == 'rest'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

@@ -25,11 +25,17 @@ A regression is any of:
   - one B/op or allocs/op benchmark significantly larger by more than MEM_ONE.
 
 With no code change, shared runners move single benchmarks by up to ~10% and
-the geomean by up to ~3%, so the limits sit above that.
+the geomean by up to ~3%, so the limits sit above that. A noisy runner can
+still push one benchmark past its limit, so when only single benchmarks fail,
+their top-level names go to the file named by $RECHECK (one per line) for a
+rerun on a fresh runner. --recheck judges that rerun: single limits only, since
+the geomean of a few flagged benchmarks says nothing about the whole set.
 """
 
 import csv
 import math
+import os
+import re
 import sys
 
 TIME_ONE = 0.25
@@ -38,9 +44,18 @@ MEM_ONE = 0.10
 LIMITS = {"sec/op": TIME_ONE, "B/op": MEM_ONE, "allocs/op": MEM_ONE}
 
 
+def top_level(name):
+    """Maps a benchstat row name like "Foo/rows=10-4" to "BenchmarkFoo"."""
+    top = name.split("/")[0]
+    if "/" not in name:
+        top = re.sub(r"-\d+$", "", top)
+    return "Benchmark" + top
+
+
 def main():
+    recheck_mode = "--recheck" in sys.argv[1:]
     unit = None
-    worse, better, ratios = [], [], []
+    worse, better, ratios, flagged = [], [], [], set()
     for row in csv.reader(sys.stdin):
         if len(row) < 7:
             continue
@@ -62,6 +77,7 @@ def main():
             continue  # not significant
         if ratio - 1 > LIMITS[unit]:
             worse.append(f"{row[0]} {unit} {ratio - 1:+.1%}")
+            flagged.add(top_level(row[0]))
         elif 1 - ratio > LIMITS[unit]:
             better.append(f"{row[0]} {unit} {ratio - 1:+.1%}")
 
@@ -69,10 +85,15 @@ def main():
         print("### Perf verdict: OK (no time benchmarks to compare)")
         return 0
     geo = math.exp(sum(map(math.log, ratios)) / len(ratios)) - 1
-    if geo > TIME_ALL:
+    geo_worse = geo > TIME_ALL and not recheck_mode
+    if geo_worse:
         worse.append(f"geomean sec/op {geo:+.1%}")
+    if worse and not geo_worse and os.environ.get("RECHECK"):
+        with open(os.environ["RECHECK"], "w") as f:
+            f.write("".join(f"{name}\n" for name in sorted(flagged)))
 
-    print(f"### Perf verdict: {'REGRESSION' if worse else 'OK'}")
+    title = "Perf recheck" if recheck_mode else "Perf verdict"
+    print(f"### {title}: {'REGRESSION' if worse else 'OK'}")
     print()
     print(f"Geomean sec/op over {len(ratios)} benchmarks: {geo:+.1%} (limit +{TIME_ALL:.0%}).")
     for title, items in (("Regressions", worse), ("Improvements", better)):

@@ -35,8 +35,13 @@ permissions:
 
 jobs:
   oracle:
-    name: round-trip oracle
+    name: round-trip oracle (${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Seeds 1-30 dealt round-robin over 5 legs: shard k runs k, k+5, ...
+        shard: [1, 2, 3, 4, 5]
     # Reuses the artie-integration cache; that workflow saves it.
     env:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
@@ -63,8 +68,14 @@ jobs:
           restore-keys: |
             go-integration-
 
-      - name: Integration setup (Spark 3.5)
-        run: make integration-setup
+      # Only Spark and what it depends on (REST catalog, object store): the
+      # oracle and provision.py use nothing else, and skipping the other
+      # images saves about a minute of pulls.
+      - name: Start Spark 3.5
+        run: |
+          mkdir -p /tmp/iceberg-hadoop-warehouse
+          docker compose -f internal/recipe/docker-compose.yml up -d --build --wait spark-iceberg
+          docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py
 
       - name: Setup environment variables
         run: |
@@ -78,7 +89,8 @@ jobs:
           AWS_REGION: "us-east-1"
           SPARK_CONTAINER_ID: "${{ env.SPARK_CONTAINER_ID }}"
           ORACLE_STEPS: "12"
-        run: ORACLE_SEEDS=$(seq -s, 1 30) make integration-oracle
+          SHARD: ${{ matrix.shard }}
+        run: ORACLE_SEEDS=$(seq -s, "$SHARD" 5 30) make integration-oracle
 
       - name: Show debug logs
         if: ${{ failure() }}
