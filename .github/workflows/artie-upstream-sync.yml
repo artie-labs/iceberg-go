@@ -17,9 +17,11 @@
 
 name: artie-upstream-sync
 
-# Once a day, opens one draft PR per apache/iceberg-go main commit, one at a time. The
-# next PR opens after the previous one is merged. Close a PR without merging
-# to skip that upstream commit.
+# Every hour, opens one draft PR per apache/iceberg-go main commit, one at a
+# time, in upstream order. artie-upstream-automerge merges a PR once its CI and
+# perf verdict pass, then starts this workflow again for the next commit. A PR
+# that fails stays open for a human: fix and merge it, or close it without
+# merging to skip that upstream commit.
 #
 # Off until these repository variables are set:
 #   UPSTREAM_SYNC_BASE   branch to sync into, e.g. artie/v0.8.0. It must declare
@@ -34,8 +36,7 @@ name: artie-upstream-sync
 # from the same ref.
 on:
   schedule:
-    # Midnight Pacific Standard Time (01:00 during daylight saving). GitHub cron is UTC.
-    - cron: '0 8 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 concurrency:

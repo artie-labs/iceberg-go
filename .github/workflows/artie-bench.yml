@@ -18,8 +18,9 @@
 name: artie-bench
 
 # Runs a fixed set of scan and delete benchmarks on the PR head and on its base,
-# then writes a benchstat comparison to the job summary. Informational only:
-# shared runners are noisy, so treat differences under ~10% as noise.
+# writes a benchstat comparison to the job summary, and fails on a perf
+# regression (see dev/artie-bench-verdict.py for the limits). Upstream sync PRs
+# auto-merge only when this job passes.
 on:
   workflow_dispatch:
     inputs:
@@ -91,3 +92,8 @@ jobs:
           benchstat "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" 2>&1 || true
           echo '```'
         } | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Verdict
+      run: |
+        set -o pipefail
+        benchstat -format csv "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" |
+          python3 -I dev/artie-bench-verdict.py | tee -a "$GITHUB_STEP_SUMMARY"
