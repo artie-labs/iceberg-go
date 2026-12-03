@@ -22,12 +22,18 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"runtime"
 	"strconv"
 
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/puffin"
+	"golang.org/x/sync/errgroup"
 )
+
+// minParallelDVBytes is the encoded bitmap size below which Flush serializes
+// a deletion vector inline, since a goroutine costs more than the work.
+const minParallelDVBytes = 8 << 10
 
 // SpecResolver looks up a PartitionSpec by its id, mirroring
 // Metadata.PartitionSpecByID. Returns nil if the id is not known.
@@ -188,7 +194,44 @@ func (w *DVWriter) Flush(ctx context.Context, location string) ([]iceberg.DataFi
 		return nil, nil
 	}
 
+	blobs := make([][]byte, len(w.order))
+	var g errgroup.Group
+	g.SetLimit(runtime.GOMAXPROCS(0))
+	for i, dataFilePath := range w.order {
+		bitmap := w.entries[dataFilePath].bitmap
+		if len(w.order) == 1 || bitmap.serializedSize() < minParallelDVBytes {
+			dvBytes, err := SerializeDV(bitmap)
+			if err != nil {
+				_ = g.Wait()
+
+				return nil, fmt.Errorf("serialize DV for %s: %w", dataFilePath, err)
+			}
+			blobs[i] = dvBytes
+
+			continue
+		}
+		g.Go(func() error {
+			dvBytes, err := SerializeDV(bitmap)
+			if err != nil {
+				return fmt.Errorf("serialize DV for %s: %w", dataFilePath, err)
+			}
+			blobs[i] = dvBytes
+
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	// Header and footer magic, footer trailer and JSON wrapper, then about
+	// 200 bytes of footer JSON per blob plus the referenced path.
+	size := 2*puffin.MagicSize + 128
+	for i, dvBytes := range blobs {
+		size += len(dvBytes) + len(w.order[i]) + 256
+	}
 	var buf bytes.Buffer
+	buf.Grow(size)
 
 	pw, err := puffin.NewWriter(&buf)
 	if err != nil {
@@ -204,13 +247,8 @@ func (w *DVWriter) Flush(ctx context.Context, location string) ([]iceberg.DataFi
 
 	results := make([]blobResult, 0, len(w.order))
 
-	for _, dataFilePath := range w.order {
+	for i, dataFilePath := range w.order {
 		entry := w.entries[dataFilePath]
-		dvBytes, err := SerializeDV(entry.bitmap)
-		if err != nil {
-			return nil, fmt.Errorf("serialize DV for %s: %w", dataFilePath, err)
-		}
-
 		cardinality := entry.bitmap.Cardinality()
 		meta, err := pw.AddBlob(puffin.BlobMetadataInput{
 			Type:           puffin.BlobTypeDeletionVector,
@@ -221,7 +259,7 @@ func (w *DVWriter) Flush(ctx context.Context, location string) ([]iceberg.DataFi
 				dvCardinalityProperty:        strconv.FormatInt(cardinality, 10),
 				dvReferencedDataFileProperty: dataFilePath,
 			},
-		}, dvBytes)
+		}, blobs[i])
 		if err != nil {
 			return nil, fmt.Errorf("add DV blob for %s: %w", dataFilePath, err)
 		}
