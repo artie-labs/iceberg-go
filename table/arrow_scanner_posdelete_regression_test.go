@@ -1086,6 +1086,74 @@ func TestPosDeleteAccumulatorSplitsRunsAcrossChunks(t *testing.T) {
 	}
 }
 
+func TestPosDeleteAccumulatorReportsNegativePosBeforeBadFilePath(t *testing.T) {
+	dictType := &arrow.DictionaryType{
+		IndexType: arrow.PrimitiveTypes.Int32,
+		ValueType: arrow.BinaryTypes.String,
+	}
+	for _, tc := range []struct {
+		name    string
+		indexes []int32
+		valid   []bool
+	}{
+		{name: "null dictionary value", indexes: []int32{0, 0, 1}},
+		{name: "null dictionary index", indexes: []int32{0, 0, 0}, valid: []bool{true, true, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			ctx := compute.WithAllocator(t.Context(), mem)
+
+			dictionary := nullableStringArray(mem, "file-a.parquet", "")
+			defer dictionary.Release()
+			indexBldr := array.NewInt32Builder(mem)
+			defer indexBldr.Release()
+			indexBldr.AppendValues(tc.indexes, tc.valid)
+			indexes := indexBldr.NewArray()
+			defer indexes.Release()
+			filePaths := array.NewDictionaryArray(dictType, indexes, dictionary)
+			defer filePaths.Release()
+			posArr := int64Array(mem, 1, 2, -1)
+			defer posArr.Release()
+
+			acc := newPosDeleteAccumulator(ctx, nil)
+			defer acc.release()
+			err := acc.appendFilePathChunk(ctx, filePaths, &posDeleteCursor{chunks: []*array.Int64{posArr}})
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			assert.Contains(t, err.Error(), "negative pos -1")
+		})
+	}
+}
+
+func TestPosDeleteAccumulatorChecksCancellationBetweenRuns(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	const numPaths, runLength = 6, positionalDeleteCancellationCheckInterval / 4
+	filePaths := make([]string, numPaths*runLength)
+	positions := make([]int64, len(filePaths))
+	for i := range filePaths {
+		filePaths[i] = "file-" + string(rune('a'+i/runLength)) + ".parquet"
+		positions[i] = int64(i)
+	}
+	filePathArr := stringArray(mem, filePaths...)
+	defer filePathArr.Release()
+	filePathCol := arrow.NewChunked(arrow.BinaryTypes.String, []arrow.Array{filePathArr})
+	defer filePathCol.Release()
+	posArr := int64Array(mem, positions...)
+	defer posArr.Release()
+	posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, []arrow.Array{posArr})
+	defer posCol.Release()
+
+	// Checks pass at the column start, the chunk start and row 0, then fail
+	// at the first run that starts after one check interval.
+	ctx := &cancelAfterErrContext{Context: compute.WithAllocator(t.Context(), mem), remaining: 3}
+	acc := newPosDeleteAccumulator(ctx, nil)
+	defer acc.release()
+	require.ErrorIs(t, acc.appendChunked(ctx, filePathCol, posCol), context.Canceled)
+	assert.Len(t, acc.builders, 4)
+}
+
 func TestGroupPosDeletesByFilePathSkipsEmptyPositionChunks(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
