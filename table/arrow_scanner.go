@@ -1728,6 +1728,14 @@ type arrowScanInvariants struct {
 	outputArrowSchema *arrow.Schema
 }
 
+func (inv *arrowScanInvariants) arrowToIcebergOptions() ArrowToIcebergOptions {
+	return ArrowToIcebergOptions{
+		NameMapping:     inv.nameMapping,
+		TableSchema:     inv.tableSchema,
+		TableProperties: inv.tableProperties,
+	}
+}
+
 // collectLeafIDs recursively collects leaf field IDs from a type
 func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	switch t := typ.(type) {
@@ -1943,11 +1951,7 @@ func (as *arrowScan) prepareToRead(
 			return carrierProjection(rdr, invariants, as.projectedSchema)
 		}
 
-		iceSchema, err := ArrowSchemaToIcebergWithOptions(fileSchema, ArrowToIcebergOptions{
-			NameMapping:     invariants.nameMapping,
-			TableSchema:     invariants.tableSchema,
-			TableProperties: invariants.tableProperties,
-		})
+		iceSchema, err := ArrowSchemaToIcebergWithOptions(fileSchema, invariants.arrowToIcebergOptions())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2033,11 +2037,7 @@ func (as *arrowScan) projectEqualityDeleteFields(
 			if err != nil {
 				return nil, err
 			}
-			physicalSchema, err = ArrowSchemaToIcebergWithOptions(fileArrowSchema, ArrowToIcebergOptions{
-				NameMapping:     invariants.nameMapping,
-				TableSchema:     invariants.tableSchema,
-				TableProperties: invariants.tableProperties,
-			})
+			physicalSchema, err = ArrowSchemaToIcebergWithOptions(fileArrowSchema, invariants.arrowToIcebergOptions())
 			if err != nil {
 				return nil, err
 			}
@@ -2062,10 +2062,7 @@ func carrierProjection(rdr tblutils.FileReader, invariants *arrowScanInvariants,
 	if err != nil {
 		return nil, nil, err
 	}
-	opts := ArrowToIcebergOptions{
-		NameMapping: invariants.nameMapping, TableSchema: invariants.tableSchema,
-		TableProperties: invariants.tableProperties,
-	}
+	opts := invariants.arrowToIcebergOptions()
 	physical, err := ArrowSchemaToIcebergWithOptions(fileSchema, opts)
 	if err != nil || physical.NumFields() == 0 {
 		return physical, nil, err
@@ -2107,14 +2104,9 @@ func addCarrierLeafIDs(requested, physical iceberg.NestedField, ids set[int]) {
 				return
 			}
 		}
-		if len(typ.FieldList) == 0 {
-			return
+		if len(typ.FieldList) > 0 {
+			fallbackLeafIDs(typ.FieldList, ids)
 		}
-		field, found := positionDeleteFallbackNumericField(typ.FieldList)
-		if !found {
-			field = typ.FieldList[0]
-		}
-		collectLeafIDs(field.Type, field.ID, ids)
 	case *iceberg.ListType:
 		if req, ok := requested.Type.(*iceberg.ListType); ok {
 			addCarrierLeafIDs(req.ElementField(), typ.ElementField(), ids)
@@ -2152,10 +2144,7 @@ func positionDeleteFallbackProjection(rdr tblutils.FileReader, invariants *arrow
 			return nil, nil, err
 		}
 	}
-	opts := ArrowToIcebergOptions{
-		NameMapping: invariants.nameMapping, TableSchema: invariants.tableSchema,
-		TableProperties: invariants.tableProperties,
-	}
+	opts := invariants.arrowToIcebergOptions()
 	physicalSchema, err := ArrowSchemaToIcebergWithOptions(physical, opts)
 	if err != nil {
 		return nil, nil, err
@@ -2163,12 +2152,8 @@ func positionDeleteFallbackProjection(rdr tblutils.FileReader, invariants *arrow
 	if physicalSchema.NumFields() == 0 {
 		return nil, nil, fmt.Errorf("%w: cannot read row positions from a parquet file without physical fields", iceberg.ErrInvalidSchema)
 	}
-	field, found := positionDeleteFallbackNumericField(physicalSchema.Fields())
-	if !found {
-		field = physicalSchema.Field(0)
-	}
 	fallbackIDs := set[int]{}
-	collectLeafIDs(field.Type, field.ID, fallbackIDs)
+	fallbackLeafIDs(physicalSchema.Fields(), fallbackIDs)
 	physical, indices, err = rdr.PrunedSchema(fallbackIDs, invariants.nameMapping)
 	if err != nil {
 		return nil, nil, err
@@ -2176,6 +2161,14 @@ func positionDeleteFallbackProjection(rdr tblutils.FileReader, invariants *arrow
 	schema, err := ArrowSchemaToIcebergWithOptions(physical, opts)
 
 	return schema, indices, err
+}
+
+func fallbackLeafIDs(fields []iceberg.NestedField, ids set[int]) {
+	field, found := positionDeleteFallbackNumericField(fields)
+	if !found {
+		field = fields[0]
+	}
+	collectLeafIDs(field.Type, field.ID, ids)
 }
 
 // Prefer a small primitive field, including one inside a struct. A single

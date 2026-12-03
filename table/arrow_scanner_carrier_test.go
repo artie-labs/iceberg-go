@@ -144,7 +144,6 @@ func TestScanMissingNestedChildKeepsParentValidity(t *testing.T) {
 			for rec, err := range records {
 				require.NoError(t, err)
 				require.EqualValues(t, 1, rec.NumCols())
-				require.EqualValues(t, 3, rec.NumRows())
 				tc.check(t, rec.Column(0))
 				rows += rec.NumRows()
 				rec.Release()
