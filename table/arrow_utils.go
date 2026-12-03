@@ -1216,8 +1216,13 @@ func floorTimestampNanosecondsToMicroseconds(
 		out[i] = arrow.Timestamp(internal.FloorDiv(int64(v), 1_000))
 	}
 
+	nulls := 0
+	if len(vals.NullBitmapBytes()) > 0 {
+		nulls = vals.NullN()
+	}
+
 	var validity *memory.Buffer
-	if vals.NullN() > 0 {
+	if nulls > 0 {
 		validity = memory.NewResizableBuffer(mem)
 		defer validity.Release()
 		validity.Resize(int(bitutil.BytesForBits(int64(n))))
@@ -1231,7 +1236,7 @@ func floorTimestampNanosecondsToMicroseconds(
 		}
 	}
 
-	data := array.NewData(targetType, n, []*memory.Buffer{validity, values}, nil, vals.NullN(), 0)
+	data := array.NewData(targetType, n, []*memory.Buffer{validity, values}, nil, nulls, 0)
 	defer data.Release()
 
 	return array.NewTimestampData(data)

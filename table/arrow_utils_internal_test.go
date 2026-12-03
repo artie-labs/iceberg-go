@@ -997,6 +997,19 @@ func TestFloorTimestampNanosecondsToMicroseconds(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown null count without bitmap", func(t *testing.T) {
+		ts := arrow.TimestampTraits.CastToBytes([]arrow.Timestamp{1_999, -1, 3_000})
+		data := array.NewData(nsType, 3, []*memory.Buffer{nil, memory.NewBufferBytes(ts)}, nil, array.UnknownNullCount, 0)
+		defer data.Release()
+		arr := array.NewTimestampData(data)
+		defer arr.Release()
+
+		got := floorTimestampNanosecondsToMicroseconds(memory.DefaultAllocator, arr, usType).(*array.Timestamp)
+		defer got.Release()
+		assert.Zero(t, got.NullN())
+		assert.Equal(t, []arrow.Timestamp{1, -1, 3}, got.TimestampValues())
+	})
+
 	t.Run("negative values floor", func(t *testing.T) {
 		arr := build([]int64{-1, -999, -1000, -1001, 999, 1000, 0}, nil)
 		defer arr.Release()
