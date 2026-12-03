@@ -54,6 +54,60 @@ func TestKeepMaskForRange(t *testing.T) {
 	}
 }
 
+func TestKeepMaskForRangeDense(t *testing.T) {
+	const boundary uint64 = 1 << 32
+
+	setEvery := func(bitmap *RoaringPositionBitmap, from, to, every uint64) {
+		for pos := from; pos < to; pos += every {
+			bitmap.Set(pos)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		start  uint64
+		length uint64
+		setup  func(*RoaringPositionBitmap)
+	}{
+		{
+			name: "mid bitmap", start: 100_003, length: 70_000,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, 0, 300_000, 2) },
+		},
+		{
+			name: "mixed containers", start: 1_000, length: 200_000,
+			setup: func(b *RoaringPositionBitmap) {
+				setEvery(b, 0, 65_536, 3)
+				setEvery(b, 65_536, 131_072, 50)
+				b.SetRange(131_072, 180_000)
+				b.RunLengthEncode()
+			},
+		},
+		{
+			name: "across buckets", start: boundary - 40_001, length: 80_000,
+			setup: func(b *RoaringPositionBitmap) { setEvery(b, boundary-100_000, boundary+100_000, 2) },
+		},
+		{
+			name: "run", start: 70_001, length: 100_000,
+			setup: func(b *RoaringPositionBitmap) {
+				b.SetRange(0, 1_000_000)
+				b.RunLengthEncode()
+			},
+		},
+		{
+			name: "clean range between dense runs", start: 100_000, length: 100_000,
+			setup: func(b *RoaringPositionBitmap) {
+				setEvery(b, 0, 100_000, 2)
+				setEvery(b, 200_000, 300_000, 2)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bitmap := NewRoaringPositionBitmap()
+			tc.setup(bitmap)
+			assertKeepMaskForRange(t, bitmap, tc.start, tc.length)
+		})
+	}
+}
+
 func TestKeepMaskForRangeRandomized(t *testing.T) {
 	random := rand.New(rand.NewSource(27))
 	for _, base := range []uint64{0, 31, (1 << 32) - 50, 1 << 32, (3 << 32) + 50} {

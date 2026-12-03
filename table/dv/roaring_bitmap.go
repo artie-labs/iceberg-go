@@ -393,7 +393,11 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 			}
 		}
 		hi := min(end-base, uint64(1)<<32)
-		if lo >= hi || bm.CardinalityInRange(lo, hi) == 0 {
+		if lo >= hi {
+			continue
+		}
+		card := bm.CardinalityInRange(lo, hi)
+		if card == 0 {
 			continue
 		}
 
@@ -402,15 +406,33 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 			memory.Set(out, 0xFF)
 		}
 
-		it := bm.Iterator()
-		it.AdvanceIfNeeded(uint32(lo))
-		for it.HasNext() {
-			pos := uint64(it.Next())
-			if pos >= hi {
-				break
+		// Batched iteration needs a copy clipped to [lo, hi). It pays off only
+		// for many deletes denser than an array container (4096 of 65536),
+		// which puts them in bitmap or run containers.
+		if card < 512 || card*16 <= hi-lo {
+			it := bm.Iterator()
+			it.AdvanceIfNeeded(uint32(lo))
+			for it.HasNext() {
+				pos := uint64(it.Next())
+				if pos >= hi {
+					break
+				}
+				offset := base + pos - start
+				out[offset>>3] &^= byte(1 << (offset & 7))
 			}
-			offset := base + pos - start
-			out[offset>>3] &^= byte(1 << (offset & 7))
+
+			continue
+		}
+
+		window := roaring.New()
+		window.AddRange(lo, hi)
+		it := roaring.And(bm, window).ManyIterator()
+		var buf [512]uint32
+		for n := it.NextMany(buf[:]); n > 0; n = it.NextMany(buf[:]) {
+			for _, pos := range buf[:n] {
+				offset := base + uint64(pos) - start
+				out[offset>>3] &^= byte(1 << (offset & 7))
+			}
 		}
 	}
 

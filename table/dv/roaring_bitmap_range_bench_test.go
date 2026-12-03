@@ -52,3 +52,39 @@ func BenchmarkKeepMaskBatchRange(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkKeepMaskForRange(b *testing.B) {
+	const (
+		fileRows  uint64 = 10_000_000
+		start     uint64 = 4_000_000
+		batchSize uint64 = 65_536
+	)
+	for _, tc := range []struct {
+		name  string
+		every uint64
+		run   bool
+	}{
+		{name: "sparse", every: 4_096},
+		{name: "1pct", every: 100},
+		{name: "6pct", every: 16},
+		{name: "10pct", every: 10},
+		{name: "50pct", every: 2},
+		{name: "run", run: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			bitmap := NewRoaringPositionBitmap()
+			if tc.run {
+				bitmap.SetRange(0, fileRows)
+				bitmap.RunLengthEncode()
+			} else {
+				for pos := uint64(0); pos < fileRows; pos += tc.every {
+					bitmap.Set(pos)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				keepMaskBenchmarkSink = bitmap.KeepMaskForRange(start+7, start+7+batchSize)
+			}
+		})
+	}
+}
