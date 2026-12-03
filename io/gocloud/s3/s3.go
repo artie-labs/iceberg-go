@@ -326,6 +326,19 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	return bucket, nil
 }
 
+func s3WriterOptions(props map[string]string) (*blob.WriterOptions, error) {
+	v, ok := props[io.S3MultipartNumThreads]
+	if !ok {
+		return &blob.WriterOptions{}, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return nil, fmt.Errorf("invalid %s %q: must be a positive integer", io.S3MultipartNumThreads, v)
+	}
+
+	return &blob.WriterOptions{MaxConcurrency: n}, nil
+}
+
 // awsChecksumSetupInputContextID is the ID of the SDK middleware that records
 // which input checksum algorithm the SDK should compute for itself. That context
 // value drives the SDK-computed checksum: the x-amz-checksum-* header it derives
