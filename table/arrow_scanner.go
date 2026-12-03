@@ -2764,7 +2764,7 @@ func (as *arrowScan) processRecords(
 	posSource *rowPositionSource,
 	sink *recordSink,
 ) error {
-	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, nil, sink, nil)
+	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, nil, nil, sink, nil)
 }
 
 // adjustParquetTaskRange keeps a planned range within the physical file when
@@ -2794,6 +2794,7 @@ func (as *arrowScan) processRecordsWithPlans(
 	pipeline []recProcessFn,
 	posSource *rowPositionSource,
 	fullyDeleted func(firstRowPos, numRows int64) bool,
+	rowGroupFilter func() *tblutils.RowGroupRowFilter,
 	sink *recordSink,
 	plans *compiledFileFilterPlans,
 ) (err error) {
@@ -2851,6 +2852,7 @@ func (as *arrowScan) processRecordsWithPlans(
 			tester.Survivors = &posSource.spans
 			tester.FullyDeleted = fullyDeleted
 		}
+		tester.RowFilter = rowGroupFilter
 		testRowGroups = tester
 	}
 
@@ -3248,6 +3250,15 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		pipeline = append(pipeline, filterFunc)
 	}
 
+	// The filter is checked on raw file columns, so only when no step before it
+	// changes column values. With a row limit the scan may stop after a few
+	// batches, so checking every group first would cost more than it saves.
+	var rowGroupFilter func() *tblutils.RowGroupRowFilter
+	if filterFunc != nil && filterPlans != nil && readSchema == iceSchema && as.added == nil && as.rowLimit < 0 &&
+		task.Value.File.FileFormat() == iceberg.ParquetFile {
+		rowGroupFilter = func() *tblutils.RowGroupRowFilter { return as.rowGroupRowFilter(ctx, rdr, invariants) }
+	}
+
 	var lastInputSchema *arrow.Schema
 	var reuseFlatProjection bool
 	pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
@@ -3270,9 +3281,40 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, fullyDeleted, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, fullyDeleted, rowGroupFilter, sink, filterPlans)
 
 	return err
+}
+
+// rowGroupRowFilter returns the scan's row filter compiled against only the
+// columns it reads from rdr, or nil if it cannot be.
+func (as *arrowScan) rowGroupRowFilter(ctx context.Context, rdr tblutils.FileReader, invariants *arrowScanInvariants) *tblutils.RowGroupRowFilter {
+	ids := set[int]{}
+	if err := addFilterFieldIDs(ids, as.boundRowFilter); err != nil {
+		return nil
+	}
+	arrowSchema, cols, err := rdr.PrunedSchema(ids, invariants.nameMapping)
+	if err != nil || len(cols) == 0 {
+		return nil
+	}
+	filterSchema, err := ArrowSchemaToIcebergWithOptions(arrowSchema, ArrowToIcebergOptions{
+		NameMapping:     invariants.nameMapping,
+		TableSchema:     invariants.tableSchema,
+		TableProperties: invariants.tableProperties,
+	})
+	if err != nil {
+		return nil
+	}
+	plans, err := as.cachedFileFilterPlans(filterSchema, false)
+	if err != nil {
+		return nil
+	}
+	plan := plans.record
+	if plan == nil || plan.recordFilter == nil || plan.dropFile || len(plan.extracts) > 0 {
+		return nil
+	}
+
+	return &tblutils.RowGroupRowFilter{Cols: cols, Match: plan.rowMatcher(ctx)}
 }
 
 func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], positionalDeletes positionDeletes, sink *recordSink, invariants *arrowScanInvariants) (err error) {
@@ -3368,7 +3410,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, enrichedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, nil, sink, filterPlans)
 
 	return err
 }

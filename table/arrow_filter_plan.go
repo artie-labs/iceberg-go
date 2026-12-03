@@ -25,6 +25,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/artie-labs/iceberg-go"
@@ -62,6 +65,39 @@ func (p *compiledFileFilterPlan) recordProcessor(ctx context.Context) recProcess
 	ctx = exprs.WithExtensionIDSet(ctx, exprs.NewExtensionSetDefault(*p.extensionRegistry))
 
 	return filterRecords(ctx, p.recordFilter)
+}
+
+// rowMatcher returns a function that counts the rows of a batch that match
+// the plan's record filter.
+func (p *compiledFileFilterPlan) rowMatcher(ctx context.Context) func(arrow.RecordBatch) (int64, error) {
+	ctx = exprs.WithExtensionIDSet(ctx, exprs.NewExtensionSetDefault(*p.extensionRegistry))
+
+	return func(rec arrow.RecordBatch) (int64, error) {
+		mask, err := exprs.ExecuteScalarExpression(ctx, rec.Schema(), p.recordFilter, compute.NewDatumWithoutOwning(rec))
+		if err != nil {
+			return 0, err
+		}
+		defer mask.Release()
+
+		arrDatum, ok := mask.(*compute.ArrayDatum)
+		if !ok {
+			return rec.NumRows(), nil
+		}
+		arr := arrDatum.MakeArray()
+		defer arr.Release()
+		bools, ok := arr.(*array.Boolean)
+		if !ok {
+			return rec.NumRows(), nil
+		}
+		var n int64
+		for i := range bools.Len() {
+			if bools.IsValid(i) && bools.Value(i) {
+				n++
+			}
+		}
+
+		return n, nil
+	}
 }
 
 // rowGroupTester returns the plan's row-group statistics, dictionary and bloom
