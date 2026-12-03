@@ -18,12 +18,13 @@
 package table
 
 import (
-	"container/list"
 	"maps"
+	"math"
 	"sync"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/table/dv"
+	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // DeleteBitmapCache keeps the position-delete bitmaps that scans load, so
@@ -37,8 +38,7 @@ type DeleteBitmapCache struct {
 	mu       sync.Mutex
 	maxBytes int64
 	used     int64
-	entries  map[deleteBitmapCacheKey]*list.Element
-	lru      list.List
+	entries  *lru.Cache[deleteBitmapCacheKey, *deleteBitmapCacheEntry]
 }
 
 type deleteBitmapCacheKey struct {
@@ -48,7 +48,6 @@ type deleteBitmapCacheKey struct {
 }
 
 type deleteBitmapCacheEntry struct {
-	key deleteBitmapCacheKey
 	// targets are the data files the bitmaps were read for; nil means all.
 	targets map[string]struct{}
 	bitmaps map[string]*dv.RoaringPositionBitmap
@@ -61,11 +60,17 @@ func NewDeleteBitmapCache(maxBytes int64) *DeleteBitmapCache {
 	if maxBytes <= 0 {
 		return nil
 	}
-
-	return &DeleteBitmapCache{
-		maxBytes: maxBytes,
-		entries:  make(map[deleteBitmapCacheKey]*list.Element),
+	c := &DeleteBitmapCache{maxBytes: maxBytes}
+	entries, err := lru.NewWithEvict(math.MaxInt,
+		func(_ deleteBitmapCacheKey, entry *deleteBitmapCacheEntry) {
+			c.used -= entry.bytes
+		})
+	if err != nil {
+		panic(err)
 	}
+	c.entries = entries
+
+	return c
 }
 
 func deleteBitmapCacheKeyFor(file iceberg.DataFile) deleteBitmapCacheKey {
@@ -74,18 +79,20 @@ func deleteBitmapCacheKeyFor(file iceberg.DataFile) deleteBitmapCacheKey {
 
 // get returns the cached bitmaps of deleteFile if they were read for every
 // path in targets. A nil targets needs bitmaps read for all data files.
+// Callers must treat the returned bitmaps as read-only.
 func (c *DeleteBitmapCache) get(deleteFile iceberg.DataFile, targets map[string]struct{}) (map[string]*dv.RoaringPositionBitmap, bool) {
 	if c == nil {
 		return nil, false
 	}
+	key := deleteBitmapCacheKeyFor(deleteFile)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	elem, ok := c.entries[deleteBitmapCacheKeyFor(deleteFile)]
+	entry, ok := c.entries.Peek(key)
 	if !ok {
 		return nil, false
 	}
-	entry := elem.Value.(*deleteBitmapCacheEntry)
 	if entry.targets != nil {
 		if targets == nil {
 			return nil, false
@@ -96,13 +103,14 @@ func (c *DeleteBitmapCache) get(deleteFile iceberg.DataFile, targets map[string]
 			}
 		}
 	}
-	c.lru.MoveToFront(elem)
+	c.entries.Get(key)
 
 	return entry.bitmaps, true
 }
 
 // put adds the bitmaps read for targets, merged with any entry already
-// cached for deleteFile.
+// cached for deleteFile. Cached maps are shared with scans, so a merge
+// builds new maps.
 func (c *DeleteBitmapCache) put(deleteFile iceberg.DataFile, targets map[string]struct{}, bitmaps map[string]*dv.RoaringPositionBitmap) {
 	if c == nil {
 		return
@@ -112,60 +120,39 @@ func (c *DeleteBitmapCache) put(deleteFile iceberg.DataFile, targets map[string]
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	elem, ok := c.entries[key]
+	old, ok := c.entries.Peek(key)
 	if ok {
-		old := elem.Value.(*deleteBitmapCacheEntry)
 		if old.targets == nil {
-			c.lru.MoveToFront(elem)
+			c.entries.Get(key)
 
 			return
 		}
 		if targets != nil {
-			bitmaps = mergeTargetBitmaps(old, targets, bitmaps)
-			targets = maps.Clone(targets)
-			maps.Copy(targets, old.targets)
+			merged, mergedTargets := maps.Clone(old.bitmaps), maps.Clone(old.targets)
+			maps.Copy(merged, bitmaps)
+			maps.Copy(mergedTargets, targets)
+			bitmaps, targets = merged, mergedTargets
 		}
 	}
-	entry := &deleteBitmapCacheEntry{key: key, targets: targets, bitmaps: bitmaps}
-	entry.bytes = entry.size()
+	entry := &deleteBitmapCacheEntry{targets: targets, bitmaps: bitmaps}
+	entry.bytes = entry.size(key)
 	if entry.bytes > c.maxBytes {
 		return
 	}
-	if ok {
-		c.remove(elem)
-	}
-	c.entries[key] = c.lru.PushFront(entry)
+	c.entries.Remove(key)
+	c.entries.Add(key, entry)
 	c.used += entry.bytes
 	for c.used > c.maxBytes {
-		c.remove(c.lru.Back())
+		c.entries.RemoveOldest()
 	}
-}
-
-// mergeTargetBitmaps returns a new map with the bitmaps of old and the new
-// bitmaps, each limited to its own targets. Cached maps are shared with
-// scans, so they are not changed.
-func mergeTargetBitmaps(old *deleteBitmapCacheEntry, targets map[string]struct{}, bitmaps map[string]*dv.RoaringPositionBitmap) map[string]*dv.RoaringPositionBitmap {
-	merged := make(map[string]*dv.RoaringPositionBitmap, len(old.bitmaps)+len(bitmaps))
-	for path, bitmap := range old.bitmaps {
-		if _, ok := old.targets[path]; ok {
-			merged[path] = bitmap
-		}
-	}
-	for path, bitmap := range bitmaps {
-		if _, ok := targets[path]; ok {
-			merged[path] = bitmap
-		}
-	}
-
-	return merged
 }
 
 // deleteBitmapCachePathOverhead estimates the map slot and string header that
 // each path in targets and bitmaps uses.
 const deleteBitmapCachePathOverhead = 48
 
-func (e *deleteBitmapCacheEntry) size() int64 {
-	size := int64(len(e.key.path))
+func (e *deleteBitmapCacheEntry) size(key deleteBitmapCacheKey) int64 {
+	size := int64(len(key.path))
 	for path := range e.targets {
 		size += int64(len(path)) + deleteBitmapCachePathOverhead
 	}
@@ -174,10 +161,4 @@ func (e *deleteBitmapCacheEntry) size() int64 {
 	}
 
 	return size
-}
-
-func (c *DeleteBitmapCache) remove(elem *list.Element) {
-	entry := c.lru.Remove(elem).(*deleteBitmapCacheEntry)
-	delete(c.entries, entry.key)
-	c.used -= entry.bytes
 }

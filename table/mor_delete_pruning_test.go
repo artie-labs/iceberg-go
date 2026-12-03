@@ -572,27 +572,51 @@ func TestMergeOnReadDeleteV3ReplacesOnlyChangedFilesDeletes(t *testing.T) {
 	})
 }
 
-// TestScanWithDeleteBitmapCache warms a shared cache with two scans that each
-// need one data file, then removes the position delete file: a full scan must
-// still apply its deletes from the cache.
+// TestScanWithDeleteBitmapCache checks that scans sharing a cache apply the
+// same deletes as uncached scans, and that a full scan merges the bitmaps that
+// narrower scans cached.
 func TestScanWithDeleteBitmapCache(t *testing.T) {
-	tbl := newMergeOnReadTestTableVersion(t, "2")
-	tbl = appendRows(t, tbl, `[{"id":1,"data":"a"},{"id":2,"data":"b"}]`)
-	tbl = appendRows(t, tbl, `[{"id":3,"data":"c"},{"id":4,"data":"d"}]`)
-	tbl, err := tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(3)), nil)
-	require.NoError(t, err)
-	tasks, err := tbl.Scan().PlanFiles(t.Context())
-	require.NoError(t, err)
-	require.Len(t, tasks, 2)
-	require.Len(t, tasks[0].DeleteFiles, 1)
+	newTable := func(t *testing.T) (*table.Table, string) {
+		tbl := newMergeOnReadTestTableVersion(t, "2")
+		tbl = appendRows(t, tbl, `[{"id":1,"data":"a"},{"id":2,"data":"b"}]`)
+		tbl = appendRows(t, tbl, `[{"id":3,"data":"c"},{"id":4,"data":"d"}]`)
+		tbl, err := tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(3)), nil)
+		require.NoError(t, err)
+		tasks, err := tbl.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 2)
+		require.Len(t, tasks[0].DeleteFiles, 1)
 
-	cache := table.NewDeleteBitmapCache(1 << 20)
-	withCache := table.WithDeleteBitmapCache(cache)
-	require.Equal(t, []int64{2}, idsMatchingFilter(t, tbl, withCache,
-		table.WithRowFilter(iceberg.LessThan(iceberg.Reference("id"), int64(3)))))
-	require.Equal(t, []int64{4}, idsMatchingFilter(t, tbl, withCache,
-		table.WithRowFilter(iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(3)))))
+		return tbl, tasks[0].DeleteFiles[0].FilePath()
+	}
+	below3 := table.WithRowFilter(iceberg.LessThan(iceberg.Reference("id"), int64(3)))
+	from3 := table.WithRowFilter(iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(3)))
 
-	require.NoError(t, os.Remove(tasks[0].DeleteFiles[0].FilePath()))
-	require.Equal(t, []int64{2, 4}, idsMatchingFilter(t, tbl, withCache))
+	t.Run("full scan uses bitmaps merged from narrower scans", func(t *testing.T) {
+		tbl, deletePath := newTable(t)
+		withCache := table.WithDeleteBitmapCache(table.NewDeleteBitmapCache(1 << 20))
+		require.Equal(t, []int64{2}, idsMatchingFilter(t, tbl, withCache, below3))
+		require.Equal(t, []int64{4}, idsMatchingFilter(t, tbl, withCache, from3))
+
+		require.NoError(t, os.Remove(deletePath))
+		require.Equal(t, []int64{2, 4}, idsMatchingFilter(t, tbl, withCache))
+	})
+
+	t.Run("concurrent scans share one cache", func(t *testing.T) {
+		tbl, _ := newTable(t)
+		withCache := table.WithDeleteBitmapCache(table.NewDeleteBitmapCache(1 << 20))
+		for i := range 8 {
+			t.Run(fmt.Sprintf("scan %d", i), func(t *testing.T) {
+				t.Parallel()
+				switch i % 3 {
+				case 0:
+					require.Equal(t, []int64{2}, idsMatchingFilter(t, tbl, withCache, below3))
+				case 1:
+					require.Equal(t, []int64{4}, idsMatchingFilter(t, tbl, withCache, from3))
+				default:
+					require.Equal(t, []int64{2, 4}, idsMatchingFilter(t, tbl, withCache))
+				}
+			})
+		}
+	})
 }

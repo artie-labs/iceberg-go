@@ -82,7 +82,7 @@ func TestDeleteBitmapCache(t *testing.T) {
 	t.Run("evicts least recently used over budget", func(t *testing.T) {
 		entry := map[string]*dv.RoaringPositionBitmap{"d": bitmapA}
 		fileA, fileB, fileC := &mockDataFile{path: "a"}, &mockDataFile{path: "b"}, &mockDataFile{path: "c"}
-		entrySize := (&deleteBitmapCacheEntry{key: deleteBitmapCacheKeyFor(fileA), bitmaps: entry}).size()
+		entrySize := (&deleteBitmapCacheEntry{bitmaps: entry}).size(deleteBitmapCacheKeyFor(fileA))
 
 		cache := NewDeleteBitmapCache(2 * entrySize)
 		cache.put(fileA, nil, entry)
