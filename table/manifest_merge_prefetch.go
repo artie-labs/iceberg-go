@@ -55,12 +55,10 @@ func prefetchManifests(ctx context.Context, fs iceio.IO, bin []iceberg.ManifestF
 			}
 			slot := &slots[i]
 			slot.done = make(chan struct{})
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer close(slot.done)
 				slot.content, slot.err = readManifestBytes(ctx, fs, bin[i])
-			}()
+			})
 		}
 		for i := range manifestMergePrefetchLimit {
 			start(i)
