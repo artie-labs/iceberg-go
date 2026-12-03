@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"sync/atomic"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -29,21 +28,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// openCountingIO counts opens.
-type openCountingIO struct {
-	iceio.IO
-	opens atomic.Int64
-}
-
-func (f *openCountingIO) Open(ctx context.Context, name string) (iceio.File, error) {
-	f.opens.Add(1)
-
-	return f.IO.Open(ctx, name)
-}
-
 type deleteTargetsFixture struct {
 	txn   *Transaction
-	fs    *openCountingIO
+	fs    *countingOpenMemFS
 	specs map[int]iceberg.PartitionSpec
 }
 
@@ -76,7 +63,7 @@ func newDeleteTargetsFixture(tb testing.TB, values []any, perPartition int) dele
 	})
 	require.NoError(tb, builder.AddPartitionSpec(&bucket, false))
 
-	mem := iceio.NewMemFS()
+	fs := &countingOpenMemFS{MemFS: iceio.NewMemFS()}
 	snapshotID, seq, firstRowID, addedRows := int64(1), int64(1), int64(0), int64(0)
 	specs := make(map[int]iceberg.PartitionSpec)
 	var manifests []iceberg.ManifestFile
@@ -112,14 +99,14 @@ func newDeleteTargetsFixture(tb testing.TB, values []any, perPartition int) dele
 			mf, err := w.ToManifestFile(path, int64(buf.Len()))
 			require.NoError(tb, err)
 			require.NotEmpty(tb, mf.Partitions())
-			require.NoError(tb, mem.WriteFile(context.Background(), path, buf.Bytes()))
+			require.NoError(tb, fs.WriteFile(context.Background(), path, buf.Bytes()))
 			manifests = append(manifests, mf)
 		}
 	}
 
 	var list bytes.Buffer
 	require.NoError(tb, iceberg.WriteManifestList(3, &list, snapshotID, nil, &seq, 0, manifests))
-	require.NoError(tb, mem.WriteFile(context.Background(), "mem://metadata/snap.avro", list.Bytes()))
+	require.NoError(tb, fs.WriteFile(context.Background(), "mem://metadata/snap.avro", list.Bytes()))
 	snap := Snapshot{
 		SnapshotID: snapshotID, SequenceNumber: seq, ManifestList: "mem://metadata/snap.avro",
 		TimestampMs: meta.LastUpdatedMillis() + 1, Summary: &Summary{Operation: OpDelete},
@@ -130,7 +117,6 @@ func newDeleteTargetsFixture(tb testing.TB, values []any, perPartition int) dele
 	meta, err = builder.Build()
 	require.NoError(tb, err)
 
-	fs := &openCountingIO{IO: mem}
 	tbl := New(Identifier{"db", "targets"}, meta, "mem://table/metadata.json",
 		func(context.Context) (iceio.IO, error) { return fs, nil }, nil)
 
@@ -149,7 +135,14 @@ func (f deleteTargetsFixture) target(tb testing.TB, specID int, value any, i int
 }
 
 func TestClassifyLiveDeletesForFiles(t *testing.T) {
-	values := []any{int32(0), int32(3), int32(7), nil}
+	f := newDeleteTargetsFixture(t, []any{int32(0), int32(3), int32(7), nil}, 4)
+	full, err := f.txn.classifyLiveDeletes(t.Context(), f.fs)
+	require.NoError(t, err)
+	fullDVs, err := buildDVIndex(full.dvEntries)
+	require.NoError(t, err)
+	fullPos, err := buildPositionalDeleteIndex(full.positionalDeleteEntries)
+	require.NoError(t, err)
+
 	type target struct {
 		specID int
 		value  any
@@ -168,14 +161,6 @@ func TestClassifyLiveDeletesForFiles(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := newDeleteTargetsFixture(t, values, 4)
-			full, err := f.txn.classifyLiveDeletes(t.Context(), f.fs)
-			require.NoError(t, err)
-			fullDVs, err := buildDVIndex(full.dvEntries)
-			require.NoError(t, err)
-			fullPos, err := buildPositionalDeleteIndex(full.positionalDeleteEntries)
-			require.NoError(t, err)
-
 			var entries []iceberg.ManifestEntry
 			var files []iceberg.DataFile
 			for _, tg := range tt.targets {

@@ -654,7 +654,7 @@ func (t *Transaction) classifyLiveDeletesForFiles(ctx context.Context, fs io.IO,
 		return classifiedManifestEntries{}, err
 	}
 	s := t.planningSnapshot(meta)
-	if s == nil || len(files) == 0 {
+	if s == nil {
 		return classifiedManifestEntries{}, nil
 	}
 	manifests, err := s.Manifests(ctx, fs)
