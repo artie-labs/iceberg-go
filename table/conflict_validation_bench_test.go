@@ -379,7 +379,7 @@ func BenchmarkConflictValidationInheritedManifests(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			b.ReportMetric(float64(fs.opens)/float64(b.N), "backend-opens/op")
+			b.ReportMetric(float64(fs.opens.Load())/float64(b.N), "backend-opens/op")
 		})
 	}
 }
