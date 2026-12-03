@@ -803,15 +803,13 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 		return err
 	}
 
-	var dictionary arrow.Array
 	var indices *array.Dictionary
 	var cachedBuilders []*array.Int64Builder
 	var cachedSeen []bool
+	checkRows := false
 	if dict, ok := filePathChunk.(*array.Dictionary); ok {
 		indices = dict
-		if dict.Dictionary().NullN() > 0 {
-			dictionary = dict.Dictionary()
-		}
+		checkRows = dict.NullN() > 0 || dict.Dictionary().NullN() > 0
 		if size := dict.Dictionary().Len(); size > 0 && size <= maxPositionDeleteDictionaryCacheEntries {
 			cachedBuilders = make([]*array.Int64Builder, size)
 			cachedSeen = make([]bool, size)
@@ -821,7 +819,6 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 	// Position delete files are sorted by file_path, so rows arrive in runs
 	// that share one path. Resolve the builder once per run and append the
 	// run at once. The key of the row after a run is kept for the next run.
-	checkRows := dictionary != nil || (indices != nil && indices.NullN() > 0)
 	length := filePathChunk.Len()
 	var path string
 	var index int
@@ -843,7 +840,7 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 		}
 
 		if checkRows {
-			if err := validateFilePathRow(dictionary, indices, start); err != nil {
+			if err := validateFilePathRow(indices, start); err != nil {
 				// A bad pos on the same row is reported first.
 				if posErr := posCursor.appendTo(nil, 1); posErr != nil {
 					return posErr
@@ -889,12 +886,12 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 	return nil
 }
 
-func validateFilePathRow(dictionary arrow.Array, indices *array.Dictionary, row int) error {
-	if indices != nil && indices.IsNull(row) {
+func validateFilePathRow(indices *array.Dictionary, row int) error {
+	if indices.IsNull(row) {
 		return fmt.Errorf("%w: null file_path dictionary index in position delete file",
 			iceberg.ErrInvalidSchema)
 	}
-	if dictionary != nil && dictionary.IsNull(indices.GetValueIndex(row)) {
+	if indices.Dictionary().IsNull(indices.GetValueIndex(row)) {
 		return fmt.Errorf("%w: null file_path dictionary value in position delete file",
 			iceberg.ErrInvalidSchema)
 	}
