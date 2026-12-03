@@ -394,6 +394,115 @@ func TestValidateDataFilesExist_EmptyInput(t *testing.T) {
 	require.NoError(t, validateDataFilesExist(ctx, []string{}))
 }
 
+func TestValidateDataFilesExist_ScansEveryHeadDataManifest(t *testing.T) {
+	dir := filepath.ToSlash(t.TempDir())
+	baseID := int64(1)
+	snapshotID := int64(2)
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	spec := iceberg.NewPartitionSpec()
+	writeEntries := func(t *testing.T, tio *trackingCallsIO, name string, status iceberg.ManifestEntryStatus, paths ...string) iceberg.ManifestFile {
+		entries := make([]iceberg.ManifestEntry, len(paths))
+		for i, p := range paths {
+			df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, p, iceberg.ParquetFile, nil, nil, nil, 1, 1024)
+			require.NoError(t, err)
+			entries[i] = iceberg.NewManifestEntryBuilder(status, &snapshotID, df.Build()).DataSequenceNumber(1).Build()
+		}
+		manifestPath := filepath.Join(dir, name)
+		var buf bytes.Buffer
+		mf, err := iceberg.WriteManifest(manifestPath, &buf, 2, spec, schema, snapshotID, entries)
+		require.NoError(t, err)
+		require.NoError(t, tio.WriteFile(t.Context(), manifestPath, buf.Bytes()))
+
+		return mf
+	}
+	validate := func(t *testing.T, tio *trackingCallsIO, manifests []iceberg.ManifestFile, paths ...string) error {
+		manifestListPath := filepath.Join(dir, "manifest-list.avro")
+		writeManifestList(t, tio.trackingIO, snapshotID, manifestListPath, manifests)
+		base := newConflictTestMetadata(t, &baseID)
+		builder, err := MetadataBuilderFromBase(base, "")
+		require.NoError(t, err)
+		require.NoError(t, builder.AddSnapshot(&Snapshot{
+			SnapshotID:       snapshotID,
+			ParentSnapshotID: &baseID,
+			SequenceNumber:   2,
+			TimestampMs:      base.LastUpdatedMillis() + 2,
+			ManifestList:     manifestListPath,
+			Summary:          &Summary{Operation: OpAppend},
+		}))
+		require.NoError(t, builder.SetSnapshotRef(MainBranch, snapshotID, BranchRef))
+		current, err := builder.Build()
+		require.NoError(t, err)
+
+		return validateDataFilesExist(&conflictContext{ctx: t.Context(), current: current, branch: MainBranch, fs: tio}, paths)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		paths   []string
+		missing string
+	}{
+		{name: "found across manifests", paths: []string{"c.parquet", "a.parquet", "b.parquet"}},
+		{name: "one missing", paths: []string{"a.parquet", "c.parquet", "x.parquet"}, missing: "x.parquet"},
+		{name: "deleted entry is missing", paths: []string{"b.parquet", "d.parquet"}, missing: "d.parquet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tio := newTrackingCallsIO()
+			err := validate(t, tio, []iceberg.ManifestFile{
+				writeEntries(t, tio, "m1.avro", iceberg.EntryStatusADDED, "a.parquet", "b.parquet"),
+				writeEntries(t, tio, "m2.avro", iceberg.EntryStatusEXISTING, "c.parquet"),
+				writeEntries(t, tio, "m3.avro", iceberg.EntryStatusDELETED, "d.parquet"),
+			}, tc.paths...)
+			if tc.missing == "" {
+				require.NoError(t, err)
+
+				return
+			}
+			require.ErrorIs(t, err, ErrDataFilesMissing)
+			assert.Contains(t, err.Error(), "1 files missing")
+			assert.Contains(t, err.Error(), tc.missing)
+		})
+	}
+
+	// Eight manifests with one path each are read in windows [0], [1],
+	// [2, 3] and [4, 7] when the concurrency limit is at least 4.
+	for _, tc := range []struct {
+		name     string
+		path     string
+		failed   int
+		wantErr  error
+		unopened int
+	}{
+		{name: "stops after the window of the last find", path: "p1.parquet", failed: -1, unopened: 2},
+		{name: "failed read before the last find", path: "p2.parquet", failed: 1, wantErr: fs.ErrNotExist, unopened: 2},
+		{name: "failed read in the window of the last find", path: "p3.parquet", failed: 2, unopened: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.failed >= 0 && tc.wantErr == nil && manifestMergeConcurrencyLimit(0) < 2 {
+				t.Skip("needs manifests 2 and 3 in one window")
+			}
+			tio := newTrackingCallsIO()
+			manifests := make([]iceberg.ManifestFile, 8)
+			for i := range manifests {
+				manifests[i] = writeEntries(t, tio, fmt.Sprintf("w%d.avro", i), iceberg.EntryStatusADDED, fmt.Sprintf("p%d.parquet", i))
+			}
+			if tc.failed >= 0 {
+				delete(tio.files, manifests[tc.failed].FilePath())
+			}
+			err := validate(t, tio, manifests, tc.path)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			for _, mf := range manifests[tc.unopened:] {
+				assert.Zero(t, tio.openCount[mf.FilePath()], mf.FilePath())
+			}
+		})
+	}
+}
+
 func TestValidateNoNewDeletesForRewrittenFiles_EmptyInputs(t *testing.T) {
 	// Empty rewrittenFiles OR empty concurrent snapshots must both
 	// short-circuit to nil.
