@@ -2545,7 +2545,12 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 						loaded[filePath] = struct{}{}
 					}
 				}
-				if err := writer.Add(filePath, run, pCtx.specID, pCtx.partitionData); err != nil {
+				if len(run) == 1 {
+					err = writer.AddPosition(filePath, run[0], pCtx.specID, pCtx.partitionData)
+				} else {
+					err = writer.Add(filePath, run, pCtx.specID, pCtx.partitionData)
+				}
+				if err != nil {
 					yield(nil, err)
 
 					return

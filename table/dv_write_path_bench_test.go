@@ -37,10 +37,12 @@ func BenchmarkPositionDeletesToDV(b *testing.B) {
 		numFiles   int
 		posPerFile int
 		seeded     bool
+		alternate  bool
 	}{
 		{name: "no_seed", numFiles: 32, posPerFile: 32 * 1024},
 		{name: "half_seeded", numFiles: 32, posPerFile: 32 * 1024, seeded: true},
-		{name: "short_runs", numFiles: 64 * 1024, posPerFile: 2},
+		{name: "alternating", numFiles: 4, posPerFile: 256 * 1024, alternate: true},
+		{name: "alternating_seeded", numFiles: 4, posPerFile: 256 * 1024, seeded: true, alternate: true},
 	} {
 		paths := make([]string, tc.numFiles)
 		for i := range paths {
@@ -56,12 +58,23 @@ func BenchmarkPositionDeletesToDV(b *testing.B) {
 					[]arrow.Array{pathBldr.NewArray(), posBldr.NewArray()}, int64(n)))
 			}
 		}
-		for _, p := range paths {
+		add := func(p string, j int) {
+			pathBldr.Append(p)
+			posBldr.Append(int64(2 * j))
+			if pathBldr.Len() == rowsPerBatch {
+				flush()
+			}
+		}
+		if tc.alternate {
 			for j := range tc.posPerFile {
-				pathBldr.Append(p)
-				posBldr.Append(int64(2 * j))
-				if pathBldr.Len() == rowsPerBatch {
-					flush()
+				for _, p := range paths {
+					add(p, j)
+				}
+			}
+		} else {
+			for _, p := range paths {
+				for j := range tc.posPerFile {
+					add(p, j)
 				}
 			}
 		}
