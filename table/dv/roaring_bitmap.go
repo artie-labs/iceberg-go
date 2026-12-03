@@ -24,7 +24,6 @@ import (
 	"io"
 	"iter"
 	"maps"
-	"math"
 	"slices"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -66,27 +65,29 @@ func (b *RoaringPositionBitmap) Set(pos uint64) {
 func (b *RoaringPositionBitmap) SetInt64s(positions []int64) error {
 	var buf [256]uint32
 	var bm *roaring.Bitmap
-	key, n := int64(math.MinInt64), 0
+	key, n := int64(-1), 0
+	flush := func() {
+		if n > 0 {
+			bm.AddMany(buf[:n])
+			n = 0
+		}
+	}
 	for _, pos := range positions {
-		if pos>>32 != key || n == len(buf) {
-			if n > 0 {
-				bm.AddMany(buf[:n])
-				n = 0
-			}
-			if pos>>32 != key {
-				if pos < 0 {
-					return fmt.Errorf("negative pos %d", pos)
-				}
-				key = pos >> 32
-				bm = b.bucket(uint32(key))
-			}
+		if pos < 0 {
+			return fmt.Errorf("negative pos %d", pos)
+		}
+		if n == len(buf) {
+			flush()
+		}
+		if pos>>32 != key {
+			flush()
+			key = pos >> 32
+			bm = b.bucket(uint32(key))
 		}
 		buf[n] = uint32(pos)
 		n++
 	}
-	if n > 0 {
-		bm.AddMany(buf[:n])
-	}
+	flush()
 
 	return nil
 }
