@@ -71,7 +71,3 @@ func (c *DeflateCodec) Compress(src []byte) ([]byte, error) {
 
 	return c.buf.Bytes(), err
 }
-
-func (c *DeflateCodec) DecompressBounded(src []byte, limit int64) ([]byte, error) {
-	return c.Codec.(ocf.BoundedDecompressor).DecompressBounded(src, limit)
-}

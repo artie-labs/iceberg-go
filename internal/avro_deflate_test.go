@@ -43,11 +43,6 @@ func TestDeflateCodecMatchesOCFDeflate(t *testing.T) {
 			got, err := codec.Compress(tc.src)
 			require.NoError(t, err)
 			require.Equal(t, want, got)
-
-			out, err := codec.DecompressBounded(got, 1<<20)
-			require.NoError(t, err)
-			require.Equal(t, len(tc.src), len(out))
-			require.True(t, bytes.Equal(tc.src, out))
 		})
 	}
 }
