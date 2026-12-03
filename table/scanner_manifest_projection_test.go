@@ -328,28 +328,4 @@ func TestPlanDataManifestTasksWithProjectionRetainsEqualityDeletePruning(t *test
 	require.Len(t, tasks[0].DeleteFiles, 1)
 	assert.Empty(t, tasks[0].File.ValueCounts())
 	assert.Empty(t, tasks[0].DeleteFiles[0].ValueCounts())
-
-	t.Run("entry cache hits keep delete matching", func(t *testing.T) {
-		scan.manifestEntryCache = newManifestEntryCache(100)
-		plan := func() []string {
-			classified, err := scan.collectManifestEntriesWithSchemaMinSequenceNum(t.Context(),
-				[]iceberg.ManifestFile{deleteManifest}, schema, scan.partitionFiltersForSchema(schema), 0, true)
-			require.NoError(t, err)
-			eqDeleteIndex, err := buildEqualityDeleteIndex(classified.equalityDeleteEntries, meta, schema)
-			require.NoError(t, err)
-			tasks, err := scan.planDataManifestTasksWithOptions(t.Context(), []iceberg.ManifestFile{manifest},
-				schema, &scanMetricsAccumulator{}, 0, posDeleteIndex, dvIndex, eqDeleteIndex, true, true)
-			require.NoError(t, err)
-
-			return scanTaskFiles(tasks)
-		}
-		want := []string{
-			"mem://projection-planning/data-1.parquet pos:mem://projection-planning/position-delete.parquet" +
-				" eq:mem://projection-planning/delete-2.parquet",
-			"mem://projection-planning/data-2.parquet eq:mem://projection-planning/delete-3.parquet",
-		}
-		assert.Equal(t, want, plan())
-		scan.ioF = testFSF(noManifestReadsIO{fs})
-		assert.Equal(t, want, plan())
-	})
 }

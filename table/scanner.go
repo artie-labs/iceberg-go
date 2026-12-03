@@ -447,11 +447,7 @@ func streamManifestWithReadOptions(ctx context.Context, manifestIO io.IO, manife
 ) error {
 	entries := manifest.Entries(ctx, manifestIO, discardDeleted)
 	if projection != nil {
-		if entryCache != nil {
-			entries = entryCache.manifestEntries(ctx, manifestIO, manifest, discardDeleted, *projection)
-		} else {
-			entries = iceberg.EntriesWithProjection(ctx, manifestIO, manifest, discardDeleted, *projection)
-		}
+		entries = entryCache.manifestEntries(ctx, manifestIO, manifest, discardDeleted, *projection)
 	}
 	for entry, err := range entries {
 		if err != nil {

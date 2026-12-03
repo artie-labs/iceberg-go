@@ -83,7 +83,8 @@ func TestManifestEntryCache(t *testing.T) {
 		c := newManifestEntryCache(1)
 		c.put(manifestEntryCacheKey{location: "a"}, nil)
 		c.put(manifestEntryCacheKey{location: "b"}, nil)
-		assert.Len(t, c.entries, 1)
+		assert.Equal(t, 1, c.complete.Len())
+		assert.Equal(t, 1, c.size)
 	})
 
 	t.Run("evicts least recently used past the entry budget", func(t *testing.T) {
@@ -92,15 +93,33 @@ func TestManifestEntryCache(t *testing.T) {
 		keys := []manifestEntryCacheKey{{location: "a"}, {location: "b"}, {location: "c"}}
 		c.put(keys[0], entry)
 		c.put(keys[1], entry)
-		_, ok := c.get(keys[0])
+		_, ok := c.complete.Get(keys[0])
 		require.True(t, ok)
 		c.put(keys[2], entry)
 
-		_, ok = c.get(keys[1])
-		assert.False(t, ok)
-		_, ok = c.get(keys[0])
-		assert.True(t, ok)
+		assert.False(t, c.complete.Contains(keys[1]))
+		assert.True(t, c.complete.Contains(keys[0]))
 		assert.Equal(t, 2, c.size)
+	})
+
+	t.Run("concurrent misses share one decode", func(t *testing.T) {
+		c := newManifestEntryCache(2)
+		key := manifestEntryCacheKey{location: "a"}
+		_, ok, load := c.get(t.Context(), key)
+		require.False(t, ok)
+		require.NotNil(t, load)
+
+		waiter := make(chan []iceberg.ManifestEntry)
+		go func() {
+			entries, ok, load := c.get(t.Context(), key)
+			assert.True(t, ok)
+			assert.Nil(t, load)
+			waiter <- entries
+		}()
+		entries := []iceberg.ManifestEntry{nil}
+		c.finish(key, load, entries, true)
+		assert.Equal(t, entries, <-waiter)
+		assert.True(t, c.complete.Contains(key))
 	})
 
 	t.Run("disabled unless configured", func(t *testing.T) {

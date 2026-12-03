@@ -18,26 +18,25 @@
 package table
 
 import (
-	"container/list"
 	"context"
 	"iter"
-	"log"
-	"strconv"
 	"sync"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/io"
+	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // manifestEntryCache keeps decoded, projected manifest entries so repeated
 // planning skips Avro decoding. Entries are cached before partition and
 // metrics filtering, so every scan still applies its own evaluators.
+// Concurrent misses on the same manifest share one decode.
 type manifestEntryCache struct {
 	mu         sync.Mutex
 	maxEntries int
 	size       int
-	entries    map[manifestEntryCacheKey]*list.Element
-	lru        list.List
+	complete   *lru.Cache[manifestEntryCacheKey, []iceberg.ManifestEntry]
+	loads      map[manifestEntryCacheKey]*manifestEntryLoad
 }
 
 // Decoding inherits snapshot ID, sequence numbers and first row ID from the
@@ -52,35 +51,36 @@ type manifestEntryCacheKey struct {
 	discardDeleted bool
 }
 
-type manifestEntryCacheItem struct {
-	key     manifestEntryCacheKey
+type manifestEntryLoad struct {
+	ready   chan struct{}
 	entries []iceberg.ManifestEntry
+	ok      bool
 }
 
 func newManifestEntryCache(maxEntries int) *manifestEntryCache {
-	return &manifestEntryCache{
+	c := &manifestEntryCache{
 		maxEntries: maxEntries,
-		entries:    make(map[manifestEntryCacheKey]*list.Element),
+		loads:      make(map[manifestEntryCacheKey]*manifestEntryLoad),
 	}
+	complete, err := lru.NewWithEvict(maxEntries,
+		func(_ manifestEntryCacheKey, entries []iceberg.ManifestEntry) {
+			c.size -= entryCacheCost(entries)
+		})
+	if err != nil {
+		panic(err)
+	}
+	c.complete = complete
+
+	return c
 }
 
 func newManifestEntryCacheForConfig(config iceberg.Properties) *manifestEntryCache {
-	raw, ok := config[IOManifestEntryCacheMaxEntriesKey]
-	if !ok {
-		return nil
-	}
-	maxEntries, err := strconv.Atoi(raw)
-	if err != nil {
-		log.Printf("Warning: disabling manifest entry cache: invalid %s=%q: %v",
-			IOManifestEntryCacheMaxEntriesKey, raw, err)
-
-		return nil
-	}
-	if maxEntries <= 0 {
+	maxEntries, ok := cacheConfigInt64(config, "manifest entry cache", IOManifestEntryCacheMaxEntriesKey, 0)
+	if !ok || maxEntries <= 0 {
 		return nil
 	}
 
-	return newManifestEntryCache(maxEntries)
+	return newManifestEntryCache(int(maxEntries))
 }
 
 func reuseManifestEntryCache(previous, configured *manifestEntryCache) *manifestEntryCache {
@@ -92,10 +92,14 @@ func reuseManifestEntryCache(previous, configured *manifestEntryCache) *manifest
 }
 
 // manifestEntries returns the manifest's entries, decoding and caching them on a miss.
-// Callers must treat the returned entries as read-only.
+// A nil cache decodes without caching. Callers must treat the returned entries as read-only.
 func (c *manifestEntryCache) manifestEntries(ctx context.Context, fs io.IO, manifest iceberg.ManifestFile,
 	discardDeleted bool, projection iceberg.ManifestEntryProjection,
 ) iter.Seq2[iceberg.ManifestEntry, error] {
+	expected := expectedManifestEntries(manifest, discardDeleted)
+	if c == nil || expected > c.maxEntries {
+		return iceberg.EntriesWithProjection(ctx, fs, manifest, discardDeleted, projection)
+	}
 	key := manifestEntryCacheKey{
 		location:       manifest.FilePath(),
 		length:         manifest.Length(),
@@ -108,68 +112,116 @@ func (c *manifestEntryCache) manifestEntries(ctx context.Context, fs io.IO, mani
 	if id := manifest.FirstRowID(); id != nil {
 		key.firstRowID = *id
 	}
-	if cached, ok := c.get(key); ok {
-		return func(yield func(iceberg.ManifestEntry, error) bool) {
+
+	return func(yield func(iceberg.ManifestEntry, error) bool) {
+		cached, ok, load := c.get(ctx, key)
+		if ok {
 			for _, entry := range cached {
 				if !yield(entry, nil) {
 					return
 				}
 			}
-		}
-	}
 
-	return func(yield func(iceberg.ManifestEntry, error) bool) {
+			return
+		}
+
+		// Only the load owner collects, and only while the result can fit.
 		var decoded []iceberg.ManifestEntry
+		cacheable := false
+		if load != nil {
+			defer func() { c.finish(key, load, decoded, cacheable) }()
+			decoded = make([]iceberg.ManifestEntry, 0, expected)
+		}
 		for entry, err := range iceberg.EntriesWithProjection(ctx, fs, manifest, discardDeleted, projection) {
 			if err != nil {
 				yield(nil, err)
 
 				return
 			}
-			decoded = append(decoded, entry)
+			if decoded != nil {
+				decoded = append(decoded, entry)
+				if len(decoded) > c.maxEntries {
+					decoded = nil
+				}
+			}
 			if !yield(entry, nil) {
 				return
 			}
 		}
-		c.put(key, decoded)
+		cacheable = decoded != nil
 	}
 }
 
-func (c *manifestEntryCache) get(key manifestEntryCacheKey) ([]iceberg.ManifestEntry, bool) {
+// get returns cached entries, or waits for an in-flight decode of the same key.
+// When neither yields entries, a non-nil load means the caller owns the decode
+// and must call finish.
+func (c *manifestEntryCache) get(ctx context.Context, key manifestEntryCacheKey,
+) ([]iceberg.ManifestEntry, bool, *manifestEntryLoad) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	if entries, ok := c.complete.Get(key); ok {
+		c.mu.Unlock()
 
-	elem, ok := c.entries[key]
-	if !ok {
-		return nil, false
+		return entries, true, nil
 	}
-	c.lru.MoveToFront(elem)
+	load, inFlight := c.loads[key]
+	if !inFlight {
+		load = &manifestEntryLoad{ready: make(chan struct{})}
+		c.loads[key] = load
+		c.mu.Unlock()
 
-	return elem.Value.(*manifestEntryCacheItem).entries, true
+		return nil, false, load
+	}
+	c.mu.Unlock()
+
+	select {
+	case <-load.ready:
+		return load.entries, load.ok, nil
+	case <-ctx.Done():
+		return nil, false, nil
+	}
 }
 
+func (c *manifestEntryCache) finish(key manifestEntryCacheKey, load *manifestEntryLoad,
+	entries []iceberg.ManifestEntry, ok bool,
+) {
+	c.mu.Lock()
+	delete(c.loads, key)
+	if ok {
+		c.put(key, entries)
+	}
+	c.mu.Unlock()
+
+	load.entries, load.ok = entries, ok
+	close(load.ready)
+}
+
+// put requires c.mu.
 func (c *manifestEntryCache) put(key manifestEntryCacheKey, entries []iceberg.ManifestEntry) {
 	if len(entries) > c.maxEntries {
 		return
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if elem, ok := c.entries[key]; ok {
-		c.remove(elem)
-	}
-	for c.size+entryCacheCost(entries) > c.maxEntries && c.lru.Len() > 0 {
-		c.remove(c.lru.Back())
-	}
-	c.entries[key] = c.lru.PushFront(&manifestEntryCacheItem{key: key, entries: entries})
+	c.complete.Remove(key)
+	c.complete.Add(key, entries)
 	c.size += entryCacheCost(entries)
+	for c.size > c.maxEntries {
+		if _, _, ok := c.complete.RemoveOldest(); !ok {
+			break
+		}
+	}
 }
 
-func (c *manifestEntryCache) remove(elem *list.Element) {
-	item := c.lru.Remove(elem).(*manifestEntryCacheItem)
-	delete(c.entries, item.key)
-	c.size -= entryCacheCost(item.entries)
+// Counts may be -1 (unset) on V1 manifests; those count as zero.
+func expectedManifestEntries(manifest iceberg.ManifestFile, discardDeleted bool) int {
+	counts := []int32{manifest.AddedDataFiles(), manifest.ExistingDataFiles()}
+	if !discardDeleted {
+		counts = append(counts, manifest.DeletedDataFiles())
+	}
+	total := 0
+	for _, n := range counts {
+		total += int(max(n, 0))
+	}
+
+	return total
 }
 
 // Empty manifests still cost one slot so they cannot grow the map unbounded.
