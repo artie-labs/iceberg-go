@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"maps"
+	"math"
 	"slices"
 	"testing"
 
@@ -410,6 +411,52 @@ func TestRoaringBitmapSetContainsAndCardinality(t *testing.T) {
 	assert.False(t, bm.Contains((uint64(1)<<32)|6))
 	assert.False(t, bm.Contains((uint64(2)<<32)|1))
 	assert.False(t, bm.Contains(uint64(100)<<32))
+}
+
+func TestRoaringBitmapSetInt64s(t *testing.T) {
+	const bucket = int64(1) << 32
+	overBuffer := make([]int64, 10_000)
+	for i := range overBuffer {
+		overBuffer[i] = int64(i)
+	}
+	overBuffer[256] = bucket
+
+	for _, tc := range []struct {
+		name      string
+		positions []int64
+	}{
+		{name: "empty"},
+		{name: "sorted", positions: []int64{0, 1, 2, 70_000, bucket, bucket + 1}},
+		{name: "unsorted", positions: []int64{70_000, 5, bucket + 3, 2, 1 << 20, 0}},
+		{name: "duplicates", positions: []int64{7, 7, 7, bucket, bucket}},
+		{name: "interleaved buckets", positions: []int64{0, bucket, 1, bucket + 1}},
+		{name: "max int64", positions: []int64{0, math.MaxInt64}},
+		{name: "longer than buffer", positions: overBuffer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := NewRoaringPositionBitmap()
+			for _, pos := range tc.positions {
+				want.Set(uint64(pos))
+			}
+			got := NewRoaringPositionBitmap()
+			require.NoError(t, got.SetInt64s(tc.positions))
+			assert.Equal(t, slices.Collect(want.Positions()), slices.Collect(got.Positions()))
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		positions []int64
+	}{
+		{name: "negative first", positions: []int64{-1, 2}},
+		{name: "negative after positive", positions: []int64{1, 2, -1}},
+		{name: "min int64", positions: []int64{math.MinInt64}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NewRoaringPositionBitmap().SetInt64s(tc.positions)
+			assert.ErrorContains(t, err, "negative pos")
+		})
+	}
 }
 
 // Why: SetRange has to split a 64-bit range across 32-bit buckets, and every

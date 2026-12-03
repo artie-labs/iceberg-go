@@ -156,6 +156,7 @@ type Table struct {
 	fsF                  FSysF
 	manifestCache        *snapshotManifestCache
 	manifestContentCache *manifestContentCache
+	manifestEntryCache   *manifestEntryCache
 	planner              ScanPlanner
 	// scanPlanningIOProps are the table-scoped FileIO properties supplied by a
 	// catalog load response. They are separate from metadata properties because
@@ -293,11 +294,13 @@ func (t *Table) Refresh(ctx context.Context) error {
 		}
 	}
 
+	t.manifestCache = reuseSnapshotManifestCache(t.manifestCache,
+		newSnapshotManifestCacheForMetadata(fresh.metadata), sameTableUUID(t.metadata, fresh.metadata))
 	t.metadata = fresh.metadata
 	t.fsF = fresh.fsF
 	t.metadataLocation = fresh.metadataLocation
-	t.manifestCache = newSnapshotManifestCacheForMetadata(fresh.metadata)
 	t.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, fresh.manifestContentCache)
+	t.manifestEntryCache = reuseManifestEntryCache(t.manifestEntryCache, fresh.manifestEntryCache)
 	t.planner = fresh.planner
 	t.scanPlanningIOProps = maps.Clone(fresh.scanPlanningIOProps)
 	t.scanPlanningDirective = fresh.scanPlanningDirective
@@ -1037,7 +1040,9 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 		WithSavedConfig(t.savedConfig),
 		WithSnapshotHistoryLimitedToRefs(t.snapshotHistoryRefsOnly),
 	)
+	next.manifestCache = reuseSnapshotManifestCache(t.manifestCache, next.manifestCache, sameTableUUID(t.metadata, meta))
 	next.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, next.manifestContentCache)
+	next.manifestEntryCache = reuseManifestEntryCache(t.manifestEntryCache, next.manifestEntryCache)
 
 	return next
 }
@@ -1555,6 +1560,7 @@ func (t Table) Scan(opts ...ScanOption) *Scan {
 		ioF:                  t.fsF,
 		manifestCache:        t.manifestCache,
 		manifestContentCache: t.manifestContentCache,
+		manifestEntryCache:   t.manifestEntryCache,
 		planner:              t.planner,
 		scanPlanningIOProps:  maps.Clone(t.scanPlanningIOProps),
 		directive:            directive,
@@ -1706,6 +1712,7 @@ func New(ident Identifier, meta Metadata, metadataLocation string, fsF FSysF, ca
 		maps.Copy(cacheConfig, t.savedConfig)
 	}
 	t.manifestContentCache = newManifestContentCacheForConfig(cacheConfig)
+	t.manifestEntryCache = newManifestEntryCacheForConfig(cacheConfig)
 
 	return t
 }

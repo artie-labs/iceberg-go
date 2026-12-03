@@ -20,12 +20,14 @@ package table
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -460,7 +462,7 @@ func TestLazyEqualityDeleteLoaderNeedsSchemaHistory(t *testing.T) {
 	require.Len(t, sets, 1)
 	assert.Equal(t, []int{1}, sets[0].fieldIDs)
 	assert.Equal(t, []string{"id"}, sets[0].colNames)
-	assert.Len(t, sets[0].keys, 1)
+	assert.Equal(t, 1, sets[0].size())
 
 	currentDelete := newEqualityDeleteSetAssemblyTestFile(
 		t, "mem://schema-history/current.parquet", []int{2})
@@ -502,7 +504,7 @@ func TestLazyEqualityDeleteLoaderLoadsFilesOnDemand(t *testing.T) {
 	first, err := loader.load(t.Context(), tasks[0])
 	require.NoError(t, err)
 	require.Len(t, first, 1)
-	assert.Len(t, first[0].keys, 2)
+	assert.Equal(t, 2, first[0].size())
 	assert.Equal(t, int64(1), fs.opens.Load())
 	assert.Equal(t, int64(1), fs.attempts.Load())
 
@@ -714,15 +716,16 @@ func TestReadEqualityDeleteFileMatchesMaterializedRead(t *testing.T) {
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
 		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
 		iceberg.NestedField{ID: 3, Name: "ignored", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 4, Name: "small", Type: iceberg.PrimitiveTypes.Int32},
 	)
 	arrowSchema, err := SchemaToArrowSchema(tableSchema, nil, true, false)
 	require.NoError(t, err)
 
 	path := filepath.Join(t.TempDir(), "equality-delete.parquet")
 	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrowSchema, strings.NewReader(`[
-		{"id": 7, "name": "alice", "ignored": "a very large value that is not part of the equality key"},
-		{"id": null, "name": "bob", "ignored": "another value that should not be read"},
-		{"id": 7, "name": null, "ignored": "yet another value that should not be read"}
+		{"id": 7, "name": "alice", "ignored": "a very large value that is not part of the equality key", "small": -1},
+		{"id": null, "name": "bob", "ignored": "another value that should not be read", "small": null},
+		{"id": 7, "name": null, "ignored": "yet another value that should not be read", "small": -1}
 	]`))
 	require.NoError(t, err)
 	defer rec.Release()
@@ -748,20 +751,35 @@ func TestReadEqualityDeleteFileMatchesMaterializedRead(t *testing.T) {
 	ctx := compute.WithAllocator(t.Context(), mem)
 	defer mem.AssertSize(t, 0)
 
-	gotKeys, gotNames, err := readEqualityDeleteFile(
-		ctx, iceio.LocalFS{}, tableSchema, nil, dataFile, []int{1, 2})
-	require.NoError(t, err)
+	for _, tt := range []struct {
+		name      string
+		fieldIDs  []int
+		wantTyped bool
+	}{
+		{name: "two columns", fieldIDs: []int{1, 2}},
+		{name: "int64", fieldIDs: []int{1}, wantTyped: true},
+		{name: "string", fieldIDs: []int{2}, wantTyped: true},
+		{name: "int32", fieldIDs: []int{4}, wantTyped: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := readEqualityDeleteFile(
+				ctx, iceio.LocalFS{}, tableSchema, nil, dataFile, tt.fieldIDs)
+			require.NoError(t, err)
 
-	wantKeys, wantNames, err := readEqualityDeleteFileMaterialized(
-		ctx, iceio.LocalFS{}, tableSchema, nil, dataFile, []int{1, 2})
-	require.NoError(t, err)
+			wantKeys, wantNames, err := readEqualityDeleteFileMaterialized(
+				ctx, iceio.LocalFS{}, tableSchema, nil, dataFile, tt.fieldIDs)
+			require.NoError(t, err)
 
-	assert.Equal(t, wantNames, gotNames)
-	assert.Equal(t, wantKeys, gotKeys)
+			assert.Equal(t, tt.wantTyped, got.typed != nil)
+			assert.Equal(t, wantNames, got.colNames)
+			assert.Equal(t, len(wantKeys), got.size())
+			assert.Equal(t, wantKeys, got.encodedKeys())
+		})
+	}
 
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	_, _, err = readEqualityDeleteFile(
+	_, err = readEqualityDeleteFile(
 		canceledCtx, iceio.LocalFS{}, tableSchema, nil, dataFile, []int{1, 2})
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -811,12 +829,12 @@ func TestReadEqualityDeleteFilePreservesEmbeddedFieldIDsWhenNamesAreReused(t *te
 		ctx, iceio.LocalFS{}, tableSchema, tableSchema.NameMapping(), dataFile, []int{1})
 	require.NoError(t, err)
 
-	gotKeys, gotNames, err := readEqualityDeleteFile(
+	got, err := readEqualityDeleteFile(
 		ctx, iceio.LocalFS{}, tableSchema, tableSchema.NameMapping(), dataFile, []int{1})
 	require.NoError(t, err)
 
-	assert.Equal(t, wantNames, gotNames)
-	assert.Equal(t, wantKeys, gotKeys)
+	assert.Equal(t, wantNames, got.colNames)
+	assert.Equal(t, wantKeys, got.encodedKeys())
 }
 
 func readEqualityDeleteFileMaterialized(
@@ -1567,11 +1585,79 @@ func TestProcessEqualityDeletesAppliesEveryFileOfCombinedSet(t *testing.T) {
 	assert.Nil(t, combined.singleInt64)
 }
 
+// encodedKeys returns the generic encoded keys of e, typed or not.
+func (e *equalityDeleteSet) encodedKeys() set[string] {
+	if e.typed != nil {
+		return e.typed.encode()
+	}
+
+	return e.keys
+}
+
+func TestTypedEqualityDeleteKeys(t *testing.T) {
+	int64Key := func(v int64) string { return string(binary.BigEndian.AppendUint64([]byte{1}, uint64(v))) }
+	int32Key := func(v int32) string { return string(binary.BigEndian.AppendUint32([]byte{1}, uint32(v))) }
+	bytesKey := func(v string) string {
+		return string(binary.BigEndian.AppendUint32([]byte{1}, uint32(len(v)))) + v
+	}
+
+	for _, tt := range []struct {
+		name    string
+		keys    typedEqualityDeleteKeys
+		added   []string
+		absent  []string
+		invalid []string
+	}{
+		{
+			name:    "int64",
+			keys:    &singleInt64EqualityDeleteSet{keys: set[uint64]{}},
+			added:   []string{int64Key(7), int64Key(-1), nullEqualityKey},
+			absent:  []string{int64Key(8)},
+			invalid: []string{"", int32Key(7), "\x02" + int64Key(7)[1:]},
+		},
+		{
+			name:    "int32",
+			keys:    &singleInt32EqualityDeleteSet{keys: set[uint32]{}},
+			added:   []string{int32Key(7), int32Key(-1), nullEqualityKey},
+			absent:  []string{int32Key(8)},
+			invalid: []string{"", int64Key(7), "\x02" + int32Key(7)[1:]},
+		},
+		{
+			name:    "bytes",
+			keys:    &singleBytesEqualityDeleteSet{keys: set[string]{}},
+			added:   []string{bytesKey("a"), bytesKey(""), nullEqualityKey},
+			absent:  []string{bytesKey("b")},
+			invalid: []string{"", bytesKey("a")[:5], bytesKey("ab")[:6]},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, key := range tt.added {
+				require.True(t, tt.keys.add(key))
+			}
+			for _, key := range tt.invalid {
+				assert.False(t, tt.keys.add(key))
+			}
+
+			encoded := tt.keys.encode()
+			want := set[string]{}
+			for _, key := range tt.added {
+				want[key] = struct{}{}
+			}
+			assert.Equal(t, want, encoded)
+			assert.Equal(t, len(want), tt.keys.size())
+			for _, key := range slices.Concat(tt.added, tt.absent, tt.invalid) {
+				_, ok := encoded[key]
+				assert.Equal(t, ok, tt.keys.contains(key), "%x", key)
+			}
+		})
+	}
+}
+
 // allEqualityDeleteKeys returns the keys of every delete file in s.
 func allEqualityDeleteKeys(s *equalityDeleteSet) set[string] {
 	keys := set[string]{}
 	for _, fileSet := range expandEqualityDeleteSets([]*equalityDeleteSet{s}) {
-		maps.Copy(keys, fileSet.keys)
+		maps.Copy(keys, fileSet.encodedKeys())
 	}
 
 	return keys

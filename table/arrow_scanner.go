@@ -1083,12 +1083,8 @@ func collectPosDeleteBitmap(positionalDeletes positionDeletes) (*dv.RoaringPosit
 				return nil, fmt.Errorf("%w: null pos in position delete file",
 					iceberg.ErrInvalidSchema)
 			}
-			for _, position := range posArr.Int64Values() {
-				if position < 0 {
-					return nil, fmt.Errorf("%w: negative pos %d in position delete file",
-						iceberg.ErrInvalidSchema, position)
-				}
-				bitmap.Set(uint64(position))
+			if err := bitmap.SetInt64s(posArr.Int64Values()); err != nil {
+				return nil, fmt.Errorf("%w: %v in position delete file", iceberg.ErrInvalidSchema, err)
 			}
 		}
 	}
@@ -1596,6 +1592,12 @@ func filterRecords(ctx context.Context, recordFilter expr.Expression) recProcess
 		}
 		defer mask.Release()
 
+		if maskSelectsAll(mask, rec.NumRows()) {
+			rec.Retain()
+
+			return rec, nil
+		}
+
 		result, err := compute.Filter(ctx, input, mask, *compute.DefaultFilterOptions())
 		if err != nil {
 			return nil, err
@@ -1603,6 +1605,17 @@ func filterRecords(ctx context.Context, recordFilter expr.Expression) recProcess
 
 		return result.(*compute.RecordDatum).Value, nil
 	}
+}
+
+// maskSelectsAll reports whether mask is a null-free boolean array that
+// selects every row, so the batch can pass through without compute.Filter.
+func maskSelectsAll(mask compute.Datum, numRows int64) bool {
+	m, ok := mask.(*compute.ArrayDatum)
+	if !ok || numRows == 0 || m.Value.DataType().ID() != arrow.BOOL || m.Value.NullN() != 0 || int64(m.Value.Len()) != numRows {
+		return false
+	}
+
+	return int64(bitutil.CountSetBits(m.Value.Buffers()[1].Bytes(), m.Value.Offset(), m.Value.Len())) == numRows
 }
 
 type arrowScan struct {
@@ -1725,6 +1738,14 @@ type arrowScanInvariants struct {
 	projectedIDs      set[int]
 	nameMapping       iceberg.NameMapping
 	outputArrowSchema *arrow.Schema
+}
+
+func (inv *arrowScanInvariants) arrowToIcebergOptions() ArrowToIcebergOptions {
+	return ArrowToIcebergOptions{
+		NameMapping:     inv.nameMapping,
+		TableSchema:     inv.tableSchema,
+		TableProperties: inv.tableProperties,
+	}
 }
 
 // collectLeafIDs recursively collects leaf field IDs from a type
@@ -1944,21 +1965,13 @@ func (as *arrowScan) prepareToRead(
 		}
 
 		// A projection containing only missing fields has no physical leaves.
-		// Read the file schema to retain row counts and nested validity; final
-		// logical projection removes these carrier columns again.
+		// Read narrow carrier columns to retain row counts and nested validity;
+		// final logical projection removes them again.
 		if colIndices != nil && len(colIndices) == 0 {
-			fileSchema, err = rdr.Schema()
-			if err != nil {
-				return nil, nil, err
-			}
-			colIndices = nil
+			return carrierProjection(rdr, invariants, as.projectedSchema)
 		}
 
-		iceSchema, err := ArrowSchemaToIcebergWithOptions(fileSchema, ArrowToIcebergOptions{
-			NameMapping:     invariants.nameMapping,
-			TableSchema:     invariants.tableSchema,
-			TableProperties: invariants.tableProperties,
-		})
+		iceSchema, err := ArrowSchemaToIcebergWithOptions(fileSchema, invariants.arrowToIcebergOptions())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2044,11 +2057,7 @@ func (as *arrowScan) projectEqualityDeleteFields(
 			if err != nil {
 				return nil, err
 			}
-			physicalSchema, err = ArrowSchemaToIcebergWithOptions(fileArrowSchema, ArrowToIcebergOptions{
-				NameMapping:     invariants.nameMapping,
-				TableSchema:     invariants.tableSchema,
-				TableProperties: invariants.tableProperties,
-			})
+			physicalSchema, err = ArrowSchemaToIcebergWithOptions(fileArrowSchema, invariants.arrowToIcebergOptions())
 			if err != nil {
 				return nil, err
 			}
@@ -2063,6 +2072,78 @@ func (as *arrowScan) projectEqualityDeleteFields(
 	}
 
 	return projectedIDs, nil
+}
+
+// carrierProjection picks one small leaf under each requested nested field
+// that exists in the file, so its validity survives, or one small leaf for
+// the whole file when no requested field exists.
+func carrierProjection(rdr tblutils.FileReader, invariants *arrowScanInvariants, projected *iceberg.Schema) (*iceberg.Schema, []int, error) {
+	fileSchema, err := rdr.Schema()
+	if err != nil {
+		return nil, nil, err
+	}
+	opts := invariants.arrowToIcebergOptions()
+	physical, err := ArrowSchemaToIcebergWithOptions(fileSchema, opts)
+	if err != nil || physical.NumFields() == 0 {
+		return physical, nil, err
+	}
+
+	ids := set[int]{}
+	for _, field := range projected.Fields() {
+		if physicalField, found := physical.FindFieldByID(field.ID); found {
+			addCarrierLeafIDs(field, physicalField, ids)
+		}
+	}
+	if len(ids) == 0 {
+		return positionDeleteFallbackProjection(rdr, invariants)
+	}
+
+	pruned, indices, err := rdr.PrunedSchema(ids, invariants.nameMapping)
+	if err != nil {
+		return nil, nil, err
+	}
+	schema, err := ArrowSchemaToIcebergWithOptions(pruned, opts)
+
+	return schema, indices, err
+}
+
+func addCarrierLeafIDs(requested, physical iceberg.NestedField, ids set[int]) {
+	switch typ := physical.Type.(type) {
+	case *iceberg.StructType:
+		if req, ok := requested.Type.(*iceberg.StructType); ok {
+			matched := false
+			for _, child := range req.FieldList {
+				for _, physicalChild := range typ.FieldList {
+					if child.ID == physicalChild.ID {
+						addCarrierLeafIDs(child, physicalChild, ids)
+						matched = true
+					}
+				}
+			}
+			if matched {
+				return
+			}
+		}
+		if len(typ.FieldList) > 0 {
+			fallbackLeafIDs(typ.FieldList, ids)
+		}
+	case *iceberg.ListType:
+		if req, ok := requested.Type.(*iceberg.ListType); ok {
+			addCarrierLeafIDs(req.ElementField(), typ.ElementField(), ids)
+
+			return
+		}
+		collectLeafIDs(typ, physical.ID, ids)
+	case *iceberg.MapType:
+		if req, ok := requested.Type.(*iceberg.MapType); ok {
+			addCarrierLeafIDs(req.ValueField(), typ.ValueField(), ids)
+
+			return
+		}
+		collectLeafIDs(typ, physical.ID, ids)
+	default:
+		ids[physical.ID] = struct{}{}
+	}
 }
 
 // positionDeleteFallbackProjection preserves physical row counts when none of
@@ -2083,10 +2164,7 @@ func positionDeleteFallbackProjection(rdr tblutils.FileReader, invariants *arrow
 			return nil, nil, err
 		}
 	}
-	opts := ArrowToIcebergOptions{
-		NameMapping: invariants.nameMapping, TableSchema: invariants.tableSchema,
-		TableProperties: invariants.tableProperties,
-	}
+	opts := invariants.arrowToIcebergOptions()
 	physicalSchema, err := ArrowSchemaToIcebergWithOptions(physical, opts)
 	if err != nil {
 		return nil, nil, err
@@ -2094,12 +2172,8 @@ func positionDeleteFallbackProjection(rdr tblutils.FileReader, invariants *arrow
 	if physicalSchema.NumFields() == 0 {
 		return nil, nil, fmt.Errorf("%w: cannot read row positions from a parquet file without physical fields", iceberg.ErrInvalidSchema)
 	}
-	field, found := positionDeleteFallbackNumericField(physicalSchema.Fields())
-	if !found {
-		field = physicalSchema.Field(0)
-	}
 	fallbackIDs := set[int]{}
-	collectLeafIDs(field.Type, field.ID, fallbackIDs)
+	fallbackLeafIDs(physicalSchema.Fields(), fallbackIDs)
 	physical, indices, err = rdr.PrunedSchema(fallbackIDs, invariants.nameMapping)
 	if err != nil {
 		return nil, nil, err
@@ -2107,6 +2181,14 @@ func positionDeleteFallbackProjection(rdr tblutils.FileReader, invariants *arrow
 	schema, err := ArrowSchemaToIcebergWithOptions(physical, opts)
 
 	return schema, indices, err
+}
+
+func fallbackLeafIDs(fields []iceberg.NestedField, ids set[int]) {
+	field, found := positionDeleteFallbackNumericField(fields)
+	if !found {
+		field = fields[0]
+	}
+	collectLeafIDs(field.Type, field.ID, ids)
 }
 
 // Prefer a small primitive field, including one inside a struct. A single
