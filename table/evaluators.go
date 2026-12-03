@@ -967,11 +967,22 @@ func newInclusiveMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpress
 		return nil, err
 	}
 
-	return (&inclusiveMetricsEval{
+	fieldIDs, err := iceberg.ExtractFieldIDs(bound)
+	if err != nil {
+		return nil, err
+	}
+	m := &inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              bound,
 		sortedInSets:      collectSortedInSets(bound),
-	}).Eval, nil
+	}
+	if len(fieldIDs) > maxStatsLookupFields {
+		return m.Eval, nil
+	}
+
+	return func(file iceberg.DataFile) (bool, error) {
+		return m.eval(file, fieldIDs)
+	}, nil
 }
 
 func newParquetRowGroupStatsEvaluator(fileSchema *iceberg.Schema, expr iceberg.BooleanExpression,
@@ -1009,6 +1020,10 @@ type inclusiveMetricsEval struct {
 	includeEmptyFiles bool
 	sortedInSets      map[iceberg.BoundPredicate][]iceberg.Literal
 }
+
+// maxStatsLookupFields caps how many referenced columns are looked up one by
+// one before reading full stats maps is cheaper.
+const maxStatsLookupFields = 8
 
 type sortedInSetCollector struct {
 	sets map[iceberg.BoundPredicate][]iceberg.Literal
@@ -1171,6 +1186,12 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 }
 
 func (m *inclusiveMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
+	return m.eval(file, nil)
+}
+
+// eval reads stats for only fieldIDs when it is non-nil and the file supports
+// it, and for all columns otherwise.
+func (m *inclusiveMetricsEval) eval(file iceberg.DataFile, fieldIDs []int) (bool, error) {
 	if !m.includeEmptyFiles && file.Count() == 0 {
 		return rowsCannotMatch, nil
 	}
@@ -1182,9 +1203,19 @@ func (m *inclusiveMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
 		sortedInSets:      m.sortedInSets,
 	}
 
-	ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
+	var scratch *iceberginternal.StatsScratch
+	if fieldIDs != nil {
+		scratch = iceberginternal.BorrowedDataFileStatsForFields(file, fieldIDs)
+	}
+	if scratch != nil {
+		ev.valueCounts, ev.nullCounts, ev.nanCounts = scratch.ValueCounts, scratch.NullCounts, scratch.NaNCounts
+		ev.lowerBounds, ev.upperBounds = scratch.LowerBounds, scratch.UpperBounds
+	} else {
+		ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
+	}
 
 	result, err := iceberg.VisitExprEvaluator(m.expr, &ev)
+	iceberginternal.ReleaseStatsScratch(scratch)
 	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
 		return rowsMightMatch, nil
 	}

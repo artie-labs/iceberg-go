@@ -568,6 +568,7 @@ type Scan struct {
 	includeRowPosition bool
 
 	concurrency int
+	unordered   bool
 
 	// arrowBatchSize, when positive, caps the rows decoded per Arrow
 	// record batch, overriding the table's read.parquet.batch-size
@@ -2238,13 +2239,14 @@ func bindReadTasksResiduals(
 // so nested slices (for example DeleteFiles) remain shared with the caller.
 //
 // With [WithMaxConcurrency] above one, tasks are decoded in parallel and the
-// batches are returned in task order. Each worker holds the decoded batches of
-// at most one task until the iterator has returned them, so while an early task
-// is slow to open or decode, the batches waiting behind it total at most the
-// worker count times the rows in the largest task, rounded up to a multiple of
-// the batch size (see [WithArrowBatchSize]). One large file among small ones can
-// therefore still hold its whole decoded contents while it waits. The bound for
-// a compaction pipeline is stated on [WithCompactionArrowBatchSize].
+// batches are returned in task order, unless [WithUnordered] is set. In task
+// order, each worker holds the decoded batches of at most one task until the
+// iterator has returned them, so while an early task is slow to open or
+// decode, the batches waiting behind it total at most the worker count times
+// the rows in the largest task, rounded up to a multiple of the batch size (see
+// [WithArrowBatchSize]). One large file among small ones can therefore still
+// hold its whole decoded contents while it waits. The bound for a compaction
+// pipeline is stated on [WithCompactionArrowBatchSize].
 func (scan *Scan) ReadTasks(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
 	return scan.readFileTasks(ctx, tasks, nil)
 }
@@ -2422,6 +2424,7 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		rowLimit:           scan.limit,
 		options:            scan.options,
 		concurrency:        scan.concurrency,
+		unordered:          scan.unordered,
 		arrowBatchSize:     scan.arrowBatchSize,
 	}, readTasks, releasePlanIO, nil
 }

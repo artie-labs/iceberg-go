@@ -2285,6 +2285,10 @@ type ParquetRowGroupTester struct {
 	// file. It lets callers reconstruct each emitted row's original position even
 	// when pruning skips groups. Set to nil when no group is skipped.
 	Survivors *[]RowGroupSpan
+	// FullyDeleted, if set, reports whether every row in a row group is deleted,
+	// given the absolute position of its first row and its row count. Such groups
+	// are skipped before any column is read.
+	FullyDeleted func(firstRowPos, numRows int64) bool
 }
 
 // RowGroupSpan locates a surviving row group within the data file: the absolute
@@ -2294,16 +2298,16 @@ type RowGroupSpan struct {
 	NumRows     int64
 }
 
-// prunes reports whether the tester has any statistics, dictionary or bloom
-// filter check.
+// prunes reports whether the tester has any statistics, dictionary, bloom
+// filter or delete check.
 func (t *ParquetRowGroupTester) prunes() bool {
-	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0
+	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 || t.FullyDeleted != nil
 }
 
 // RowGroupChecker applies a ParquetRowGroupTester's statistics, dictionary and
 // bloom filter checks to the row groups of one Parquet file. It ignores the
-// tester's range and Survivors. It is not safe for concurrent use, because the
-// statistics evaluator keeps per-row-group state.
+// tester's range, Survivors and FullyDeleted. It is not safe for concurrent
+// use, because the statistics evaluator keeps per-row-group state.
 type RowGroupChecker struct {
 	tester           *ParquetRowGroupTester
 	fileMeta         *metadata.FileMetaData
@@ -2385,6 +2389,9 @@ type wrapPqArrowReader struct {
 	dictionarySource    parquet.ReaderAtSeeker
 	dictionaryMem       memory.Allocator
 	dictionaryReadProps *parquet.ReaderProperties
+	// coalescer, when set, is the source of FileReader and fetches the
+	// planned column chunks of each row group together.
+	coalescer *coalescingReader
 }
 
 func (w wrapPqArrowReader) Metadata() Metadata {
@@ -2540,6 +2547,9 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 				}
 				use = offset >= rangeStart && offset < rangeEnd
 			}
+			if use && rowGroupTester.FullyDeleted != nil && rowGroupTester.FullyDeleted(pos, numRows) {
+				use = false
+			}
 			if use {
 				var err error
 				use, err = checker.keep(rg, rgMeta)
@@ -2564,6 +2574,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		if rowGroupTester.Survivors != nil && len(rgList) == numRg {
 			*rowGroupTester.Survivors = nil
 		}
+	}
+
+	if w.coalescer != nil {
+		w.coalescer.plan(w.ParquetReader().MetaData(), cols, rgList)
 	}
 
 	return w.GetRecordReader(ctx, cols, rgList)
@@ -3019,23 +3033,54 @@ func checkRowGroupBloomFilters(
 	return true, nil
 }
 
+// open skips the full-object read of a plain Open when the store can trust
+// the manifest's file size. It reports whether it did.
+func (pfs *ParquetFileSource) open(ctx context.Context) (iceio.File, bool, error) {
+	if sfs, ok := pfs.fs.(iceio.SizedOpenIO); ok && pfs.file.FileSizeBytes() > 0 {
+		f, err := sfs.OpenSized(ctx, pfs.file.FilePath(), pfs.file.FileSizeBytes())
+
+		return f, true, err
+	}
+	f, err := pfs.fs.Open(ctx, pfs.file.FilePath())
+
+	return f, false, err
+}
+
 func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader, err error) {
 	readProps, err := newParquetReaderProperties(ctx, pfs.mem)
 	if err != nil {
 		return nil, err
 	}
-	pf, err := pfs.fs.Open(ctx, pfs.file.FilePath())
+	pf, sized, err := pfs.open(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	defer func() {
-		if err != nil {
+		if err != nil && pf != nil {
 			if closeErr := pf.Close(); closeErr != nil {
 				err = errors.Join(err, closeErr)
 			}
 		}
 	}()
+
+	src := newCoalescingReader(ctx, pf)
+	parse := func() (*file.Reader, error) {
+		rdr, err := file.NewParquetReader(src, file.WithReadProps(readProps))
+		if err == nil || !sized || ctx.Err() != nil {
+			return rdr, err
+		}
+		// The manifest's file size may be wrong; retry with the store's size.
+		_ = pf.Close()
+		if pf, err = pfs.fs.Open(ctx, pfs.file.FilePath()); err != nil {
+			pf = nil
+
+			return nil, err
+		}
+		src = newCoalescingReader(ctx, pf)
+
+		return file.NewParquetReader(src, file.WithReadProps(readProps))
+	}
 
 	var rdr *file.Reader
 	var rowGroupInfos []parquetRowGroupInfo
@@ -3047,7 +3092,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 
 		var parsed *file.Reader
 		entry.once.Do(func() {
-			parsed, entry.err = file.NewParquetReader(pf, file.WithReadProps(readProps))
+			parsed, entry.err = parse()
 			if entry.err == nil {
 				entry.fileMetadata = parsed.MetaData()
 				entry.rowGroupInfos = parquetRowGroupInfos(parsed)
@@ -3061,19 +3106,20 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		if parsed != nil {
 			rdr = parsed
 		} else {
-			rdr, err = file.NewParquetReader(pf,
+			rdr, err = file.NewParquetReader(src,
 				file.WithMetadata(entry.fileMetadata), file.WithReadProps(readProps))
 			if err != nil {
 				return nil, err
 			}
 		}
 	} else {
-		rdr, err = file.NewParquetReader(pf, file.WithReadProps(readProps))
+		rdr, err = parse()
 		if err != nil {
 			return nil, err
 		}
 	}
 
+	coalescer, _ := src.(*coalescingReader)
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
 		Parallel:  true,
@@ -3096,6 +3142,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		dictionarySource:    pf,
 		dictionaryMem:       pfs.mem,
 		dictionaryReadProps: readProps,
+		coalescer:           coalescer,
 	}
 
 	return result, nil

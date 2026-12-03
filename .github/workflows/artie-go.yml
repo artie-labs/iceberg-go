@@ -83,7 +83,7 @@ jobs:
         key: golangci-ubuntu-latest-go1.27.1-${{ hashFiles('go.sum', '.golangci.yml') }}
 
   test:
-    name: test go${{ matrix.go }}
+    name: test go${{ matrix.go }} (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     env:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
@@ -92,6 +92,9 @@ jobs:
       fail-fast: false
       matrix:
         go: [ '1.26.8', '1.27.1' ]
+        # Shard 1 runs every package but ./table. ./table takes as long as all
+        # of them together, so shards 2 and 3 split its tests between them.
+        shard: [1, 2, 3]
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -111,15 +114,29 @@ jobs:
         restore-keys: |
           go-ubuntu-latest-go${{ matrix.go }}-
     - name: Run tests with race detector
-      run: make test-race
+      env:
+        SHARD: ${{ matrix.shard }}
+      run: |
+        table=$(go list ./table)
+        if [ "$SHARD" = 1 ]; then
+          go test -race -v $(go list ./... | grep -vx "$table")
+        else
+          # Tests, examples and fuzz targets, every other one by name.
+          names=$(go test -race -list . ./table | grep -E '^(Test|Example|Fuzz)' |
+            awk -v k="$SHARD" 'NR % 2 == k - 2' | paste -sd'|' -)
+          go test -race -v -run "^($names)\$" ./table
+        fi
     - name: Run Arrow ownership assertions
-      if: matrix.go == '1.27.1'
+      if: matrix.go == '1.27.1' && matrix.shard == 2
       run: make test-assert
+    # Shard 1 builds every package, so its cache serves all shards. Keyed by
+    # commit so each push to the base saves a fresh one; restores take the
+    # newest by prefix.
     - name: Save Go module and build cache
-      if: github.ref == 'refs/heads/artie/v0.8.0'
+      if: github.ref == 'refs/heads/artie/v0.8.0' && matrix.shard == 1
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ${{ github.workspace }}/.gocache/mod
           ${{ github.workspace }}/.gocache/build
-        key: go-ubuntu-latest-go${{ matrix.go }}-${{ hashFiles('go.sum') }}
+        key: go-ubuntu-latest-go${{ matrix.go }}-${{ hashFiles('go.sum') }}-${{ github.sha }}

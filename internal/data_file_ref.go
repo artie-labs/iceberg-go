@@ -17,7 +17,10 @@
 
 package internal
 
-import "slices"
+import (
+	"slices"
+	"sync"
+)
 
 // DataFileRef authorizes zero-copy access to immutable DataFile state from
 // trusted packages within this module. Go's internal-package rule prevents
@@ -64,6 +67,41 @@ func BorrowedDataFileStats(file DataFileStats) (
 
 	return file.ValueCounts(), file.NullValueCounts(), file.NaNValueCounts(),
 		file.LowerBoundValues(), file.UpperBoundValues()
+}
+
+// StatsScratch holds stats maps for a few columns. Get one with
+// GetStatsScratch and return it with ReleaseStatsScratch.
+type StatsScratch struct {
+	ValueCounts, NullCounts, NaNCounts map[int]int64
+	LowerBounds, UpperBounds           map[int][]byte
+}
+
+var statsScratchPool = sync.Pool{New: func() any { return new(StatsScratch) }}
+
+func GetStatsScratch() *StatsScratch { return statsScratchPool.Get().(*StatsScratch) }
+
+// ReleaseStatsScratch returns s to the pool. s may be nil.
+func ReleaseStatsScratch(s *StatsScratch) {
+	if s != nil {
+		statsScratchPool.Put(s)
+	}
+}
+
+// DataFileStatsForFieldsRef is implemented by the built-in data file to expose
+// statistics for only the requested field IDs.
+type DataFileStatsForFieldsRef interface {
+	DataFileStatsForFieldsRef(DataFileRef, []int) *StatsScratch
+}
+
+// BorrowedDataFileStatsForFields returns stats for at least the given field
+// IDs in a pooled scratch, or nil when the caller should read the full stats
+// with BorrowedDataFileStats.
+func BorrowedDataFileStatsForFields(file DataFileStats, ids []int) *StatsScratch {
+	if ref, ok := file.(DataFileStatsForFieldsRef); ok {
+		return ref.DataFileStatsForFieldsRef(DataFileRef{}, ids)
+	}
+
+	return nil
 }
 
 type DataFileCollections interface {

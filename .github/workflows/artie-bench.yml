@@ -18,8 +18,9 @@
 name: artie-bench
 
 # Runs a fixed set of scan and delete benchmarks on the PR head and on its base,
-# then writes a benchstat comparison to the job summary. Informational only:
-# shared runners are noisy, so treat differences under ~10% as noise.
+# writes a benchstat comparison to the job summary, and fails on a perf
+# regression (see dev/artie-bench-verdict.py for the limits). Upstream sync PRs
+# auto-merge only when this job passes.
 on:
   workflow_dispatch:
     inputs:
@@ -38,16 +39,86 @@ permissions:
   contents: read
 
 jobs:
-  bench:
-    name: benchstat vs base
+  shard:
+    name: bench (${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
       GOCACHE: ${{ github.workspace }}/.gocache/build
       BASE_REF: ${{ github.base_ref || inputs.base }}
       BENCH: '^Benchmark(ArrowScan|LazyPositionDeleteLoading|ProcessPositionalDeletes|ReadDeletes|CollectPosDeletePositions|GroupPosDeletesByFilePath|ReadDVs|SerializeDV|ConflictValidation|DecideDeadEqualityDeletes|SlicePacker|AddSurvivorWithSpec|CanonicalPartitionKey|PhysicalSchemaKey)'
       # The legacy "before" variants take seconds per op and only measure old code.
+      SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$'
+      PKGS: ./table/ ./table/dv/ ./table/compaction/ ./internal/
+      SHARD: ${{ matrix.shard }}
+      SHARDS: 8
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Install Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version: '1.27.1'
+        cache: false
+    - name: Restore Go module and build cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ github.workspace }}/.gocache/mod
+          ${{ github.workspace }}/.gocache/build
+        key: go-ubuntu-latest-go1.27.1-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          go-ubuntu-latest-go1.27.1-
+    - name: Check out base
+      run: git worktree add "$RUNNER_TEMP/base" "origin/$BASE_REF"
+    # Top-level benchmarks are dealt round-robin over the shards. Base and head
+    # of a benchmark run on the same runner, alternating so drift hits both.
+    - name: Run benchmarks
+      run: |
+        mkdir -p "$RUNNER_TEMP/bench"
+        i=0
+        plan=
+        for pkg in $PKGS; do
+          names=
+          for name in $(go test -list "$BENCH" "$pkg" | grep '^Benchmark'); do
+            i=$((i + 1))
+            if [ $((i % SHARDS)) -eq $((SHARD - 1)) ]; then names="$names|$name"; fi
+          done
+          if [ -n "$names" ]; then plan="$plan $pkg=^(${names#|})\$"; fi
+        done
+        echo "Plan:$plan"
+        for r in 1 2 3 4 5 6; do
+          for p in $plan; do
+            (cd "$RUNNER_TEMP/base" && go test -run='^$' -bench="${p#*=}" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 "${p%%=*}") >> "$RUNNER_TEMP/bench/base.txt"
+            go test -run='^$' -bench="${p#*=}" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 "${p%%=*}" >> "$RUNNER_TEMP/bench/head.txt"
+          done
+        done
+        touch "$RUNNER_TEMP/bench/base.txt" "$RUNNER_TEMP/bench/head.txt"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: bench-${{ matrix.shard }}
+        path: ${{ runner.temp }}/bench/
+        retention-days: 7
+
+  bench:
+    name: benchstat vs base
+    needs: shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GOMODCACHE: ${{ github.workspace }}/.gocache/mod
+      GOCACHE: ${{ github.workspace }}/.gocache/build
+      BASE_REF: ${{ github.base_ref || inputs.base }}
       SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$'
       PKGS: ./table/ ./table/dv/ ./table/compaction/ ./internal/
     steps:
@@ -71,23 +142,74 @@ jobs:
           go-ubuntu-latest-go1.27.1-
     - name: Install benchstat
       run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
-    - name: Check out base
-      run: git worktree add "$RUNNER_TEMP/base" "origin/$BASE_REF"
-    # Alternate base and head runs so runner drift hits both sides equally.
-    - name: Run benchmarks
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: bench-*
+        path: ${{ runner.temp }}/shards
+    - name: Merge shards
       run: |
-        for i in 1 2 3 4 5 6; do
-          (cd "$RUNNER_TEMP/base" && go test -run='^$' -bench="$BENCH" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 $PKGS) >> "$RUNNER_TEMP/base.txt"
-          go test -run='^$' -bench="$BENCH" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 $PKGS >> "$RUNNER_TEMP/head.txt"
-        done
+        cat "$RUNNER_TEMP"/shards/*/base.txt > "$RUNNER_TEMP/base.txt"
+        cat "$RUNNER_TEMP"/shards/*/head.txt > "$RUNNER_TEMP/head.txt"
     - name: Compare
       run: |
         {
           echo "### Benchmarks: \`$BASE_REF\` (old) vs this ref (new)"
           echo
-          echo "6 alternating runs each, 200ms benchtime. Differences under ~10% are usually runner noise."
+          echo "6 alternating runs each, 200ms benchtime, over 8 runners. Differences under ~10% are usually runner noise."
           echo
           echo '```'
           benchstat "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" 2>&1 || true
           echo '```'
-        } | tee -a "$GITHUB_STEP_SUMMARY"
+        } | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/compare.md"
+    # A single-benchmark regression may be one noisy runner, so those
+    # benchmarks run again here, base and head alternating, and only a
+    # regression that shows up again fails the job.
+    - name: Verdict
+      env:
+        RECHECK: ${{ runner.temp }}/recheck.txt
+      run: |
+        set -o pipefail
+        if benchstat -format csv "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" |
+          python3 -I dev/artie-bench-verdict.py | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/verdict.md"; then
+          exit 0
+        fi
+        [ -s "$RECHECK" ] || exit 1
+
+        re="^($(paste -sd'|' "$RECHECK"))\$"
+        echo "Rechecking $re"
+        git worktree add "$RUNNER_TEMP/base" "origin/$BASE_REF"
+        for r in 1 2 3 4 5 6; do
+          (cd "$RUNNER_TEMP/base" && go test -run='^$' -bench="$re" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 $PKGS) >> "$RUNNER_TEMP/base2.txt"
+          go test -run='^$' -bench="$re" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 $PKGS >> "$RUNNER_TEMP/head2.txt"
+        done
+        benchstat -format csv "base=$RUNNER_TEMP/base2.txt" "head=$RUNNER_TEMP/head2.txt" |
+          python3 -I dev/artie-bench-verdict.py --recheck | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/verdict.md"
+    # One comment per PR, edited on each run.
+    - name: Comment on the PR
+      if: always() && github.event_name == 'pull_request'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        body="$RUNNER_TEMP/comment.md"
+        {
+          echo '<!-- artie-bench -->'
+          cat "$RUNNER_TEMP/verdict.md" 2>/dev/null || echo '### Perf verdict: did not run'
+          echo
+          echo '<details><summary>benchstat</summary>'
+          echo
+          head -c 55000 "$RUNNER_TEMP/compare.md" 2>/dev/null || true
+          echo
+          echo '</details>'
+          echo
+          echo "[Run]($RUN_URL)"
+        } > "$body"
+        id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+          --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- artie-bench -->"))) | .id' | head -1)
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$body" > /dev/null
+        else
+          gh api "repos/$REPO/issues/$PR/comments" -F "body=@$body" > /dev/null
+        fi

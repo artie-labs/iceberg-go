@@ -17,24 +17,26 @@
 
 name: artie-upstream-sync
 
-# Once a day, opens one draft PR per apache/iceberg-go main commit, one at a time. The
-# next PR opens after the previous one is merged. Close a PR without merging
-# to skip that upstream commit.
+# Every hour, opens one draft PR per apache/iceberg-go main commit, one at a
+# time, in upstream order. artie-upstream-automerge merges a PR once its CI and
+# perf verdict pass, then starts this workflow again for the next commit. A PR
+# that fails stays open for a human: fix and merge it, or close it without
+# merging to skip that upstream commit.
 #
 # Off until these repository variables are set:
 #   UPSTREAM_SYNC_BASE   branch to sync into, e.g. artie/v0.8.0. It must declare
-#                        this fork's module path, and its artie-go,
-#                        artie-integration and artie-license workflows must
-#                        accept workflow_dispatch.
+#                        this fork's module path.
 #   UPSTREAM_SYNC_START  upstream commit already contained in that branch
-# Also turn on "Allow GitHub Actions to create and approve pull requests" in
-# Settings > Actions > General.
+# and this repository secret is set:
+#   UPSTREAM_SYNC_TOKEN  fine-grained token for this repository only, with
+#                        Contents, Pull requests and Issues read and write.
+#                        PRs opened with it start the pull_request workflows,
+#                        which GITHUB_TOKEN PRs don't.
 # Scheduled runs use this file from the default branch, and the script comes
 # from the same ref.
 on:
   schedule:
-    # Midnight Pacific Standard Time (01:00 during daylight saving). GitHub cron is UTC.
-    - cron: '0 8 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -51,11 +53,9 @@ jobs:
     if: vars.UPSTREAM_SYNC_BASE != '' && vars.UPSTREAM_SYNC_START != ''
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
-      actions: write
+      contents: read
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
       BASE: ${{ vars.UPSTREAM_SYNC_BASE }}
       START: ${{ vars.UPSTREAM_SYNC_START }}
     steps:
@@ -77,9 +77,11 @@ jobs:
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         git remote add upstream https://github.com/apache/iceberg-go.git
         git fetch -q upstream main
-        # Upstream commits whose sync PR was closed without merging.
+        # Upstream commits whose sync PR is closed, merged or not. A merged
+        # PR with no changes lands no commit, so its Upstream-Commit trailer
+        # never reaches the base and the trailer alone would pick it again.
         SKIP=$(gh pr list --repo "$GITHUB_REPOSITORY" --label upstream-sync --state closed --limit 1000 \
-          --json headRefName,mergedAt --jq '.[] | select(.mergedAt == null) | .headRefName | ltrimstr("artie/upstream-")' | tr '\n' ' ')
+          --json headRefName --jq '.[].headRefName | ltrimstr("artie/upstream-")' | tr '\n' ' ')
         export SKIP
         cp dev/artie-upstream-sync.sh "$RUNNER_TEMP/"
         "$RUNNER_TEMP/artie-upstream-sync.sh" >> "$GITHUB_OUTPUT"
@@ -119,8 +121,3 @@ jobs:
 
         gh pr create --repo "$GITHUB_REPOSITORY" --draft --base "$BASE" --head "$BRANCH" \
           --title "$(git log -1 --format=%s)" --body "$body" --label "$labels"
-
-        # PRs opened with GITHUB_TOKEN start no pull_request runs, so dispatch CI on the branch.
-        for wf in artie-go.yml artie-integration.yml artie-license.yml artie-oracle.yml artie-bench.yml; do
-          gh workflow run "$wf" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
-        done

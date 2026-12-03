@@ -70,6 +70,7 @@ func (as *arrowScan) prepareAddedDeleteLoaders(invariants *arrowScanInvariants) 
 
 		return err
 	}
+	dvLoader.directRead = true
 
 	eqLoader, err := newLazyEqualityDeleteLoader(
 		as.fs, invariants.tableSchema, nil, invariants.nameMapping, tasks)
@@ -336,7 +337,7 @@ func equalityRowsMatched(ctx context.Context, r arrow.RecordBatch, eqDeleteSets 
 			for _, enc := range encoders {
 				enc(&keyBuf, row)
 			}
-			if _, ok := eqDel.keys[bufString(&keyBuf)]; ok {
+			if eqDel.contains(bufString(&keyBuf)) {
 				matched[row] = true
 			}
 		}

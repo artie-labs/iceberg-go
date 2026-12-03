@@ -59,9 +59,41 @@ func (b *RoaringPositionBitmap) Set(pos uint64) {
 	b.bucket(uint32(pos >> 32)).Add(uint32(pos))
 }
 
+// SetInt64s marks every position in positions. It is fastest when positions
+// are sorted, but any order is accepted. A negative position returns an
+// error, and the bitmap may then hold only some of the positions.
+func (b *RoaringPositionBitmap) SetInt64s(positions []int64) error {
+	var buf [256]uint32
+	var bm *roaring.Bitmap
+	key, n := int64(-1), 0
+	flush := func() {
+		if n > 0 {
+			bm.AddMany(buf[:n])
+			n = 0
+		}
+	}
+	for _, pos := range positions {
+		if pos < 0 {
+			return fmt.Errorf("negative pos %d", pos)
+		}
+		if n == len(buf) {
+			flush()
+		}
+		if pos>>32 != key {
+			flush()
+			key = pos >> 32
+			bm = b.bucket(uint32(key))
+		}
+		buf[n] = uint32(pos)
+		n++
+	}
+	flush()
+
+	return nil
+}
+
 // SetRange marks every position in [startInclusive, endExclusive), like Java's
-// setRange. An empty or inverted range is a no-op (no mutator on this type
-// panics or reports errors).
+// setRange. An empty or inverted range is a no-op.
 func (b *RoaringPositionBitmap) SetRange(startInclusive, endExclusive uint64) {
 	if startInclusive >= endExclusive {
 		return
@@ -347,6 +379,26 @@ func (b *RoaringPositionBitmap) KeepMaskBytes(length int64) []byte {
 	}
 
 	return out
+}
+
+// ContainsAllInRange reports whether every position in [start, end) is set.
+// It returns false for an empty range.
+func (b *RoaringPositionBitmap) ContainsAllInRange(start, end uint64) bool {
+	if start >= end {
+		return false
+	}
+
+	for start < end {
+		base := start >> 32 << 32
+		lo, hi := start-base, min(end-base, uint64(1)<<32)
+		bm := b.bitmaps[uint32(start>>32)]
+		if bm == nil || bm.CardinalityInRange(lo, hi) != hi-lo {
+			return false
+		}
+		start = base + hi
+	}
+
+	return true
 }
 
 // KeepMaskForRange returns a bit-packed Arrow Boolean keep-mask for [start, end).

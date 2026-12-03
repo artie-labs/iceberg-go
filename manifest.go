@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
@@ -2692,6 +2693,7 @@ type dataFile struct {
 	specID          int32
 	initPartition   sync.Once
 	initColumnStats sync.Once
+	columnStatsInit atomic.Bool
 }
 
 func (d *dataFile) initPartitionData() {
@@ -2716,6 +2718,7 @@ func (d *dataFile) initColumnStatsData() {
 		d.nanCntMap = avroColMapToMap(d.NaNCounts)
 		d.lowerBoundMap = avroColMapToMap(d.LowerBounds)
 		d.upperBoundMap = avroColMapToMap(d.UpperBounds)
+		d.columnStatsInit.Store(true)
 	})
 }
 

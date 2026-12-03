@@ -294,10 +294,11 @@ func (t *Table) Refresh(ctx context.Context) error {
 		}
 	}
 
+	t.manifestCache = reuseSnapshotManifestCache(t.manifestCache,
+		newSnapshotManifestCacheForMetadata(fresh.metadata), sameTableUUID(t.metadata, fresh.metadata))
 	t.metadata = fresh.metadata
 	t.fsF = fresh.fsF
 	t.metadataLocation = fresh.metadataLocation
-	t.manifestCache = newSnapshotManifestCacheForMetadata(fresh.metadata)
 	t.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, fresh.manifestContentCache)
 	t.manifestEntryCache = reuseManifestEntryCache(t.manifestEntryCache, fresh.manifestEntryCache)
 	t.planner = fresh.planner
@@ -1039,6 +1040,7 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 		WithSavedConfig(t.savedConfig),
 		WithSnapshotHistoryLimitedToRefs(t.snapshotHistoryRefsOnly),
 	)
+	next.manifestCache = reuseSnapshotManifestCache(t.manifestCache, next.manifestCache, sameTableUUID(t.metadata, meta))
 	next.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, next.manifestContentCache)
 	next.manifestEntryCache = reuseManifestEntryCache(t.manifestEntryCache, next.manifestEntryCache)
 
@@ -1463,7 +1465,7 @@ func WithLimit(n int64) ScanOption {
 // WithMaxConcurrency sets the maximum concurrency for table scan and plan
 // operations. When unset it defaults to runtime.GOMAXPROCS. Above one, a
 // scan holds the decoded batches of up to n tasks at once while it returns
-// them in task order; [Scan.ReadTasks] states the bound.
+// them in task order; [Scan.ReadTasks] states the bound. See [WithUnordered].
 func WithMaxConcurrency(n int) ScanOption {
 	if n <= 0 {
 		return noopOption
@@ -1471,6 +1473,18 @@ func WithMaxConcurrency(n int) ScanOption {
 
 	return func(scan *Scan) {
 		scan.concurrency = n
+	}
+}
+
+// WithUnordered lets a scan return batches in the order workers produce
+// them instead of task order, so one slow file does not stall the others.
+// Batches of one task stay in order, but batches of different tasks
+// interleave, and with [WithLimit] the rows returned are an arbitrary
+// subset. Decoded batches not yet returned are bounded by about twice the
+// worker count, whatever the task sizes.
+func WithUnordered() ScanOption {
+	return func(scan *Scan) {
+		scan.unordered = true
 	}
 }
 

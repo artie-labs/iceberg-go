@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"maps"
+	"math"
 	"slices"
 	"testing"
 
@@ -412,6 +413,52 @@ func TestRoaringBitmapSetContainsAndCardinality(t *testing.T) {
 	assert.False(t, bm.Contains(uint64(100)<<32))
 }
 
+func TestRoaringBitmapSetInt64s(t *testing.T) {
+	const bucket = int64(1) << 32
+	overBuffer := make([]int64, 10_000)
+	for i := range overBuffer {
+		overBuffer[i] = int64(i)
+	}
+	overBuffer[256] = bucket
+
+	for _, tc := range []struct {
+		name      string
+		positions []int64
+	}{
+		{name: "empty"},
+		{name: "sorted", positions: []int64{0, 1, 2, 70_000, bucket, bucket + 1}},
+		{name: "unsorted", positions: []int64{70_000, 5, bucket + 3, 2, 1 << 20, 0}},
+		{name: "duplicates", positions: []int64{7, 7, 7, bucket, bucket}},
+		{name: "interleaved buckets", positions: []int64{0, bucket, 1, bucket + 1}},
+		{name: "max int64", positions: []int64{0, math.MaxInt64}},
+		{name: "longer than buffer", positions: overBuffer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := NewRoaringPositionBitmap()
+			for _, pos := range tc.positions {
+				want.Set(uint64(pos))
+			}
+			got := NewRoaringPositionBitmap()
+			require.NoError(t, got.SetInt64s(tc.positions))
+			assert.Equal(t, slices.Collect(want.Positions()), slices.Collect(got.Positions()))
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		positions []int64
+	}{
+		{name: "negative first", positions: []int64{-1, 2}},
+		{name: "negative after positive", positions: []int64{1, 2, -1}},
+		{name: "min int64", positions: []int64{math.MinInt64}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NewRoaringPositionBitmap().SetInt64s(tc.positions)
+			assert.ErrorContains(t, err, "negative pos")
+		})
+	}
+}
+
 // Why: SetRange has to split a 64-bit range across 32-bit buckets, and every
 // boundary in that split is a place an off-by-one silently deletes the wrong
 // rows. Condition: ranges wholly inside a bucket, ending and starting exactly
@@ -756,4 +803,33 @@ func TestRoaringBitmapPositionsEarlyBreak(t *testing.T) {
 	}
 
 	assert.Equal(t, []uint64{10}, got)
+}
+
+func TestRoaringPositionBitmapContainsAllInRange(t *testing.T) {
+	const bucket = uint64(1) << 32
+	b := NewRoaringPositionBitmap()
+	b.SetRange(10, 20)
+	b.SetRange(bucket-5, bucket+5)
+	b.Set(2*bucket - 1)
+	b.Set(3 * bucket)
+	b.SetRange(5*bucket-1, 6*bucket+1)
+
+	for _, tc := range []struct {
+		name       string
+		start, end uint64
+		want       bool
+	}{
+		{name: "full range", start: 10, end: 20, want: true},
+		{name: "sub range", start: 12, end: 15, want: true},
+		{name: "one position missing", start: 10, end: 21, want: false},
+		{name: "empty range", start: 15, end: 15, want: false},
+		{name: "straddles bucket boundary", start: bucket - 5, end: bucket + 5, want: true},
+		{name: "missing middle bucket", start: 2*bucket - 1, end: 3*bucket + 1, want: false},
+		{name: "full middle bucket", start: 5*bucket - 1, end: 6*bucket + 1, want: true},
+		{name: "no bucket", start: 8 * bucket, end: 8*bucket + 1, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, b.ContainsAllInRange(tc.start, tc.end))
+		})
+	}
 }
