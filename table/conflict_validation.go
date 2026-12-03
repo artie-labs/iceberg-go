@@ -503,7 +503,8 @@ func (c *conflictContext) forEachEntryInSnapshot(
 		if content >= 0 && mf.ManifestContent() != content {
 			continue
 		}
-		if mf.SnapshotID() != snap.SnapshotID || (!mf.HasAddedFiles() && (!withDeleted || mf.DeletedDataFiles() == 0)) {
+		changed := mf.HasAddedFiles() || (withDeleted && mf.DeletedDataFiles() != 0)
+		if !mayBeWrittenBy(mf, snap) || !changed {
 			continue
 		}
 
@@ -514,7 +515,8 @@ func (c *conflictContext) forEachEntryInSnapshot(
 			if entry.SnapshotID() != snap.SnapshotID {
 				continue
 			}
-			if status := entry.Status(); status != iceberg.EntryStatusADDED && (!withDeleted || status != iceberg.EntryStatusDELETED) {
+			status := entry.Status()
+			if status != iceberg.EntryStatusADDED && !(withDeleted && status == iceberg.EntryStatusDELETED) {
 				continue
 			}
 			if err := visit(snap, entry); err != nil {
@@ -524,6 +526,14 @@ func (c *conflictContext) forEachEntryInSnapshot(
 	}
 
 	return nil
+}
+
+// mayBeWrittenBy reports whether snap may have written mf. A v1 manifest list
+// may omit added_snapshot_id, which reads as -1, so such manifests are kept.
+func mayBeWrittenBy(mf iceberg.ManifestFile, snap Snapshot) bool {
+	id := mf.SnapshotID()
+
+	return id == -1 || id == snap.SnapshotID
 }
 
 // forEachAddedEntry visits every ADDED entry attributed to a concurrent
@@ -827,7 +837,7 @@ func validateAddedDataFilesMatchingFilter(
 		}
 		for _, mf := range manifests {
 			// Only manifests snap wrote can hold its ADDED entries.
-			if mf.ManifestContent() != iceberg.ManifestContentData || mf.SnapshotID() != snap.SnapshotID || !mf.HasAddedFiles() {
+			if mf.ManifestContent() != iceberg.ManifestContentData || !mayBeWrittenBy(mf, snap) || !mf.HasAddedFiles() {
 				continue
 			}
 

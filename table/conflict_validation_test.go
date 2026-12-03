@@ -1131,3 +1131,44 @@ func TestConflictValidationSkipsManifestsSnapshotDidNotWrite(t *testing.T) {
 		assert.Zero(t, tio.openCount[rewritePath])
 	})
 }
+
+func TestConflictValidationReadsManifestsWithoutSnapshotID(t *testing.T) {
+	t.Run("v1 manifest list entry with unknown added_snapshot_id", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		dir := filepath.ToSlash(t.TempDir())
+		snapshotID := int64(7)
+		manifestPath := filepath.Join(dir, "manifest.avro")
+		listPath := filepath.Join(dir, "list.avro")
+		dataPath := filepath.Join(dir, "data.parquet")
+
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		df, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			dataPath, iceberg.ParquetFile, nil, nil, nil, 1, 1024)
+		require.NoError(t, err)
+		entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df.Build()).Build()
+		var buf bytes.Buffer
+		_, err = iceberg.WriteManifest(manifestPath, &buf, 1, *iceberg.UnpartitionedSpec, schema, snapshotID, []iceberg.ManifestEntry{entry})
+		require.NoError(t, err)
+		require.NoError(t, tio.trackingIO.WriteFile(t.Context(), manifestPath, buf.Bytes()))
+
+		mf := iceberg.NewManifestBuilder(1, manifestPath, int64(buf.Len()), 0, -1).AddedFiles(1).Build()
+		buf.Reset()
+		require.NoError(t, iceberg.WriteManifestList(1, &buf, snapshotID, nil, nil, 0, []iceberg.ManifestFile{mf}))
+		require.NoError(t, tio.trackingIO.WriteFile(t.Context(), listPath, buf.Bytes()))
+
+		ctx := &conflictContext{
+			ctx:        t.Context(),
+			fs:         &conflictValidationStatIO{trackingCallsIO: tio},
+			concurrent: []Snapshot{{SnapshotID: snapshotID, ManifestList: listPath}},
+		}
+		var visited []string
+		require.NoError(t, ctx.forEachAddedEntry(iceberg.ManifestContentData, func(_ Snapshot, entry iceberg.ManifestEntry) error {
+			visited = append(visited, entry.DataFile().FilePath())
+
+			return nil
+		}))
+		assert.Equal(t, []string{dataPath}, visited)
+	})
+}

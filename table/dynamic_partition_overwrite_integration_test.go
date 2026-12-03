@@ -129,6 +129,26 @@ func TestDynamicPartitionOverwriteArrowAndConcurrentCommit(t *testing.T) {
 	assert.ElementsMatch(t, []int64{1, 1, 2, 3}, idsOnRef(t, updated, table.MainBranch))
 }
 
+func TestDynamicPartitionOverwriteRejectsConcurrentRemovalInTouchedPartition(t *testing.T) {
+	t.Run("removal through a manifest without added files", func(t *testing.T) {
+		base, _ := newDynamicOverwriteTable(t)
+		tbl := appendRowsOnRef(t, base, table.MainBranch, 1, 2)
+		stale := tbl.NewTransaction()
+		reader := idRecordReader(t, tbl, 1)
+		require.NoError(t, stale.DynamicPartitionOverwrite(t.Context(), reader, nil))
+		reader.Release()
+
+		peer := tbl.NewTransaction()
+		require.NoError(t, peer.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil))
+		updated, err := peer.Commit(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, []int64{2}, idsOnRef(t, updated, table.MainBranch))
+
+		_, err = stale.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrConflictingDataFiles)
+	})
+}
+
 func TestDynamicPartitionOverwriteRejectsOldSpecGlobalEqualityDelete(t *testing.T) {
 	for _, formatVersion := range []string{"2", "3"} {
 		t.Run("v"+formatVersion, func(t *testing.T) {
