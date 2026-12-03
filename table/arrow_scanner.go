@@ -52,8 +52,7 @@ import (
 const (
 	ScanOptionArrowUseLargeTypes = "arrow.use_large_types"
 	ScanOptionRowLineageEnabled  = "row_lineage.enabled"
-	// This must stay a power of two because appendFilePathChunk uses a bit mask
-	// for periodic cancellation checks.
+	// Rows between context cancellation checks in position delete loops.
 	positionalDeleteCancellationCheckInterval = 16 * 1024
 )
 
@@ -692,19 +691,39 @@ func newPosDeleteCursor(posCol *arrow.Chunked) (posDeleteCursor, error) {
 	return posDeleteCursor{chunks: arrays}, nil
 }
 
-func (c *posDeleteCursor) next() (int64, bool) {
-	for c.chunkIndex < len(c.chunks) && c.offset == c.chunks[c.chunkIndex].Len() {
-		c.chunkIndex++
-		c.offset = 0
-	}
-	if c.chunkIndex == len(c.chunks) {
-		return 0, false
+// appendTo validates the next n positions and appends them to builder. A nil
+// builder only validates.
+func (c *posDeleteCursor) appendTo(builder *array.Int64Builder, n int) error {
+	for n > 0 {
+		for c.chunkIndex < len(c.chunks) && c.offset == c.chunks[c.chunkIndex].Len() {
+			c.chunkIndex++
+			c.offset = 0
+		}
+		if c.chunkIndex == len(c.chunks) {
+			return fmt.Errorf("%w: position delete columns ended before file_path column",
+				iceberg.ErrInvalidSchema)
+		}
+
+		positions := c.chunks[c.chunkIndex].Int64Values()[c.offset:]
+		positions = positions[:min(n, len(positions))]
+		for _, pos := range positions {
+			if pos < 0 {
+				return fmt.Errorf("%w: negative pos %d in position delete file",
+					iceberg.ErrInvalidSchema, pos)
+			}
+		}
+		switch {
+		case builder == nil:
+		case len(positions) == 1:
+			builder.Append(positions[0])
+		default:
+			builder.AppendValues(positions, nil)
+		}
+		c.offset += len(positions)
+		n -= len(positions)
 	}
 
-	pos := c.chunks[c.chunkIndex].Value(c.offset)
-	c.offset++
-
-	return pos, true
+	return nil
 }
 
 type posDeleteAccumulator struct {
@@ -792,149 +811,117 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 		return err
 	}
 
-	var dictionary arrow.Array
 	var indices *array.Dictionary
+	var cachedBuilders []*array.Int64Builder
+	var cachedSeen []bool
+	checkRows := false
 	if dict, ok := filePathChunk.(*array.Dictionary); ok {
 		indices = dict
-		if dict.Dictionary().NullN() > 0 {
-			dictionary = dict.Dictionary()
-		}
+		checkRows = dict.NullN() > 0 || dict.Dictionary().NullN() > 0
 		if size := dict.Dictionary().Len(); size > 0 && size <= maxPositionDeleteDictionaryCacheEntries {
-			return a.appendFilePathChunkWithDictionaryCache(
-				ctx, paths, dictionary, indices, dict, posCursor)
+			cachedBuilders = make([]*array.Int64Builder, size)
+			cachedSeen = make([]bool, size)
 		}
 	}
 
-	return a.appendFilePathChunkWithoutCache(
-		ctx, filePathChunk.Len(), paths, dictionary, indices, posCursor)
-}
-
-func (a *posDeleteAccumulator) appendFilePathChunkWithoutCache(
-	ctx context.Context,
-	length int,
-	paths arrow.TypedArray[string],
-	dictionary arrow.Array,
-	indices *array.Dictionary,
-	posCursor *posDeleteCursor,
-) error {
-	for i := range length {
-		if i&(positionalDeleteCancellationCheckInterval-1) == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+	// Position delete files are sorted by file_path, so rows arrive in runs
+	// that share one path. Resolve the builder once per run and append the
+	// run at once. The key of the row after a run is kept for the next run.
+	length := filePathChunk.Len()
+	var path string
+	var index int
+	if length > 0 {
+		if indices != nil {
+			index = indices.GetValueIndex(0)
+		} else {
+			path = paths.Value(0)
 		}
-
-		pos, ok := posCursor.next()
-		if !ok {
-			return fmt.Errorf("%w: position delete columns ended before file_path column",
-				iceberg.ErrInvalidSchema)
-		}
-		if pos < 0 {
-			return fmt.Errorf("%w: negative pos %d in position delete file",
-				iceberg.ErrInvalidSchema, pos)
-		}
-		if indices != nil && indices.IsNull(i) {
-			return fmt.Errorf("%w: null file_path dictionary index in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-		if dictionary != nil && dictionary.IsNull(indices.GetValueIndex(i)) {
-			return fmt.Errorf("%w: null file_path dictionary value in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-
-		path := paths.Value(i)
-		if len(a.targets) > 0 {
-			if _, ok := a.targets[path]; !ok {
-				continue
-			}
-		}
-
-		builder, ok := a.builders[path]
-		if !ok {
-			path = strings.Clone(path)
-			builder = array.NewInt64Builder(a.mem)
-			a.builders[path] = builder
-		}
-		builder.Append(pos)
 	}
 
-	return nil
-}
-
-func (a *posDeleteAccumulator) appendFilePathChunkWithDictionaryCache(
-	ctx context.Context,
-	paths arrow.TypedArray[string],
-	dictionary arrow.Array,
-	indices *array.Dictionary,
-	cachedIndices *array.Dictionary,
-	posCursor *posDeleteCursor,
-) error {
-	cachedBuilders := make([]*array.Int64Builder, cachedIndices.Dictionary().Len())
-	cachedSeen := make([]bool, len(cachedBuilders))
-
-	for i := range cachedIndices.Len() {
-		if i&(positionalDeleteCancellationCheckInterval-1) == 0 {
+	nextCancelCheck := 0
+	for start, end := 0, 0; start < length; start = end {
+		if start >= nextCancelCheck {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			nextCancelCheck = start + positionalDeleteCancellationCheckInterval
 		}
 
-		pos, ok := posCursor.next()
-		if !ok {
-			return fmt.Errorf("%w: position delete columns ended before file_path column",
-				iceberg.ErrInvalidSchema)
-		}
-		if pos < 0 {
-			return fmt.Errorf("%w: negative pos %d in position delete file",
-				iceberg.ErrInvalidSchema, pos)
-		}
-		if indices != nil && indices.IsNull(i) {
-			return fmt.Errorf("%w: null file_path dictionary index in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-		if dictionary != nil && dictionary.IsNull(indices.GetValueIndex(i)) {
-			return fmt.Errorf("%w: null file_path dictionary value in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-
-		// Resolve each dictionary index once per chunk. Several indexes may
-		// refer to the same file path, so retain the existing string-keyed
-		// builders as the source of truth.
-		cacheIndex := cachedIndices.GetValueIndex(i)
-		if cacheIndex >= 0 && cacheIndex < len(cachedSeen) && cachedSeen[cacheIndex] {
-			if builder := cachedBuilders[cacheIndex]; builder != nil {
-				builder.Append(pos)
-			}
-
-			continue
-		}
-
-		path := paths.Value(i)
-		if len(a.targets) > 0 {
-			if _, ok := a.targets[path]; !ok {
-				// A nil builder caches a rejected target as well.
-				if cacheIndex >= 0 && cacheIndex < len(cachedSeen) {
-					cachedSeen[cacheIndex] = true
+		if checkRows {
+			if err := validateFilePathRow(indices, start); err != nil {
+				// A bad pos on the same row is reported first.
+				if posErr := posCursor.appendTo(nil, 1); posErr != nil {
+					return posErr
 				}
 
-				continue
+				return err
 			}
 		}
 
-		builder, ok := a.builders[path]
-		if !ok {
-			path = strings.Clone(path)
-			builder = array.NewInt64Builder(a.mem)
-			a.builders[path] = builder
+		var builder *array.Int64Builder
+		if indices != nil {
+			runIndex := index
+			for end = start + 1; end < length && !indices.IsNull(end); end++ {
+				if index = indices.GetValueIndex(end); index != runIndex {
+					break
+				}
+			}
+			switch {
+			case cachedSeen == nil:
+				builder = a.builderFor(paths.Value(start))
+			case !cachedSeen[runIndex]:
+				cachedSeen[runIndex] = true
+				cachedBuilders[runIndex] = a.builderFor(paths.Value(start))
+				builder = cachedBuilders[runIndex]
+			default:
+				builder = cachedBuilders[runIndex]
+			}
+		} else {
+			runPath := path
+			for end = start + 1; end < length; end++ {
+				if path = paths.Value(end); path != runPath {
+					break
+				}
+			}
+			builder = a.builderFor(runPath)
 		}
-		if cacheIndex >= 0 && cacheIndex < len(cachedSeen) {
-			cachedSeen[cacheIndex] = true
-			cachedBuilders[cacheIndex] = builder
+
+		if err := posCursor.appendTo(builder, end-start); err != nil {
+			return err
 		}
-		builder.Append(pos)
 	}
 
 	return nil
+}
+
+func validateFilePathRow(indices *array.Dictionary, row int) error {
+	if indices.IsNull(row) {
+		return fmt.Errorf("%w: null file_path dictionary index in position delete file",
+			iceberg.ErrInvalidSchema)
+	}
+	if indices.Dictionary().IsNull(indices.GetValueIndex(row)) {
+		return fmt.Errorf("%w: null file_path dictionary value in position delete file",
+			iceberg.ErrInvalidSchema)
+	}
+
+	return nil
+}
+
+// builderFor returns nil when path is not a target.
+func (a *posDeleteAccumulator) builderFor(path string) *array.Int64Builder {
+	if len(a.targets) > 0 {
+		if _, ok := a.targets[path]; !ok {
+			return nil
+		}
+	}
+
+	builder, ok := a.builders[path]
+	if !ok {
+		builder = array.NewInt64Builder(a.mem)
+		a.builders[strings.Clone(path)] = builder
+	}
+
+	return builder
 }
 
 func (a *posDeleteAccumulator) appendChunked(ctx context.Context, filePathCol, posCol *arrow.Chunked) error {
