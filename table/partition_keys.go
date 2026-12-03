@@ -57,22 +57,19 @@ type partitionKeyBinder struct {
 // sources, or nil when the field must use valueAt.
 // Keys keep the per-row path's narrowing and box to the same Go types.
 func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arrowType arrow.DataType) *partitionKeyBinder {
-	if arrowType.ID() == arrow.STRING && sourceType.Equals(iceberg.PrimitiveTypes.String) {
-		if _, ok := transform.(iceberg.IdentityTransform); ok {
-			return &partitionKeyBinder{bind: func(col arrow.Array) func(int) partitionKey {
-				strs := col.(*array.String)
+	_, identity := transform.(iceberg.IdentityTransform)
+	if identity && arrowType.ID() == arrow.STRING && sourceType.Equals(iceberg.PrimitiveTypes.String) {
+		return &partitionKeyBinder{bind: func(col arrow.Array) func(int) partitionKey {
+			strs := col.(*array.String)
 
-				return func(row int) partitionKey {
-					if strs.IsNull(row) {
-						return partitionKey{}
-					}
-
-					return partitionKey{kind: partitionKeyString, s: strs.Value(row)}
+			return func(row int) partitionKey {
+				if strs.IsNull(row) {
+					return partitionKey{}
 				}
-			}}
-		}
 
-		return nil
+				return partitionKey{kind: partitionKeyString, s: strs.Value(row)}
+			}
+		}}
 	}
 
 	bind, box := intPartitionSource(sourceType, arrowType)
@@ -84,7 +81,7 @@ func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arr
 	}
 	boxInt32 := func(v int64) any { return int32(v) }
 	_, isDate := sourceType.(iceberg.DateType)
-	isTimestamp := !isDate && arrowType.ID() == arrow.TIMESTAMP
+	isTimestamp := arrowType.ID() == arrow.TIMESTAMP
 	days := func(v int64) int64 {
 		if isTimestamp {
 			return int64(int32(internal.FloorDiv(v, int64(24*time.Hour/time.Microsecond))))

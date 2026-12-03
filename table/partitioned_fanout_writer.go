@@ -778,8 +778,6 @@ func (n *partitionMapNode) setChild(part, child any) {
 
 func (n *partitionMapNode) keyChild(key *partitionKey) (any, bool) {
 	switch key.kind {
-	case partitionKeyAny:
-		return n.child(key.v)
 	case partitionKeyInt:
 		child, found := n.int64Children[key.i]
 
@@ -788,9 +786,9 @@ func (n *partitionMapNode) keyChild(key *partitionKey) (any, bool) {
 		child, found := n.stringChildren[key.s]
 
 		return child, found
+	default:
+		return n.child(key.v)
 	}
-
-	return nil, false
 }
 
 func (n *partitionMapNode) setKeyChild(key partitionKey, child any) {
