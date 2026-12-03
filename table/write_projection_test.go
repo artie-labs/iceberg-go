@@ -18,6 +18,7 @@
 package table
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -182,36 +183,26 @@ func TestWriteProjectionRecomputesOnSchemaChange(t *testing.T) {
 	target, err := SchemaToArrowSchemaWithOptions(requested, ArrowSchemaOptions{IncludeFieldIDs: true})
 	require.NoError(t, err)
 
-	for _, tc := range []struct {
-		name      string
-		types     []arrow.DataType
-		wantReuse []bool
+	p := writeProjection{requested: requested, provided: requested, target: target}
+	for i, tc := range []struct {
+		typ       arrow.DataType
+		wantReuse bool
 	}{
-		{
-			name:      "matching then mismatched",
-			types:     []arrow.DataType{arrow.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int32},
-			wantReuse: []bool{true, false},
-		},
-		{
-			name:      "mismatched then matching",
-			types:     []arrow.DataType{arrow.PrimitiveTypes.Int32, arrow.PrimitiveTypes.Int64},
-			wantReuse: []bool{false, true},
-		},
+		{arrow.PrimitiveTypes.Int64, true},
+		{arrow.PrimitiveTypes.Int32, false},
+		{arrow.PrimitiveTypes.Int64, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := writeProjection{requested: requested, provided: requested, target: target}
-			for i, typ := range tc.types {
-				sc := arrow.NewSchema([]arrow.Field{{Name: "id", Type: typ, Nullable: true}}, nil)
-				batch, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc, strings.NewReader(`[{"id": 1}]`))
-				require.NoError(t, err)
-				defer batch.Release()
+		t.Run(fmt.Sprintf("batch %d %s", i, tc.typ), func(t *testing.T) {
+			sc := arrow.NewSchema([]arrow.Field{{Name: "id", Type: tc.typ, Nullable: true}}, nil)
+			batch, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc, strings.NewReader(`[{"id": 1}]`))
+			require.NoError(t, err)
+			defer batch.Release()
 
-				out, err := p.project(t.Context(), batch)
-				require.NoError(t, err)
-				defer out.Release()
-				require.Equal(t, tc.wantReuse[i], p.reuse)
-				require.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, out.Column(0).DataType()))
-			}
+			out, err := p.project(t.Context(), batch)
+			require.NoError(t, err)
+			defer out.Release()
+			require.Equal(t, tc.wantReuse, p.reuse)
+			require.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, out.Column(0).DataType()))
 		})
 	}
 }
