@@ -18,8 +18,10 @@
 package table
 
 import (
+	"path/filepath"
 	"testing"
 
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/dv"
 	"github.com/stretchr/testify/require"
 )
@@ -38,6 +40,16 @@ func TestDeleteBitmapCache(t *testing.T) {
 
 		return set
 	}
+
+	// Merging entries relies on a targeted read leaving out other paths,
+	// whose bitmaps may be partial.
+	t.Run("targeted read returns only target paths", func(t *testing.T) {
+		file := writeLocalPosDeleteFile(t, filepath.Join(t.TempDir(), "deletes.parquet"), []string{"a", "b"}, 4, 1)
+		bitmaps, err := readPositionDeleteBitmapsForPaths(t.Context(), iceio.LocalFS{}, file, targets("a"))
+		require.NoError(t, err)
+		require.Len(t, bitmaps, 1)
+		require.Equal(t, int64(4), bitmaps["a"].Cardinality())
+	})
 
 	t.Run("merges targets of separate reads", func(t *testing.T) {
 		cache := NewDeleteBitmapCache(1 << 20)
