@@ -129,7 +129,9 @@ jobs:
     - name: Run Arrow ownership assertions
       if: matrix.go == '1.27.1' && matrix.shard == 2
       run: make test-assert
-    # Shard 1 builds every package, so its cache serves all shards.
+    # Shard 1 builds every package, so its cache serves all shards. Keyed by
+    # commit so each push to the base saves a fresh one; restores take the
+    # newest by prefix.
     - name: Save Go module and build cache
       if: github.ref == 'refs/heads/artie/v0.8.0' && matrix.shard == 1
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -137,4 +139,4 @@ jobs:
         path: |
           ${{ github.workspace }}/.gocache/mod
           ${{ github.workspace }}/.gocache/build
-        key: go-ubuntu-latest-go${{ matrix.go }}-${{ hashFiles('go.sum') }}
+        key: go-ubuntu-latest-go${{ matrix.go }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
