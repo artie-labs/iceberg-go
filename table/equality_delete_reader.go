@@ -1651,7 +1651,7 @@ func newTypedEqualityDeleteKeys(fieldTypes []iceberg.Type, fieldRefs []arrowFiel
 	case iceberg.Int32Type:
 		return &singleInt32EqualityDeleteSet{keys: make(set[uint32], sizeHint)}
 	case iceberg.StringType, iceberg.BinaryType:
-		return &singleBytesEqualityDeleteSet{keys: make(set[string], sizeHint)}
+		return &singleBytesEqualityDeleteSet{keys: make(set[string], sizeHint), copyKeys: true}
 	default:
 		return nil
 	}
@@ -1849,6 +1849,8 @@ func (e *equalityDeleteSet) singleInt32Set(fileSchema *iceberg.Schema) *singleIn
 type singleBytesEqualityDeleteSet struct {
 	keys    set[string]
 	hasNull bool
+	// copyKeys is set when added keys alias a reused buffer.
+	copyKeys bool
 }
 
 // decode returns a substring of key, so the value aliases key's bytes.
@@ -1864,13 +1866,15 @@ func (s *singleBytesEqualityDeleteSet) decode(key string) (value string, isNull,
 	return "", false, false
 }
 
-// add copies the value, so key may alias a reused buffer.
 func (s *singleBytesEqualityDeleteSet) add(key string) bool {
 	value, isNull, ok := s.decode(key)
 	if isNull {
 		s.hasNull = true
 	} else if _, found := s.keys[value]; ok && !found {
-		s.keys[strings.Clone(value)] = struct{}{}
+		if s.copyKeys {
+			value = strings.Clone(value)
+		}
+		s.keys[value] = struct{}{}
 	}
 
 	return ok
