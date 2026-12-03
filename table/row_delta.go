@@ -519,7 +519,7 @@ func (rd *RowDelta) findReplacedLiveDVs(ctx context.Context, fs iceio.IO, meta *
 	}
 
 	var replacedLive []iceberg.DataFile
-	for entry, err := range snap.entries(ctx, fs, iceberg.ManifestContentDeletes, true) {
+	for entry, err := range snap.liveDeleteEntries(ctx, fs) {
 		if err != nil {
 			return nil, err
 		}
@@ -577,7 +577,7 @@ func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta
 	}
 
 	liveByPath := make(map[string][]iceberg.DataFile, len(rd.removedDels))
-	for entry, err := range snap.entries(ctx, fs, iceberg.ManifestContentDeletes, true) {
+	for entry, err := range snap.liveDeleteEntries(ctx, fs) {
 		if err != nil {
 			return nil, err
 		}
@@ -682,7 +682,7 @@ func (rd *RowDelta) removedEarlierInTransaction(ctx context.Context, fs iceio.IO
 		return false, nil
 	}
 
-	for entry, err := range start.entries(ctx, fs, iceberg.ManifestContentDeletes, true) {
+	for entry, err := range start.liveDeleteEntries(ctx, fs) {
 		if err != nil {
 			return false, err
 		}

@@ -95,23 +95,50 @@ func TestOpenManifestWithProjectionDropsStatsAfterFiltering(t *testing.T) {
 }
 
 func TestDataManifestProjection(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "score", Type: iceberg.PrimitiveTypes.Float64},
+	)
+	const (
+		counts = iceberg.ManifestStatsValueCounts | iceberg.ManifestStatsNullValueCounts
+		nan    = iceberg.ManifestStatsNaNValueCounts
+		lower  = iceberg.ManifestStatsLowerBounds
+		upper  = iceberg.ManifestStatsUpperBounds
+	)
+	id, score := iceberg.Reference("id"), iceberg.Reference("score")
 	for _, filter := range []struct {
 		name       string
 		expression iceberg.BooleanExpression
-		needsStats bool
+		stats      iceberg.ManifestStats
 	}{
 		{name: "nil"},
 		{name: "always true", expression: iceberg.AlwaysTrue{}},
-		{name: "row filter", expression: iceberg.EqualTo(iceberg.Reference("id"), int64(1)), needsStats: true},
+		{name: "equal", expression: iceberg.EqualTo(id, int64(1)), stats: counts | lower | upper},
+		{name: "greater than", expression: iceberg.GreaterThan(id, int64(1)), stats: counts | upper},
+		{name: "less than float", expression: iceberg.LessThan(score, 1.5), stats: counts | nan | lower},
+		{name: "is null", expression: iceberg.IsNull(id), stats: iceberg.ManifestStatsNullValueCounts},
+		{name: "not equal", expression: iceberg.NotEqualTo(id, int64(1))},
+		{
+			name:       "not greater than",
+			expression: iceberg.NewNot(iceberg.GreaterThan(id, int64(1))),
+			stats:      counts | lower,
+		},
+		{
+			name:       "or",
+			expression: iceberg.NewOr(iceberg.IsNull(id), iceberg.GreaterThanEqual(score, 1.5)),
+			stats:      counts | nan | upper,
+		},
 	} {
 		t.Run(filter.name, func(t *testing.T) {
-			scan := &Scan{rowFilter: filter.expression}
-			projection, dropStats := scan.dataManifestProjection(false)
-			assert.Equal(t, filter.needsStats, projection.IncludePruningStats)
-			assert.Equal(t, filter.needsStats, dropStats,
+			scan := &Scan{rowFilter: filter.expression, caseSensitive: true}
+			projection, dropStats, err := scan.dataManifestProjection(schema, false)
+			require.NoError(t, err)
+			assert.Equal(t, iceberg.ManifestEntryProjection{Stats: filter.stats}, projection)
+			assert.Equal(t, filter.stats != 0, dropStats,
 				"row-filter stats can be dropped after filtering when no equality delete needs them")
 
-			projection, dropStats = scan.dataManifestProjection(true)
+			projection, dropStats, err = scan.dataManifestProjection(schema, true)
+			require.NoError(t, err)
 			assert.True(t, projection.IncludePruningStats)
 			assert.False(t, dropStats,
 				"data-file stats must survive filtering for equality-delete pruning")

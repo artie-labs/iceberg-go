@@ -20,6 +20,7 @@ package table
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -378,4 +379,89 @@ func TestDVWritePathMergesMultiBatchSameFile(t *testing.T) {
 	for _, pos := range []uint64{1, 3, 5, 7} {
 		assert.True(t, bm.Contains(pos), "merged bitmap should contain pos %d", pos)
 	}
+}
+
+func TestDVWritePathRuns(t *testing.T) {
+	const fileA, fileB = "s3://bucket/data/a.parquet", "s3://bucket/data/b.parquet"
+
+	write := func(t *testing.T, seeds map[string]*dv.RoaringPositionBitmap, batches ...arrow.RecordBatch) (map[string][]uint64, []string, error) {
+		fs := iceio.NewMemFS()
+		itr := func(yield func(arrow.RecordBatch, error) bool) {
+			for _, b := range batches {
+				if !yield(b, nil) {
+					return
+				}
+			}
+		}
+		got := map[string][]uint64{}
+		var order []string
+		for df, err := range positionDeleteRecordsToDataFiles(t.Context(), "mem://test", newPositionDeleteUnpartitionedMetadata(t, 3),
+			unpartitionedContexts(fileA, fileB), recordWritingArgs{sc: PositionalDeleteArrowSchema, itr: itr, fs: fs, existingDVs: seeds}) {
+			if err != nil {
+				return nil, nil, err
+			}
+			bm, err := dv.ReadDV(t.Context(), fs, df)
+			require.NoError(t, err)
+			order = append(order, *df.ReferencedDataFile())
+			got[*df.ReferencedDataFile()] = slices.Collect(bm.Positions())
+		}
+
+		return got, order, nil
+	}
+	seed := func(positions ...uint64) *dv.RoaringPositionBitmap {
+		bm := dv.NewRoaringPositionBitmap()
+		for _, p := range positions {
+			bm.Set(p)
+		}
+
+		return bm
+	}
+
+	t.Run("non-adjacent runs merge in first-seen order", func(t *testing.T) {
+		got, order, err := write(t, nil, mustLoadRecordBatchFromJSON(PositionalDeleteArrowSchema, `[
+			{"file_path": "s3://bucket/data/b.parquet", "pos": 4},
+			{"file_path": "s3://bucket/data/a.parquet", "pos": 1},
+			{"file_path": "s3://bucket/data/a.parquet", "pos": 2},
+			{"file_path": "s3://bucket/data/b.parquet", "pos": 0}
+		]`))
+		require.NoError(t, err)
+		assert.Equal(t, []string{fileB, fileA}, order)
+		assert.Equal(t, map[string][]uint64{fileA: {1, 2}, fileB: {0, 4}}, got)
+	})
+
+	t.Run("dictionary-encoded file_path", func(t *testing.T) {
+		dictType := &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}
+		sc := arrow.NewSchema([]arrow.Field{
+			{Name: "file_path", Type: dictType},
+			PositionalDeleteArrowSchema.Field(1),
+		}, nil)
+		got, _, err := write(t, nil, mustLoadRecordBatchFromJSON(sc, `[
+			{"file_path": "s3://bucket/data/a.parquet", "pos": 3},
+			{"file_path": "s3://bucket/data/a.parquet", "pos": 7},
+			{"file_path": "s3://bucket/data/b.parquet", "pos": 5}
+		]`))
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]uint64{fileA: {3, 7}, fileB: {5}}, got)
+	})
+
+	t.Run("seeded positions are filtered and merged", func(t *testing.T) {
+		got, _, err := write(t, map[string]*dv.RoaringPositionBitmap{fileA: seed(1, 2), fileB: seed(0, 9)},
+			mustLoadRecordBatchFromJSON(PositionalDeleteArrowSchema, `[
+				{"file_path": "s3://bucket/data/a.parquet", "pos": 1},
+				{"file_path": "s3://bucket/data/a.parquet", "pos": 2},
+				{"file_path": "s3://bucket/data/b.parquet", "pos": 0},
+				{"file_path": "s3://bucket/data/b.parquet", "pos": 5}
+			]`))
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]uint64{fileB: {0, 5, 9}}, got)
+	})
+
+	t.Run("negative position is rejected", func(t *testing.T) {
+		_, _, err := write(t, map[string]*dv.RoaringPositionBitmap{fileA: seed(1)},
+			mustLoadRecordBatchFromJSON(PositionalDeleteArrowSchema, `[
+				{"file_path": "s3://bucket/data/a.parquet", "pos": 1},
+				{"file_path": "s3://bucket/data/a.parquet", "pos": -1}
+			]`))
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	})
 }

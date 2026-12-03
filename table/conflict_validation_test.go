@@ -394,6 +394,88 @@ func TestValidateDataFilesExist_EmptyInput(t *testing.T) {
 	require.NoError(t, validateDataFilesExist(ctx, []string{}))
 }
 
+func TestValidateDataFilesExist_ScansEveryHeadDataManifest(t *testing.T) {
+	dir := filepath.ToSlash(t.TempDir())
+	baseID := int64(1)
+	snapshotID := int64(2)
+	writeManifests := func(t *testing.T, tio *trackingCallsIO, n int) []iceberg.ManifestFile {
+		manifests := make([]iceberg.ManifestFile, n)
+		for i := range manifests {
+			manifests[i] = writeManifest(t, tio.trackingIO, snapshotID, 1,
+				filepath.Join(dir, fmt.Sprintf("m%d.avro", i)), fmt.Sprintf("p%d.parquet", i))
+		}
+
+		return manifests
+	}
+	validate := func(t *testing.T, tio *trackingCallsIO, manifests []iceberg.ManifestFile, paths ...string) error {
+		manifestListPath := filepath.Join(dir, "manifest-list.avro")
+		writeManifestList(t, tio.trackingIO, snapshotID, manifestListPath, manifests)
+		base := newConflictTestMetadata(t, &baseID)
+		builder, err := MetadataBuilderFromBase(base, "")
+		require.NoError(t, err)
+		require.NoError(t, builder.AddSnapshot(&Snapshot{
+			SnapshotID:       snapshotID,
+			ParentSnapshotID: &baseID,
+			SequenceNumber:   2,
+			TimestampMs:      base.LastUpdatedMillis() + 2,
+			ManifestList:     manifestListPath,
+			Summary:          &Summary{Operation: OpAppend},
+		}))
+		require.NoError(t, builder.SetSnapshotRef(MainBranch, snapshotID, BranchRef))
+		current, err := builder.Build()
+		require.NoError(t, err)
+
+		return validateDataFilesExist(&conflictContext{ctx: t.Context(), current: current, branch: MainBranch, fs: tio}, paths)
+	}
+
+	t.Run("found across manifests", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		require.NoError(t, validate(t, tio, writeManifests(t, tio, 3), "p2.parquet", "p0.parquet", "p1.parquet"))
+	})
+
+	t.Run("one missing", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		err := validate(t, tio, writeManifests(t, tio, 3), "p0.parquet", "p2.parquet", "x.parquet")
+		require.ErrorIs(t, err, ErrDataFilesMissing)
+		assert.Contains(t, err.Error(), "1 files missing")
+		assert.Contains(t, err.Error(), "x.parquet")
+	})
+
+	// Eight manifests with one path each are read in windows [0], [1],
+	// [2, 3] and [4, 7] when the concurrency limit is at least 4.
+	for _, tc := range []struct {
+		name     string
+		path     string
+		failed   int
+		wantErr  error
+		unopened int
+	}{
+		{name: "stops after the window of the last find", path: "p1.parquet", failed: -1, unopened: 2},
+		{name: "failed read before the last find", path: "p2.parquet", failed: 1, wantErr: fs.ErrNotExist, unopened: 2},
+		{name: "failed read in the window of the last find", path: "p3.parquet", failed: 2, unopened: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.failed >= 0 && tc.wantErr == nil && manifestMergeConcurrencyLimit(0) < 2 {
+				t.Skip("needs manifests 2 and 3 in one window")
+			}
+			tio := newTrackingCallsIO()
+			manifests := writeManifests(t, tio, 8)
+			if tc.failed >= 0 {
+				delete(tio.files, manifests[tc.failed].FilePath())
+			}
+			err := validate(t, tio, manifests, tc.path)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			for _, mf := range manifests[tc.unopened:] {
+				assert.Zero(t, tio.openCount[mf.FilePath()], mf.FilePath())
+			}
+		})
+	}
+}
+
 func TestValidateNoNewDeletesForRewrittenFiles_EmptyInputs(t *testing.T) {
 	// Empty rewrittenFiles OR empty concurrent snapshots must both
 	// short-circuit to nil.
@@ -1069,4 +1151,147 @@ func TestConflictManifestIOStopsCachingAtByteLimit(t *testing.T) {
 
 	assert.NotContains(t, cache.files, manifestPath)
 	assert.Equal(t, int64(maxConflictManifestCacheBytes-1), cache.cachedBytes)
+}
+
+func TestConflictValidationSkipsManifestsSnapshotDidNotWrite(t *testing.T) {
+	tio := newTrackingCallsIO()
+	dir := filepath.ToSlash(t.TempDir())
+	baseID, appendID, rewriteID := int64(1), int64(2), int64(3)
+	basePath := filepath.Join(dir, "base-manifest.avro")
+	appendPath := filepath.Join(dir, "append-manifest.avro")
+	rewritePath := filepath.Join(dir, "rewrite-manifest.avro")
+	appendListPath := filepath.Join(dir, "append-list.avro")
+	rewriteListPath := filepath.Join(dir, "rewrite-list.avro")
+	appendedData := filepath.Join(dir, "appended.parquet")
+
+	baseMF := writeManifest(t, tio.trackingIO, baseID, 1, basePath, filepath.Join(dir, "base.parquet"))
+	appendMF := writeManifest(t, tio.trackingIO, appendID, 2, appendPath, appendedData)
+	writeManifestList(t, tio.trackingIO, appendID, appendListPath, []iceberg.ManifestFile{appendMF, baseMF})
+
+	// A rewrite_manifests snapshot carries both files as EXISTING entries that
+	// keep their original snapshot IDs, in a manifest stamped with its own ID.
+	rewriteMF := rewriteManifest(t, tio, rewriteID, rewritePath, (*iceberg.ManifestWriter).Existing, appendMF, baseMF)
+	writeManifestList(t, tio.trackingIO, rewriteID, rewriteListPath, []iceberg.ManifestFile{rewriteMF})
+
+	ctx := &conflictContext{
+		ctx: t.Context(),
+		fs:  &conflictValidationStatIO{trackingCallsIO: tio},
+		concurrent: []Snapshot{
+			{SnapshotID: rewriteID, ManifestList: rewriteListPath},
+			{SnapshotID: appendID, ManifestList: appendListPath},
+		},
+	}
+	var visited []string
+	require.NoError(t, ctx.forEachAddedEntry(iceberg.ManifestContentData, func(snap Snapshot, entry iceberg.ManifestEntry) error {
+		assert.Equal(t, appendID, snap.SnapshotID)
+		visited = append(visited, entry.DataFile().FilePath())
+
+		return nil
+	}))
+
+	t.Run("finds the added file", func(t *testing.T) {
+		assert.Equal(t, []string{appendedData}, visited)
+	})
+	t.Run("does not read manifests the snapshot did not write", func(t *testing.T) {
+		assert.Equal(t, 1, tio.openCount[appendPath])
+		assert.Zero(t, tio.openCount[basePath])
+		assert.Zero(t, tio.openCount[rewritePath])
+	})
+}
+
+func TestConflictValidationReadsManifestsWithoutSnapshotID(t *testing.T) {
+	t.Run("v1 manifest list entry with unknown added_snapshot_id", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		dir := filepath.ToSlash(t.TempDir())
+		snapshotID := int64(7)
+		manifestPath := filepath.Join(dir, "manifest.avro")
+		listPath := filepath.Join(dir, "list.avro")
+		dataPath := filepath.Join(dir, "data.parquet")
+
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		df, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			dataPath, iceberg.ParquetFile, nil, nil, nil, 1, 1024)
+		require.NoError(t, err)
+		entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df.Build()).Build()
+		var buf bytes.Buffer
+		_, err = iceberg.WriteManifest(manifestPath, &buf, 1, *iceberg.UnpartitionedSpec, schema, snapshotID, []iceberg.ManifestEntry{entry})
+		require.NoError(t, err)
+		require.NoError(t, tio.WriteFile(t.Context(), manifestPath, buf.Bytes()))
+
+		mf := iceberg.NewManifestBuilder(1, manifestPath, int64(buf.Len()), 0, -1).AddedFiles(1).Build()
+		buf.Reset()
+		require.NoError(t, iceberg.WriteManifestList(1, &buf, snapshotID, nil, nil, 0, []iceberg.ManifestFile{mf}))
+		require.NoError(t, tio.WriteFile(t.Context(), listPath, buf.Bytes()))
+
+		ctx := &conflictContext{
+			ctx:        t.Context(),
+			fs:         &conflictValidationStatIO{trackingCallsIO: tio},
+			concurrent: []Snapshot{{SnapshotID: snapshotID, ManifestList: listPath}},
+		}
+		var visited []string
+		require.NoError(t, ctx.forEachAddedEntry(iceberg.ManifestContentData, func(_ Snapshot, entry iceberg.ManifestEntry) error {
+			visited = append(visited, entry.DataFile().FilePath())
+
+			return nil
+		}))
+		assert.Equal(t, []string{dataPath}, visited)
+	})
+}
+
+func TestDynamicOverwriteConflictsReadsManifestsWithOnlyDeletedFiles(t *testing.T) {
+	t.Run("concurrent removal through a manifest without added files", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		dir := filepath.ToSlash(t.TempDir())
+		baseID, peerID := int64(1), int64(2)
+		basePath := filepath.Join(dir, "base-manifest.avro")
+		peerPath := filepath.Join(dir, "peer-manifest.avro")
+		peerListPath := filepath.Join(dir, "peer-list.avro")
+		removedData := filepath.Join(dir, "removed.parquet")
+
+		baseMF := writeManifest(t, tio.trackingIO, baseID, 1, basePath, removedData)
+		peerMF := rewriteManifest(t, tio, peerID, peerPath, (*iceberg.ManifestWriter).Delete, baseMF)
+		require.False(t, peerMF.HasAddedFiles())
+		writeManifestList(t, tio.trackingIO, peerID, peerListPath, []iceberg.ManifestFile{peerMF})
+
+		cc := &conflictContext{
+			ctx:        t.Context(),
+			fs:         &conflictValidationStatIO{trackingCallsIO: tio},
+			concurrent: []Snapshot{{SnapshotID: peerID, ManifestList: peerListPath}},
+		}
+		require.ErrorIs(t, validateDynamicOverwriteConflicts(cc, 0, true, nil, true), ErrConflictingDataFiles)
+	})
+}
+
+// rewriteManifest writes a data manifest stamped with snapshotID that holds
+// every entry of from, each passed through add.
+func rewriteManifest(
+	t *testing.T,
+	tio *trackingCallsIO,
+	snapshotID int64,
+	path string,
+	add func(*iceberg.ManifestWriter, iceberg.ManifestEntry) error,
+	from ...iceberg.ManifestFile,
+) iceberg.ManifestFile {
+	t.Helper()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	var buf bytes.Buffer
+	cnt := &internal.CountingWriter{W: &buf}
+	writer, err := iceberg.NewManifestWriter(2, cnt, *iceberg.UnpartitionedSpec, schema, snapshotID)
+	require.NoError(t, err)
+	for _, mf := range from {
+		for entry, err := range mf.Entries(t.Context(), tio.trackingIO, false) {
+			require.NoError(t, err)
+			require.NoError(t, add(writer, entry))
+		}
+	}
+	out, err := writer.ToManifestFile(path, cnt.Count)
+	require.NoError(t, err)
+	require.NoError(t, tio.WriteFile(t.Context(), path, buf.Bytes()))
+
+	return out
 }

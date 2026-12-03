@@ -58,6 +58,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/artie-labs/iceberg-go"
@@ -65,6 +67,7 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // IsolationLevel controls how strictly a commit rejects concurrent
@@ -205,6 +208,7 @@ type conflictContext struct {
 
 	// Parsed manifest-list descriptors are also shared across validators.
 	manifestLists map[int64]conflictManifestList
+	manifestCache *snapshotManifestCache
 }
 
 type conflictManifestList struct {
@@ -230,6 +234,7 @@ var errConflictManifestIOReadOnly = errors.New("conflict manifest IO is read-onl
 // inheritance metadata.
 type conflictManifestIO struct {
 	base        iceio.IO
+	mu          sync.Mutex
 	files       map[string][]byte
 	cachedBytes int64
 }
@@ -242,7 +247,11 @@ func newConflictManifestIO(base iceio.IO) *conflictManifestIO {
 }
 
 func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File, error) {
-	if data, ok := c.files[name]; ok {
+	c.mu.Lock()
+	data, ok := c.files[name]
+	cachedBytes := c.cachedBytes
+	c.mu.Unlock()
+	if ok {
 		return newConflictManifestFile(name, data), nil
 	}
 
@@ -250,7 +259,7 @@ func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File,
 	if err != nil {
 		return nil, err
 	}
-	if c.cachedBytes >= maxConflictManifestCacheBytes {
+	if cachedBytes >= maxConflictManifestCacheBytes {
 		return f, nil
 	}
 
@@ -269,7 +278,7 @@ func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File,
 		cache:        c,
 		name:         name,
 		expectedSize: info.Size(),
-		cacheLimit:   maxConflictManifestCacheBytes - c.cachedBytes,
+		cacheLimit:   maxConflictManifestCacheBytes - cachedBytes,
 		cacheable:    true,
 		complete:     info.Size() == 0,
 	}, nil
@@ -280,7 +289,10 @@ func (c *conflictManifestIO) Remove(context.Context, string) error {
 }
 
 func (c *conflictManifestIO) Stat(ctx context.Context, name string) (fs.FileInfo, error) {
-	if data, ok := c.files[name]; ok {
+	c.mu.Lock()
+	data, ok := c.files[name]
+	c.mu.Unlock()
+	if ok {
 		return conflictManifestFileInfo{name: name, size: int64(len(data))}, nil
 	}
 
@@ -362,8 +374,12 @@ func (f *conflictManifestRecordingFile) Stat() (fs.FileInfo, error) {
 func (f *conflictManifestRecordingFile) Close() error {
 	err := f.base.Close()
 	if err == nil && f.cacheable && f.complete && int64(len(f.data)) == f.expectedSize {
-		f.cache.files[f.name] = f.data
-		f.cache.cachedBytes += int64(len(f.data))
+		f.cache.mu.Lock()
+		if f.cache.cachedBytes+int64(len(f.data)) <= maxConflictManifestCacheBytes {
+			f.cache.files[f.name] = f.data
+			f.cache.cachedBytes += int64(len(f.data))
+		}
+		f.cache.mu.Unlock()
 	}
 
 	return err
@@ -409,7 +425,7 @@ func (c *conflictContext) manifestsFor(snap Snapshot) ([]iceberg.ManifestFile, e
 		return cached.manifests, cached.err
 	}
 
-	manifests, err := snap.Manifests(c.ctx, c.fs)
+	manifests, err := c.manifestCache.manifests(c.ctx, snap, c.fs)
 	c.manifestLists[snap.SnapshotID] = conflictManifestList{manifests: manifests, err: err}
 
 	return manifests, err
@@ -481,16 +497,16 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 	}, nil
 }
 
-// forEachEntryInSnapshot visits entries in the selected manifest content
-// whose status matches includeStatus and whose entry snapshot ID matches
-// snap. Entry snapshot IDs provide attribution across manifest rewrites,
-// which may carry entries from an earlier snapshot in a newer manifest.
+// forEachEntryInSnapshot visits the ADDED entries, plus the DELETED entries
+// when withDeleted is set, that snap wrote in the selected manifest content.
+// A manifest rewrite may carry entries from an earlier snapshot, so each
+// entry's snapshot ID is checked too.
 //
 // The visitor returns early if the callback returns a non-nil error.
 func (c *conflictContext) forEachEntryInSnapshot(
 	snap Snapshot,
 	content iceberg.ManifestContent,
-	includeStatus func(iceberg.ManifestEntryStatus) bool,
+	withDeleted bool,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
 	manifests, err := c.manifestsFor(snap)
@@ -501,12 +517,19 @@ func (c *conflictContext) forEachEntryInSnapshot(
 		if content >= 0 && mf.ManifestContent() != content {
 			continue
 		}
+		if !mayHoldChanges(mf, snap, withDeleted) {
+			continue
+		}
 
 		for entry, err := range mf.Entries(c.ctx, c.manifestReadIO(), false) {
 			if err != nil {
 				return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
 			}
-			if entry.SnapshotID() != snap.SnapshotID || !includeStatus(entry.Status()) {
+			if entry.SnapshotID() != snap.SnapshotID {
+				continue
+			}
+			status := entry.Status()
+			if status != iceberg.EntryStatusADDED && (!withDeleted || status != iceberg.EntryStatusDELETED) {
 				continue
 			}
 			if err := visit(snap, entry); err != nil {
@@ -518,13 +541,24 @@ func (c *conflictContext) forEachEntryInSnapshot(
 	return nil
 }
 
+// mayHoldChanges reports whether mf can hold ADDED entries, or DELETED
+// entries when withDeleted is set, that snap wrote. Writers stamp those
+// entries with the ID of the snapshot that writes the manifest, so manifests
+// snap inherited are skipped. A v1 manifest list may omit added_snapshot_id,
+// which reads as -1, so such manifests are kept.
+func mayHoldChanges(mf iceberg.ManifestFile, snap Snapshot, withDeleted bool) bool {
+	if id := mf.SnapshotID(); id != -1 && id != snap.SnapshotID {
+		return false
+	}
+
+	return mf.HasAddedFiles() || (withDeleted && mf.DeletedDataFiles() != 0)
+}
+
 // forEachAddedEntry visits every ADDED entry attributed to a concurrent
-// snapshot. A manifest rewrite may carry an entry from an earlier snapshot,
-// so attribution uses the entry snapshot ID instead of the manifest snapshot ID.
+// snapshot.
 func (c *conflictContext) forEachAddedEntry(content iceberg.ManifestContent, visit func(Snapshot, iceberg.ManifestEntry) error) error {
 	for _, snap := range c.concurrent {
-		if err := c.forEachEntryInSnapshot(snap, content,
-			func(status iceberg.ManifestEntryStatus) bool { return status == iceberg.EntryStatusADDED }, visit); err != nil {
+		if err := c.forEachEntryInSnapshot(snap, content, false, visit); err != nil {
 			return err
 		}
 	}
@@ -540,9 +574,7 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 	content iceberg.ManifestContent,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
-	return c.forEachEntryInSnapshot(snap, content, func(status iceberg.ManifestEntryStatus) bool {
-		return status == iceberg.EntryStatusADDED || status == iceberg.EntryStatusDELETED
-	}, visit)
+	return c.forEachEntryInSnapshot(snap, content, true, visit)
 }
 
 // validateDataFilesExist verifies that every file path in
@@ -588,13 +620,30 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 	if err != nil {
 		return fmt.Errorf("iterating data files for current head %d: %w", head.SnapshotID, err)
 	}
+	dataManifests := make([]iceberg.ManifestFile, 0, len(manifests))
 	for _, mf := range manifests {
-		if mf.ManifestContent() != iceberg.ManifestContentData {
-			continue
+		if mf.ManifestContent() == iceberg.ManifestContentData {
+			dataManifests = append(dataManifests, mf)
 		}
-		for entry, err := range mf.Entries(cc.ctx, cc.manifestReadIO(), false) {
+	}
+
+	var (
+		mu        sync.Mutex
+		remaining atomic.Int64
+	)
+	remaining.Store(int64(len(needed)))
+	readIO := cc.manifestReadIO()
+	scan := func(mf iceberg.ManifestFile) error {
+		// The scan that finds the last path reads its manifest to the end, as
+		// the serial walk did, so the manifest cache can keep it. Other scans
+		// stop early.
+		foundLast := false
+		for entry, err := range mf.Entries(cc.ctx, readIO, false) {
 			if err != nil {
 				return fmt.Errorf("iterating data files for current head %d: %w", head.SnapshotID, err)
+			}
+			if !foundLast && remaining.Load() == 0 {
+				return nil
 			}
 			// A DELETED entry means the file was removed (e.g. rewritten by a
 			// concurrent compaction); it is no longer live data a pos-delete can
@@ -603,15 +652,38 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 				continue
 			}
 			path := entry.DataFile().FilePath()
-			delete(needed, path)
+			mu.Lock()
+			if _, ok := needed[path]; ok {
+				delete(needed, path)
+				foundLast = remaining.Add(-1) == 0
+			}
+			mu.Unlock()
 		}
-		if len(needed) == 0 {
-			return nil
-		}
+
+		return nil
 	}
 
-	if len(needed) == 0 {
-		return nil
+	// Read the manifests in list order, in windows that double up to the
+	// concurrency limit: 1, 1, 2, 4, ... A window is as large as the number
+	// of manifests already read, so fewer than twice the manifests the
+	// serial walk needs are read. A failed read stops the walk after its
+	// window. Its error is dropped only if every path was found in that same
+	// window, because then the result does not depend on the failed manifest.
+	limit := manifestMergeConcurrencyLimit(0)
+	for start := 0; start < len(dataManifests); {
+		end := min(start+max(start, 1), start+limit, len(dataManifests))
+		var g errgroup.Group
+		for _, mf := range dataManifests[start:end] {
+			g.Go(func() error { return scan(mf) })
+		}
+		err := g.Wait()
+		if remaining.Load() == 0 {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		start = end
 	}
 
 	missing := make([]string, 0, len(needed))
@@ -822,7 +894,7 @@ func validateAddedDataFilesMatchingFilter(
 			return fmt.Errorf("loading manifests for concurrent snapshot %d: %w", snap.SnapshotID, err)
 		}
 		for _, mf := range manifests {
-			if mf.ManifestContent() != iceberg.ManifestContentData {
+			if mf.ManifestContent() != iceberg.ManifestContentData || !mayHoldChanges(mf, snap, false) {
 				continue
 			}
 

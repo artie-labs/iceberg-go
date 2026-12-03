@@ -62,6 +62,7 @@ func BenchmarkOverwriteParentDependentManifests(b *testing.B) {
 			spec := partitionedSpec()
 			schema := simpleSchema()
 			txn := createTestTransaction(b, fs, spec)
+			txn.tbl.manifestCache = nil
 			sp := newOverwriteFilesProducer(OpOverwrite, txn, fs, nil, nil)
 			of := sp.producerImpl.(*overwriteFiles)
 			of.manifestConcurrency = concurrency

@@ -43,6 +43,13 @@ func BenchmarkManifestEntryProjection(b *testing.B) {
 			b.Run("scan_with_stats", func(b *testing.B) {
 				benchmarkManifestEntryRead(b, fixture, &ManifestEntryProjection{IncludePruningStats: true})
 			})
+			// The maps an inclusive metrics evaluator reads for a range filter on
+			// a non-float column.
+			b.Run("scan_with_range_stats", func(b *testing.B) {
+				benchmarkManifestEntryRead(b, fixture, &ManifestEntryProjection{
+					Stats: ManifestStatsValueCounts | ManifestStatsNullValueCounts | ManifestStatsUpperBounds,
+				})
+			})
 		})
 	}
 }
@@ -62,7 +69,6 @@ func newManifestProjectionBenchmarkFixture(
 	fields := make([]NestedField, fieldCount)
 	valueCounts := make(map[int]int64, fieldCount)
 	nullCounts := make(map[int]int64, fieldCount)
-	nanCounts := make(map[int]int64, fieldCount)
 	lowerBounds := make(map[int][]byte, fieldCount)
 	upperBounds := make(map[int][]byte, fieldCount)
 	columnSizes := make(map[int]int64, fieldCount)
@@ -73,7 +79,6 @@ func newManifestProjectionBenchmarkFixture(
 		}
 		valueCounts[id] = int64(entryCount)
 		nullCounts[id] = 0
-		nanCounts[id] = 0
 		lowerBounds[id] = []byte{0, 0, 0, 0, 0, 0, 0, 0}
 		upperBounds[id] = []byte{0, 0, 0, 0, 0, 0, 0, 1}
 		columnSizes[id] = 64
@@ -97,7 +102,6 @@ func newManifestProjectionBenchmarkFixture(
 		ColumnSizes(columnSizes).
 		ValueCounts(valueCounts).
 		NullValueCounts(nullCounts).
-		NaNValueCounts(nanCounts).
 		LowerBoundValues(lowerBounds).
 		UpperBoundValues(upperBounds)
 

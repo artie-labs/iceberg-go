@@ -36,6 +36,10 @@ const (
 	S3ForceVirtualAddressing = "s3.force-virtual-addressing"
 	S3ClientRegion           = "client.region"
 	S3CompatMode             = "s3.compat-mode"
+	// S3MultipartNumThreads is the number of parts that one multipart upload
+	// sends at a time. Unset keeps the SDK default of 5. Each upload holds
+	// (num-threads + 1) 8 MiB part buffers.
+	S3MultipartNumThreads = "s3.multipart.num-threads"
 )
 
 // Constants for GCS configuration options

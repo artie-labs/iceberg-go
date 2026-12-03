@@ -23,9 +23,14 @@ on:
   push:
     branches:
       - 'artie/v0.8.0'
+  # Workflow-only scans: on PRs, run only when workflows change.
   pull_request:
     branches:
       - 'artie/**'
+    paths:
+      - '.github/**'
+  schedule:
+    - cron: '16 4 * * 1'
 
 permissions: {}
 

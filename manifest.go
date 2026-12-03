@@ -1821,17 +1821,11 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 		return nil, fmt.Errorf("unsupported manifest version: %d", version)
 	}
 
-	sc, err := partitionTypeToAvroSchema(spec.PartitionType(schema))
+	fileSchema, fieldMaps, err := manifestEntrySchemaFor(spec, schema, version)
 	if err != nil {
 		return nil, err
 	}
 
-	fileSchema, err := internal.NewManifestEntrySchema(sc, version)
-	if err != nil {
-		return nil, err
-	}
-
-	fieldMaps := getFieldIDMap(fileSchema)
 	partitionStats, partitionStatsErr := newPartitionSummaryStats(spec, schema)
 
 	w := &ManifestWriter{
@@ -1866,7 +1860,7 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 	wr, err := ocf.NewWriter(out, fileSchema,
 		ocf.WithSchema(fileSchema.String()),
 		ocf.WithMetadata(md),
-		ocf.WithCodec(ocf.DeflateCodec(-1)))
+		ocf.WithCodec(internal.NewDeflateCodec()))
 
 	w.writer = wr
 
@@ -2191,7 +2185,7 @@ func (m *ManifestListWriter) init(meta map[string][]byte) error {
 	wr, err := ocf.NewWriter(m.out, fileSchema,
 		ocf.WithSchema(fileSchema.String()),
 		ocf.WithMetadata(meta),
-		ocf.WithCodec(ocf.DeflateCodec(-1)))
+		ocf.WithCodec(internal.NewDeflateCodec()))
 	if err != nil {
 		return err
 	}

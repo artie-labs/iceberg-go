@@ -307,6 +307,7 @@ type fileIO struct {
 
 	extractObject ObjectLocationExtractor
 	ctx           context.Context
+	writerOpts    *blob.WriterOptions
 
 	// newRangeReader is an optional hook for testing.
 	// It allows injecting a mock reader to verify Close calls.
@@ -465,7 +466,7 @@ func (bfs *fileIO) Create(ctx context.Context, name string) (icebergio.FileWrite
 		return nil, &fs.PathError{Op: "new writer", Path: name, Err: fs.ErrInvalid}
 	}
 
-	bw, err := bfs.NewWriter(ctx, key, nil)
+	bw, err := bfs.NewWriter(ctx, key, bfs.writerOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +481,13 @@ func (bfs *fileIO) Create(ctx context.Context, name string) (icebergio.FileWrite
 // New returns a FileIO backed by bucket,
 // using extractObject to map input paths to object keys within it.
 func New(ctx context.Context, bucket *blob.Bucket, extractObject ObjectLocationExtractor) FileIO {
-	return &fileIO{Bucket: bucket, extractObject: extractObject, ctx: ctx}
+	return NewWithWriterOptions(ctx, bucket, extractObject, nil)
+}
+
+// NewWithWriterOptions is like New, and passes writerOpts to every writer
+// that Create opens. writerOpts must not be changed after the call.
+func NewWithWriterOptions(ctx context.Context, bucket *blob.Bucket, extractObject ObjectLocationExtractor, writerOpts *blob.WriterOptions) FileIO {
+	return &fileIO{Bucket: bucket, extractObject: extractObject, ctx: ctx, writerOpts: writerOpts}
 }
 
 func (bfs *fileIO) resolveLocation(root string) (ObjectLocation, error) {

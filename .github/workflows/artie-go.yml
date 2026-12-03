@@ -91,7 +91,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go: [ '1.26.8', '1.27.1' ]
+        # PRs test the newer Go only; pushes to the base test both.
+        go: ${{ fromJSON(github.event_name == 'pull_request' && '["1.27.1"]' || '["1.26.8", "1.27.1"]') }}
         # Shard 1 runs every package but ./table. ./table takes as long as all
         # of them together, so shards 2 and 3 split its tests between them.
         shard: [1, 2, 3]

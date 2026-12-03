@@ -629,7 +629,7 @@ func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classi
 	if s := t.planningSnapshot(meta); s != nil {
 		// Skip DELETED entries: a replaced DV stays behind as one, and merging it
 		// into a new DV would bring back deleted rows. See #1372.
-		for entry, err := range s.entries(ctx, fs, iceberg.ManifestContentDeletes, true) {
+		for entry, err := range s.liveDeleteEntries(ctx, fs) {
 			if err != nil {
 				return classifiedManifestEntries{}, fmt.Errorf("failed to read delete manifests: %w", err)
 			}

@@ -71,6 +71,7 @@ type partitionFieldInfo struct {
 	sourceType  iceberg.Type
 	columnPath  []int
 	valueAt     func(arrow.Array, int) (any, error)
+	keys        *partitionKeyBinder
 }
 
 type partitionExtractionPlan struct {
@@ -128,6 +129,7 @@ func (p *partitionedFanoutWriter) partitionPath(data partitionRecord) string {
 // the specified number of workers. The returned iterator yields the data files written
 // by the fanout process.
 func (p *partitionedFanoutWriter) Write(ctx context.Context, workers int) iter.Seq2[iceberg.DataFile, error] {
+	p.writerFactory.writeWorkers = workers
 	inputRecordsCh := make(chan arrow.RecordBatch, workers)
 	outputDataFilesCh := make(chan iceberg.DataFile, workers)
 
@@ -173,6 +175,7 @@ func startRecordFeeder(ctx context.Context, itr iter.Seq2[arrow.RecordBatch, err
 }
 
 func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.Context, inputRecordsCh <-chan arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
+	cache := newPartitionMapNode()
 	for {
 		select {
 		case <-ctx.Done():
@@ -183,7 +186,7 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 				return nil
 			}
 
-			if err := p.processRecord(ctx, writerCtx, record, dataFilesChannel); err != nil {
+			if err := p.processRecord(ctx, writerCtx, cache, record, dataFilesChannel); err != nil {
 				return err
 			}
 		}
@@ -193,7 +196,7 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 // processRecord partitions a single record batch and writes sub-batches to
 // the appropriate rolling data writers. The record is released when this
 // function returns, bounding Arrow memory to one batch per fanout worker.
-func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
+func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, cache *partitionMapNode, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
 	defer record.Release()
 
 	partitions, err := p.getPartitions(record)
@@ -213,8 +216,7 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 			return err
 		}
 
-		partitionPath := p.partitionPath(val.partitionRec)
-		rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, val.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+		rollingDataWriter, err := p.writerFor(writerCtx, cache, val, dataFilesChannel)
 		if err != nil {
 			partitionRecord.Release()
 
@@ -229,6 +231,35 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 	}
 
 	return nil
+}
+
+// writerFor formats the partition path and asks the factory only when the
+// cache has no live writer for the partition.
+func (p *partitionedFanoutWriter) writerFor(ctx context.Context, cache *partitionMapNode, part *partitionInfo, dataFilesChannel chan<- iceberg.DataFile) (*RollingDataWriter, error) {
+	node := cache
+	for _, value := range part.partitionRec[:len(part.partitionRec)-1] {
+		child, ok := node.child(value)
+		if !ok {
+			child = newPartitionMapNode()
+			node.setChild(ownedKey(value), child)
+		}
+		node = child.(*partitionMapNode)
+	}
+
+	last := part.partitionRec[len(part.partitionRec)-1]
+	if child, ok := node.child(last); ok {
+		if writer := child.(*RollingDataWriter); !writer.unregistered.Load() {
+			return writer, nil
+		}
+	}
+
+	writer, err := p.writerFactory.getOrCreateRollingDataWriter(ctx, p.partitionPath(part.partitionRec), part.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+	if err != nil {
+		return nil, err
+	}
+	node.setChild(ownedKey(last), writer)
+
+	return writer, nil
 }
 
 func (p *partitionedFanoutWriter) yieldDataFiles(fanoutWorkers *errgroup.Group, inputRecordsCh <-chan arrow.RecordBatch, outputDataFilesCh chan iceberg.DataFile, cancel context.CancelFunc) iter.Seq2[iceberg.DataFile, error] {
@@ -366,6 +397,9 @@ func newPartitionExtractionPlan(spec iceberg.PartitionSpec, schema *iceberg.Sche
 			sourceType:  sourceType,
 			columnPath:  columnPath,
 			valueAt:     bindPartitionValue(sourceField.Transform, sourceType),
+		}
+		if len(columnPath) == 1 {
+			partitionFieldsInfo[i].keys = bindPartitionKeys(sourceField.Transform, sourceType, recordSchema.Field(columnPath[0]).Type)
 		}
 	}
 
@@ -509,7 +543,8 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 	}
 
 	partitionMap := newPartitionMapNode()
-	partitionRec := make(partitionRecord, len(p.fields))
+	keys := make([]partitionKey, len(p.fields))
+	batchKeys := make([]func(int) partitionKey, len(p.fields))
 	var previousPartition *partitionInfo
 
 	// we track these separately to avoid traversing the chain for top level fields.
@@ -520,6 +555,9 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 		case 0: // an empty (nil) path means the source field isn't in the schema
 		case 1:
 			topLevelColumns[i] = record.Column(fieldInfo.columnPath[0])
+			if fieldInfo.keys != nil {
+				batchKeys[i] = fieldInfo.keys.bind(topLevelColumns[i])
+			}
 		default:
 			chain, err := resolveColumnChain(record, fieldInfo.columnPath)
 			if err != nil {
@@ -540,14 +578,20 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 			case topLevelColumns[i] != nil:
 				col = topLevelColumns[i]
 				if row > 0 && sameAdjacentPartitionSource(col, int(row)) {
-					// partitionRec[i] already contains this source's transformed value.
+					// keys[i] already contains this source's transformed value.
+					continue
+				}
+				if batchKeys[i] != nil {
+					unchanged = false
+					keys[i] = batchKeys[i](int(row))
+
 					continue
 				}
 				ok = !col.IsNull(int(row))
 			case columnChains[i] != nil:
 				col, ok = leafColumnAt(columnChains[i], int(row))
 			default:
-				partitionRec[i] = nil
+				keys[i] = partitionKey{}
 
 				continue
 			}
@@ -566,9 +610,9 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 					)
 				}
 
-				partitionRec[i] = value
+				keys[i] = partitionKey{v: value}
 			} else {
-				partitionRec[i] = nil
+				keys[i] = partitionKey{}
 			}
 		}
 
@@ -579,7 +623,7 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 		}
 
 		// Get or create partition info for this partition key
-		partVal := partitionMap.getOrCreate(partitionRec, p.fields, record.NumRows())
+		partVal := partitionMap.getOrCreateKeys(keys, p.fields, record.NumRows())
 		partVal.rows = append(partVal.rows, row)
 		previousPartition = partVal
 	}
@@ -686,7 +730,8 @@ func bindPartitionTransform(transform iceberg.Transform, sourceType iceberg.Type
 //
 // Each key is the partition value at that level of the tree, and the key hierarchy
 // is in the order of the partition spec.
-// The value is either a *partitionMapNode or a *partitionInfo.
+// The value is a *partitionMapNode, or at the last level a *partitionInfo
+// (grouping) or a *RollingDataWriter (writerFor).
 type partitionMapNode struct {
 	children       map[any]any
 	int32Children  map[int32]any
@@ -762,16 +807,43 @@ func (n *partitionMapNode) setChild(part, child any) {
 	}
 }
 
-// getOrCreate navigates the tree and returns the partitionInfo for the given partition key,
+func (n *partitionMapNode) keyChild(key *partitionKey) (any, bool) {
+	switch key.kind {
+	case partitionKeyInt:
+		child, found := n.int64Children[key.i]
+
+		return child, found
+	case partitionKeyString:
+		child, found := n.stringChildren[key.s]
+
+		return child, found
+	default:
+		return n.child(key.v)
+	}
+}
+
+func (n *partitionMapNode) setKeyChild(key partitionKey, child any) {
+	switch key.kind {
+	case partitionKeyInt:
+		n.setChild(key.i, child)
+	case partitionKeyString:
+		n.setChild(key.s, child)
+	default:
+		n.setChild(key.v, child)
+	}
+}
+
+// getOrCreateKeys navigates the tree and returns the partitionInfo for the given partition keys,
 // creating nodes along the way if they don't exist
-func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo []partitionFieldInfo, numRows int64) *partitionInfo {
+func (n *partitionMapNode) getOrCreateKeys(keys []partitionKey, fieldInfo []partitionFieldInfo, numRows int64) *partitionInfo {
 	// Navigate through all but the last partition field.
 	node := n
-	for _, part := range partitionRec[:len(partitionRec)-1] {
-		val, ok := node.child(part)
+	for i := range keys[:len(keys)-1] {
+		key := &keys[i]
+		val, ok := node.keyChild(key)
 		if !ok {
 			newNode := newPartitionMapNode()
-			node.setChild(part, newNode)
+			node.setKeyChild(*key, newNode)
 			node = newNode
 		} else {
 			node = val.(*partitionMapNode)
@@ -779,20 +851,26 @@ func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo [
 	}
 
 	// Last level stores the actual partitionInfo.
-	lastPart := partitionRec[len(partitionRec)-1]
-	child, _ := node.child(lastPart)
+	lastKey := &keys[len(keys)-1]
+	child, _ := node.keyChild(lastKey)
 	partVal, ok := child.(*partitionInfo)
 	if ok {
 		return partVal
 	}
 
-	// First time seeing this partition - create partitionValues map
-	partitionValues := make(map[int]any, len(partitionRec))
-
-	// Copy partitionRec values so they don't get overwritten
-	partRecCopy := make(partitionRecord, len(partitionRec))
-	for i := range partitionRec {
-		value := clonePartitionValue(partitionRec[i])
+	// First time seeing this partition: box and copy the values so they don't get overwritten.
+	partitionValues := make(map[int]any, len(keys))
+	partRecCopy := make(partitionRecord, len(keys))
+	for i, key := range keys {
+		var value any
+		switch key.kind {
+		case partitionKeyInt:
+			value = fieldInfo[i].keys.box(key.i)
+		case partitionKeyString:
+			value = key.s
+		default:
+			value = clonePartitionValue(key.v)
+		}
 		partitionValues[fieldInfo[i].fieldID] = value
 		partRecCopy[i] = value
 	}
@@ -802,10 +880,20 @@ func (n *partitionMapNode) getOrCreate(partitionRec partitionRecord, fieldInfo [
 		partitionValues: partitionValues,
 		partitionRec:    partRecCopy,
 	}
-	node.setChild(lastPart, partVal)
+	node.setKeyChild(*lastKey, partVal)
 	n.partitionCount++
 
 	return partVal
+}
+
+// ownedKey copies string values, which can point into an Arrow buffer that is
+// released or reused after the batch.
+func ownedKey(part any) any {
+	if s, ok := part.(string); ok {
+		return strings.Clone(s)
+	}
+
+	return part
 }
 
 const maxInitialPartitionRowCapacity = 128
