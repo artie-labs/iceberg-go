@@ -48,47 +48,42 @@ func (d *dataFile) DataFileStatsRef(_ internal.DataFileRef) (
 	return d.valCntMap, d.nullCntMap, d.nanCntMap, d.lowerBoundMap, d.upperBoundMap
 }
 
-// DataFileStatsForFieldsRef is DataFileStatsRef restricted to the given field
-// IDs. On the first lookup it copies only those entries from the decoded
-// stats slices into the scratch maps, so a filter on a few columns does not
-// build maps for every column. Files read again get the full cached maps.
-func (d *dataFile) DataFileStatsForFieldsRef(_ internal.DataFileRef, ids []int, scratch *internal.StatsScratch) (
-	valueCounts map[int]int64,
-	nullCounts map[int]int64,
-	nanCounts map[int]int64,
-	lowerBounds map[int][]byte,
-	upperBounds map[int][]byte,
-) {
+// DataFileStatsForFieldsRef copies the stats of the given field IDs from the
+// decoded stats slices into a pooled scratch, so a filter on a few columns does
+// not build maps for every column. It returns nil once the full maps exist or
+// the file is read a second time; callers then use DataFileStatsRef.
+func (d *dataFile) DataFileStatsForFieldsRef(_ internal.DataFileRef, ids []int) *internal.StatsScratch {
 	if d.columnStatsInit.Load() || d.statsLookups.Add(1) > 1 {
-		d.initColumnStatsData()
-
-		return d.valCntMap, d.nullCntMap, d.nanCntMap, d.lowerBoundMap, d.upperBoundMap
+		return nil
 	}
 
-	return pickColMap(d.ValCounts, ids, &scratch.ValueCounts),
-		pickColMap(d.NullCounts, ids, &scratch.NullCounts),
-		pickColMap(d.NaNCounts, ids, &scratch.NaNCounts),
-		pickColMap(d.LowerBounds, ids, &scratch.LowerBounds),
-		pickColMap(d.UpperBounds, ids, &scratch.UpperBounds)
+	s := internal.GetStatsScratch()
+	s.ValueCounts = pickColMap(d.ValCounts, ids, s.ValueCounts)
+	s.NullCounts = pickColMap(d.NullCounts, ids, s.NullCounts)
+	s.NaNCounts = pickColMap(d.NaNCounts, ids, s.NaNCounts)
+	s.LowerBounds = pickColMap(d.LowerBounds, ids, s.LowerBounds)
+	s.UpperBounds = pickColMap(d.UpperBounds, ids, s.UpperBounds)
+
+	return s
 }
 
-func pickColMap[V any](c *[]colMap[int, V], ids []int, dst *map[int]V) map[int]V {
+func pickColMap[V any](c *[]colMap[int, V], ids []int, dst map[int]V) map[int]V {
 	if c == nil {
 		return nil
 	}
 
-	if *dst == nil {
-		*dst = make(map[int]V, len(ids))
+	if dst == nil {
+		dst = make(map[int]V, len(ids))
 	} else {
-		clear(*dst)
+		clear(dst)
 	}
 	for _, e := range *c {
 		if slices.Contains(ids, e.Key) {
-			(*dst)[e.Key] = e.Value
+			dst[e.Key] = e.Value
 		}
 	}
 
-	return *dst
+	return dst
 }
 
 // DataFileSplitOffsetsRef returns the data file's split offsets without

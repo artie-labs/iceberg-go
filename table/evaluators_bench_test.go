@@ -263,37 +263,55 @@ func wideStatsSchemaAndFiles(tb testing.TB, columns, files int) (*iceberg.Schema
 }
 
 // BenchmarkInclusiveMetricsWideFile evaluates a one-column filter against
-// freshly decoded files with many columns, as scan planning does.
+// freshly decoded files with many columns, as scan planning does. The
+// then_full_stats case also reads all stats after the eval, as strict
+// evaluation of a matched file does.
 func BenchmarkInclusiveMetricsWideFile(b *testing.B) {
 	for _, columns := range []int{10, 100, 500} {
-		b.Run(fmt.Sprintf("columns=%d", columns), func(b *testing.B) {
-			const batch = 256
-			schema, build := wideStatsSchemaAndFiles(b, columns, batch)
-			eval, err := newInclusiveMetricsEvaluator(schema, iceberg.GreaterThan(iceberg.Reference("c1"), int64(10)), true, false)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; {
-				b.StopTimer()
-				files := build()
-				b.StartTimer()
-				for _, file := range files {
-					if i == b.N {
-						break
-					}
-					match, err := eval(file)
-					if err != nil {
-						b.Fatal(err)
-					}
-					if !match {
-						b.Fatal("expected matching file")
-					}
-					i++
+		for _, tc := range []struct {
+			name      string
+			bound     int64
+			fullStats bool
+		}{
+			{"match", 10, false},
+			{"reject", 500, false},
+			{"match_then_full_stats", 10, true},
+		} {
+			b.Run(fmt.Sprintf("columns=%d/%s", columns, tc.name), func(b *testing.B) {
+				const batch = 256
+				schema, build := wideStatsSchemaAndFiles(b, columns, batch)
+				eval, err := newInclusiveMetricsEvaluator(schema, iceberg.GreaterThan(iceberg.Reference("c1"), tc.bound), true, false)
+				if err != nil {
+					b.Fatal(err)
 				}
-			}
-		})
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; {
+					b.StopTimer()
+					files := build()
+					b.StartTimer()
+					for _, file := range files {
+						if i == b.N {
+							break
+						}
+						match, err := eval(file)
+						if err != nil {
+							b.Fatal(err)
+						}
+						if match != (tc.bound < 100) {
+							b.Fatalf("unexpected match %v", match)
+						}
+						if tc.fullStats {
+							_, _, _, lower, _ := dataFileStats(file)
+							if len(lower) != columns {
+								b.Fatal("missing bounds")
+							}
+						}
+						i++
+					}
+				}
+			})
+		}
 	}
 }

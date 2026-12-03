@@ -19,6 +19,7 @@ package table
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	iceberg "github.com/artie-labs/iceberg-go"
@@ -517,9 +518,13 @@ func BenchmarkGetPartitionRecordDataFilePartition(b *testing.B) {
 	}
 }
 
-func TestInclusiveMetricsFieldLookupMatchesFullStats(t *testing.T) {
-	schema, build := wideStatsSchemaAndFiles(t, 20, 1)
-	exprs := []iceberg.BooleanExpression{
+func fieldLookupTestExprs() []iceberg.BooleanExpression {
+	var manyColumns iceberg.BooleanExpression = iceberg.GreaterThan(iceberg.Reference("c9"), int64(500))
+	for i := 1; i <= maxStatsLookupFields; i++ {
+		manyColumns = iceberg.NewAnd(manyColumns, iceberg.NotNull(iceberg.Reference(fmt.Sprintf("c%d", i))))
+	}
+
+	return []iceberg.BooleanExpression{
 		iceberg.GreaterThan(iceberg.Reference("c1"), int64(150)),
 		iceberg.LessThan(iceberg.Reference("c3"), int64(2)),
 		iceberg.EqualTo(iceberg.Reference("c5"), int64(50)),
@@ -529,24 +534,54 @@ func TestInclusiveMetricsFieldLookupMatchesFullStats(t *testing.T) {
 		iceberg.IsIn(iceberg.Reference("c7"), int64(0), int64(500)),
 		iceberg.NewAnd(iceberg.GreaterThan(iceberg.Reference("c1"), int64(10)), iceberg.LessThan(iceberg.Reference("c20"), int64(5))),
 		iceberg.NewOr(iceberg.EqualTo(iceberg.Reference("c2"), int64(500)), iceberg.EqualTo(iceberg.Reference("c9"), int64(9))),
+		manyColumns,
 	}
-	for _, expr := range exprs {
+}
+
+func TestInclusiveMetricsFieldLookupMatchesFullStats(t *testing.T) {
+	schema, build := wideStatsSchemaAndFiles(t, 20, 1)
+	for _, expr := range fieldLookupTestExprs() {
 		t.Run(expr.String(), func(t *testing.T) {
 			eval, err := newInclusiveMetricsEvaluator(schema, expr, true, false)
 			require.NoError(t, err)
 
+			want, err := eval(&publicStatsDataFile{DataFile: build()[0]})
+			require.NoError(t, err)
+
+			// First eval picks fields, second builds the full maps, third reuses them.
 			file := build()[0]
 			require.Implements(t, (*internal.DataFileStatsForFieldsRef)(nil), file)
-			got, err := eval(file)
+			for range 3 {
+				got, err := eval(file)
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+			}
+		})
+	}
+}
+
+func TestInclusiveMetricsFieldLookupConcurrentFirstEval(t *testing.T) {
+	schema, build := wideStatsSchemaAndFiles(t, 20, 1)
+	for _, expr := range fieldLookupTestExprs() {
+		t.Run(expr.String(), func(t *testing.T) {
+			eval, err := newInclusiveMetricsEvaluator(schema, expr, true, false)
 			require.NoError(t, err)
 
-			want, err := eval(&publicStatsDataFile{DataFile: file})
+			want, err := eval(&publicStatsDataFile{DataFile: build()[0]})
 			require.NoError(t, err)
-			assert.Equal(t, want, got)
 
-			again, err := eval(file)
-			require.NoError(t, err)
-			assert.Equal(t, want, again)
+			for range 10 {
+				file := build()[0]
+				var wg sync.WaitGroup
+				for range 8 {
+					wg.Go(func() {
+						got, err := eval(file)
+						assert.NoError(t, err)
+						assert.Equal(t, want, got)
+					})
+				}
+				wg.Wait()
+			}
 		})
 	}
 }
