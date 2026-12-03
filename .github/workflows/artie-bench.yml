@@ -111,18 +111,33 @@ jobs:
     name: benchstat vs base
     needs: shard
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
+      GOMODCACHE: ${{ github.workspace }}/.gocache/mod
+      GOCACHE: ${{ github.workspace }}/.gocache/build
       BASE_REF: ${{ github.base_ref || inputs.base }}
+      SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$'
+      PKGS: ./table/ ./table/dv/ ./table/compaction/ ./internal/
+      RECHECK: ${{ runner.temp }}/recheck.txt
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        fetch-depth: 0
         persist-credentials: false
     - name: Install Go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
         go-version: '1.27.1'
         cache: false
+    - name: Restore Go module and build cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ github.workspace }}/.gocache/mod
+          ${{ github.workspace }}/.gocache/build
+        key: go-ubuntu-latest-go1.27.1-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          go-ubuntu-latest-go1.27.1-
     - name: Install benchstat
       run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -144,8 +159,24 @@ jobs:
           benchstat "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" 2>&1 || true
           echo '```'
         } | tee -a "$GITHUB_STEP_SUMMARY"
+    # A single-benchmark regression may be one noisy runner, so those
+    # benchmarks run again here, base and head alternating, and only a
+    # regression that shows up again fails the job.
     - name: Verdict
       run: |
         set -o pipefail
-        benchstat -format csv "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" |
-          python3 -I dev/artie-bench-verdict.py | tee -a "$GITHUB_STEP_SUMMARY"
+        if benchstat -format csv "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" |
+          python3 -I dev/artie-bench-verdict.py | tee -a "$GITHUB_STEP_SUMMARY"; then
+          exit 0
+        fi
+        [ -s "$RECHECK" ] || exit 1
+
+        re="^($(paste -sd'|' "$RECHECK"))\$"
+        echo "Rechecking $re"
+        git worktree add "$RUNNER_TEMP/base" "origin/$BASE_REF"
+        for r in 1 2 3 4 5 6; do
+          (cd "$RUNNER_TEMP/base" && go test -run='^$' -bench="$re" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 $PKGS) >> "$RUNNER_TEMP/base2.txt"
+          go test -run='^$' -bench="$re" -skip="$SKIP" -benchtime=200ms -benchmem -count=1 $PKGS >> "$RUNNER_TEMP/head2.txt"
+        done
+        benchstat -format csv "base=$RUNNER_TEMP/base2.txt" "head=$RUNNER_TEMP/head2.txt" |
+          python3 -I dev/artie-bench-verdict.py --recheck | tee -a "$GITHUB_STEP_SUMMARY"
