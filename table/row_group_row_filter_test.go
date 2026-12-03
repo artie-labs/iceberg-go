@@ -19,7 +19,9 @@ package table
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -241,6 +243,233 @@ func BenchmarkArrowScanSelectiveRowFilter(b *testing.B) {
 					b.Fatalf("got %d rows, want %d", rows, tc.wantRows)
 				}
 			}
+		})
+	}
+}
+
+var rowFilterShapeFileSchema = iceberg.NewSchema(0,
+	iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	iceberg.NestedField{ID: 2, Name: "n", Type: iceberg.PrimitiveTypes.Int64},
+	iceberg.NestedField{ID: 3, Name: "f", Type: iceberg.PrimitiveTypes.Float64},
+	iceberg.NestedField{ID: 4, Name: "s", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+		{ID: 6, Name: "a", Type: iceberg.PrimitiveTypes.Int64},
+	}}},
+	iceberg.NestedField{ID: 5, Name: "payload", Type: iceberg.PrimitiveTypes.String, Required: true},
+)
+
+// rowFilterShapeTableSchema adds columns that the data file lacks.
+var rowFilterShapeTableSchema = iceberg.NewSchema(0, append(rowFilterShapeFileSchema.Fields(),
+	iceberg.NestedField{ID: 7, Name: "gone", Type: iceberg.PrimitiveTypes.Int64},
+	iceberg.NestedField{ID: 8, Name: "dflt", Type: iceberg.PrimitiveTypes.Int64, InitialDefault: int64(42)},
+)...)
+
+// rowFilterShapeRow describes row i of a file with 4 groups. Only group 2
+// holds values other than 0, 1.0 and -1, so a filter on them can skip every
+// other group; nulls and NaNs appear in every group.
+type rowFilterShapeRow struct {
+	n, a          int64
+	f             float64
+	nNull, sNull  bool
+	aNull, inHot2 bool
+}
+
+func rowFilterShape(i int) rowFilterShapeRow {
+	j := i % rowFilterTestGroupRows
+	if i/rowFilterTestGroupRows != 2 {
+		odd := j%2 == 1
+		f := 1.0
+		if odd {
+			f = math.NaN()
+		}
+
+		return rowFilterShapeRow{n: 0, nNull: odd, f: f, sNull: !odd, a: -1}
+	}
+
+	r := rowFilterShapeRow{n: int64(i), f: float64(i), a: int64(i), inHot2: true}
+	switch j {
+	case 5:
+		r.nNull, r.f, r.sNull = true, math.NaN(), true
+	case 6:
+		r.aNull = true
+	}
+
+	return r
+}
+
+// writeRowFilterShapeParquet writes 4 groups without statistics or
+// dictionaries, so only the row filter check can skip a group.
+func writeRowFilterShapeParquet(tb testing.TB, path string, fieldIDs bool) iceberg.DataFile {
+	tb.Helper()
+
+	arrSchema, err := SchemaToArrowSchema(rowFilterShapeFileSchema, nil, fieldIDs, false)
+	require.NoError(tb, err)
+	bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrSchema)
+	defer bldr.Release()
+	padding := strings.Repeat("x", 120)
+	n := 4 * rowFilterTestGroupRows
+	for i := range n {
+		r := rowFilterShape(i)
+		bldr.Field(0).(*array.Int64Builder).Append(int64(i))
+		if r.nNull {
+			bldr.Field(1).AppendNull()
+		} else {
+			bldr.Field(1).(*array.Int64Builder).Append(r.n)
+		}
+		bldr.Field(2).(*array.Float64Builder).Append(r.f)
+		sb := bldr.Field(3).(*array.StructBuilder)
+		switch {
+		case r.sNull:
+			sb.AppendNull()
+		case r.aNull:
+			sb.Append(true)
+			sb.FieldBuilder(0).AppendNull()
+		default:
+			sb.Append(true)
+			sb.FieldBuilder(0).(*array.Int64Builder).Append(r.a)
+		}
+		bldr.Field(4).(*array.StringBuilder).Append(fmt.Sprintf("%d-%s", i, padding))
+	}
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+
+	fo, err := iceio.LocalFS{}.Create(context.Background(), path)
+	require.NoError(tb, err)
+	props := parquet.NewWriterProperties(
+		parquet.WithMaxRowGroupLength(rowFilterTestGroupRows),
+		parquet.WithDictionaryDefault(false),
+		parquet.WithStats(false),
+	)
+	require.NoError(tb, pqarrow.WriteTable(tbl, fo, rowFilterTestGroupRows, props, pqarrow.DefaultWriterProps()))
+
+	return &mockDataFile{path: path, contentType: iceberg.EntryContentData, format: iceberg.ParquetFile, count: int64(n)}
+}
+
+func writeIDEqualityDeletes(tb testing.TB, path string, ids ...int64) iceberg.DataFile {
+	tb.Helper()
+
+	arrSchema, err := SchemaToArrowSchema(iceberg.NewSchema(0, rowFilterShapeFileSchema.Field(0)), nil, true, false)
+	require.NoError(tb, err)
+	bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrSchema)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).AppendValues(ids, nil)
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+	fo, err := iceio.LocalFS{}.Create(context.Background(), path)
+	require.NoError(tb, err)
+	require.NoError(tb, pqarrow.WriteTable(tbl, fo, tbl.NumRows(), nil, pqarrow.DefaultWriterProps()))
+
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+		path, iceberg.ParquetFile, nil, nil, nil, int64(len(ids)), 1024)
+	require.NoError(tb, err)
+
+	return builder.EqualityFieldIDs([]int{1}).Build()
+}
+
+func TestScanRowFilterShapesMatchRowByRow(t *testing.T) {
+	const hot = 2 * rowFilterTestGroupRows
+	notZero := iceberg.NotEqualTo(iceberg.Reference("n"), int64(0))
+	notZeroWant := func(r rowFilterShapeRow, _ int) bool { return r.inHot2 && !r.nNull }
+
+	for _, tc := range []struct {
+		name            string
+		filter          iceberg.BooleanExpression
+		want            func(r rowFilterShapeRow, id int) bool
+		caseInsensitive bool
+		nameMapping     bool
+		deletes         bool
+	}{
+		{name: "not equal drops nulls", filter: notZero, want: notZeroWant},
+		{
+			name: "is null", filter: iceberg.IsNull(iceberg.Reference("n")),
+			want: func(r rowFilterShapeRow, _ int) bool { return r.nNull },
+		},
+		{
+			name:   "not null and equal",
+			filter: iceberg.NewAnd(iceberg.NotNull(iceberg.Reference("n")), iceberg.EqualTo(iceberg.Reference("n"), int64(hot+7))),
+			want:   func(_ rowFilterShapeRow, id int) bool { return id == hot+7 },
+		},
+		{
+			name: "greater than drops NaN", filter: iceberg.GreaterThan(iceberg.Reference("f"), 1.5),
+			want: func(r rowFilterShapeRow, _ int) bool { return r.f > 1.5 },
+		},
+		{
+			name: "is NaN", filter: iceberg.IsNaN(iceberg.Reference("f")),
+			want: func(r rowFilterShapeRow, _ int) bool { return math.IsNaN(r.f) },
+		},
+		{
+			name: "struct child", filter: iceberg.GreaterThanEqual(iceberg.Reference("s.a"), int64(0)),
+			want: func(r rowFilterShapeRow, _ int) bool { return !r.sNull && !r.aNull && r.a >= 0 },
+		},
+		{
+			name:   "struct child is null",
+			filter: iceberg.NewAnd(iceberg.IsNull(iceberg.Reference("s.a")), notZero),
+			want:   func(r rowFilterShapeRow, _ int) bool { return (r.sNull || r.aNull) && r.inHot2 && !r.nNull },
+		},
+		{
+			name:   "column missing from the file",
+			filter: iceberg.NewAnd(iceberg.IsNull(iceberg.Reference("gone")), notZero),
+			want:   notZeroWant,
+		},
+		{
+			name:   "missing column with an initial default",
+			filter: iceberg.NewAnd(iceberg.EqualTo(iceberg.Reference("dflt"), int64(42)), notZero),
+			want:   notZeroWant,
+		},
+		{
+			name:            "case insensitive binding",
+			filter:          iceberg.NotEqualTo(iceberg.Reference("N"), int64(0)),
+			want:            notZeroWant,
+			caseInsensitive: true,
+		},
+		{name: "file without field IDs read by name mapping", filter: notZero, want: notZeroWant, nameMapping: true},
+		{
+			name: "position and equality deletes after skipped groups", filter: notZero, deletes: true,
+			want: func(r rowFilterShapeRow, id int) bool { return notZeroWant(r, id) && id != hot+8 && id != hot+9 },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "data.parquet")
+			data := writeRowFilterShapeParquet(t, path, !tc.nameMapping)
+			props := iceberg.Properties{PropertyFormatVersion: "3"}
+			if tc.nameMapping {
+				mapping, err := json.Marshal(rowFilterShapeTableSchema.NameMapping())
+				require.NoError(t, err)
+				props[DefaultNameMappingKey] = string(mapping)
+			}
+			meta, err := NewMetadata(rowFilterShapeTableSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, t.TempDir(), props)
+			require.NoError(t, err)
+			caseSensitive := !tc.caseInsensitive
+			bound, err := iceberg.BindExpr(rowFilterShapeTableSchema, tc.filter, caseSensitive)
+			require.NoError(t, err)
+			scan := &arrowScan{
+				fs:              iceio.LocalFS{},
+				metadata:        meta,
+				scanSchema:      rowFilterShapeTableSchema,
+				projectedSchema: rowFilterShapeTableSchema,
+				boundRowFilter:  bound,
+				caseSensitive:   caseSensitive,
+				rowLimit:        -1,
+				concurrency:     1,
+			}
+			task := FileScanTask{File: data}
+			if tc.deletes {
+				task.DeleteFiles = []iceberg.DataFile{writePositionDeletes(t, path, []int64{hot + 8})}
+				task.EqualityDeleteFiles = []iceberg.DataFile{writeIDEqualityDeletes(t, path+".eq.parquet", hot+9)}
+			}
+
+			got := scanIDs(t, scan, []FileScanTask{task})
+
+			var want []int64
+			for id := range 4 * rowFilterTestGroupRows {
+				if tc.want(rowFilterShape(id), id) {
+					want = append(want, int64(id))
+				}
+			}
+			require.Equal(t, want, got)
 		})
 	}
 }
