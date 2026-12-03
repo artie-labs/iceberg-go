@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	internalaws "github.com/artie-labs/iceberg-go/internal/awsconfig"
@@ -46,7 +47,6 @@ import (
 // ParseAWSConfig parses S3 properties and returns a configuration.
 func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, error) {
 	opts := []func(*config.LoadOptions) error{}
-	var httpClient *awshttp.BuildableClient
 
 	if tok, ok := props["token"]; ok {
 		opts = append(opts, config.WithBearerAuthTokenProvider(
@@ -73,45 +73,81 @@ func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, 
 		)))
 	}
 
-	if proxy, ok := props[io.S3ProxyURI]; ok {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			return nil, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
-		}
-
-		httpClient = newS3BuildableClient().WithTransportOptions(
-			func(t *http.Transport) {
-				t.Proxy = http.ProxyURL(proxyURL)
-			},
-		)
+	httpClient, err := s3HTTPClientFromProps(props)
+	if err != nil {
+		return nil, err
 	}
-
-	if timeout, ok := props[io.S3ConnectTimeout]; ok {
-		duration, err := parseS3ConnectTimeout(timeout)
-		if err != nil {
-			return nil, err
-		}
-
-		if httpClient == nil {
-			httpClient = newS3BuildableClient()
-		}
-		httpClient = httpClient.WithDialerOptions(func(d *net.Dialer) {
-			d.Timeout = duration
-		})
-	}
-
 	if httpClient != nil {
-		opts = append(opts, config.WithHTTPClient(httpClient))
+		opts = append(opts, config.WithHTTPClient(httpClient.buildable))
 	}
 
 	awscfg := new(aws.Config)
-	var err error
 	*awscfg, err = config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
 
 	return awscfg, nil
+}
+
+type s3HTTPClientKey struct {
+	proxy          string
+	connectTimeout time.Duration
+}
+
+type s3HTTPClient struct {
+	buildable *awshttp.BuildableClient
+	frozen    aws.HTTPClient
+}
+
+// s3HTTPClients holds one client per distinct proxy and connect timeout, so
+// FileIOs with the same settings share keep-alive connections instead of each
+// holding its own until s3IdleConnTimeout.
+var s3HTTPClients sync.Map // s3HTTPClientKey -> *s3HTTPClient
+
+// s3HTTPClientFromProps returns the shared client for the s3.proxy-uri and
+// s3.connect-timeout properties, or nil if neither is set.
+func s3HTTPClientFromProps(props map[string]string) (*s3HTTPClient, error) {
+	proxy, hasProxy := props[io.S3ProxyURI]
+	timeout, hasTimeout := props[io.S3ConnectTimeout]
+	if !hasProxy && !hasTimeout {
+		return nil, nil
+	}
+
+	var key s3HTTPClientKey
+	var proxyURL *url.URL
+	if hasProxy {
+		var err error
+		if proxyURL, err = url.Parse(proxy); err != nil {
+			return nil, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
+		}
+		key.proxy = proxyURL.String()
+	}
+	if hasTimeout {
+		var err error
+		if key.connectTimeout, err = parseS3ConnectTimeout(timeout); err != nil {
+			return nil, err
+		}
+	}
+
+	if c, ok := s3HTTPClients.Load(key); ok {
+		return c.(*s3HTTPClient), nil
+	}
+
+	b := newS3BuildableClient()
+	if proxyURL != nil {
+		b = b.WithTransportOptions(func(t *http.Transport) {
+			t.Proxy = http.ProxyURL(proxyURL)
+		})
+	}
+	if key.connectTimeout > 0 {
+		b = b.WithDialerOptions(func(d *net.Dialer) {
+			d.Timeout = key.connectTimeout
+		})
+	}
+
+	c, _ := s3HTTPClients.LoadOrStore(key, &s3HTTPClient{buildable: b, frozen: b.Freeze()})
+	return c.(*s3HTTPClient), nil
 }
 
 func parseS3ConnectTimeout(timeout string) (time.Duration, error) {
@@ -230,6 +266,10 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 
 	if awscfg.HTTPClient == nil {
 		awscfg.HTTPClient = defaultS3HTTPClient
+	} else if shared, err := s3HTTPClientFromProps(props); err == nil && shared != nil && awscfg.HTTPClient == shared.buildable {
+		// The SDK clones a BuildableClient's transport for non-legacy defaults
+		// modes, so hand it the frozen client.
+		awscfg.HTTPClient = shared.frozen
 	}
 
 	if remoteSigningEnabled(props) {
