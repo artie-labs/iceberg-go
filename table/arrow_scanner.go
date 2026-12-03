@@ -1890,9 +1890,10 @@ type enumeratedRecord struct {
 }
 
 type recordSink struct {
-	out     chan<- enumeratedRecord
-	credits taskCredits
-	held    bool
+	out       chan<- enumeratedRecord
+	credits   taskCredits
+	held      bool
+	readAhead bool
 }
 
 func newRecordSink(out chan<- enumeratedRecord) *recordSink {
@@ -2854,15 +2855,11 @@ func (as *arrowScan) processRecordsWithPlans(
 		prev arrow.RecordBatch
 	)
 
-	for recRdr.Next() {
+	for rec := range decodedBatches(ctx, recRdr, sink.readAhead) {
 		if ctx.Err() != nil {
-			// The scan stopped, for example at its row limit. Do not decode
-			// the rest of the file.
-			if prev != nil {
-				prev.Release()
-			}
+			rec.Release()
 
-			return context.Cause(ctx)
+			break
 		}
 		if prev != nil {
 			sink.send(enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
@@ -2871,15 +2868,23 @@ func (as *arrowScan) processRecordsWithPlans(
 			idx++
 		}
 
-		prev = recRdr.RecordBatch()
-		prev.Retain()
-
+		prev = rec
 		for _, f := range pipeline {
 			prev, err = f(prev)
 			if err != nil {
 				return err
 			}
 		}
+	}
+
+	if ctx.Err() != nil {
+		// The scan stopped, for example at its row limit. Do not decode the
+		// rest of the file; prev may not be its last batch.
+		if prev != nil {
+			prev.Release()
+		}
+
+		return context.Cause(ctx)
 	}
 
 	if prev != nil {
@@ -2907,6 +2912,49 @@ func (as *arrowScan) processRecordsWithPlans(
 	}
 
 	return err
+}
+
+// decodedBatches yields each batch of rdr retained; the caller releases it.
+// With readAhead, a goroutine decodes the next batch while the caller
+// processes the current one, and stops decoding once the caller stops or ctx
+// is done. rdr.Err is safe to read once the loop ends.
+func decodedBatches(ctx context.Context, rdr array.RecordReader, readAhead bool) iter.Seq[arrow.RecordBatch] {
+	if !readAhead {
+		return func(yield func(arrow.RecordBatch) bool) {
+			for rdr.Next() {
+				rec := rdr.RecordBatch()
+				rec.Retain()
+				if !yield(rec) {
+					return
+				}
+			}
+		}
+	}
+
+	return func(yield func(arrow.RecordBatch) bool) {
+		ctx, stop := context.WithCancel(ctx)
+		ch := make(chan arrow.RecordBatch)
+		go func() {
+			defer close(ch)
+			for ctx.Err() == nil && rdr.Next() {
+				rec := rdr.RecordBatch()
+				rec.Retain()
+				ch <- rec
+			}
+		}()
+		defer func() {
+			stop()
+			for rec := range ch {
+				rec.Release()
+			}
+		}()
+
+		for rec := range ch {
+			if !yield(rec) {
+				return
+			}
+		}
+	}
 }
 
 // logicalFilterSchema is the schema the scan's row filter is bound to.
@@ -3480,13 +3528,15 @@ func (as *arrowScan) recordBatchesFromTasksAndDeletes(ctx context.Context, tasks
 		}
 	}
 
-	return as.recordBatchesWithCleanup(ctx, tasks, 0, positionDeleteLoader, dvLoader, equalityDeleteLoader, invariants, cleanup)
+	return as.recordBatchesWithCleanup(ctx, tasks, 0, positionDeleteLoader, dvLoader, equalityDeleteLoader, invariants, cleanup, 2*len(tasks) <= as.concurrency)
 }
 
 // recordBatchesWithCleanup is recordBatchesFromTasksAndDeletes with the
 // cleanup run when iteration ends chosen by the caller. tasks start at
 // loaderOffset in the task slice positionDeleteLoader was built from.
-func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileScanTask, loaderOffset int, positionDeleteLoader *lazyPositionDeleteLoader, dvLoader *lazyDeletionVectorLoader, equalityDeleteLoader *lazyEqualityDeleteLoader, invariants *arrowScanInvariants, cleanup func()) iter.Seq2[arrow.RecordBatch, error] {
+// readAhead decodes each file's next batch while the current one is
+// processed, on a second goroutine per file.
+func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileScanTask, loaderOffset int, positionDeleteLoader *lazyPositionDeleteLoader, dvLoader *lazyDeletionVectorLoader, equalityDeleteLoader *lazyEqualityDeleteLoader, invariants *arrowScanInvariants, cleanup func(), readAhead bool) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		extSet := substrait.NewExtensionSet()
 		scanCtx, cancel := context.WithCancelCause(exprs.WithExtensionIDSet(ctx, extSet))
@@ -3503,6 +3553,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 				if !as.unordered {
 					sink = newRecordSink(records)
 				}
+				sink.readAhead = readAhead
 				for {
 					if err := sink.reserve(scanCtx); err != nil {
 						return
@@ -3634,7 +3685,7 @@ func (as *arrowScan) GetRecordsPerTask(ctx context.Context, tasks []FileScanTask
 
 	for i := range tasks {
 		streams[i] = as.recordBatchesWithCleanup(reads.ctx, tasks[i:i+1], i,
-			reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil)
+			reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil, false)
 	}
 
 	return resultSchema, streams, reads.positionDeletes.release, nil
