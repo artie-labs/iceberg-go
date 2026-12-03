@@ -887,3 +887,71 @@ func BenchmarkArrowScanOneTaskReadAhead(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkArrowScanRowGroupAllMatch(b *testing.B) {
+	const rowGroups, rowsPerGroup = 4, ParquetBatchSizeDefault
+	metadata, fs, tasks, _, rowCount := benchmarkSplitParquetScanWithRowGroups(b, rowGroups, rowsPerGroup)
+	schema := metadata.CurrentSchema()
+
+	minID := func(id int64) iceberg.BooleanExpression {
+		return iceberg.GreaterThanEqual(iceberg.Reference("id"), id)
+	}
+	// Every payload starts with "payload-".
+	payloadRange := iceberg.NewAnd(
+		iceberg.GreaterThanEqual(iceberg.Reference("payload"), "p"),
+		iceberg.LessThan(iceberg.Reference("payload"), "q"))
+
+	for _, tc := range []struct {
+		name     string
+		filter   iceberg.BooleanExpression
+		wantRows int64
+	}{
+		{name: "all_groups_match", filter: minID(0), wantRows: rowCount},
+		{name: "half_pruned_half_match", filter: minID(rowCount / 2), wantRows: rowCount / 2},
+		{name: "boundary_inside_group", filter: minID(rowCount/2 + rowsPerGroup/2), wantRows: rowCount/2 - rowsPerGroup/2},
+		{name: "string_range", filter: payloadRange, wantRows: rowCount},
+		{
+			name: "four_predicates",
+			filter: iceberg.NewAnd(payloadRange, iceberg.NewAnd(minID(0),
+				iceberg.LessThan(iceberg.Reference("id"), rowCount))),
+			wantRows: rowCount,
+		},
+	} {
+		filter, err := iceberg.BindExpr(schema, tc.filter, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				scan := &arrowScan{
+					fs:              fs,
+					metadata:        metadata,
+					scanSchema:      schema,
+					projectedSchema: schema,
+					boundRowFilter:  filter,
+					caseSensitive:   true,
+					rowLimit:        -1,
+					concurrency:     1,
+				}
+				_, records, err := scan.GetRecords(b.Context(), tasks)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				var rows int64
+				for record, err := range records {
+					if err != nil {
+						b.Fatal(err)
+					}
+					rows += record.NumRows()
+					record.Release()
+				}
+				if rows != tc.wantRows {
+					b.Fatalf("unexpected row count: got %d, want %d", rows, tc.wantRows)
+				}
+			}
+		})
+	}
+}

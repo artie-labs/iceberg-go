@@ -1124,6 +1124,21 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 		return rowsCannotMatch, nil
 	}
 
+	if err := m.loadRowGroupStats(rgmeta, colIndices); err != nil {
+		return false, err
+	}
+
+	result, err := iceberg.VisitExprEvaluator(m.expr, m)
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+		return rowsMightMatch, nil
+	}
+
+	return result, err
+}
+
+// loadRowGroupStats replaces the evaluator's metrics with the column chunk
+// statistics of colIndices in one row group. Parquet has no NaN counts.
+func (m *metricsEvaluator) loadRowGroupStats(rgmeta *metadata.RowGroupMetaData, colIndices []int) error {
 	if m.valueCounts == nil {
 		m.valueCounts = make(map[int]int64, len(colIndices))
 	} else {
@@ -1145,7 +1160,7 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 	for _, c := range colIndices {
 		colMeta, err := rgmeta.ColumnChunk(c)
 		if err != nil {
-			return false, err
+			return err
 		}
 
 		if ok, err := colMeta.StatsSet(); !ok || err != nil {
@@ -1154,7 +1169,7 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 
 		stats, err := colMeta.Statistics()
 		if err != nil {
-			return false, err
+			return err
 		}
 
 		if stats == nil {
@@ -1179,12 +1194,7 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 		}
 	}
 
-	result, err := iceberg.VisitExprEvaluator(m.expr, m)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
-		return rowsMightMatch, nil
-	}
-
-	return result, err
+	return nil
 }
 
 func (m *inclusiveMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
@@ -1929,6 +1939,25 @@ type strictMetricsEval struct {
 	metricsEvaluator
 	expr              iceberg.BooleanExpression
 	includeEmptyFiles bool
+	// sqlNulls proves != and NOT IN only for columns without nulls or NaNs. The
+	// Arrow record filter drops rows where they compare with null.
+	sqlNulls bool
+}
+
+// newParquetRowGroupStrictEvaluator returns a check that reports whether a row
+// group's statistics prove that the record filter keeps every row. expr must be
+// the record filter, bound to the file schema with NOT rewritten.
+func newParquetRowGroupStrictEvaluator(expr iceberg.BooleanExpression) func(*metadata.RowGroupMetaData, []int) bool {
+	m := &strictMetricsEval{expr: expr, sqlNulls: true}
+
+	return func(rgmeta *metadata.RowGroupMetaData, colIndices []int) bool {
+		if err := m.loadRowGroupStats(rgmeta, colIndices); err != nil {
+			return false
+		}
+		result, err := iceberg.VisitExprEvaluator(m.expr, m)
+
+		return err == nil && result
+	}
 }
 
 func (m *strictMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
@@ -2149,6 +2178,10 @@ func (m *strictMetricsEval) VisitNotEqual(t iceberg.BoundTerm, lit iceberg.Liter
 	field := t.Ref().Field()
 	fieldID := field.ID
 
+	if m.sqlNulls && (m.mayContainNulls(field) || m.mayContainNans(field)) {
+		return rowsMightNotMatch
+	}
+
 	if m.containsNullsOnly(fieldID) || m.containsNansOnly(fieldID) {
 		return rowsMustMatch
 	}
@@ -2249,6 +2282,10 @@ func isFloatZero(lit iceberg.Literal) bool {
 func (m *strictMetricsEval) VisitNotIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal]) bool {
 	field := t.Ref().Field()
 	fieldID := field.ID
+
+	if m.sqlNulls && (m.mayContainNulls(field) || m.mayContainNans(field)) {
+		return rowsMightNotMatch
+	}
 
 	if m.containsNullsOnly(fieldID) || m.containsNansOnly(fieldID) {
 		return rowsMustMatch
