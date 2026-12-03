@@ -82,6 +82,18 @@ func TestWriteProjection(t *testing.T) {
 			input: []arrow.Field{id, name, {Name: "extra", Type: arrow.PrimitiveTypes.Int64, Nullable: true}},
 		},
 		{
+			name: "missing optional column",
+			table: iceberg.NewSchema(0, append(idName.Fields(),
+				iceberg.NestedField{ID: 3, Name: "note", Type: iceberg.PrimitiveTypes.String})...),
+			input: []arrow.Field{id, name},
+		},
+		{
+			name: "missing write-default column",
+			table: iceberg.NewSchema(0, append(idName.Fields(),
+				iceberg.NestedField{ID: 3, Name: "category", Type: iceberg.PrimitiveTypes.Int64, Required: true, WriteDefault: int64(42)})...),
+			input: []arrow.Field{id, name},
+		},
+		{
 			name: "sanitized name",
 			table: iceberg.NewSchema(0,
 				iceberg.NestedField{ID: 1, Name: "a.b", Type: iceberg.PrimitiveTypes.Int64, Required: true}),
@@ -169,28 +181,37 @@ func TestWriteProjectionRecomputesOnSchemaChange(t *testing.T) {
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
 	target, err := SchemaToArrowSchemaWithOptions(requested, ArrowSchemaOptions{IncludeFieldIDs: true})
 	require.NoError(t, err)
-	p := writeProjection{requested: requested, provided: requested, target: target}
 
 	for _, tc := range []struct {
 		name      string
-		typ       arrow.DataType
-		wantReuse bool
+		types     []arrow.DataType
+		wantReuse []bool
 	}{
-		{name: "matching", typ: arrow.PrimitiveTypes.Int64, wantReuse: true},
-		{name: "mismatched", typ: arrow.PrimitiveTypes.Int32},
-		{name: "matching again", typ: arrow.PrimitiveTypes.Int64, wantReuse: true},
+		{
+			name:      "matching then mismatched",
+			types:     []arrow.DataType{arrow.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int32},
+			wantReuse: []bool{true, false},
+		},
+		{
+			name:      "mismatched then matching",
+			types:     []arrow.DataType{arrow.PrimitiveTypes.Int32, arrow.PrimitiveTypes.Int64},
+			wantReuse: []bool{false, true},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sc := arrow.NewSchema([]arrow.Field{{Name: "id", Type: tc.typ, Nullable: true}}, nil)
-			batch, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc, strings.NewReader(`[{"id": 1}]`))
-			require.NoError(t, err)
-			defer batch.Release()
+			p := writeProjection{requested: requested, provided: requested, target: target}
+			for i, typ := range tc.types {
+				sc := arrow.NewSchema([]arrow.Field{{Name: "id", Type: typ, Nullable: true}}, nil)
+				batch, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc, strings.NewReader(`[{"id": 1}]`))
+				require.NoError(t, err)
+				defer batch.Release()
 
-			out, err := p.project(t.Context(), batch)
-			require.NoError(t, err)
-			defer out.Release()
-			require.Equal(t, tc.wantReuse, p.reuse)
-			require.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, out.Column(0).DataType()))
+				out, err := p.project(t.Context(), batch)
+				require.NoError(t, err)
+				defer out.Release()
+				require.Equal(t, tc.wantReuse[i], p.reuse)
+				require.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, out.Column(0).DataType()))
+			}
 		})
 	}
 }

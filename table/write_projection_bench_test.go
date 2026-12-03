@@ -34,7 +34,6 @@ func BenchmarkWriteRecordsFlatInput(b *testing.B) {
 	const (
 		columns    = 100
 		batches    = 32
-		batchRows  = 128
 		stringCols = columns / 2
 	)
 
@@ -48,53 +47,55 @@ func BenchmarkWriteRecordsFlatInput(b *testing.B) {
 	}
 	schema := iceberg.NewSchema(0, fields...)
 
-	for _, withIDs := range []bool{false, true} {
-		b.Run(fmt.Sprintf("field_ids=%t", withIDs), func(b *testing.B) {
-			arrowSchema, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{IncludeFieldIDs: withIDs})
-			if err != nil {
-				b.Fatal(err)
-			}
+	for _, batchRows := range []int{128, 1000} {
+		for _, withIDs := range []bool{false, true} {
+			b.Run(fmt.Sprintf("batch_rows=%d/field_ids=%t", batchRows, withIDs), func(b *testing.B) {
+				arrowSchema, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{IncludeFieldIDs: withIDs})
+				if err != nil {
+					b.Fatal(err)
+				}
 
-			builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
-			for c := range columns {
-				for r := range batchRows {
-					if c < stringCols {
-						builder.Field(c).(*array.StringBuilder).Append(fmt.Sprintf("v%d", r%64))
-					} else {
-						builder.Field(c).(*array.Int64Builder).Append(int64(r))
+				builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+				for c := range columns {
+					for r := range batchRows {
+						if c < stringCols {
+							builder.Field(c).(*array.StringBuilder).Append(fmt.Sprintf("v%d", r%64))
+						} else {
+							builder.Field(c).(*array.Int64Builder).Append(int64(r))
+						}
 					}
 				}
-			}
-			record := builder.NewRecordBatch()
-			builder.Release()
-			defer record.Release()
+				record := builder.NewRecordBatch()
+				builder.Release()
+				defer record.Release()
 
-			loc := filepath.ToSlash(b.TempDir())
-			spec := iceberg.NewPartitionSpec()
-			meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, loc, iceberg.Properties{})
-			if err != nil {
-				b.Fatal(err)
-			}
-			tbl := New(Identifier{"bench", "flat_input"}, meta, filepath.Join(loc, "metadata", "v1.metadata.json"),
-				func(context.Context) (icebergio.IO, error) { return icebergio.LocalFS{}, nil }, nil)
+				loc := filepath.ToSlash(b.TempDir())
+				spec := iceberg.NewPartitionSpec()
+				meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, loc, iceberg.Properties{})
+				if err != nil {
+					b.Fatal(err)
+				}
+				tbl := New(Identifier{"bench", "flat_input"}, meta, filepath.Join(loc, "metadata", "v1.metadata.json"),
+					func(context.Context) (icebergio.IO, error) { return icebergio.LocalFS{}, nil }, nil)
 
-			records := func(yield func(arrow.RecordBatch, error) bool) {
-				for range batches {
-					record.Retain()
-					if !yield(record, nil) {
-						return
+				records := func(yield func(arrow.RecordBatch, error) bool) {
+					for range batches {
+						record.Retain()
+						if !yield(record, nil) {
+							return
+						}
 					}
 				}
-			}
 
-			b.ReportAllocs()
-			for b.Loop() {
-				for _, err := range WriteRecords(b.Context(), tbl, arrowSchema, records) {
-					if err != nil {
-						b.Fatal(err)
+				b.ReportAllocs()
+				for b.Loop() {
+					for _, err := range WriteRecords(b.Context(), tbl, arrowSchema, records) {
+						if err != nil {
+							b.Fatal(err)
+						}
 					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
