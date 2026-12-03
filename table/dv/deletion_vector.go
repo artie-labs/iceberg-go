@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"log/slog"
 	"math"
 	"slices"
@@ -196,54 +197,42 @@ func SerializeDV(bitmap *RoaringPositionBitmap) ([]byte, error) {
 // identity; a missing cardinality property is only warned about because the
 // manifest record_count still bounds the decoded bitmap. The compression
 // codec is also rejected because deletion-vector-v1 stores raw bytes here.
+// ReadDVsDirect skips these footer checks.
 //
 // Blobs missing the spec-required cardinality property are still validated
 // against the manifest record_count and accepted with a slog warning rather
 // than rejected — the Go writer always emits the property, but third-party
 // writers may not, and the per-byte CRC check in DeserializeDV still applies.
 func ReadDV(ctx context.Context, fs iceio.IO, dvFile iceberg.DataFile) (*RoaringPositionBitmap, error) {
-	if err := validateDVFile(dvFile); err != nil {
-		return nil, err
-	}
-
-	reader, f, err := openDVReader(ctx, fs, dvFile.FilePath())
+	bitmaps, err := ReadDVs(ctx, fs, []iceberg.DataFile{dvFile})
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	if reader == nil { // not a Puffin container: read the blob directly at content_offset
-		bitmaps, err := readBareDVs(f, []iceberg.DataFile{dvFile})
-		if err != nil {
-			return nil, err
-		}
 
-		return bitmaps[0], nil
-	}
-
-	_, _, manifestReferencedDataFile, contentOffset, contentSize := iceberginternal.BorrowedDataFilePointers(dvFile)
-	offset, size := *contentOffset, *contentSize
-	blob, err := findBlobMetadataByRange(reader.Blobs(), offset, size)
-	if err != nil {
-		return nil, fmt.Errorf("%w: DV file %s: %w", ErrInvalidDeletionVector, dvFile.FilePath(), err)
-	}
-
-	return readDV(reader, blob, dvFile, offset, manifestReferencedDataFile)
+	return bitmaps[0], nil
 }
 
-// ReadDVs reads multiple deletion vectors stored in the same Puffin file.
-// The returned bitmaps have the same order as dvFiles. The Puffin file is
-// opened and its footer is decoded once for the complete batch.
+// ReadDVs reads multiple deletion vectors stored in the same Puffin file, with
+// the footer checks described on ReadDV. The returned bitmaps have the same
+// order as dvFiles. The file is opened and its footer decoded once for the
+// complete batch, and contiguous blobs are read with one range read.
 func ReadDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
+	return readDVs(ctx, fs, dvFiles, true)
+}
+
+// ReadDVsDirect is ReadDVs without the Puffin header and footer reads. Like
+// Java's BaseDeleteLoader.readDV, it reads each blob at content_offset /
+// content_size_in_bytes and checks only the blob's length, magic, CRC-32 and
+// the manifest record_count. It cannot detect a manifest entry that points at
+// a valid blob for another data file, so use ReadDVs when the result is
+// written back to the table.
+func ReadDVsDirect(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
+	return readDVs(ctx, fs, dvFiles, false)
+}
+
+func readDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile, checkFooter bool) ([]*RoaringPositionBitmap, error) {
 	if len(dvFiles) == 0 {
 		return nil, nil
-	}
-	if len(dvFiles) == 1 {
-		bitmap, err := ReadDV(ctx, fs, dvFiles[0])
-		if err != nil {
-			return nil, err
-		}
-
-		return []*RoaringPositionBitmap{bitmap}, nil
 	}
 
 	filePath := dvFiles[0].FilePath()
@@ -257,58 +246,83 @@ func ReadDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile) ([]*R
 		}
 	}
 
-	reader, f, err := openDVReader(ctx, fs, filePath)
+	f, err := fs.Open(ctx, filePath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open DV file %s: %w", filePath, err)
 	}
 	defer f.Close()
-	if reader == nil { // not a Puffin container: read the blobs directly at content_offset
+
+	if !checkFooter {
+		return readDVsAtOffsets(f, dvFiles)
+	}
+
+	reader, err := puffin.NewReader(f)
+	if errors.Is(err, puffin.ErrNotPuffinFile) {
 		return readBareDVs(f, dvFiles)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create puffin reader for %s: %w", filePath, err)
 	}
 
 	blobsByOffset := indexBlobMetadataByOffset(reader.Blobs())
-	type dvBlobRead struct {
-		index               int
-		blob                puffin.BlobMetadata
-		offset              int64
-		manifestCardinality int64
-	}
-
-	reads := make([]dvBlobRead, len(dvFiles))
-	for i, dvFile := range dvFiles {
+	for _, dvFile := range dvFiles {
 		_, _, manifestReferencedDataFile, contentOffset, contentSize := iceberginternal.BorrowedDataFilePointers(dvFile)
 		offset, size := *contentOffset, *contentSize
 		blob, err := findIndexedBlobMetadataByRange(blobsByOffset, offset, size)
 		if err != nil {
 			return nil, fmt.Errorf("%w: DV file %s: %w", ErrInvalidDeletionVector, dvFile.FilePath(), err)
 		}
-
-		manifestCardinality, err := validateDVBlobMetadata(blob, dvFile, offset, manifestReferencedDataFile)
-		if err != nil {
+		if err := validateDVBlobMetadata(blob, dvFile, offset, manifestReferencedDataFile); err != nil {
 			return nil, err
-		}
-
-		reads[i] = dvBlobRead{
-			index:               i,
-			blob:                blob,
-			offset:              offset,
-			manifestCardinality: manifestCardinality,
 		}
 	}
 
-	slices.SortFunc(reads, func(a, b dvBlobRead) int {
-		return cmp.Compare(a.offset, b.offset)
-	})
+	return readDVRanges(reader, dvFiles)
+}
+
+// readDVsAtOffsets checks that every blob range lies inside f, so a bad
+// manifest entry cannot cause a large allocation, then reads the ranges.
+func readDVsAtOffsets(f iceio.File, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
+	fileSize, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("detect size of DV file %s: %w", dvFiles[0].FilePath(), err)
+	}
+	for _, dvFile := range dvFiles {
+		_, _, _, contentOffset, contentSize := iceberginternal.BorrowedDataFilePointers(dvFile)
+		if *contentOffset+*contentSize > fileSize {
+			return nil, fmt.Errorf("%w: DV file %s: blob at offset %d with size %d extends past end of file (%d bytes)",
+				ErrInvalidDeletionVector, dvFile.FilePath(), *contentOffset, *contentSize, fileSize)
+		}
+	}
+
+	return readDVRanges(f, dvFiles)
+}
+
+// readDVRanges reads the blobs addressed by each dvFile's content_offset and
+// content_size_in_bytes from r and decodes them. Contiguous or overlapping
+// blobs are fetched with one ReadAt; results keep dvFiles order.
+func readDVRanges(r io.ReaderAt, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
+	type dvRange struct {
+		index        int
+		offset, size int64
+	}
+
+	ranges := make([]dvRange, len(dvFiles))
+	for i, dvFile := range dvFiles {
+		_, _, _, contentOffset, contentSize := iceberginternal.BorrowedDataFilePointers(dvFile)
+		ranges[i] = dvRange{index: i, offset: *contentOffset, size: *contentSize}
+	}
+	slices.SortFunc(ranges, func(a, b dvRange) int { return cmp.Compare(a.offset, b.offset) })
 
 	bitmaps := make([]*RoaringPositionBitmap, len(dvFiles))
-	for start := 0; start < len(reads); {
+	for start := 0; start < len(ranges); {
 		end := start + 1
-		rangeStart := reads[start].offset
-		rangeEnd := rangeStart + reads[start].blob.Length
+		rangeStart := ranges[start].offset
+		rangeEnd := rangeStart + ranges[start].size
 
-		for end < len(reads) {
-			next := reads[end]
-			nextEnd := next.offset + next.blob.Length
+		for end < len(ranges) {
+			next := ranges[end]
+			nextEnd := next.offset + next.size
 			// Only coalesce contiguous or overlapping blobs. Gaps are left as
 			// separate reads so the range does not fetch unrelated bytes.
 			if next.offset > rangeEnd || nextEnd-rangeStart > maxCoalescedDVRangeSize {
@@ -320,18 +334,22 @@ func ReadDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile) ([]*R
 		}
 
 		rangeData := make([]byte, rangeEnd-rangeStart)
-		if _, err := reader.ReadAt(rangeData, rangeStart); err != nil {
-			return nil, fmt.Errorf("read DV blob range at offset %d: %w", rangeStart, err)
+		if _, err := r.ReadAt(rangeData, rangeStart); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				err = fmt.Errorf("%w: %w", ErrInvalidDeletionVector, err)
+			}
+
+			return nil, fmt.Errorf("DV file %s: read DV blob range at offset %d: %w", dvFiles[0].FilePath(), rangeStart, err)
 		}
 
-		for _, read := range reads[start:end] {
-			blobStart := read.offset - rangeStart
-			blobEnd := blobStart + read.blob.Length
-			bitmap, err := DeserializeDV(rangeData[blobStart:blobEnd], read.manifestCardinality)
+		for _, rng := range ranges[start:end] {
+			blobStart := rng.offset - rangeStart
+			bitmap, err := DeserializeDV(rangeData[blobStart:blobStart+rng.size], dvFiles[rng.index].Count())
 			if err != nil {
-				return nil, fmt.Errorf("deserialize DV blob at offset %d: %w", read.offset, err)
+				return nil, fmt.Errorf("%w: DV file %s: blob at offset %d: %w",
+					ErrInvalidDeletionVector, dvFiles[0].FilePath(), rng.offset, err)
 			}
-			bitmaps[read.index] = bitmap
+			bitmaps[rng.index] = bitmap
 		}
 
 		start = end
@@ -345,58 +363,21 @@ func ReadDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile) ([]*R
 var bareDVWarned sync.Map
 
 // readBareDVs reads deletion vectors from an open file that is not a Puffin
-// container: the deletion-vector-v1 blobs are addressed directly by the
-// manifest's content_offset / content_size_in_bytes, exactly as the Java
-// reference reader (BaseDeleteLoader.readDV) does, which never consults the
-// Puffin footer. Databricks writes DVs for IcebergCompatV3 (UniForm) tables
-// this way: a Delta deletion_vector_*.bin file with a one-byte version
-// prefix and no Puffin header or footer.
-//
-// Without footer metadata the blob's type, referenced data file and
-// cardinality property cannot be cross-checked; the blob's own length,
-// magic and CRC-32 are still verified by DeserializeDV, and the decoded
-// cardinality is validated against the manifest record_count.
-//
-// dvFiles must already have passed validateDVFile (both callers validate
-// before dispatching here) and must all point at f. Blobs are read in
-// content_offset order to avoid backward seeks; results keep dvFiles order.
+// container, addressed directly by the manifest's content_offset /
+// content_size_in_bytes. Databricks writes DVs for IcebergCompatV3 (UniForm)
+// tables this way: a Delta deletion_vector_*.bin file with a one-byte version
+// prefix and no Puffin header or footer. The blob's type, referenced data file
+// and cardinality property cannot be cross-checked here.
 func readBareDVs(f iceio.File, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
 	filePath := dvFiles[0].FilePath()
-
-	order := make([]int, len(dvFiles))
-	for i := range order {
-		order[i] = i
+	bitmaps, err := readDVsAtOffsets(f, dvFiles)
+	if err != nil {
+		return nil, fmt.Errorf("not a Puffin container; direct read: %w", err)
 	}
-	offsetOf := func(i int) int64 {
-		_, _, _, contentOffset, _ := iceberginternal.BorrowedDataFilePointers(dvFiles[i])
 
-		return *contentOffset
-	}
-	slices.SortFunc(order, func(a, b int) int { return cmp.Compare(offsetOf(a), offsetOf(b)) })
-
-	bitmaps := make([]*RoaringPositionBitmap, len(dvFiles))
-	for _, i := range order {
-		dvFile := dvFiles[i]
-		_, _, _, contentOffset, contentSize := iceberginternal.BorrowedDataFilePointers(dvFile)
-		offset, size := *contentOffset, *contentSize
-
-		data := make([]byte, size)
-		if _, err := f.ReadAt(data, offset); err != nil {
-			return nil, fmt.Errorf("%w: DV file %s is not a Puffin container; direct read of %d bytes at offset %d: %w",
-				ErrInvalidDeletionVector, filePath, size, offset, err)
-		}
-
-		bitmap, err := DeserializeDV(data, dvFile.Count())
-		if err != nil {
-			return nil, fmt.Errorf("%w: DV file %s is not a Puffin container; blob at offset %d: %w",
-				ErrInvalidDeletionVector, filePath, offset, err)
-		}
-		bitmaps[i] = bitmap
-
-		if _, seen := bareDVWarned.LoadOrStore(filePath, struct{}{}); !seen {
-			slog.Warn("DV file is not a Puffin container; reading deletion-vector-v1 blobs directly at content_offset, footer metadata validation skipped",
-				"dv_file", filePath)
-		}
+	if _, seen := bareDVWarned.LoadOrStore(filePath, struct{}{}); !seen {
+		slog.Warn("DV file is not a Puffin container; reading deletion-vector-v1 blobs directly at content_offset, footer metadata validation skipped",
+			"dv_file", filePath)
 	}
 
 	return bitmaps, nil
@@ -419,64 +400,30 @@ func validateDVFile(dvFile iceberg.DataFile) error {
 	if size < 0 || size > int64(puffin.DefaultMaxBlobSize) {
 		return fmt.Errorf("DV blob size %d out of valid range [0, %d]", size, puffin.DefaultMaxBlobSize)
 	}
+	if offset := *contentOffset; offset < 0 || offset > math.MaxInt64-size {
+		return fmt.Errorf("%w: DV file %s has invalid content offset %d", ErrInvalidDeletionVector, dvFile.FilePath(), offset)
+	}
 
 	return nil
 }
 
-// openDVReader opens the DV file and its Puffin footer. When the file is not
-// a Puffin container (puffin.ErrNotPuffinFile) it returns a nil reader and
-// the still-open file, so the caller can read bare blobs without a second
-// Open round-trip; the caller owns closing f whenever err is nil.
-func openDVReader(ctx context.Context, fs iceio.IO, filePath string) (*puffin.Reader, iceio.File, error) {
-	f, err := fs.Open(ctx, filePath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open DV file %s: %w", filePath, err)
-	}
-
-	reader, err := puffin.NewReader(f)
-	if errors.Is(err, puffin.ErrNotPuffinFile) {
-		return nil, f, nil
-	}
-	if err != nil {
-		_ = f.Close()
-
-		return nil, nil, fmt.Errorf("create puffin reader for %s: %w", filePath, err)
-	}
-
-	return reader, f, nil
-}
-
-func readDV(reader *puffin.Reader, blob puffin.BlobMetadata, dvFile iceberg.DataFile, offset int64, manifestReferencedDataFile *string) (*RoaringPositionBitmap, error) {
-	manifestCardinality, err := validateDVBlobMetadata(blob, dvFile, offset, manifestReferencedDataFile)
-	if err != nil {
-		return nil, err
-	}
-
-	blobData := make([]byte, blob.Length)
-	if _, err := reader.ReadAt(blobData, offset); err != nil {
-		return nil, fmt.Errorf("read DV blob at offset %d: %w", offset, err)
-	}
-
-	return DeserializeDV(blobData, manifestCardinality)
-}
-
-func validateDVBlobMetadata(blob puffin.BlobMetadata, dvFile iceberg.DataFile, offset int64, manifestReferencedDataFile *string) (int64, error) {
+func validateDVBlobMetadata(blob puffin.BlobMetadata, dvFile iceberg.DataFile, offset int64, manifestReferencedDataFile *string) error {
 	if blob.Type != puffin.BlobTypeDeletionVector {
-		return 0, fmt.Errorf("%w: DV file %s: blob at offset %d has type %q, expected %q", ErrInvalidDeletionVector,
+		return fmt.Errorf("%w: DV file %s: blob at offset %d has type %q, expected %q", ErrInvalidDeletionVector,
 			dvFile.FilePath(), offset, blob.Type, puffin.BlobTypeDeletionVector)
 	}
 	if blob.CompressionCodec != nil && *blob.CompressionCodec != "" {
-		return 0, fmt.Errorf("%w: DV file %s: blob at offset %d uses unsupported compression codec %q",
+		return fmt.Errorf("%w: DV file %s: blob at offset %d uses unsupported compression codec %q",
 			ErrInvalidDeletionVector, dvFile.FilePath(), offset, *blob.CompressionCodec)
 	}
 
 	referencedDataFile, ok := blob.Properties[dvReferencedDataFileProperty]
 	if !ok || referencedDataFile == "" {
-		return 0, fmt.Errorf("%w: DV file %s: blob at offset %d missing or empty %s property", ErrInvalidDeletionVector,
+		return fmt.Errorf("%w: DV file %s: blob at offset %d missing or empty %s property", ErrInvalidDeletionVector,
 			dvFile.FilePath(), offset, dvReferencedDataFileProperty)
 	}
 	if referencedDataFile != *manifestReferencedDataFile {
-		return 0, fmt.Errorf("%w: DV file %s: manifest referenced_data_file %q does not match puffin %s %q", ErrInvalidDeletionVector,
+		return fmt.Errorf("%w: DV file %s: manifest referenced_data_file %q does not match puffin %s %q", ErrInvalidDeletionVector,
 			dvFile.FilePath(), *manifestReferencedDataFile, dvReferencedDataFileProperty, referencedDataFile)
 	}
 
@@ -489,7 +436,7 @@ func validateDVBlobMetadata(blob puffin.BlobMetadata, dvFile iceberg.DataFile, o
 	// mandated property; when present it is a second source to cross-check.
 	puffinCardinality, hasPuffinCardinality, err := blobCardinality(blob)
 	if err != nil {
-		return 0, fmt.Errorf("DV file %s: %w", dvFile.FilePath(), err)
+		return fmt.Errorf("DV file %s: %w", dvFile.FilePath(), err)
 	}
 
 	// When both sources are available they must agree. A disagreement means a
@@ -497,7 +444,7 @@ func validateDVBlobMetadata(blob puffin.BlobMetadata, dvFile iceberg.DataFile, o
 	// (e.g. a stale record_count after an incremental merge against a freshly
 	// written blob) — fail fast rather than silently trusting one over the other.
 	if hasPuffinCardinality && manifestCardinality != puffinCardinality {
-		return 0, fmt.Errorf("DV file %s: manifest record_count %d disagrees with puffin cardinality property %d",
+		return fmt.Errorf("DV file %s: manifest record_count %d disagrees with puffin cardinality property %d",
 			dvFile.FilePath(), manifestCardinality, puffinCardinality)
 	}
 
@@ -510,7 +457,7 @@ func validateDVBlobMetadata(blob puffin.BlobMetadata, dvFile iceberg.DataFile, o
 			"dv_file", dvFile.FilePath(), "offset", offset)
 	}
 
-	return manifestCardinality, nil
+	return nil
 }
 
 func indexBlobMetadataByOffset(blobs []puffin.BlobMetadata) map[int64]puffin.BlobMetadata {
@@ -522,21 +469,6 @@ func indexBlobMetadataByOffset(blobs []puffin.BlobMetadata) map[int64]puffin.Blo
 	}
 
 	return indexed
-}
-
-// findBlobMetadataByRange returns the footer entry identified by the
-// manifest's content offset and size. On error it returns a zero-value
-// puffin.BlobMetadata; callers must check the error before reading the value.
-func findBlobMetadataByRange(blobs []puffin.BlobMetadata, offset, size int64) (puffin.BlobMetadata, error) {
-	for _, blob := range blobs {
-		if blob.Offset != offset {
-			continue
-		}
-
-		return validateBlobMetadataSize(blob, offset, size)
-	}
-
-	return puffin.BlobMetadata{}, fmt.Errorf("no blob in puffin footer at offset %d, size %d", offset, size)
 }
 
 func findIndexedBlobMetadataByRange(blobsByOffset map[int64]puffin.BlobMetadata, offset, size int64) (puffin.BlobMetadata, error) {

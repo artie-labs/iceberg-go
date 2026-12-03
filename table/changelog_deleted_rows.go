@@ -70,6 +70,7 @@ func (as *arrowScan) prepareAddedDeleteLoaders(invariants *arrowScanInvariants) 
 
 		return err
 	}
+	dvLoader.directRead = true
 
 	eqLoader, err := newLazyEqualityDeleteLoader(
 		as.fs, invariants.tableSchema, nil, invariants.nameMapping, tasks)

@@ -199,6 +199,7 @@ type lazyPositionDeleteFile struct {
 	targets  map[string]struct{}
 
 	once    sync.Once
+	loaded  atomic.Bool
 	bitmaps map[string]*dv.RoaringPositionBitmap
 	err     error
 }
@@ -343,6 +344,7 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 	}
 
 	cached.once.Do(func() {
+		defer cached.loaded.Store(true)
 		cached.bitmaps, cached.err = readPositionDeleteBitmapsForPaths(
 			ctx, l.fs, cached.dataFile, cached.targets)
 		if cached.err != nil {
@@ -358,9 +360,43 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 	return cached, nil
 }
 
+// maxConcurrentDeleteFileLoads bounds how many delete files of one task are
+// read at the same time. Scan workers already run in parallel, so keep it small.
+const maxConcurrentDeleteFileLoads = 4
+
+// loadDeleteFilesConcurrently runs the loads of not-yet-loaded delete files and
+// waits for all of them. Each load caches its result and error behind its own
+// sync.Once, so callers then walk the files in order to merge and to return the
+// first error. The caller's context is used as is: a shared cancel would cache
+// context.Canceled in sibling files and hide the real error.
+func loadDeleteFilesConcurrently(loads []func()) {
+	if len(loads) < 2 {
+		return
+	}
+
+	var g errgroup.Group
+	g.SetLimit(maxConcurrentDeleteFileLoads)
+	for _, load := range loads {
+		g.Go(func() error {
+			load()
+
+			return nil
+		})
+	}
+	_ = g.Wait()
+}
+
 func (l *lazyPositionDeleteLoader) buildIndex(
 	ctx context.Context, targetPath string, deletePaths []string,
 ) (*dv.RoaringPositionBitmap, error) {
+	var pending []func()
+	for _, path := range deletePaths {
+		if cached := l.files[path]; cached != nil && !cached.loaded.Load() {
+			pending = append(pending, func() { _, _ = l.loadDeleteFile(ctx, path) })
+		}
+	}
+	loadDeleteFilesConcurrently(pending)
+
 	var bitmap *dv.RoaringPositionBitmap
 	owned := false
 	for _, path := range deletePaths {
@@ -463,6 +499,9 @@ type perFileDVBitmaps = map[string]*dv.RoaringPositionBitmap
 // in the scan-scoped cache so tasks sharing a file do not repeat the read.
 type lazyDeletionVectorLoader struct {
 	fs iceio.IO
+	// directRead skips the Puffin footer checks (dv.ReadDVsDirect). Set it
+	// only for reads whose result is not written back to the table.
+	directRead bool
 
 	byDataFile map[string]*lazyDeletionVectorGroup
 }
@@ -511,7 +550,11 @@ func (l *lazyDeletionVectorLoader) load(ctx context.Context, dataFilePath string
 	}
 
 	group.once.Do(func() {
-		bitmaps, err := dv.ReadDVs(ctx, l.fs, group.files)
+		read := dv.ReadDVs
+		if l.directRead {
+			read = dv.ReadDVsDirect
+		}
+		bitmaps, err := read(ctx, l.fs, group.files)
 		if err != nil {
 			group.err = fmt.Errorf("read deletion vectors from %s: %w", group.puffinPath, err)
 
@@ -1633,6 +1676,7 @@ type arrowScan struct {
 
 	useLargeTypes bool
 	concurrency   int
+	unordered     bool
 
 	// deleteMatcher, when set, narrows the rows a merge-on-read delete scan reports; see WithDeleteRowMatcher.
 	deleteMatcher *deleteRowMatcher
@@ -1643,6 +1687,9 @@ type arrowScan struct {
 	// arrowBatchSize, when positive, overrides the table's
 	// read.parquet.batch-size property for this scan's reads.
 	arrowBatchSize int
+	// limitedReadProps, when set, are the table properties for data-file
+	// reads with the batch size shrunk to fit a small row limit.
+	limitedReadProps iceberg.Properties
 
 	// added is nil for a normal scan. A changelog deleted-row read sets it so
 	// rows matched by that snapshot's new deletes are kept.
@@ -1880,6 +1927,9 @@ func newRecordSink(out chan<- enumeratedRecord) *recordSink {
 }
 
 func (s *recordSink) reserve(ctx context.Context) error {
+	if s.credits == nil {
+		return nil
+	}
 	if err := s.credits.acquire(ctx); err != nil {
 		return err
 	}
@@ -1919,7 +1969,11 @@ func (as *arrowScan) prepareToRead(
 		return nil, nil, nil, err
 	}
 
-	rdr, err = src.GetReader(ctx)
+	readCtx := ctx
+	if as.limitedReadProps != nil {
+		readCtx = tblutils.WithTableProperties(ctx, as.limitedReadProps)
+	}
+	rdr, err = src.GetReader(readCtx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -2715,6 +2769,15 @@ func (as *arrowScan) processRecordsWithPlans(
 	)
 
 	for recRdr.Next() {
+		if ctx.Err() != nil {
+			// The scan stopped, for example at its row limit. Do not decode
+			// the rest of the file.
+			if prev != nil {
+				prev.Release()
+			}
+
+			return context.Cause(ctx)
+		}
 		if prev != nil {
 			sink.send(enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
 				Value: prev, Index: idx, Last: false,
@@ -3224,11 +3287,16 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 			}
 		})
 
+	return iterateRecords(ctx, sequenced, deletesPerFile, cancel, rowLimit, cleanup)
+}
+
+// iterateRecords yields batches in the order they arrive on records.
+func iterateRecords(ctx context.Context, records <-chan enumeratedRecord, deletesPerFile perFilePosDeletes, cancel context.CancelCauseFunc, rowLimit int64, cleanup func()) iter.Seq2[arrow.RecordBatch, error] {
 	totalRowCount := int64(0)
 
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		defer func() {
-			for rec := range sequenced {
+			for rec := range records {
 				rec.credits.release()
 				if rec.Record.Value != nil {
 					rec.Record.Value.Release()
@@ -3251,7 +3319,7 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 				}
 
 				return
-			case enum, ok := <-sequenced:
+			case enum, ok := <-records:
 				if !ok {
 					if err := context.Cause(ctx); err != nil {
 						yield(nil, err)
@@ -3333,7 +3401,10 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 		for range numWorkers {
 			go func() {
 				defer wg.Done()
-				sink := newRecordSink(records)
+				sink := &recordSink{out: records}
+				if !as.unordered {
+					sink = newRecordSink(records)
+				}
 				for {
 					if err := sink.reserve(scanCtx); err != nil {
 						return
@@ -3409,6 +3480,11 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 			}
 		}()
 
+		if as.unordered {
+			iterateRecords(scanCtx, records, nil, cancel, as.rowLimit, cleanup)(yield)
+
+			return
+		}
 		createIteratorWithCleanup(scanCtx, uint(numWorkers), records, nil,
 			cancel, as.rowLimit, cleanup)(yield)
 	}
@@ -3466,6 +3542,48 @@ func (as *arrowScan) GetRecordsPerTask(ctx context.Context, tasks []FileScanTask
 	return resultSchema, streams, reads.positionDeletes.release, nil
 }
 
+// minLimitedBatchSize bounds the per-batch overhead of a small limit.
+const minLimitedBatchSize = 1024
+
+// limitedBatchProperties returns props with the Parquet batch size shrunk to
+// fit the row limit, or nil when that does not apply. A row filter or deletes
+// can drop most rows of a file, and then many small batches cost more than a
+// few large ones, so those scans keep the configured size. Only data-file
+// reads use the result: delete files are always read in full.
+func (as *arrowScan) limitedBatchProperties(props iceberg.Properties, tasks []FileScanTask) iceberg.Properties {
+	if as.rowLimit <= 0 || !isAlwaysTrueFilter(as.boundRowFilter) ||
+		as.deleteMatcher != nil || as.existingDeleteBitmaps != nil || as.added != nil {
+		return nil
+	}
+	for _, task := range tasks {
+		if !isAlwaysTrueFilter(task.Residual) || len(task.DeleteFiles) > 0 ||
+			len(task.EqualityDeleteFiles) > 0 || len(task.DeletionVectorFiles) > 0 {
+			return nil
+		}
+	}
+
+	configured := props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)
+	if as.rowLimit >= int64(configured) {
+		return nil
+	}
+	size := max(minLimitedBatchSize, 1<<bits.Len64(uint64(as.rowLimit-1)))
+	if size >= configured {
+		return nil
+	}
+
+	props = maps.Clone(props)
+	if props == nil {
+		props = iceberg.Properties{}
+	}
+	props[ParquetBatchSizeKey] = strconv.Itoa(size)
+
+	return props
+}
+
+func isAlwaysTrueFilter(filter iceberg.BooleanExpression) bool {
+	return filter == nil || filter.Equals(iceberg.AlwaysTrue{})
+}
+
 // taskReads is the state shared by every task read of one scan: the
 // prepared context and the lazily loaded delete files.
 type taskReads struct {
@@ -3497,7 +3615,7 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 		}
 		tableProperties[ParquetBatchSizeKey] = batchSize
 	}
-	for _, key := range []string{ParquetMaxCompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesKey} {
+	for _, key := range []string{ParquetMaxCompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesKey, ParquetCoalesceReadsKey} {
 		if value, ok := as.options[key]; ok {
 			tableProperties = maps.Clone(tableProperties)
 			if tableProperties == nil {
@@ -3521,6 +3639,10 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 
 	if as.rowLimit == 0 || len(tasks) == 0 {
 		return resultSchema, nil, nil
+	}
+	as.limitedReadProps = nil
+	if batchSize == "" {
+		as.limitedReadProps = as.limitedBatchProperties(tableProperties, tasks)
 	}
 
 	if len(tasks) > 1 {
@@ -3546,6 +3668,7 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	if err != nil {
 		return nil, nil, err
 	}
+	dvLoader.directRead = true
 
 	equalityDeleteLoader, err := newLazyEqualityDeleteLoader(
 		as.fs, invariants.tableSchema, nil, invariants.nameMapping, tasks)
