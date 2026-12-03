@@ -184,8 +184,6 @@ func BenchmarkConflictValidationDataFilesExist(b *testing.B) {
 			for i, m := range manifestIdx {
 				referenced[i] = fmt.Sprintf("data-%d.parquet", m*perManifest)
 			}
-			fs.opens.Store(0)
-			fs.bytes.Store(0)
 
 			b.ReportAllocs()
 			b.ResetTimer()

@@ -652,20 +652,14 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 	// serial walk needs are read. A failed read stops the walk after its
 	// window. Its error is dropped only if every path was found in that same
 	// window, because then the result does not depend on the failed manifest.
-	// Which manifests share a window depends on the concurrency limit.
 	limit := manifestMergeConcurrencyLimit(0)
 	for start := 0; start < len(dataManifests); {
 		end := min(start+max(start, 1), start+limit, len(dataManifests))
-		var err error
-		if end-start == 1 {
-			err = scan(dataManifests[start])
-		} else {
-			var g errgroup.Group
-			for _, mf := range dataManifests[start:end] {
-				g.Go(func() error { return scan(mf) })
-			}
-			err = g.Wait()
+		var g errgroup.Group
+		for _, mf := range dataManifests[start:end] {
+			g.Go(func() error { return scan(mf) })
 		}
+		err := g.Wait()
 		if remaining.Load() == 0 {
 			return nil
 		}

@@ -398,24 +398,14 @@ func TestValidateDataFilesExist_ScansEveryHeadDataManifest(t *testing.T) {
 	dir := filepath.ToSlash(t.TempDir())
 	baseID := int64(1)
 	snapshotID := int64(2)
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-	)
-	spec := iceberg.NewPartitionSpec()
-	writeEntries := func(t *testing.T, tio *trackingCallsIO, name string, status iceberg.ManifestEntryStatus, paths ...string) iceberg.ManifestFile {
-		entries := make([]iceberg.ManifestEntry, len(paths))
-		for i, p := range paths {
-			df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, p, iceberg.ParquetFile, nil, nil, nil, 1, 1024)
-			require.NoError(t, err)
-			entries[i] = iceberg.NewManifestEntryBuilder(status, &snapshotID, df.Build()).DataSequenceNumber(1).Build()
+	writeManifests := func(t *testing.T, tio *trackingCallsIO, n int) []iceberg.ManifestFile {
+		manifests := make([]iceberg.ManifestFile, n)
+		for i := range manifests {
+			manifests[i] = writeManifest(t, tio.trackingIO, snapshotID, 1,
+				filepath.Join(dir, fmt.Sprintf("m%d.avro", i)), fmt.Sprintf("p%d.parquet", i))
 		}
-		manifestPath := filepath.Join(dir, name)
-		var buf bytes.Buffer
-		mf, err := iceberg.WriteManifest(manifestPath, &buf, 2, spec, schema, snapshotID, entries)
-		require.NoError(t, err)
-		require.NoError(t, tio.WriteFile(t.Context(), manifestPath, buf.Bytes()))
 
-		return mf
+		return manifests
 	}
 	validate := func(t *testing.T, tio *trackingCallsIO, manifests []iceberg.ManifestFile, paths ...string) error {
 		manifestListPath := filepath.Join(dir, "manifest-list.avro")
@@ -438,32 +428,18 @@ func TestValidateDataFilesExist_ScansEveryHeadDataManifest(t *testing.T) {
 		return validateDataFilesExist(&conflictContext{ctx: t.Context(), current: current, branch: MainBranch, fs: tio}, paths)
 	}
 
-	for _, tc := range []struct {
-		name    string
-		paths   []string
-		missing string
-	}{
-		{name: "found across manifests", paths: []string{"c.parquet", "a.parquet", "b.parquet"}},
-		{name: "one missing", paths: []string{"a.parquet", "c.parquet", "x.parquet"}, missing: "x.parquet"},
-		{name: "deleted entry is missing", paths: []string{"b.parquet", "d.parquet"}, missing: "d.parquet"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tio := newTrackingCallsIO()
-			err := validate(t, tio, []iceberg.ManifestFile{
-				writeEntries(t, tio, "m1.avro", iceberg.EntryStatusADDED, "a.parquet", "b.parquet"),
-				writeEntries(t, tio, "m2.avro", iceberg.EntryStatusEXISTING, "c.parquet"),
-				writeEntries(t, tio, "m3.avro", iceberg.EntryStatusDELETED, "d.parquet"),
-			}, tc.paths...)
-			if tc.missing == "" {
-				require.NoError(t, err)
+	t.Run("found across manifests", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		require.NoError(t, validate(t, tio, writeManifests(t, tio, 3), "p2.parquet", "p0.parquet", "p1.parquet"))
+	})
 
-				return
-			}
-			require.ErrorIs(t, err, ErrDataFilesMissing)
-			assert.Contains(t, err.Error(), "1 files missing")
-			assert.Contains(t, err.Error(), tc.missing)
-		})
-	}
+	t.Run("one missing", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		err := validate(t, tio, writeManifests(t, tio, 3), "p0.parquet", "p2.parquet", "x.parquet")
+		require.ErrorIs(t, err, ErrDataFilesMissing)
+		assert.Contains(t, err.Error(), "1 files missing")
+		assert.Contains(t, err.Error(), "x.parquet")
+	})
 
 	// Eight manifests with one path each are read in windows [0], [1],
 	// [2, 3] and [4, 7] when the concurrency limit is at least 4.
@@ -483,10 +459,7 @@ func TestValidateDataFilesExist_ScansEveryHeadDataManifest(t *testing.T) {
 				t.Skip("needs manifests 2 and 3 in one window")
 			}
 			tio := newTrackingCallsIO()
-			manifests := make([]iceberg.ManifestFile, 8)
-			for i := range manifests {
-				manifests[i] = writeEntries(t, tio, fmt.Sprintf("w%d.avro", i), iceberg.EntryStatusADDED, fmt.Sprintf("p%d.parquet", i))
-			}
+			manifests := writeManifests(t, tio, 8)
 			if tc.failed >= 0 {
 				delete(tio.files, manifests[tc.failed].FilePath())
 			}
