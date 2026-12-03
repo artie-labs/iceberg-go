@@ -1263,3 +1263,41 @@ func (s *RollingDataWriterTestSuite) TestConcurrentAddDuringStreamErrorLeaksNoth
 	s.Require().Zero(checked.CurrentAlloc(),
 		"no record may be stranded when a send completes after stream's shutdown drain")
 }
+
+func (s *RollingDataWriterTestSuite) TestCloseAllFinalizesWritersConcurrently() {
+	limit := closeAllConcurrency()
+
+	s.Run("overlaps closes up to the limit", func() {
+		fs := &slowCloseFS{release: make(chan struct{})}
+		factory, _ := openPartitionWriters(s.T(), fs, limit+3)
+
+		done := make(chan error, 1)
+		go func() { done <- factory.closeAll() }()
+		released := false
+		defer func() {
+			if !released {
+				close(fs.release)
+				<-done
+			}
+		}()
+
+		s.Require().Eventually(func() bool { return fs.inFlight.Load() == int64(limit) },
+			5*time.Second, time.Millisecond, "closes ran one at a time")
+		close(fs.release)
+		released = true
+
+		s.Require().NoError(<-done)
+		s.Equal(int64(limit), fs.peak.Load())
+		s.Equal(int64(limit+3), fs.closed.Load())
+	})
+
+	s.Run("returns the first error in writer order and closes every writer", func() {
+		fs := &slowCloseFS{delay: time.Millisecond, failOn: "/p00"}
+		factory, _ := openPartitionWriters(s.T(), fs, limit+3)
+
+		err := factory.closeAll()
+		s.Require().ErrorContains(err, "upload failed")
+		s.Contains(err.Error(), "/p000/")
+		s.Equal(int64(limit+3), fs.closed.Load())
+	})
+}

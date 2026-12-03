@@ -33,9 +33,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/config"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrWriterClosed is returned when records are added to a writer after its
@@ -823,17 +825,34 @@ func (r *RollingDataWriter) abortAndWait() {
 	r.wg.Wait()
 }
 
+// closeAll finalizes up to closeAllConcurrency writers at a time, so the last
+// row group and upload of each partition overlap instead of running one after
+// another. It returns the first error in writer order.
 func (w *writerFactory) closeAll() error {
 	defer w.stopCount()
 	writers := w.writerList()
-	var err error
-	for _, writer := range writers {
-		if closeErr := writer.closeAndWait(); closeErr != nil && err == nil {
-			err = closeErr
+	errs := make([]error, len(writers))
+	var g errgroup.Group
+	g.SetLimit(closeAllConcurrency())
+	for i, writer := range writers {
+		g.Go(func() error {
+			errs[i] = writer.closeAndWait()
+
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
 
-	return err
+	return nil
+}
+
+func closeAllConcurrency() int {
+	return max(1, config.EnvConfig.MaxWorkers*2)
 }
 
 func (w *writerFactory) abortAll() {
