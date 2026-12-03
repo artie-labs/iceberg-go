@@ -887,3 +887,57 @@ func BenchmarkArrowScanOneTaskReadAhead(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkArrowScanRowGroupAllMatch(b *testing.B) {
+	const rowGroups, rowsPerGroup = 4, ParquetBatchSizeDefault
+	metadata, fs, tasks, _, rowCount := benchmarkSplitParquetScanWithRowGroups(b, rowGroups, rowsPerGroup)
+	schema := metadata.CurrentSchema()
+
+	for _, tc := range []struct {
+		name     string
+		minID    int64
+		wantRows int64
+	}{
+		{name: "all_groups_match", minID: 0, wantRows: rowCount},
+		{name: "half_pruned_half_match", minID: rowCount / 2, wantRows: rowCount / 2},
+		{name: "boundary_inside_group", minID: rowCount/2 + rowsPerGroup/2, wantRows: rowCount/2 - rowsPerGroup/2},
+	} {
+		filter, err := iceberg.BindExpr(schema,
+			iceberg.GreaterThanEqual(iceberg.Reference("id"), tc.minID), true)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				scan := &arrowScan{
+					fs:              fs,
+					metadata:        metadata,
+					scanSchema:      schema,
+					projectedSchema: schema,
+					boundRowFilter:  filter,
+					caseSensitive:   true,
+					rowLimit:        -1,
+					concurrency:     1,
+				}
+				_, records, err := scan.GetRecords(b.Context(), tasks)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				var rows int64
+				for record, err := range records {
+					if err != nil {
+						b.Fatal(err)
+					}
+					rows += record.NumRows()
+					record.Release()
+				}
+				if rows != tc.wantRows {
+					b.Fatalf("unexpected row count: got %d, want %d", rows, tc.wantRows)
+				}
+			}
+		})
+	}
+}
