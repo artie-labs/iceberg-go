@@ -32,6 +32,7 @@ import (
 	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 func TestSpecURL(t *testing.T) {
@@ -781,7 +782,7 @@ func TestMain(m *testing.M) {
 		return
 	}
 
-	os.Exit(m.Run())
+	goleak.VerifyTestMain(m)
 }
 
 const icebergCLISubprocessEnv = "ICEBERG_CLI_TEST_SUBPROCESS"
