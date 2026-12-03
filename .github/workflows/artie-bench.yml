@@ -118,7 +118,6 @@ jobs:
       BASE_REF: ${{ github.base_ref || inputs.base }}
       SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$'
       PKGS: ./table/ ./table/dv/ ./table/compaction/ ./internal/
-      RECHECK: ${{ runner.temp }}/recheck.txt
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -163,6 +162,8 @@ jobs:
     # benchmarks run again here, base and head alternating, and only a
     # regression that shows up again fails the job.
     - name: Verdict
+      env:
+        RECHECK: ${{ runner.temp }}/recheck.txt
       run: |
         set -o pipefail
         if benchstat -format csv "base=$RUNNER_TEMP/base.txt" "head=$RUNNER_TEMP/head.txt" |
