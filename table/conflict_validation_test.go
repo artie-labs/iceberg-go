@@ -1172,3 +1172,40 @@ func TestConflictValidationReadsManifestsWithoutSnapshotID(t *testing.T) {
 		assert.Equal(t, []string{dataPath}, visited)
 	})
 }
+
+func TestDynamicOverwriteConflictsReadsManifestsWithOnlyDeletedFiles(t *testing.T) {
+	t.Run("concurrent removal through a manifest without added files", func(t *testing.T) {
+		tio := newTrackingCallsIO()
+		dir := filepath.ToSlash(t.TempDir())
+		baseID, peerID := int64(1), int64(2)
+		basePath := filepath.Join(dir, "base-manifest.avro")
+		peerPath := filepath.Join(dir, "peer-manifest.avro")
+		peerListPath := filepath.Join(dir, "peer-list.avro")
+		removedData := filepath.Join(dir, "removed.parquet")
+
+		baseMF := writeManifest(t, tio.trackingIO, baseID, 1, basePath, removedData)
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		var buf bytes.Buffer
+		cnt := &internal.CountingWriter{W: &buf}
+		writer, err := iceberg.NewManifestWriter(2, cnt, *iceberg.UnpartitionedSpec, schema, peerID)
+		require.NoError(t, err)
+		for entry, err := range baseMF.Entries(t.Context(), tio.trackingIO, false) {
+			require.NoError(t, err)
+			require.NoError(t, writer.Delete(entry))
+		}
+		peerMF, err := writer.ToManifestFile(peerPath, cnt.Count)
+		require.NoError(t, err)
+		require.False(t, peerMF.HasAddedFiles())
+		require.NoError(t, tio.trackingIO.WriteFile(t.Context(), peerPath, buf.Bytes()))
+		writeManifestList(t, tio.trackingIO, peerID, peerListPath, []iceberg.ManifestFile{peerMF})
+
+		cc := &conflictContext{
+			ctx:        t.Context(),
+			fs:         &conflictValidationStatIO{trackingCallsIO: tio},
+			concurrent: []Snapshot{{SnapshotID: peerID, ManifestList: peerListPath}},
+		}
+		require.ErrorIs(t, validateDynamicOverwriteConflicts(cc, 0, true, nil, true), ErrConflictingDataFiles)
+	})
+}
