@@ -226,11 +226,14 @@ func (b *RoaringPositionBitmap) Serialize(w io.Writer) error {
 	}
 	slices.Sort(keys)
 
-	if err := binary.Write(w, binary.LittleEndian, int64(len(keys))); err != nil {
+	var scratch [8]byte
+	binary.LittleEndian.PutUint64(scratch[:], uint64(len(keys)))
+	if _, err := w.Write(scratch[:]); err != nil {
 		return fmt.Errorf("write bitmap count: %w", err)
 	}
 	for _, key := range keys {
-		if err := binary.Write(w, binary.LittleEndian, key); err != nil {
+		binary.LittleEndian.PutUint32(scratch[:4], key)
+		if _, err := w.Write(scratch[:4]); err != nil {
 			return fmt.Errorf("write key %d: %w", key, err)
 		}
 		if _, err := b.bitmaps[key].WriteTo(w); err != nil {

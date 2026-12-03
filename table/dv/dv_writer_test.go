@@ -19,7 +19,9 @@ package dv
 
 import (
 	"context"
+	"fmt"
 	stdfs "io/fs"
+	"slices"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -544,6 +546,71 @@ func TestDVWriterFlushUnknownSpecID(t *testing.T) {
 
 	_, openErr := fs.Open(context.Background(), location)
 	assert.ErrorIs(t, openErr, stdfs.ErrNotExist)
+}
+
+// Flush serializes large bitmaps on goroutines and small ones inline; blobs
+// must still land in insertion order with the right positions.
+func TestDVWriterFlushMixedSizes(t *testing.T) {
+	stepped := func(base uint64, n int) []uint64 {
+		out := make([]uint64, n)
+		for i := range out {
+			out[i] = base + uint64(i)*32
+		}
+
+		return out
+	}
+	seed := NewRoaringPositionBitmap()
+	seed.SetRange(0, 200_000)
+	seed.RunLengthEncode()
+	contiguous := make([]uint64, 200_000)
+	for i := range contiguous {
+		contiguous[i] = uint64(i)
+	}
+
+	cases := []struct {
+		name      string
+		positions []uint64
+		load      bool
+		large     bool
+	}{
+		{name: "tiny", positions: []uint64{1, 5, 9}},
+		{name: "sparse", positions: stepped(0, 5000), large: true},
+		{name: "loaded run", positions: contiguous, load: true},
+		{name: "high key", positions: stepped(1<<32, 5000), large: true},
+		{name: "tiny after", positions: []uint64{7}},
+	}
+
+	fs := newTestFS()
+	w := NewDVWriter(fs, unpartitionedResolver())
+	for i, tc := range cases {
+		path := fmt.Sprintf("s3://bucket/data/file-%d.parquet", i)
+		if tc.load {
+			w.Load(path, seed, 0, nil)
+		} else {
+			positions := make([]int64, len(tc.positions))
+			for j, pos := range tc.positions {
+				positions[j] = int64(pos)
+			}
+			require.NoError(t, w.Add(path, positions, 0, nil))
+		}
+		assert.Equal(t, tc.large, w.entries[path].bitmap.serializedSize() >= minParallelDVBytes)
+	}
+
+	dataFiles, err := w.Flush(t.Context(), "mem://test/mixed-dv.puffin")
+	require.NoError(t, err)
+	require.Len(t, dataFiles, len(cases))
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			df := dataFiles[i]
+			assert.Equal(t, fmt.Sprintf("s3://bucket/data/file-%d.parquet", i), *df.ReferencedDataFile())
+			assert.Equal(t, int64(len(tc.positions)), df.Count())
+
+			bm, err := ReadDV(t.Context(), fs, df)
+			require.NoError(t, err)
+			assert.Equal(t, tc.positions, slices.Collect(bm.Positions()))
+		})
+	}
 }
 
 func verifyDVReadBack(t *testing.T, fs iceio.IO, df iceberg.DataFile) {
