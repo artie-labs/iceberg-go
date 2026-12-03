@@ -2408,6 +2408,19 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 	return true, nil
 }
 
+// allMatch reports whether rg's statistics prove that every row matches the
+// record filter. It is false when a filter column has no field ID in the file.
+func (c *RowGroupChecker) allMatch(rg int, rgMeta *metadata.RowGroupMetaData) bool {
+	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
+		return false
+	}
+	if rgMeta == nil {
+		rgMeta = c.fileMeta.RowGroup(rg)
+	}
+
+	return c.tester.AllMatch(rgMeta, c.allMatchCols)
+}
+
 type wrapPqArrowReader struct {
 	*pqarrow.FileReader
 	rowGroupInfos []parquetRowGroupInfo
@@ -2543,6 +2556,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		if rowGroupTester.Survivors != nil {
 			*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
 		}
+		var proven []bool
+		if rowGroupTester.Matched != nil {
+			proven = make([]bool, numRg)
+		}
 
 		rangeStart := rowGroupTester.Start
 		rangeEnd := rangeStart + rowGroupTester.Length
@@ -2594,6 +2611,9 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 				*rowGroupTester.Survivors = append(*rowGroupTester.Survivors,
 					RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
 			}
+			if proven != nil {
+				proven[rg] = checker.allMatch(rg, rgMeta)
+			}
 		}
 
 		if rowGroupTester.RowFilter != nil && rowFilterPays(fileMeta, cols, nil, rgList) {
@@ -2606,8 +2626,8 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 			}
 		}
 
-		if rowGroupTester.Matched != nil {
-			*rowGroupTester.Matched = checker.matchedSpans((*rowGroupTester.Matched)[:0], rgList)
+		if proven != nil {
+			*rowGroupTester.Matched = matchedSpans((*rowGroupTester.Matched)[:0], fileMeta, rgList, proven)
 		}
 
 		// No group was skipped: emitted rows are contiguous from zero, so drop
@@ -2624,18 +2644,13 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	return w.GetRecordReader(ctx, cols, rgList)
 }
 
-// matchedSpans appends to spans the groups of rgList that AllMatch proves, in
-// emitted-row positions, adjacent spans merged. It proves none when a filter
-// column has no field ID in the file.
-func (c *RowGroupChecker) matchedSpans(spans []RowGroupSpan, rgList []int) []RowGroupSpan {
-	if len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
-		return spans
-	}
+// matchedSpans appends to spans the proven groups of rgList, in emitted-row
+// positions, adjacent spans merged.
+func matchedSpans(spans []RowGroupSpan, meta *metadata.FileMetaData, rgList []int, proven []bool) []RowGroupSpan {
 	var readRows int64
 	for _, rg := range rgList {
-		rgMeta := c.fileMeta.RowGroup(rg)
-		numRows := rgMeta.NumRows()
-		if c.tester.AllMatch(rgMeta, c.allMatchCols) {
+		numRows := meta.RowGroups[rg].GetNumRows()
+		if proven[rg] {
 			if n := len(spans); n > 0 && spans[n-1].FirstRowPos+spans[n-1].NumRows == readRows {
 				spans[n-1].NumRows += numRows
 			} else {
