@@ -425,7 +425,11 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 			}
 		}
 		hi := min(end-base, uint64(1)<<32)
-		if lo >= hi || bm.CardinalityInRange(lo, hi) == 0 {
+		if lo >= hi {
+			continue
+		}
+		card := bm.CardinalityInRange(lo, hi)
+		if card == 0 {
 			continue
 		}
 
@@ -434,15 +438,63 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 			memory.Set(out, 0xFF)
 		}
 
-		it := bm.Iterator()
+		if card < 512 || card*16 <= hi-lo {
+			it := bm.Iterator()
+			it.AdvanceIfNeeded(uint32(lo))
+			for it.HasNext() {
+				pos := uint64(it.Next())
+				if pos >= hi {
+					break
+				}
+				clearPos(out, base+pos-start)
+			}
+
+			continue
+		}
+
+		// The single-value iterator is fast on a 64Ki chunk with at most 4096
+		// values, which roaring stores as an array unless run encoded. Larger
+		// chunks are bitmap or run containers: they go into window, and a copy
+		// clipped with And is drained in batches. One iterator serves all
+		// chunks, because each new iterator seeks from the first container.
+		var window *roaring.Bitmap
+		it := &roaring.IntIterator{}
+		it.Initialize(bm)
 		it.AdvanceIfNeeded(uint32(lo))
-		for it.HasNext() {
-			pos := uint64(it.Next())
-			if pos >= hi {
+		pos, ok := uint64(it.Next()), true
+		for ok && pos < hi {
+			chunk := pos >> 16 << 16
+			from := max(chunk, lo)
+			limit := min(chunk+1<<16, hi)
+			n := bm.CardinalityInRange(from, limit)
+			if n < 512 || (n <= 4096 && bm.CardinalityInRange(chunk, chunk+1<<16) <= 4096) {
+				clearPos(out, base+pos-start)
+				pos, ok = clearUntil(out, it, limit, base, start)
+
+				continue
+			}
+			if window == nil {
+				window = roaring.New()
+			}
+			window.AddRange(from, limit)
+			if limit == hi {
 				break
 			}
-			offset := base + pos - start
-			out[offset>>3] &^= byte(1 << (offset & 7))
+			it.AdvanceIfNeeded(uint32(limit))
+			if ok = it.HasNext(); ok {
+				pos = uint64(it.Next())
+			}
+		}
+		if window == nil {
+			continue
+		}
+
+		many := roaring.And(bm, window).ManyIterator()
+		var buf [512]uint32
+		for n := many.NextMany(buf[:]); n > 0; n = many.NextMany(buf[:]) {
+			for _, pos := range buf[:n] {
+				clearPos(out, base+uint64(pos)-start)
+			}
 		}
 	}
 
@@ -453,4 +505,22 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 	}
 
 	return out
+}
+
+// clearUntil clears deletes below limit from out. It returns the first delete
+// at or after limit, which it has taken from the iterator.
+func clearUntil(out []byte, it *roaring.IntIterator, limit, base, start uint64) (uint64, bool) {
+	for it.HasNext() {
+		pos := uint64(it.Next())
+		if pos >= limit {
+			return pos, true
+		}
+		clearPos(out, base+pos-start)
+	}
+
+	return 0, false
+}
+
+func clearPos(out []byte, offset uint64) {
+	out[offset>>3] &^= byte(1 << (offset & 7))
 }
