@@ -1596,6 +1596,12 @@ func filterRecords(ctx context.Context, recordFilter expr.Expression) recProcess
 		}
 		defer mask.Release()
 
+		if maskSelectsAll(mask, rec.NumRows()) {
+			rec.Retain()
+
+			return rec, nil
+		}
+
 		result, err := compute.Filter(ctx, input, mask, *compute.DefaultFilterOptions())
 		if err != nil {
 			return nil, err
@@ -1603,6 +1609,17 @@ func filterRecords(ctx context.Context, recordFilter expr.Expression) recProcess
 
 		return result.(*compute.RecordDatum).Value, nil
 	}
+}
+
+// maskSelectsAll reports whether mask is a null-free boolean array that
+// selects every row, so the batch can pass through without compute.Filter.
+func maskSelectsAll(mask compute.Datum, numRows int64) bool {
+	m, ok := mask.(*compute.ArrayDatum)
+	if !ok || numRows == 0 || m.Value.DataType().ID() != arrow.BOOL || m.Value.NullN() != 0 || int64(m.Value.Len()) != numRows {
+		return false
+	}
+
+	return int64(bitutil.CountSetBits(m.Value.Buffers()[1].Bytes(), m.Value.Offset(), m.Value.Len())) == numRows
 }
 
 type arrowScan struct {
