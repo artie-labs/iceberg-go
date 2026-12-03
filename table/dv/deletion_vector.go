@@ -74,6 +74,7 @@ const (
 //   - CRC-32 (4 bytes, big-endian): checksum over magic + bitmap
 //
 // If expectedCardinality >= 0, the bitmap's cardinality is validated against it.
+// The returned bitmap shares memory with data; see DeserializeRoaringPositionBitmap.
 func DeserializeDV(data []byte, expectedCardinality int64) (*RoaringPositionBitmap, error) {
 	if len(data) < dvMinSize {
 		return nil, fmt.Errorf("deletion vector payload too short: %d bytes (minimum %d)", len(data), dvMinSize)
