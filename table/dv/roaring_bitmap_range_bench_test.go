@@ -59,11 +59,6 @@ func BenchmarkKeepMaskForRange(b *testing.B) {
 		start     uint64 = 4_000_007
 		batchSize uint64 = 131_072
 	)
-	setEvery := func(bitmap *RoaringPositionBitmap, from, to, every uint64) {
-		for pos := from; pos < to; pos += every {
-			bitmap.Set(pos)
-		}
-	}
 	uniform := func(every uint64) func(*RoaringPositionBitmap) {
 		return func(bitmap *RoaringPositionBitmap) { setEvery(bitmap, 0, fileRows, every) }
 	}

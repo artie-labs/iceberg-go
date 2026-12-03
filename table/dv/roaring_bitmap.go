@@ -446,8 +446,7 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 				if pos >= hi {
 					break
 				}
-				offset := base + pos - start
-				out[offset>>3] &^= byte(1 << (offset & 7))
+				clearPos(out, base+pos-start)
 			}
 
 			continue
@@ -469,8 +468,7 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 			limit := min(chunk+1<<16, hi)
 			n := bm.CardinalityInRange(from, limit)
 			if n < 512 || (n <= 4096 && bm.CardinalityInRange(chunk, chunk+1<<16) <= 4096) {
-				offset := base + pos - start
-				out[offset>>3] &^= byte(1 << (offset & 7))
+				clearPos(out, base+pos-start)
 				pos, ok = clearUntil(out, it, limit, base, start)
 
 				continue
@@ -495,8 +493,7 @@ func (b *RoaringPositionBitmap) KeepMaskForRange(start, end uint64) []byte {
 		var buf [512]uint32
 		for n := many.NextMany(buf[:]); n > 0; n = many.NextMany(buf[:]) {
 			for _, pos := range buf[:n] {
-				offset := base + uint64(pos) - start
-				out[offset>>3] &^= byte(1 << (offset & 7))
+				clearPos(out, base+uint64(pos)-start)
 			}
 		}
 	}
@@ -518,9 +515,12 @@ func clearUntil(out []byte, it *roaring.IntIterator, limit, base, start uint64) 
 		if pos >= limit {
 			return pos, true
 		}
-		offset := base + pos - start
-		out[offset>>3] &^= byte(1 << (offset & 7))
+		clearPos(out, base+pos-start)
 	}
 
 	return 0, false
+}
+
+func clearPos(out []byte, offset uint64) {
+	out[offset>>3] &^= byte(1 << (offset & 7))
 }

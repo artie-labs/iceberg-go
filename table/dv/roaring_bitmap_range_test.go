@@ -57,11 +57,6 @@ func TestKeepMaskForRange(t *testing.T) {
 func TestKeepMaskForRangeDense(t *testing.T) {
 	const boundary uint64 = 1 << 32
 
-	setEvery := func(bitmap *RoaringPositionBitmap, from, to, every uint64) {
-		for pos := from; pos < to; pos += every {
-			bitmap.Set(pos)
-		}
-	}
 	for _, tc := range []struct {
 		name   string
 		start  uint64
@@ -150,6 +145,12 @@ func TestKeepMaskForRangeRandomized(t *testing.T) {
 			}
 			assertKeepMaskForRange(t, bitmap, base, length)
 		}
+	}
+}
+
+func setEvery(bitmap *RoaringPositionBitmap, from, to, every uint64) {
+	for pos := from; pos < to; pos += every {
+		bitmap.Set(pos)
 	}
 }
 
