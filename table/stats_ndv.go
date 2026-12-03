@@ -100,8 +100,10 @@ func (t Table) ComputeNDVs(ctx context.Context, snapshotID int64, columns ...str
 		names = append(names, f.Name)
 	}
 
-	arrowSchema, records, err := t.Scan(pinned, WithSelectedFields(names...)).
-		ToArrowRecords(ctx)
+	scan := t.Scan(pinned, WithSelectedFields(names...))
+	defer scan.Close()
+
+	arrowSchema, records, err := scan.ToArrowRecords(ctx)
 	if err != nil {
 		return NDVStats{}, fmt.Errorf("compute NDVs: %w", err)
 	}
