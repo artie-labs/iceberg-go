@@ -1262,6 +1262,7 @@ func TestAuthHeader(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
+	defer srv.Close()
 
 	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
@@ -1301,7 +1302,7 @@ func TestAuthHeader(t *testing.T) {
 	cat, err := NewCatalog(context.Background(), "rest", srv.URL,
 		WithCredential("client:secret"))
 	require.NoError(t, err)
-	assert.NotNil(t, cat)
+	defer cat.Close()
 
 	// Verify default headers (excluding Authorization, which is now set per-request).
 	require.IsType(t, (*sessionTransport)(nil), cat.cl.Transport)
@@ -1322,6 +1323,7 @@ func TestAuthUriHeader(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
+	defer srv.Close()
 
 	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
@@ -1363,7 +1365,7 @@ func TestAuthUriHeader(t *testing.T) {
 	cat, err := NewCatalog(context.Background(), "rest", srv.URL,
 		WithCredential("client:secret"), WithAuthURI(authUri.JoinPath("auth-token-url")))
 	require.NoError(t, err)
-	assert.NotNil(t, cat)
+	defer cat.Close()
 
 	require.IsType(t, (*sessionTransport)(nil), cat.cl.Transport)
 	assert.Equal(t, http.Header{
