@@ -34,9 +34,13 @@ func BenchmarkDVWriterFlush(b *testing.B) {
 		shape            string
 		files, positions int
 	}{
-		{"sparse", 1, 100_000}, {"sparse", 16, 100_000}, {"sparse", 64, 100_000},
-		{"sparse", 64, 10}, {"sparse", 1024, 10},
-		{"contiguous", 64, 100_000}, {"contiguous", 1024, 100_000},
+		{"sparse", 1, 100_000},
+		{"sparse", 16, 100_000},
+		{"sparse", 64, 100_000},
+		{"sparse", 64, 10},
+		{"sparse", 1024, 10},
+		{"contiguous", 64, 100_000},
+		{"contiguous", 1024, 100_000},
 	} {
 		b.Run(fmt.Sprintf("%s/files=%d/positions=%d", tt.shape, tt.files, tt.positions), func(b *testing.B) {
 			bitmaps := make([]*RoaringPositionBitmap, tt.files)
