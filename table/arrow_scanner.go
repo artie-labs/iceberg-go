@@ -2857,14 +2857,9 @@ func (as *arrowScan) processRecordsWithPlans(
 
 	for rec := range decodedBatches(ctx, recRdr, sink.readAhead) {
 		if ctx.Err() != nil {
-			// The scan stopped, for example at its row limit. Do not decode
-			// the rest of the file.
 			rec.Release()
-			if prev != nil {
-				prev.Release()
-			}
 
-			return context.Cause(ctx)
+			break
 		}
 		if prev != nil {
 			sink.send(enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
@@ -2883,8 +2878,8 @@ func (as *arrowScan) processRecordsWithPlans(
 	}
 
 	if ctx.Err() != nil {
-		// Read-ahead stops early once the scan stops, so prev may not be the
-		// file's last batch.
+		// The scan stopped, for example at its row limit. Do not decode the
+		// rest of the file; prev may not be its last batch.
 		if prev != nil {
 			prev.Release()
 		}
@@ -3540,7 +3535,7 @@ func (as *arrowScan) recordBatchesFromTasksAndDeletes(ctx context.Context, tasks
 // cleanup run when iteration ends chosen by the caller. tasks start at
 // loaderOffset in the task slice positionDeleteLoader was built from.
 // readAhead decodes each file's next batch while the current one is
-// processed, on a second goroutine per worker.
+// processed, on a second goroutine per file.
 func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileScanTask, loaderOffset int, positionDeleteLoader *lazyPositionDeleteLoader, dvLoader *lazyDeletionVectorLoader, equalityDeleteLoader *lazyEqualityDeleteLoader, invariants *arrowScanInvariants, cleanup func(), readAhead bool) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		extSet := substrait.NewExtensionSet()

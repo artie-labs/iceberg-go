@@ -32,7 +32,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newReadAheadTestReader(t *testing.T, mem memory.Allocator, batches int) array.RecordReader {
+var errTestRead = errors.New("test read failed")
+
+// testBatchReader counts Next calls, signals each decoded batch on decoded
+// and fails on Next call failAt when it is positive.
+type testBatchReader struct {
+	array.RecordReader
+	nexts   int
+	failAt  int
+	decoded chan struct{}
+}
+
+func newTestBatchReader(t *testing.T, mem memory.Allocator, batches, failAt int) *testBatchReader {
 	t.Helper()
 
 	schema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
@@ -51,28 +62,7 @@ func newReadAheadTestReader(t *testing.T, mem memory.Allocator, batches int) arr
 		rec.Release()
 	}
 
-	return rdr
-}
-
-var errTestRead = errors.New("test read failed")
-
-// testBatchReader counts Next calls, signals each decoded batch on decoded
-// and fails on Next call failAt when it is positive.
-type testBatchReader struct {
-	array.RecordReader
-	nexts   int
-	failAt  int
-	decoded chan struct{}
-}
-
-func newTestBatchReader(t *testing.T, mem memory.Allocator, batches, failAt int) *testBatchReader {
-	t.Helper()
-
-	return &testBatchReader{
-		RecordReader: newReadAheadTestReader(t, mem, batches),
-		failAt:       failAt,
-		decoded:      make(chan struct{}, batches),
-	}
+	return &testBatchReader{RecordReader: rdr, failAt: failAt, decoded: make(chan struct{}, batches)}
 }
 
 func (r *testBatchReader) Next() bool {
