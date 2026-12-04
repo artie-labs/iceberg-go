@@ -253,7 +253,7 @@ func writePhysicalTypeKey(builder *strings.Builder, typ iceberg.Type) {
 		}
 		builder.WriteByte('s')
 		builder.WriteByte('{')
-		for _, field := range t.Fields() {
+		for _, field := range t.FieldList {
 			writePhysicalFieldKey(builder, field)
 		}
 		builder.WriteByte('}')
