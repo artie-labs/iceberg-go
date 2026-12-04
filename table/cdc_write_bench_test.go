@@ -135,18 +135,18 @@ func (g *cdcGen) batch(n int, batchNo int64) (upserts, keys arrow.RecordBatch) {
 	return up.NewRecordBatch(), kb.NewRecordBatch()
 }
 
-func oneBatch(rec arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {
+func cdcOneBatch(rec arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) { yield(rec, nil) }
 }
 
-// commitBatch writes upserts as data files and keys as equality deletes,
+// cdcCommitBatch writes upserts as data files and keys as equality deletes,
 // then commits both in one snapshot. The returned duration covers only the
 // snapshot production and catalog commit.
-func commitBatch(ctx context.Context, tbl *table.Table, upserts, keys arrow.RecordBatch) (*table.Table, time.Duration, error) {
+func cdcCommitBatch(ctx context.Context, tbl *table.Table, upserts, keys arrow.RecordBatch) (*table.Table, time.Duration, error) {
 	defer keys.Release()
 
 	var data []iceberg.DataFile
-	for df, err := range table.WriteRecords(ctx, tbl, upserts.Schema(), oneBatch(upserts)) {
+	for df, err := range table.WriteRecords(ctx, tbl, upserts.Schema(), cdcOneBatch(upserts)) {
 		if err != nil {
 			return nil, 0, err
 		}
@@ -157,7 +157,7 @@ func commitBatch(ctx context.Context, tbl *table.Table, upserts, keys arrow.Reco
 	var dels []iceberg.DataFile
 	if keys.NumRows() > 0 {
 		var err error
-		if dels, err = tx.WriteEqualityDeletes(ctx, []int{1}, oneBatch(keys)); err != nil {
+		if dels, err = tx.WriteEqualityDeletes(ctx, []int{1}, cdcOneBatch(keys)); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -190,7 +190,7 @@ func TestCDCWriteReplay(t *testing.T) {
 		}
 		up, keys := gen.batch(n, batchNo)
 		var err error
-		tbl, _, err = commitBatch(ctx, tbl, up, keys)
+		tbl, _, err = cdcCommitBatch(ctx, tbl, up, keys)
 		require.NoError(t, err)
 	}
 
@@ -235,14 +235,14 @@ func BenchmarkCDCWrite(b *testing.B) {
 			gen := newCDCGen(b)
 			up, keys := gen.batch(seedRows, 0)
 			var err error
-			tbl, _, err = commitBatch(ctx, tbl, up, keys)
+			tbl, _, err = cdcCommitBatch(ctx, tbl, up, keys)
 			require.NoError(b, err)
 			b.StartTimer()
 
 			for c := range int64(commits) {
 				up, keys := gen.batch(events, c+1)
 				var d time.Duration
-				tbl, d, err = commitBatch(ctx, tbl, up, keys)
+				tbl, d, err = cdcCommitBatch(ctx, tbl, up, keys)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -253,7 +253,7 @@ func BenchmarkCDCWrite(b *testing.B) {
 
 		slices.Sort(lat)
 		pct := func(q int) float64 {
-			i := min(len(lat)*q/100, len(lat)-1)
+			i := (len(lat)*q+99)/100 - 1
 
 			return float64(lat[i].Microseconds()) / 1000
 		}
