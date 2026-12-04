@@ -208,6 +208,15 @@ const (
 	WriteDeleteTargetFileSizeBytesKey     = "write.delete.target-file-size-bytes"
 	WriteDeleteTargetFileSizeBytesDefault = 64 * 1024 * 1024 // 64 MB
 
+	// WriteFanoutMaxLiveWritersKey caps the partition writers a fanout write
+	// keeps open at once, raised to the number of write workers if that is
+	// larger. The least recently used writer is closed to make room, so input
+	// that cycles through more partitions than the cap writes about one file
+	// per partition per pass instead of one per partition. A value <= 0, the
+	// default, means no cap.
+	WriteFanoutMaxLiveWritersKey     = "write.fanout.max-live-writers"
+	WriteFanoutMaxLiveWritersDefault = 0
+
 	// WriteMaxQueuedBytesKey caps the record-batch bytes queued across all
 	// rolling writers of one write. A non-positive value turns the budget
 	// off, so only the per-writer batch count applies.

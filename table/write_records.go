@@ -44,6 +44,7 @@ type writeRecordConfig struct {
 	parquetRowGroupLimit  int
 	presorted             bool
 	sortOrderID           int
+	maxLiveWriters        int
 }
 
 // withPresortedInput declares the input records globally sorted by the
@@ -59,6 +60,23 @@ func withPresortedInput(sortOrderID int) WriteRecordOption {
 func WithTargetFileSize(size int64) WriteRecordOption {
 	return func(c *writeRecordConfig) {
 		c.targetFileSize = size
+	}
+}
+
+// WithMaxLiveWriters overrides the table's write.fanout.max-live-writers
+// property for this write: the fanout writer keeps at most n partition
+// writers open (or one per write worker, if that is more) and closes the
+// least recently used one to open another. This bounds memory but costs
+// files: input that cycles through more than n partitions closes a file
+// each time a partition comes back, so it writes about one file per
+// partition per pass instead of one per partition. Sorted or clustered
+// input is not affected. As with the property, n <= 0 removes the cap.
+func WithMaxLiveWriters(n int) WriteRecordOption {
+	return func(c *writeRecordConfig) {
+		if n <= 0 {
+			n = -1
+		}
+		c.maxLiveWriters = n
 	}
 }
 
@@ -241,6 +259,13 @@ func WriteRecords(ctx context.Context, tbl *Table,
 			meta.props = make(iceberg.Properties)
 		}
 		meta.props[WriteTargetFileSizeBytesKey] = strconv.FormatInt(cfg.targetFileSize, 10)
+	}
+
+	if cfg.maxLiveWriters != 0 {
+		if meta.props == nil {
+			meta.props = make(iceberg.Properties)
+		}
+		meta.props[WriteFanoutMaxLiveWritersKey] = strconv.Itoa(cfg.maxLiveWriters)
 	}
 
 	if cfg.parquetRowGroupLimit > 0 {

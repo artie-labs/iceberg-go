@@ -110,6 +110,13 @@ type writerFactory struct {
 	// its limit from it. Non-positive uses config.EnvConfig.MaxWorkers.
 	writeWorkers int
 
+	// maxLive caps the writers getOrCreateRollingDataWriter keeps open; live
+	// holds one token per open or closing writer. Non-positive maxLive means
+	// no cap. useClock orders writer use for eviction.
+	maxLive  int
+	live     chan struct{}
+	useClock atomic.Int64
+
 	writers            sync.Map
 	nextCount          func() (int, bool)
 	stopCount          func()
@@ -117,9 +124,10 @@ type writerFactory struct {
 	partitionIDCounter atomic.Int64
 	mu                 sync.Mutex
 
-	// created holds every writer getOrCreateRollingDataWriter made, guarded by
-	// mu. A writer whose stream fails leaves writers, but closeAll and
-	// abortAll still join it and only closeAll reads its error.
+	// created holds every writer getOrCreateRollingDataWriter made and did
+	// not evict cleanly, guarded by mu. A writer whose stream fails leaves
+	// writers, but closeAll and abortAll still join it and only closeAll
+	// reads its error.
 	created []*RollingDataWriter
 }
 
@@ -235,6 +243,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
 		rollCloses:       make(chan struct{}, rollCloseSlots),
+		maxLive:          meta.props.GetInt(WriteFanoutMaxLiveWritersKey, WriteFanoutMaxLiveWritersDefault),
 	}
 	for _, apply := range opts {
 		if err := apply(f); err != nil {
@@ -389,6 +398,11 @@ type RollingDataWriter struct {
 	// unregistered is set once the writer leaves factory.writers, so cached
 	// references know to go back to the factory.
 	unregistered atomic.Bool
+
+	// token is the factory live slot this writer holds until its stream exits.
+	token    chan struct{}
+	lastUsed atomic.Int64
+	evicted  atomic.Bool
 }
 
 // queuedRecord carries the budget weight acquired for rec, so the release
@@ -450,6 +464,10 @@ func (w *writerFactory) recordQueueCapacity() int {
 }
 
 func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) *RollingDataWriter {
+	return w.startRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec, nil)
+}
+
+func (w *writerFactory) startRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec, token chan struct{}) *RollingDataWriter {
 	ctx, cancel := context.WithCancel(ctx)
 	partitionID := int(w.partitionIDCounter.Add(1) - 1)
 	writer := &RollingDataWriter{
@@ -463,7 +481,9 @@ func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition stri
 		spec:            spec,
 		ctx:             ctx,
 		cancel:          cancel,
+		token:           token,
 	}
+	writer.lastUsed.Store(w.useClock.Add(1))
 
 	writer.wg.Add(1)
 	go writer.stream(outputDataFilesCh)
@@ -481,24 +501,95 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 		return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
 	}
 
+	var token chan struct{}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	for {
+		// Recheck after acquiring the lock in case another goroutine created
+		// the writer while this goroutine was waiting.
+		if existing, ok := w.writers.Load(key); ok {
+			if token != nil {
+				<-token
+			}
+			if writer, ok := existing.(*RollingDataWriter); ok {
+				return writer, nil
+			}
 
-	// Recheck after acquiring the lock in case another goroutine created the
-	// writer while this goroutine was waiting.
-	if existing, ok := w.writers.Load(key); ok {
-		if writer, ok := existing.(*RollingDataWriter); ok {
+			return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
+		}
+		if w.maxLive > 0 && w.live == nil {
+			// At least one slot per worker, so workers do not keep evicting
+			// each other's new writer.
+			w.live = make(chan struct{}, max(w.maxLive, w.writeWorkers))
+		}
+		if token == nil && w.live != nil {
+			select {
+			case w.live <- struct{}{}:
+				token = w.live
+			default:
+			}
+		}
+		if token != nil || w.live == nil {
+			writer := w.startRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec, token)
+			w.writers.Store(key, writer)
+			w.created = append(w.created, writer)
+
 			return writer, nil
 		}
 
-		return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
+		live := w.live
+		victim := w.leastRecentlyUsed()
+		w.mu.Unlock()
+		var err error
+		if victim != nil {
+			err = victim.evictAndWait()
+		} else {
+			// Every slot belongs to a closing writer: wait for one to exit.
+			select {
+			case live <- struct{}{}:
+				token = live
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		w.mu.Lock()
+		if err != nil {
+			return nil, err
+		}
+		if victim != nil {
+			w.created = slices.DeleteFunc(w.created, func(c *RollingDataWriter) bool { return c == victim })
+		}
+	}
+}
+
+// leastRecentlyUsed marks and returns the open writer used longest ago, or
+// nil if every writer is already closing. The caller holds w.mu.
+func (w *writerFactory) leastRecentlyUsed() *RollingDataWriter {
+	var victim *RollingDataWriter
+	for _, c := range w.created {
+		if c.evicted.Load() || c.unregistered.Load() {
+			continue
+		}
+		if victim == nil || c.lastUsed.Load() < victim.lastUsed.Load() {
+			victim = c
+		}
+	}
+	if victim != nil {
+		victim.evicted.Store(true)
 	}
 
-	writer := w.newRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec)
-	w.writers.Store(key, writer)
-	w.created = append(w.created, writer)
+	return victim
+}
 
-	return writer, nil
+// evictAndWait closes the writer to free its live slot. Adds that race with
+// it get ErrWriterClosed and go back to the factory.
+func (r *RollingDataWriter) evictAndWait() error {
+	r.unregister()
+	r.sendMu.Lock()
+	r.noMoreSends = true
+	r.sendMu.Unlock()
+
+	return r.closeAndWait()
 }
 
 // Add appends a record to the writer's buffer. It blocks while the
@@ -549,6 +640,11 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 
 func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	defer r.wg.Done()
+	defer func() {
+		if r.token != nil {
+			<-r.token
+		}
+	}()
 	defer close(r.errorCh)
 	defer r.unregister()
 

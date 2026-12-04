@@ -216,21 +216,34 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 			return err
 		}
 
-		rollingDataWriter, err := p.writerFor(writerCtx, cache, val, dataFilesChannel)
-		if err != nil {
-			partitionRecord.Release()
-
-			return err
-		}
-
-		addErr := rollingDataWriter.Add(partitionRecord)
+		err = addWithRetry(partitionRecord, func() (*RollingDataWriter, error) {
+			return p.writerFor(writerCtx, cache, val, dataFilesChannel)
+		})
 		partitionRecord.Release()
-		if addErr != nil {
-			return addErr
+		if err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+// addWithRetry adds rec to the writer from writerFor, asking again when that
+// writer was evicted to make room for another partition.
+func addWithRetry(rec arrow.RecordBatch, writerFor func() (*RollingDataWriter, error)) error {
+	for {
+		w, err := writerFor()
+		if err != nil {
+			return err
+		}
+		w.lastUsed.Store(w.factory.useClock.Add(1))
+		err = w.Add(rec)
+		if errors.Is(err, ErrWriterClosed) && w.evicted.Load() {
+			continue
+		}
+
+		return err
+	}
 }
 
 // writerFor formats the partition path and asks the factory only when the
