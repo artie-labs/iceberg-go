@@ -1735,7 +1735,10 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		require.NotNil(t, landed)
 
 		_, err = tx.Commit(t.Context())
-		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.NotErrorIs(t, err, ErrTransactionUnusable, "a caller must not rebuild a commit that landed")
+		_, err = tx.Commit(t.Context())
+		assert.ErrorContains(t, err, "already been committed")
 		assert.Equal(t, 1, cat.commits, "the resume must not resubmit a commit that already landed")
 		assert.Len(t, cat.metadata.Snapshots(), 1)
 		assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
@@ -1759,7 +1762,7 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		ltc.refsOnly = true
 
 		_, resumeErr := tx.Commit(t.Context())
-		require.ErrorIs(t, resumeErr, ErrTransactionUnusable)
+		require.Error(t, resumeErr)
 		assert.Equal(t, 2, ltc.commits, "the resume must not resubmit a commit that already landed")
 		assert.Equal(t, peerHead, ltc.metadata.CurrentSnapshot().SnapshotID)
 		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
@@ -1771,6 +1774,7 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 	t.Run("resume in refs mode after a peer commit", func(t *testing.T) {
 		tx, cat, wfs := setup(t, false)
 		err := resumeAfterPeerInRefsMode(t, cat, cat, tx, wfs)
+		assert.ErrorIs(t, err, ErrTransactionUnusable)
 		assert.ErrorIs(t, err, errSnapshotHistoryIncompleteForThrottle)
 	})
 
@@ -1779,7 +1783,7 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		full := &landedThenThrottledFullHistoryCatalog{landedThenThrottledCatalog: cat}
 		tx.tbl.cat = full
 		err := resumeAfterPeerInRefsMode(t, full, cat, tx, wfs)
-		assert.NotErrorIs(t, err, errSnapshotHistoryIncompleteForThrottle)
+		assert.ErrorIs(t, err, ErrCommitLanded, "the landed snapshot is an ancestor of the peer head")
 		assert.Positive(t, full.fullLoads)
 	})
 
@@ -1808,13 +1812,75 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		require.Len(t, manifests, 1, "the rebuild must merge the peer's manifests")
 
 		_, err = tx.Commit(t.Context())
-		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.ErrorIs(t, err, ErrCommitLanded, "the landed list is the one rebuilt on attempt 1")
 		assert.Equal(t, 1, cat.commits)
 		assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
 		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
 			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f3.parquet",
 			retryCleanupLocation+"/data/f4.parquet")
 	})
+}
+
+// throttledNotLandedCatalog answers the first commit with a throttle error
+// without applying it, and applies every later commit.
+type throttledNotLandedCatalog struct {
+	metadata Metadata
+	calls    int
+}
+
+func (c *throttledNotLandedCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	return New(ident, c.metadata, "", nil, c), nil
+}
+
+func (c *throttledNotLandedCatalog) CommitTable(_ context.Context, _ Identifier, _ []Requirement, updates []Update) (Metadata, string, error) {
+	c.calls++
+	if c.calls == 1 {
+		return nil, "", fmt.Errorf("too many requests: %w", ErrCommitThrottled)
+	}
+	meta, err := UpdateTableMetadata(c.metadata, updates, "")
+	if err != nil {
+		return nil, "", err
+	}
+	c.metadata = meta
+
+	return meta, "", nil
+}
+
+func TestTransactionCommit_ThrottledCommitThatDidNotLand(t *testing.T) {
+	t.Run("resume commits once", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, cat.metadata.Snapshots(), len(f.h0.Snapshots())+1)
+		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
+			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f4.parquet")
+	})
+}
+
+func TestSameCommitManifestList(t *testing.T) {
+	const dir = "mem://default/table-location/metadata/"
+	const list = dir + "snap-42-0-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro"
+	for _, tc := range []struct {
+		name, other string
+		want        bool
+	}{
+		{"same list", list, true},
+		{"rebuilt on a later attempt", dir + "snap-42-3-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro", true},
+		{"other commit", dir + "snap-42-0-1c7f8b4d-6d2f-4066-8e3c-7b2f1f2cad22.avro", false},
+		{"other snapshot ID", dir + "snap-43-0-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro", false},
+		{"other directory", "mem://other/metadata/snap-42-0-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro", false},
+		{"not a manifest list name", dir + "list.avro", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, sameCommitManifestList(list, tc.other))
+		})
+	}
 }
 
 // baseCommitCatalog records the base location of each CommitTableFromBase call.

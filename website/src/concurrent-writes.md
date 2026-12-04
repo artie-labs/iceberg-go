@@ -59,6 +59,8 @@ import (
 
 _, err := txn.Commit(context.Background())
 switch {
+case errors.Is(err, table.ErrCommitLanded):
+    // a throttled commit already landed: the work is done, do not rebuild it
 case errors.Is(err, table.ErrDuplicateDataFiles):
     // choose different data file paths before building a new RowDelta
 case errors.Is(err, table.ErrTransactionUnusable) && errors.Is(err, table.ErrCommitFailed):
@@ -81,11 +83,14 @@ transaction can still be committed.
 
 A REST 429 fails with `table.ErrCommitThrottled`. The catalog may still have
 applied the commit. Calling `Commit` again resumes it, and fails with
-`table.ErrTransactionUnusable` if the commit already landed.
+`table.ErrCommitLanded` if the refreshed table already holds the staged
+snapshot. The transaction is then committed: do not rebuild the operation,
+which would apply it twice.
 `CleanupStagedFiles` keeps the staged files, so only orphan file removal
 deletes them. The resume loads the full snapshot history to find the landed
 snapshot. A REST catalog that can only load the refs fails the resume with
-`table.ErrTransactionUnusable`. If a peer expires the landed snapshot before
+`table.ErrTransactionUnusable` unless the landed snapshot is the branch head,
+because the commit may have landed below a peer's snapshot. If a peer expires the landed snapshot before
 the resume, the resume can't find it and commits the same changes again.
 
 ## Isolation levels

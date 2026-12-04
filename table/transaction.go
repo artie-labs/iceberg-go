@@ -2874,6 +2874,8 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			// avoid a double-apply.
 			var unknown *commitStateUnknownError
 			switch {
+			case errors.Is(err, ErrCommitLanded):
+				t.committed = true
 			case errors.Is(err, ErrTransactionUnusable):
 				t.unusable = true
 			case errors.As(err, &unknown):

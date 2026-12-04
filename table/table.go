@@ -30,6 +30,7 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"path"
 	"runtime"
 	"slices"
 	"strings"
@@ -85,11 +86,18 @@ var ErrCommitRejected = errors.New("commit rejected")
 
 // ErrCommitThrottled means the catalog throttled the commit, for example a
 // REST 429, and may still have applied it. A later Commit refreshes and
-// resumes, and returns ErrTransactionUnusable if the snapshot already landed.
+// resumes, and returns ErrCommitLanded if the snapshot already landed.
 // Transaction.CleanupStagedFiles keeps the staged files, and a multi-table
 // commit marks its transactions committed. It does not match
 // ErrCommitRejected.
 var ErrCommitThrottled = errors.New("commit throttled")
+
+// ErrCommitLanded means a throttled commit had already landed: the refreshed
+// table holds the snapshot this transaction staged. The transaction is
+// committed, so a later Commit fails and CleanupStagedFiles deletes nothing.
+// Do not rebuild the operation, which would apply it twice. It does not match
+// ErrTransactionUnusable.
+var ErrCommitLanded = errors.New("commit already landed")
 
 var errSnapshotHistoryIncompleteForThrottle = errors.New(
 	"cannot resume a throttled commit from refs-only snapshot history: it may have landed")
@@ -889,6 +897,9 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			}
 			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
 				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForExpiration)
+			}
+			if co.mayHaveLanded && landedSnapshots(fresh.metadata, updates) {
+				return nil, fmt.Errorf("%w: the throttled commit is in the refreshed table", ErrCommitLanded)
 			}
 			if fresh.snapshotHistoryRefsOnly && co.mayHaveLanded {
 				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForThrottle)
@@ -1881,4 +1892,39 @@ func newDecompressor(r io.Reader, codec string) (io.ReadCloser, error) {
 	default:
 		return nil, fmt.Errorf("unsupported metadata decompression codec: %s", codec)
 	}
+}
+
+// landedSnapshots reports whether meta holds every snapshot that updates add,
+// each with a manifest list written by the same commit.
+func landedSnapshots(meta Metadata, updates []Update) bool {
+	found := false
+	for _, u := range updates {
+		su, ok := u.(*addSnapshotUpdate)
+		if !ok {
+			continue
+		}
+		s := meta.SnapshotByID(su.Snapshot.SnapshotID)
+		if s == nil || !sameCommitManifestList(su.Snapshot.ManifestList, s.ManifestList) {
+			return false
+		}
+		found = true
+	}
+
+	return found
+}
+
+// sameCommitManifestList reports whether two manifest lists
+// (snap-{snapshot ID}-{attempt}-{commit UUID}.avro) belong to the same
+// snapshot and commit, from any attempt.
+func sameCommitManifestList(a, b string) bool {
+	if a == b {
+		return true
+	}
+	dirA, nameA := path.Split(a)
+	dirB, nameB := path.Split(b)
+	partsA := strings.SplitN(nameA, "-", 4)
+	partsB := strings.SplitN(nameB, "-", 4)
+
+	return dirA == dirB && len(partsA) == 4 && len(partsB) == 4 && partsA[0] == "snap" &&
+		partsB[0] == "snap" && partsA[1] == partsB[1] && partsA[3] == partsB[3]
 }
