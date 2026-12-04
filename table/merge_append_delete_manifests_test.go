@@ -145,23 +145,32 @@ func TestMergeAppendDeleteManifests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			tbl := appendIDRange(t, newMergeDeletesTable(t, tc.formatVersion, true), 1, 10)
-			for _, id := range []int64{2, 5, 7} {
-				var err error
-				tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), id), nil)
+			deleteID := func(tbl *table.Table, id int64) *table.Table {
+				tbl, err := tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), id), nil)
 				require.NoError(t, err)
+
+				return tbl
 			}
+			// Two data files, so each delete writes a live delete file for a different file.
+			tbl := appendIDRange(t, newMergeDeletesTable(t, tc.formatVersion, true), 1, 5)
+			tbl = appendIDRange(t, tbl, 6, 10)
+			tbl = deleteID(deleteID(tbl, 2), 7)
 			before, liveBefore := deleteManifestState(t, tbl)
-			require.Greater(t, len(before), 1)
+			require.Len(t, before, 2)
+			require.Len(t, liveBefore, 2)
 
 			tbl = appendIDRange(t, tbl, 11, 12)
 
 			after, liveAfter := deleteManifestState(t, tbl)
 			require.Len(t, after, 1)
 			require.Equal(t, liveBefore, liveAfter)
-			require.Equal(t, []int64{1, 3, 4, 6, 8, 9, 10, 11, 12}, idsInTable(t, tbl))
+			require.Equal(t, []int64{1, 3, 4, 5, 6, 8, 9, 10, 11, 12}, idsInTable(t, tbl))
+
+			// A delete after the merge replaces the DV for the first file in v3.
+			tbl = deleteID(tbl, 4)
+			require.Equal(t, []int64{1, 3, 5, 6, 8, 9, 10, 11, 12}, idsInTable(t, tbl))
 			if tc.formatVersion == "3" {
-				require.Equal(t, 1, liveDVCount(t, tbl))
+				require.Equal(t, 2, liveDVCount(t, tbl))
 			}
 		})
 	}
