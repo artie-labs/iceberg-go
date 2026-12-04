@@ -279,7 +279,7 @@ func (of *overwriteFiles) processManifests(ctx context.Context, manifests []iceb
 
 	own := of.ownDependent
 	of.ownDependent = nil
-	merged, err := of.base.mergeDataManifests(ctx, of.merge, manifests)
+	merged, err := of.base.mergeDataManifests(ctx, of.merge, manifests, false)
 	if err != nil {
 		if cleanupErr := of.base.cleanupGeneratedManifests(context.WithoutCancel(ctx), own); cleanupErr != nil {
 			return nil, errors.Join(err, cleanupErr)
@@ -819,6 +819,8 @@ type mergeAppendFiles struct {
 	fastAppendFiles
 
 	merge manifestMergeConfig
+	// mergeDeletes is false for row-delta commits, which merge only data manifests.
+	mergeDeletes bool
 }
 
 type manifestMergeConfig struct {
@@ -843,18 +845,20 @@ func newMergeAppendFilesProducer(op Operation, txn *Transaction, fs iceio.WriteF
 	prod.producerImpl = &mergeAppendFiles{
 		fastAppendFiles: fastAppendFiles{base: prod},
 		merge:           readManifestMergeConfig(txn.meta.props),
+		mergeDeletes:    true,
 	}
 
 	return prod
 }
 
 func (m *mergeAppendFiles) processManifests(ctx context.Context, manifests []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
-	return m.base.mergeDataManifests(ctx, m.merge, manifests)
+	return m.base.mergeDataManifests(ctx, m.merge, manifests, m.mergeDeletes)
 }
 
-// mergeDataManifests merges the data manifests and appends the delete
-// manifests unmerged after them.
-func (sp *snapshotProducer) mergeDataManifests(ctx context.Context, cfg manifestMergeConfig, manifests []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
+// mergeDataManifests merges the data manifests. With mergeDeletes it also
+// merges the delete manifests with the same settings, as Java does for merge
+// appends; otherwise it appends them unmerged after the data manifests.
+func (sp *snapshotProducer) mergeDataManifests(ctx context.Context, cfg manifestMergeConfig, manifests []iceberg.ManifestFile, mergeDeletes bool) ([]iceberg.ManifestFile, error) {
 	unmergedDataManifests, unmergedDeleteManifests := []iceberg.ManifestFile{}, []iceberg.ManifestFile{}
 	for _, m := range manifests {
 		if m.ManifestContent() == iceberg.ManifestContentData {
@@ -864,7 +868,6 @@ func (sp *snapshotProducer) mergeDataManifests(ctx context.Context, cfg manifest
 		}
 	}
 
-	// Java merges delete manifests with the same settings as data manifests.
 	mgr := manifestMergeManager{
 		ctx:              ctx,
 		targetSizeBytes:  cfg.targetSizeBytes,
@@ -877,6 +880,9 @@ func (sp *snapshotProducer) mergeDataManifests(ctx context.Context, cfg manifest
 	result, err := mgr.mergeManifests(unmergedDataManifests)
 	if err != nil {
 		return nil, err
+	}
+	if !mergeDeletes {
+		return append(result, unmergedDeleteManifests...), nil
 	}
 
 	mergedDeletes, err := mgr.mergeManifests(unmergedDeleteManifests)

@@ -163,7 +163,7 @@ func TestMergeAppendDeleteManifests(t *testing.T) {
 			tbl = appendIDRange(t, tbl, 6, 10)
 			tbl = deleteID(deleteID(tbl, 2), 7)
 			before, liveBefore := deleteManifestState(t, tbl)
-			require.Len(t, before, 2)
+			require.Len(t, before, 2, "delete commits must not merge delete manifests")
 			require.Len(t, liveBefore, 2)
 
 			tbl = appendIDRange(t, tbl, 11, 12)
@@ -199,7 +199,7 @@ func TestMergeAppendDeleteManifests(t *testing.T) {
 		tbl = appendIDRange(t, tbl, 3, 3)
 		tbl = eqDelete(tbl, 1)
 		before, liveBefore := deleteManifestState(t, tbl)
-		require.Len(t, before, 2)
+		require.Len(t, before, 2, "row-delta commits must not merge delete manifests")
 
 		tbl = appendIDRange(t, tbl, 6, 6)
 
