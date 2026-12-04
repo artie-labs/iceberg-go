@@ -97,6 +97,12 @@ const (
 	DefaultWriteMetricsModeKey     = "write.metadata.metrics.default"
 	DefaultWriteMetricsModeDefault = "truncate(16)"
 
+	// MetricsMaxInferredColumnDefaultsKey limits the inferred default
+	// metrics mode to the first N top-level columns when
+	// write.metadata.metrics.default is not set. Later columns get none.
+	MetricsMaxInferredColumnDefaultsKey     = "write.metadata.metrics.max-inferred-column-defaults"
+	MetricsMaxInferredColumnDefaultsDefault = 100
+
 	ParquetRowGroupSizeBytesKey              = internal.ParquetRowGroupSizeBytesKey
 	ParquetRowGroupSizeBytesDefault          = internal.ParquetRowGroupSizeBytesDefault
 	ParquetRowGroupLimitKey                  = internal.ParquetRowGroupLimitKey

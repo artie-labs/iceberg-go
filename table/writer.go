@@ -143,7 +143,7 @@ func newDataFileWriter(rootLocation string, fs io.WriteFileIO, meta *MetadataBui
 		}
 	}
 
-	statsCols, err := computeStatsPlan(w.fileSchema, metricsPropsFor(w.content, meta.props))
+	statsCols, err := computeStatsPlanFor(w.fileSchema, metricsPropsFor(w.content, meta.props), tableMetricsExemptIDs(meta))
 	if err != nil {
 		return nil, err
 	}

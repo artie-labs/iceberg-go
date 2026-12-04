@@ -258,7 +258,7 @@ func DataFileFromMetadata(args DataFileArgs) (iceberg.DataFile, error) {
 		}
 	}
 
-	statsPlan, err := computeStatsPlan(args.Schema, statsProps)
+	statsPlan, err := computeStatsPlanFor(args.Schema, statsProps, metricsExemptIDs(&args.Spec, nil))
 	if err != nil {
 		return nil, fmt.Errorf("failed to build stats plan: %w", err)
 	}

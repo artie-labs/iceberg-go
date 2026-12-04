@@ -266,7 +266,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 	}
 	f.writeProps = f.format.GetWriteProperties(writeProps)
 
-	f.statsCols, err = computeStatsPlan(f.fileSchema, metricsPropsFor(f.content, meta.props))
+	f.statsCols, err = computeStatsPlanFor(f.fileSchema, metricsPropsFor(f.content, meta.props), tableMetricsExemptIDs(meta))
 	if err != nil {
 		stopCount()
 

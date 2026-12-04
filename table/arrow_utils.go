@@ -1708,6 +1708,10 @@ type arrowStatsCollector struct {
 	defaultModeError error
 	columnModes      map[string]tblutils.MetricsMode
 	columnModeErrors map[string]error
+	// pastLimit is set while visiting top-level fields past the inferred
+	// metrics limit. Those fields get none unless their ID is in exempt.
+	pastLimit bool
+	exempt    map[int]struct{}
 }
 
 func (a *arrowStatsCollector) resolveColumnMetricsMode(colName string) tblutils.MetricsMode {
@@ -1720,6 +1724,9 @@ func (a *arrowStatsCollector) resolveColumnMetricsMode(colName string) tblutils.
 	}
 	if err, ok := a.columnModeErrors[colName]; ok {
 		panic(err)
+	}
+	if _, ok := a.exempt[a.fieldID]; a.pastLimit && !ok {
+		return tblutils.MetricsMode{Typ: tblutils.MetricModeNone}
 	}
 
 	return a.defaultMode
@@ -1809,7 +1816,43 @@ func collectStatsPlanField(visitor *arrowStatsCollector, result map[int]tblutils
 	}
 }
 
-func computeStatsPlan(sc *iceberg.Schema, props iceberg.Properties) (result map[int]tblutils.StatisticsCollector, err error) {
+func computeStatsPlan(sc *iceberg.Schema, props iceberg.Properties) (map[int]tblutils.StatisticsCollector, error) {
+	return computeStatsPlanFor(sc, props, nil)
+}
+
+// metricsExemptIDs returns the source IDs of the order-preserving fields of
+// spec and order. These columns keep their metrics past the inferred metrics
+// limit: partition values can be inferred from their bounds.
+func metricsExemptIDs(spec *iceberg.PartitionSpec, order *SortOrder) map[int]struct{} {
+	ids := make(map[int]struct{})
+	if spec != nil {
+		for _, f := range spec.Fields() {
+			if f.Transform.PreservesOrder() {
+				ids[f.FirstSourceID()] = struct{}{}
+			}
+		}
+	}
+	if order != nil {
+		for _, f := range order.Fields() {
+			if f.Transform.PreservesOrder() {
+				ids[f.FirstSourceID()] = struct{}{}
+			}
+		}
+	}
+
+	return ids
+}
+
+func tableMetricsExemptIDs(meta *MetadataBuilder) map[int]struct{} {
+	spec, _ := meta.CurrentSpec()
+	order, _ := meta.GetSortOrderByID(meta.defaultSortOrderID)
+
+	return metricsExemptIDs(spec, order)
+}
+
+// computeStatsPlanFor is computeStatsPlan with the field IDs that keep the
+// inferred default mode past MetricsMaxInferredColumnDefaultsKey.
+func computeStatsPlanFor(sc *iceberg.Schema, props iceberg.Properties, exempt map[int]struct{}) (result map[int]tblutils.StatisticsCollector, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result = nil
@@ -1868,13 +1911,22 @@ func computeStatsPlan(sc *iceberg.Schema, props iceberg.Properties) (result map[
 	}
 
 	fields := sc.FieldsRef(internal.SchemaRef{})
+	_, explicitDefault := props[DefaultWriteMetricsModeKey]
+	limit := props.GetInt(MetricsMaxInferredColumnDefaultsKey, MetricsMaxInferredColumnDefaultsDefault)
+	if limit < 0 {
+		limit = MetricsMaxInferredColumnDefaultsDefault
+	}
+	limitColumns := !explicitDefault && len(fields) > limit
+	visitor.exempt = exempt
+
 	resultCount := 0
 	for _, field := range fields {
 		resultCount += statsPlanFieldCount(field)
 	}
 
 	result = make(map[int]tblutils.StatisticsCollector, resultCount)
-	for _, field := range fields {
+	for i, field := range fields {
+		visitor.pastLimit = limitColumns && i >= limit
 		collectStatsPlanField(visitor, result, field, strings.Contains(field.Name, "."))
 	}
 
@@ -1892,6 +1944,7 @@ func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilde
 	}
 
 	currentSchema, currentSpec := meta.CurrentSchema(), *partitionSpec
+	exempt := tableMetricsExemptIDs(meta)
 
 	dataFiles := make([]iceberg.DataFile, len(filePaths))
 	eg, ctx := errgroup.WithContext(ctx)
@@ -1912,7 +1965,7 @@ func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilde
 			// Pass 0 so AddDataFilesByPath does not claim sort_order_id on files
 			// it did not write (#1184). Callers that know the file's
 			// sort layout use FileToDataFile with an explicit id.
-			dataFiles[i] = fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, 0, meta.props, partitionValuesByPath[filePath])
+			dataFiles[i] = fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, 0, meta.props, partitionValuesByPath[filePath], exempt)
 
 			return nil
 		})
@@ -2110,10 +2163,10 @@ func FileToDataFileWithOptions(ctx context.Context, fileIO iceio.IO, filePath st
 		opt(&cfg)
 	}
 
-	return fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, sortOrderID, props, cfg.partitionValues), nil
+	return fileToDataFile(ctx, fileIO, filePath, currentSchema, currentSpec, sortOrderID, props, cfg.partitionValues, metricsExemptIDs(&currentSpec, nil)), nil
 }
 
-func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, currentSchema *iceberg.Schema, currentSpec iceberg.PartitionSpec, sortOrderID int, props iceberg.Properties, supplied map[int]any) iceberg.DataFile {
+func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, currentSchema *iceberg.Schema, currentSpec iceberg.PartitionSpec, sortOrderID int, props iceberg.Properties, supplied map[int]any, exempt map[int]struct{}) iceberg.DataFile {
 	// Explicit partition tuples must not bypass the Iceberg requirement that
 	// writers reject unknown partition transforms.
 	if err := checkNoUnknownTransform(&currentSpec); err != nil {
@@ -2149,7 +2202,7 @@ func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, curre
 	}
 	statistics := format.DataFileStatsFromMeta(
 		rdr.Metadata(),
-		must(computeStatsPlan(currentSchema, props)),
+		must(computeStatsPlanFor(currentSchema, props, exempt)),
 		must(format.PathToIDMapping(pathToIDSchema)),
 		tblutils.VariantFieldIDsFromSchema(currentSchema),
 		arrSchema,

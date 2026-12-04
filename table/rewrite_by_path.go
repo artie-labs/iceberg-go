@@ -207,7 +207,7 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 		return fmt.Errorf("%w: path-based rewrite record count changed from %d to %d",
 			ErrInvalidOperation, originalRecordCount, replacementRecordCount)
 	}
-	statsPlan, err := computeStatsPlan(meta.CurrentSchema(), meta.props)
+	statsPlan, err := computeStatsPlanFor(meta.CurrentSchema(), meta.props, tableMetricsExemptIDs(meta))
 	if err != nil {
 		return err
 	}
