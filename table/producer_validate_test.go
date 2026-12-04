@@ -307,10 +307,10 @@ func TestRewriteValidator_Smokes(t *testing.T) {
 	cc := newEmptyConflictContext(t)
 
 	// Empty rewrittenFiles short-circuits regardless of cc.
-	require.NoError(t, rewriteValidator(nil)(cc))
-	require.NoError(t, rewriteValidator(nil)(nil))
+	require.NoError(t, rewriteValidator(nil, nil)(cc))
+	require.NoError(t, rewriteValidator(nil, nil)(nil))
 
 	// Non-empty files but zero concurrent snapshots is also nil.
 	rewritten := newTestDataFile(t, *iceberg.UnpartitionedSpec, "a.parquet", nil)
-	require.NoError(t, rewriteValidator([]iceberg.DataFile{rewritten})(cc))
+	require.NoError(t, rewriteValidator([]iceberg.DataFile{rewritten}, nil)(cc))
 }
