@@ -19,6 +19,8 @@ package s3
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -73,12 +75,12 @@ func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, 
 		)))
 	}
 
-	httpClient, err := s3HTTPClientFromProps(props)
+	key, proxyURL, ok, err := s3HTTPClientKeyFromProps(props)
 	if err != nil {
 		return nil, err
 	}
-	if httpClient != nil {
-		opts = append(opts, config.WithHTTPClient(httpClient.buildable))
+	if ok {
+		opts = append(opts, config.WithHTTPClient(sharedS3HTTPClient(key, proxyURL, nil).buildable))
 	}
 
 	awscfg := new(aws.Config)
@@ -97,44 +99,51 @@ type s3HTTPClientKey struct {
 }
 
 type s3HTTPClient struct {
+	key       s3HTTPClientKey
+	roots     *x509.CertPool
 	buildable *awshttp.BuildableClient
 	frozen    aws.HTTPClient
 }
 
-// s3HTTPClients holds one client per distinct proxy and connect timeout, so
-// FileIOs with the same settings share keep-alive connections instead of each
-// holding its own until s3IdleConnTimeout.
-var s3HTTPClients sync.Map // s3HTTPClientKey -> *s3HTTPClient
+// s3HTTPClients holds one client per distinct proxy, connect timeout and CA
+// bundle, so FileIOs with the same settings share keep-alive connections
+// instead of each holding its own until s3IdleConnTimeout. It is a slice
+// because a CertPool is not comparable.
+var (
+	s3HTTPClientsMu sync.Mutex
+	s3HTTPClients   []*s3HTTPClient
+)
 
-// s3HTTPClientFromProps returns the shared client for the s3.proxy-uri and
-// s3.connect-timeout properties, or nil if neither is set.
-func s3HTTPClientFromProps(props map[string]string) (*s3HTTPClient, error) {
+// s3HTTPClientKeyFromProps parses the s3.proxy-uri and s3.connect-timeout
+// properties. ok is false if neither is set.
+func s3HTTPClientKeyFromProps(props map[string]string) (key s3HTTPClientKey, proxyURL *url.URL, ok bool, err error) {
 	proxy, hasProxy := props[io.S3ProxyURI]
 	timeout, hasTimeout := props[io.S3ConnectTimeout]
-	if !hasProxy && !hasTimeout {
-		return nil, nil
-	}
-
-	var (
-		key      s3HTTPClientKey
-		proxyURL *url.URL
-		err      error
-	)
 	if hasProxy {
 		if proxyURL, err = url.Parse(proxy); err != nil {
-			return nil, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
+			return key, nil, false, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
 		}
 		key.hasProxy = true
 		key.proxy = proxyURL.String()
 	}
 	if hasTimeout {
 		if key.connectTimeout, err = parseS3ConnectTimeout(timeout); err != nil {
-			return nil, err
+			return key, nil, false, err
 		}
 	}
 
-	if c, ok := s3HTTPClients.Load(key); ok {
-		return c.(*s3HTTPClient), nil
+	return key, proxyURL, hasProxy || hasTimeout, nil
+}
+
+// sharedS3HTTPClient returns the shared client for the given settings. roots
+// replaces the system root CAs if it is not nil.
+func sharedS3HTTPClient(key s3HTTPClientKey, proxyURL *url.URL, roots *x509.CertPool) *s3HTTPClient {
+	s3HTTPClientsMu.Lock()
+	defer s3HTTPClientsMu.Unlock()
+	for _, c := range s3HTTPClients {
+		if c.key == key && c.roots.Equal(roots) {
+			return c
+		}
 	}
 
 	b := newS3BuildableClient()
@@ -148,10 +157,31 @@ func s3HTTPClientFromProps(props map[string]string) (*s3HTTPClient, error) {
 			d.Timeout = key.connectTimeout
 		})
 	}
+	if roots != nil {
+		b = b.WithTransportOptions(func(t *http.Transport) {
+			if t.TLSClientConfig == nil {
+				t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			t.TLSClientConfig.RootCAs = roots
+		})
+	}
 
-	c, _ := s3HTTPClients.LoadOrStore(key, &s3HTTPClient{buildable: b, frozen: b.Freeze()})
+	c := &s3HTTPClient{key: key, roots: roots, buildable: b, frozen: b.Freeze()}
+	s3HTTPClients = append(s3HTTPClients, c)
 
-	return c.(*s3HTTPClient), nil
+	return c
+}
+
+func findSharedS3HTTPClient(b *awshttp.BuildableClient) *s3HTTPClient {
+	s3HTTPClientsMu.Lock()
+	defer s3HTTPClientsMu.Unlock()
+	for _, c := range s3HTTPClients {
+		if c.buildable == b {
+			return c
+		}
+	}
+
+	return nil
 }
 
 func parseS3ConnectTimeout(timeout string) (time.Duration, error) {
@@ -272,8 +302,19 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 		awscfg.HTTPClient = defaultS3HTTPClient
 	} else if b, ok := awscfg.HTTPClient.(*awshttp.BuildableClient); ok {
 		// The SDK clones a BuildableClient's transport for non-legacy defaults
-		// modes, so hand it the frozen client.
-		if shared, _ := s3HTTPClientFromProps(props); shared != nil && b == shared.buildable {
+		// modes, and a CA bundle makes LoadDefaultConfig build a new client on
+		// every call, so hand it a frozen shared client.
+		if awsconfig.FromContext(ctx) == nil {
+			key, proxyURL, _, err := s3HTTPClientKeyFromProps(props)
+			if err != nil {
+				return nil, err
+			}
+			var roots *x509.CertPool
+			if tlsCfg := b.GetTransport().TLSClientConfig; tlsCfg != nil {
+				roots = tlsCfg.RootCAs
+			}
+			awscfg.HTTPClient = sharedS3HTTPClient(key, proxyURL, roots).frozen
+		} else if shared := findSharedS3HTTPClient(b); shared != nil {
 			awscfg.HTTPClient = shared.frozen
 		}
 	}

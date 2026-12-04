@@ -481,7 +481,7 @@ type statsAggregator[T iceberg.LiteralType] struct {
 func newStatAgg[T iceberg.LiteralType](typ iceberg.PrimitiveType, trunc int) StatsAgg {
 	var z T
 	switch typ.(type) {
-	case iceberg.StringType, iceberg.BinaryType:
+	case iceberg.StringType, iceberg.BinaryType, iceberg.FixedType:
 	default:
 		trunc = 0
 	}
@@ -537,6 +537,15 @@ func (s *statsAggregator[T]) MinAsBytes() ([]byte, error) {
 	}
 
 	if s.truncLen > 0 {
+		if _, ok := s.primitiveType.(iceberg.FixedType); ok {
+			b, ok := any(s.curMin.Value()).([]byte)
+			if !ok {
+				return nil, errors.New("expected current min to be bytes")
+			}
+
+			return slices.Clone(b[:min(len(b), s.truncLen)]), nil
+		}
+
 		return s.toBytes((&iceberg.TruncateTransform{Width: s.truncLen}).
 			Apply(iceberg.Optional[iceberg.Literal]{Valid: true, Val: s.curMin}).Val)
 	}
@@ -566,15 +575,14 @@ func (s *statsAggregator[T]) MaxAsBytes() ([]byte, error) {
 		}
 
 		return nil, nil
-	case iceberg.BinaryType:
-		if !s.curMax.Type().Equals(s.primitiveType) {
-			return nil, errors.New("expected current max to be a binary")
+	case iceberg.BinaryType, iceberg.FixedType:
+		curMax, ok := any(s.curMax.Value()).([]byte)
+		if !ok {
+			return nil, errors.New("expected current max to be bytes")
 		}
 
-		curMax := any(s.curMax.Value()).([]byte)
-		result := TruncateUpperBoundBinary(curMax, s.truncLen)
-		if len(result) > 0 {
-			return s.toBytes(iceberg.BinaryLiteral(result))
+		if result := TruncateUpperBoundBinary(curMax, s.truncLen); len(result) > 0 {
+			return result, nil
 		}
 
 		return nil, nil
