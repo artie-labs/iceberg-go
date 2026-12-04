@@ -62,11 +62,7 @@ func matchingRanges(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRow
 			if len(ranges) == 0 && 2*n > rows {
 				return whole, true, nil
 			}
-			if k := len(ranges) - 1; k >= 0 && ranges[k].End == pos {
-				ranges[k].End = pos + rows
-			} else {
-				ranges = append(ranges, RowRange{pos, pos + rows})
-			}
+			ranges = append(ranges, RowRange{pos, pos + rows})
 			if covered += rows; 4*covered > 3*numRows {
 				return whole, false, nil
 			}

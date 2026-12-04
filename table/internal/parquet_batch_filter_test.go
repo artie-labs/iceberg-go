@@ -97,6 +97,10 @@ func TestMatchingRanges(t *testing.T) {
 			rows: []int64{0, 150, 300, 420, 450, 600, 720, 750, 900, 990},
 			want: []RowRange{{0, 10}, {150, 160}, {300, 310}, {420, 460}, {600, 610}, {720, 760}, {900, 910}, {990, 1000}},
 		},
+		{name: "short last batch ends at the group end", batch: 300, rows: []int64{950}, want: []RowRange{{900, 1000}}},
+		{name: "half a first batch is not dense", rows: span(0, 50), want: []RowRange{{0, 100}}},
+		{name: "dense later batch is not dense", rows: append([]int64{5}, span(500, 600)...), want: []RowRange{{0, 100}, {500, 600}}},
+		{name: "exactly 3/4 matched keeps the last quarter", batch: 250, rows: []int64{0, 250, 500}, want: []RowRange{{0, 750}}, calls: 4},
 		{name: "scattered matches", rows: []int64{3, 37, 412, 415, 640, 999}, want: []RowRange{{0, 100}, {400, 700}, {900, 1000}}},
 	}
 	for _, tc := range cases {
