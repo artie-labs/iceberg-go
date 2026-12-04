@@ -3867,6 +3867,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 
 							return
 						}
+						equalityDeleteLoader.done(task.Value)
 					}
 				}
 			}()

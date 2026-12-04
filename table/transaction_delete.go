@@ -1726,6 +1726,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 							return
 						}
+						eqLoader.done(task.Value)
 					}
 				}
 			}()

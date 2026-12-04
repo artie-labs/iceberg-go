@@ -688,6 +688,215 @@ func TestArrowScanDefersEqualityDeleteIOUntilIteration(t *testing.T) {
 	assert.Equal(t, int64(2), fs.attempts.Load())
 }
 
+func TestArrowScanReleasesEqualityDeleteSetsAfterLastTask(t *testing.T) {
+	t.Parallel()
+
+	t.Run("each task has its own delete file", func(t *testing.T) {
+		t.Parallel()
+
+		fs := iceio.NewMemFS()
+		scan := newEqualityDeleteReleaseScan(t)
+		var tasks []FileScanTask
+		var deletePaths []string
+		for i := range 4 {
+			base := int64(i * 10)
+			deletePath := fmt.Sprintf("mem://release/delete-%d.parquet", i)
+			writeInt64ParquetToMemFS(t, fs, deletePath, base, 1)
+			tasks = append(tasks, newEqualityDeleteReleaseTask(t, fs,
+				fmt.Sprintf("mem://release/data-%d.parquet", i), base, 3, deletePath))
+			deletePaths = append(deletePaths, deletePath)
+		}
+		scan.fs = fs
+		_, reads, err := scan.prepareTaskReads(t.Context(), tasks)
+		require.NoError(t, err)
+		loader := reads.equalityDeletes
+
+		for i := range tasks {
+			base := int64(i * 10)
+			assert.Equal(t, []int64{base + 1, base + 2}, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, i))
+			assert.Nil(t, loader.files[deletePaths[i]].set, "task %d", i)
+			for _, path := range deletePaths[i+1:] {
+				assert.False(t, loader.files[path].loaded.Load(), path)
+			}
+		}
+	})
+
+	t.Run("shared delete file stays until its last task", func(t *testing.T) {
+		t.Parallel()
+
+		fs := iceio.NewMemFS()
+		scan := newEqualityDeleteReleaseScan(t)
+		deletePath := "mem://release/shared-delete.parquet"
+		writeInt64ParquetToMemFS(t, fs, deletePath, 0, 20)
+		tasks := []FileScanTask{
+			newEqualityDeleteReleaseTask(t, fs, "mem://release/shared-0.parquet", 0, 3, deletePath),
+			newEqualityDeleteReleaseTask(t, fs, "mem://release/shared-1.parquet", 10, 3, deletePath),
+		}
+		scan.fs = fs
+		_, reads, err := scan.prepareTaskReads(t.Context(), tasks)
+		require.NoError(t, err)
+		loader := reads.equalityDeletes
+
+		assert.Empty(t, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, 0))
+		assert.NotNil(t, loader.files[deletePath].set)
+		assert.Empty(t, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, 1))
+		assert.Nil(t, loader.files[deletePath].set)
+	})
+
+	t.Run("combination is dropped with its first released file", func(t *testing.T) {
+		t.Parallel()
+
+		fs := iceio.NewMemFS()
+		scan := newEqualityDeleteReleaseScan(t)
+		deleteAPath := "mem://release/combo-a.parquet"
+		deleteBPath := "mem://release/combo-b.parquet"
+		writeInt64ParquetToMemFS(t, fs, deleteAPath, 0, 1)
+		writeInt64ParquetToMemFS(t, fs, deleteBPath, 1, 1)
+		tasks := []FileScanTask{
+			newEqualityDeleteReleaseTask(t, fs, "mem://release/combo-0.parquet", 0, 3, deleteAPath, deleteBPath),
+			newEqualityDeleteReleaseTask(t, fs, "mem://release/combo-1.parquet", 0, 3, deleteBPath),
+		}
+		scan.fs = fs
+		_, reads, err := scan.prepareTaskReads(t.Context(), tasks)
+		require.NoError(t, err)
+		loader := reads.equalityDeletes
+
+		assert.Equal(t, []int64{2}, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, 0))
+		assert.Nil(t, loader.files[deleteAPath].set)
+		assert.NotNil(t, loader.files[deleteBPath].set)
+		combinations := 0
+		loader.combinations.Range(func(any, any) bool {
+			combinations++
+
+			return true
+		})
+		assert.Zero(t, combinations)
+
+		assert.Equal(t, []int64{0, 2}, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, 1))
+		assert.Nil(t, loader.files[deleteBPath].set)
+	})
+}
+
+func TestLazyEqualityDeleteLoaderDone(t *testing.T) {
+	t.Parallel()
+
+	t.Run("load after the last done fails", func(t *testing.T) {
+		t.Parallel()
+
+		tableSchema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		fs := iceio.NewMemFS()
+		deletePath := "mem://release/done.parquet"
+		writeInt64ParquetToMemFS(t, fs, deletePath, 0, 2)
+		task := FileScanTask{EqualityDeleteFiles: []iceberg.DataFile{
+			newEqualityDeleteSetAssemblyTestFile(t, deletePath, []int{1}),
+		}}
+		loader, err := newLazyEqualityDeleteLoader(fs, tableSchema, nil, nil, []FileScanTask{task})
+		require.NoError(t, err)
+
+		sets, err := loader.load(t.Context(), task)
+		require.NoError(t, err)
+		require.Len(t, sets, 1)
+		loader.done(task)
+
+		_, err = loader.load(t.Context(), task)
+		require.ErrorIs(t, err, errEqualityDeleteLoaderReleased)
+		assert.Equal(t, 2, sets[0].size(), "done must not change sets a task already holds")
+	})
+
+	t.Run("nil loader", func(t *testing.T) {
+		t.Parallel()
+
+		var loader *lazyEqualityDeleteLoader
+		assert.NotPanics(t, func() { loader.done(FileScanTask{}) })
+	})
+}
+
+func newEqualityDeleteReleaseScan(t testing.TB) *arrowScan {
+	t.Helper()
+
+	tableSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	metadata, err := NewMetadata(tableSchema, iceberg.UnpartitionedSpec,
+		UnsortedSortOrder, "mem://release/table", iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+	tableSchema = metadata.CurrentSchema()
+
+	return &arrowScan{
+		metadata:        metadata,
+		scanSchema:      tableSchema,
+		projectedSchema: tableSchema,
+		boundRowFilter:  iceberg.AlwaysTrue{},
+		filterSchema:    tableSchema,
+		caseSensitive:   true,
+		rowLimit:        ScanNoLimit,
+		concurrency:     1,
+	}
+}
+
+// newEqualityDeleteReleaseTask writes a data file with ids [start,
+// start+rows) and returns its task with equality deletes on id.
+func newEqualityDeleteReleaseTask(
+	t testing.TB, fs *iceio.MemFS, dataPath string, start, rows int64, deletePaths ...string,
+) FileScanTask {
+	t.Helper()
+
+	writeInt64ParquetToMemFS(t, fs, dataPath, start, rows)
+	builder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		dataPath, iceberg.ParquetFile, nil, nil, nil, rows, 128)
+	require.NoError(t, err)
+	task := FileScanTask{File: builder.Build()}
+	for _, path := range deletePaths {
+		task.EqualityDeleteFiles = append(task.EqualityDeleteFiles,
+			newEqualityDeleteSetAssemblyTestFile(t, path, []int{1}))
+	}
+
+	return task
+}
+
+func writeInt64ParquetToMemFS(t testing.TB, fs *iceio.MemFS, path string, start, rows int64) {
+	t.Helper()
+
+	iceSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	arrowSchema, err := SchemaToArrowSchema(iceSchema, nil, true, false)
+	require.NoError(t, err)
+	builder := array.NewInt64Builder(memory.DefaultAllocator)
+	defer builder.Release()
+	for id := start; id < start+rows; id++ {
+		builder.Append(id)
+	}
+	column := builder.NewArray()
+	defer column.Release()
+	record := array.NewRecordBatch(arrowSchema, []arrow.Array{column}, rows)
+	defer record.Release()
+
+	file, err := fs.Create(context.Background(), path)
+	require.NoError(t, err)
+	writer, err := pqarrow.NewFileWriter(arrowSchema, file, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	require.NoError(t, writer.Write(record))
+	require.NoError(t, writer.Close())
+}
+
+func drainEqualityDeleteReleaseTask(t *testing.T, scan *arrowScan, reads *taskReads, tasks []FileScanTask, i int) []int64 {
+	t.Helper()
+
+	var ids []int64
+	for record, err := range scan.recordBatchesWithCleanup(reads.ctx, tasks[i:i+1], i,
+		reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil, false) {
+		require.NoError(t, err)
+		ids = append(ids, record.Column(0).(*array.Int64).Int64Values()...)
+		record.Release()
+	}
+
+	return ids
+}
+
 func writeEqualityDeleteParquetToMemFS(t testing.TB, fs *iceio.MemFS, path, content string) {
 	t.Helper()
 
