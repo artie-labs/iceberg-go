@@ -86,6 +86,30 @@ func filteredIDs(t *testing.T, tbl *table.Table, filter iceberg.BooleanExpressio
 	return ids
 }
 
+type filterCase struct {
+	name   string
+	filter iceberg.BooleanExpression
+	want   []int64
+}
+
+func runScans(t *testing.T, tbl *table.Table, cases []filterCase) {
+	for _, tt := range cases {
+		t.Run("scan "+tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, filteredIDs(t, tbl, tt.filter))
+		})
+	}
+}
+
+func runDeletes(t *testing.T, newTbl func() *table.Table, cases []filterCase) {
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			tbl, err := newTbl().Delete(t.Context(), tt.filter, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, filteredIDs(t, tbl, iceberg.AlwaysTrue{}))
+		})
+	}
+}
+
 // TestTimestampFilterOnDatePromotedTable scans and deletes through the table
 // API with timestamp filters on a column whose files store dates. A filter
 // that is rewritten with the wrong day boundary, or bounds decoded in the
@@ -126,11 +150,7 @@ func TestTimestampFilterOnDatePromotedTable(t *testing.T) {
 			tbl := newDatePromotedTable(t, iceberg.UnpartitionedSpec, target.typ, dayFile, nextDayFile, nullFile,
 				`[{"id": 4, "d": 19723}, {"id": 5, "d": 19724}]`)
 
-			scans := []struct {
-				name   string
-				filter iceberg.BooleanExpression
-				want   []int64
-			}{
+			scans := []filterCase{
 				{"less than noon", iceberg.LiteralPredicate(iceberg.OpLT, d, noon), []int64{1, 4}},
 				{"less than or equal noon", iceberg.LiteralPredicate(iceberg.OpLTEQ, d, noon), []int64{1, 4}},
 				{"greater than noon", iceberg.LiteralPredicate(iceberg.OpGT, d, noon), []int64{2, 5}},
@@ -145,17 +165,9 @@ func TestTimestampFilterOnDatePromotedTable(t *testing.T) {
 				{"equal far midnight is pruned", iceberg.LiteralPredicate(iceberg.OpEQ, d, farMidnight), []int64{}},
 				{"is null", iceberg.IsNull(d), []int64{3}},
 			}
-			for _, tt := range scans {
-				t.Run("scan "+tt.name, func(t *testing.T) {
-					assert.Equal(t, tt.want, filteredIDs(t, tbl, tt.filter))
-				})
-			}
+			runScans(t, tbl, scans)
 
-			deletes := []struct {
-				name   string
-				filter iceberg.BooleanExpression
-				want   []int64
-			}{
+			deletes := []filterCase{
 				{"delete less than noon", iceberg.LiteralPredicate(iceberg.OpLT, d, noon), []int64{2, 3}},
 				{"delete less than or equal noon", iceberg.LiteralPredicate(iceberg.OpLTEQ, d, noon), []int64{2, 3}},
 				{"delete greater than noon", iceberg.LiteralPredicate(iceberg.OpGT, d, noon), []int64{1, 3}},
@@ -164,14 +176,9 @@ func TestTimestampFilterOnDatePromotedTable(t *testing.T) {
 				{"delete equal next midnight", iceberg.LiteralPredicate(iceberg.OpEQ, d, nextMidnight), []int64{1, 3}},
 				{"delete in noon or next midnight", iceberg.SetPredicate(iceberg.OpIn, d, []iceberg.Literal{noon, nextMidnight}), []int64{1, 3}},
 			}
-			for _, tt := range deletes {
-				t.Run(tt.name, func(t *testing.T) {
-					tbl := newDatePromotedTable(t, iceberg.UnpartitionedSpec, target.typ, dayFile, nextDayFile, nullFile)
-					tbl, err := tbl.Delete(t.Context(), tt.filter, nil)
-					require.NoError(t, err)
-					assert.Equal(t, tt.want, filteredIDs(t, tbl, iceberg.AlwaysTrue{}))
-				})
-			}
+			runDeletes(t, func() *table.Table {
+				return newDatePromotedTable(t, iceberg.UnpartitionedSpec, target.typ, dayFile, nextDayFile, nullFile)
+			}, deletes)
 		})
 	}
 }
@@ -206,11 +213,7 @@ func TestTimestampFilterOnPartitionedDatePromotedTable(t *testing.T) {
 			files := []string{`[{"id": 1, "d": 19723}]`, `[{"id": 2, "d": 19724}]`, `[{"id": 3, "d": null}]`}
 			tbl := newDatePromotedTable(t, &spec, iceberg.PrimitiveTypes.Timestamp, files...)
 
-			scans := []struct {
-				name   string
-				filter iceberg.BooleanExpression
-				want   []int64
-			}{
+			scans := []filterCase{
 				{"greater than noon", iceberg.LiteralPredicate(iceberg.OpGT, d, noon), []int64{2}},
 				{"greater than or equal noon", iceberg.LiteralPredicate(iceberg.OpGTEQ, d, noon), []int64{2}},
 				{"equal midnight", iceberg.LiteralPredicate(iceberg.OpEQ, d, midnight), []int64{1}},
@@ -220,33 +223,20 @@ func TestTimestampFilterOnPartitionedDatePromotedTable(t *testing.T) {
 				{"not in midnight", iceberg.SetPredicate(iceberg.OpNotIn, d, []iceberg.Literal{midnight}), []int64{2}},
 				{"is null", iceberg.IsNull(d), []int64{3}},
 			}
-			for _, tt := range scans {
-				t.Run("scan "+tt.name, func(t *testing.T) {
-					assert.Equal(t, tt.want, filteredIDs(t, tbl, tt.filter))
-				})
-			}
+			runScans(t, tbl, scans)
 
 			t.Run("scan with a file written after the promotion", func(t *testing.T) {
 				tbl := appendRows(t, tbl, `[{"id": 4, "d": "2024-01-02T18:00:00"}]`)
 				assert.Equal(t, []int64{2, 4}, filteredIDs(t, tbl, iceberg.LiteralPredicate(iceberg.OpGT, d, noon)))
 			})
 
-			deletes := []struct {
-				name   string
-				filter iceberg.BooleanExpression
-				want   []int64
-			}{
+			deletes := []filterCase{
 				{"delete equal midnight", iceberg.LiteralPredicate(iceberg.OpEQ, d, midnight), []int64{2, 3}},
 				{"delete in noon or next midnight", iceberg.SetPredicate(iceberg.OpIn, d, []iceberg.Literal{noon, nextMidnight}), []int64{1, 3}},
 			}
-			for _, tt := range deletes {
-				t.Run(tt.name, func(t *testing.T) {
-					tbl := newDatePromotedTable(t, &spec, iceberg.PrimitiveTypes.Timestamp, files...)
-					tbl, err := tbl.Delete(t.Context(), tt.filter, nil)
-					require.NoError(t, err)
-					assert.Equal(t, tt.want, filteredIDs(t, tbl, iceberg.AlwaysTrue{}))
-				})
-			}
+			runDeletes(t, func() *table.Table {
+				return newDatePromotedTable(t, &spec, iceberg.PrimitiveTypes.Timestamp, files...)
+			}, deletes)
 		})
 	}
 }

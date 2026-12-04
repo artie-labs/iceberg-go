@@ -903,7 +903,7 @@ func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema,
 // promotion (identity, bucket). Their partition values mix days from older
 // files with timestamps from newer ones, so they cannot prune or simplify.
 func promotedDateSourceFields(meta Metadata, schema *iceberg.Schema, spec iceberg.PartitionSpec) map[int]struct{} {
-	var candidates []iceberg.PartitionField
+	var skip map[int]struct{}
 	for _, f := range spec.Fields() {
 		switch f.Transform.(type) {
 		case iceberg.YearTransform, iceberg.MonthTransform, iceberg.DayTransform, iceberg.VoidTransform:
@@ -915,26 +915,21 @@ func promotedDateSourceFields(meta Metadata, schema *iceberg.Schema, spec iceber
 		}
 		switch typ.(type) {
 		case iceberg.TimestampType, iceberg.TimestampNsType:
-			candidates = append(candidates, f)
+		default:
+			continue
 		}
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
+		wasDate := slices.ContainsFunc(meta.Schemas(), func(s *iceberg.Schema) bool {
+			old, ok := s.FindTypeByID(f.FirstSourceID())
 
-	schemas := meta.Schemas()
-	var skip map[int]struct{}
-	for _, f := range candidates {
-		for _, s := range schemas {
-			if typ, ok := s.FindTypeByID(f.FirstSourceID()); ok && typ.Equals(iceberg.PrimitiveTypes.Date) {
-				if skip == nil {
-					skip = make(map[int]struct{})
-				}
-				skip[f.FieldID] = struct{}{}
-
-				break
-			}
+			return ok && old.Equals(iceberg.PrimitiveTypes.Date)
+		})
+		if !wasDate {
+			continue
 		}
+		if skip == nil {
+			skip = make(map[int]struct{})
+		}
+		skip[f.FieldID] = struct{}{}
 	}
 
 	return skip
