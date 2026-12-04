@@ -424,10 +424,7 @@ func (m *manifestFile) Entries(ctx context.Context, fs iceio.IO, discardDeleted 
 }
 
 func getFieldIDMap(sc *avro.Schema) dataFileFieldMaps {
-	// The schema defines a named type, such as uuid_fixed, at its first use
-	// and refers to it by name after that. Expanding the references gives
-	// every partition field its type's logical type and size.
-	root := sc.Root().ExpandReferences()
+	root := sc.Root()
 	getField := func(node avro.SchemaNode, name string) *avro.SchemaField {
 		for i := range node.Fields {
 			if node.Fields[i].Name == name {
@@ -446,8 +443,13 @@ func getFieldIDMap(sc *avro.Schema) dataFileFieldMaps {
 
 	entryField := getField(*root, "data_file")
 	partitionField := getField(entryField.Type, "partition")
+	// The schema defines a named type, such as uuid_fixed, at its first use
+	// and refers to it by name after that. Expanding the references gives
+	// every partition field its type's logical type and size. Only the
+	// partition record is expanded: this runs on every manifest open.
+	partitionType := partitionField.Type.ExpandReferences()
 
-	for _, field := range partitionField.Type.Fields {
+	for _, field := range partitionType.Fields {
 		fid, ok := schemaFieldID(field)
 		if !ok {
 			continue
