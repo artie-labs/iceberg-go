@@ -21,12 +21,14 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
 )
 
-func TestMetricsAndBloomFilterPropertiesFollowSchemaChanges(t *testing.T) {
+func TestColumnPropertiesFollowSchemaChanges(t *testing.T) {
 	const metrics = MetricsModeColumnConfPrefix + "."
 	const bloom = ParquetBloomFilterColumnEnabledKeyPrefix + "."
+	const dict = tblutils.ParquetDictEncodingColumnEnabledKeyPrefix + "."
 
 	for _, tc := range []struct {
 		name    string
@@ -40,6 +42,7 @@ func TestMetricsAndBloomFilterPropertiesFollowSchemaChanges(t *testing.T) {
 			props: iceberg.Properties{
 				metrics + "name":  "full",
 				bloom + "name":    "true",
+				dict + "name":     "false",
 				metrics + "age":   "counts",
 				bloom + "missing": "true",
 			},
@@ -49,16 +52,18 @@ func TestMetricsAndBloomFilterPropertiesFollowSchemaChanges(t *testing.T) {
 			present: iceberg.Properties{
 				metrics + "full_name": "full",
 				bloom + "full_name":   "true",
+				dict + "full_name":    "false",
 				metrics + "age":       "counts",
 				bloom + "missing":     "true",
 			},
-			absent: []string{metrics + "name", bloom + "name"},
+			absent: []string{metrics + "name", bloom + "name", dict + "name"},
 		},
 		{
 			name: "rename nested parent",
 			props: iceberg.Properties{
 				metrics + "address.city": "full",
 				bloom + "address.zip":    "true",
+				dict + "address.city":    "false",
 			},
 			change: func(u *UpdateSchema) *UpdateSchema {
 				return u.RenameColumn([]string{"address"}, "location")
@@ -66,16 +71,19 @@ func TestMetricsAndBloomFilterPropertiesFollowSchemaChanges(t *testing.T) {
 			present: iceberg.Properties{
 				metrics + "location.city": "full",
 				bloom + "location.zip":    "true",
+				dict + "location.city":    "false",
 			},
-			absent: []string{metrics + "address.city", bloom + "address.zip"},
+			absent: []string{metrics + "address.city", bloom + "address.zip", dict + "address.city"},
 		},
 		{
 			name: "delete nested parent",
 			props: iceberg.Properties{
 				metrics + "address.city": "full",
 				bloom + "address.zip":    "true",
+				dict + "address.zip":     "false",
 				metrics + "name":         "counts",
 				bloom + "name":           "false",
+				dict + "name":            "false",
 			},
 			change: func(u *UpdateSchema) *UpdateSchema {
 				return u.DeleteColumn([]string{"address"})
@@ -83,20 +91,22 @@ func TestMetricsAndBloomFilterPropertiesFollowSchemaChanges(t *testing.T) {
 			present: iceberg.Properties{
 				metrics + "name": "counts",
 				bloom + "name":   "false",
+				dict + "name":    "false",
 			},
-			absent: []string{metrics + "address.city", bloom + "address.zip"},
+			absent: []string{metrics + "address.city", bloom + "address.zip", dict + "address.zip"},
 		},
 		{
 			name: "delete and readd",
 			props: iceberg.Properties{
 				metrics + "name": "full",
 				bloom + "name":   "true",
+				dict + "name":    "false",
 			},
 			change: func(u *UpdateSchema) *UpdateSchema {
 				return u.DeleteColumn([]string{"name"}).
 					AddColumn([]string{"name"}, iceberg.PrimitiveTypes.String, "", false, nil)
 			},
-			absent: []string{metrics + "name", bloom + "name"},
+			absent: []string{metrics + "name", bloom + "name", dict + "name"},
 		},
 		{
 			name: "rename into deleted name",
@@ -114,6 +124,19 @@ func TestMetricsAndBloomFilterPropertiesFollowSchemaChanges(t *testing.T) {
 				bloom + "age":   "false",
 			},
 			absent: []string{metrics + "name", bloom + "name"},
+		},
+		{
+			name: "physical list path is not a schema name",
+			props: iceberg.Properties{
+				dict + "tags.list.element": "false",
+			},
+			change: func(u *UpdateSchema) *UpdateSchema {
+				return u.RenameColumn([]string{"tags"}, "labels")
+			},
+			present: iceberg.Properties{
+				dict + "tags.list.element": "false",
+			},
+			absent: []string{dict + "labels.list.element"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

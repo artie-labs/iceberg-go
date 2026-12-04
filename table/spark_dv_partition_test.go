@@ -256,3 +256,85 @@ func (s *SparkIntegrationTestSuite) TestSparkDeletionVectorsPartitionedV3() {
 	s.Require().Positive(merged, "the second spark delete replaced no go DV")
 	s.Require().Equal(want(), goRows(), "final go scan")
 }
+
+func (s *SparkIntegrationTestSuite) TestSparkConvertPositionDeletesToDeletionVectors() {
+	s.requireSpark4()
+
+	name := fmt.Sprintf("go_spark_pos_to_dv_%d", os.Getpid())
+	ident := catalog.ToIdentifier("default", name)
+	_ = s.cat.DropTable(s.ctx, ident)
+	defer func() { _ = s.cat.DropTable(s.ctx, ident) }()
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "region", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "name", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 4, Name: "amount", Type: iceberg.MustDecimalTypeOf(10, 2)},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "region", Transform: iceberg.IdentityTransform{}},
+	)
+	tbl, err := s.cat.CreateTable(s.ctx, ident, sc, catalog.WithPartitionSpec(&spec), catalog.WithProperties(iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+		table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+	}))
+	s.Require().NoError(err)
+
+	regions := []any{"us", "eu", nil}
+	var expected []map[string]any
+	var deleted []int64
+	for _, r := range [][2]int64{{1, 60}, {61, 120}} {
+		var rows []map[string]any
+		for i := r[0]; i <= r[1]; i++ {
+			row := map[string]any{
+				"id": i, "region": regions[(i/3)%3], "name": fmt.Sprintf("n%d", i),
+				"amount": fmt.Sprintf("%d.%02d", i, i%100),
+			}
+			rows = append(rows, row)
+			if i%3 == 0 {
+				deleted = append(deleted, i)
+			} else {
+				expected = append(expected, row)
+			}
+		}
+		tbl, err = goAppend(s.ctx, tbl, rows)
+		s.Require().NoError(err)
+	}
+
+	// On v2 a merge-on-read delete that splits files writes Parquet position deletes.
+	tbl, err = tbl.Delete(s.ctx, iceberg.IsIn(iceberg.Reference("id"), deleted...), nil)
+	s.Require().NoError(err)
+	tx := tbl.NewTransaction()
+	s.Require().NoError(tx.UpgradeFormatVersion(3))
+	tbl, err = tx.Commit(s.ctx)
+	s.Require().NoError(err)
+
+	want := dvRowKeys(expected)
+	check := func(stage string) (sparkDVState, string) {
+		st, j := s.sparkDVs(name)
+		s.Require().Equal(want, dvRowKeys(st.Rows), "%s: spark rows", stage)
+		loaded, err := s.cat.LoadTable(s.ctx, ident)
+		s.Require().NoError(err)
+		rows, err := goScan(s.ctx, loaded)
+		s.Require().NoError(err)
+		s.Require().Equal(want, dvRowKeys(rows), "%s: go rows", stage)
+
+		return st, j
+	}
+
+	st, j := check("before conversion")
+	s.Require().Positive(st.PosDeletes, "no position delete files to convert: %s", j)
+	s.Require().Zero(st.DVs, j)
+
+	result, err := tbl.ConvertPositionDeletesToDeletionVectors(s.ctx)
+	s.Require().NoError(err)
+	s.Require().Positive(result.AddedDeletionVectors)
+
+	st, j = check("after conversion")
+	s.Require().Zero(st.PosDeletes, "position delete files left after conversion: %s", j)
+	s.Require().Equal(result.AddedDeletionVectors, st.DVs, j)
+	s.Require().Positive(st.NullRegionDVs, "no DV on a data file with a null region partition: %s", j)
+	s.Require().Empty(st.OrphanDVs, "DVs whose data file is gone")
+	s.Require().Empty(st.BadDV, "DV partition differs from its data file's partition")
+	s.Require().Empty(st.Dup, "data files with more than one DV")
+}

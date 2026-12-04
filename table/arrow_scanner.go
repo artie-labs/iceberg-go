@@ -1805,21 +1805,34 @@ func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	}
 }
 
+// fieldIDCollector adds the field IDs of a bound expression straight into a
+// set, so a residual per task does not build a map per leaf.
+type fieldIDCollector set[int]
+
+func (fieldIDCollector) VisitTrue() struct{}             { return struct{}{} }
+func (fieldIDCollector) VisitFalse() struct{}            { return struct{}{} }
+func (fieldIDCollector) VisitNot(struct{}) struct{}      { return struct{}{} }
+func (fieldIDCollector) VisitAnd(_, _ struct{}) struct{} { return struct{}{} }
+func (fieldIDCollector) VisitOr(_, _ struct{}) struct{}  { return struct{}{} }
+
+func (fieldIDCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} {
+	panic("expression field IDs only works for bound expressions")
+}
+
+func (c fieldIDCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
+	c[pred.Ref().Field().ID] = struct{}{}
+
+	return struct{}{}
+}
+
 func addFilterFieldIDs(idset set[int], rowFilter iceberg.BooleanExpression) error {
 	if rowFilter == nil {
 		return nil
 	}
 
-	extracted, err := iceberg.ExtractFieldIDs(rowFilter)
-	if err != nil {
-		return err
-	}
+	_, err := iceberg.VisitExpr(rowFilter, fieldIDCollector(idset))
 
-	for _, id := range extracted {
-		idset[id] = struct{}{}
-	}
-
-	return nil
+	return err
 }
 
 func (as *arrowScan) projectedFieldIDs(rowFilter iceberg.BooleanExpression, equalityDeletes []*equalityDeleteSet) (set[int], error) {
@@ -2348,8 +2361,11 @@ func (filterBindingVisitor) VisitBound(iceberg.BoundPredicate) filterBindingStat
 	return filterBindingState{hasBound: true}
 }
 
+// boundFilterSchemaVisitor remembers the bound references it has validated,
+// so residuals that share leaves are checked once per schema.
 type boundFilterSchemaVisitor struct {
-	schema *iceberg.Schema
+	schema    *iceberg.Schema
+	validated map[iceberg.BoundReference]struct{}
 }
 
 func (boundFilterSchemaVisitor) VisitTrue() error  { return nil }
@@ -2378,8 +2394,11 @@ func (boundFilterSchemaVisitor) VisitUnbound(iceberg.UnboundPredicate) error {
 	return fmt.Errorf("%w: expected a fully bound scan task residual", iceberg.ErrInvalidArgument)
 }
 
-func (v boundFilterSchemaVisitor) VisitBound(pred iceberg.BoundPredicate) error {
+func (v *boundFilterSchemaVisitor) VisitBound(pred iceberg.BoundPredicate) error {
 	boundRef := pred.Ref()
+	if _, ok := v.validated[boundRef]; ok {
+		return nil
+	}
 	boundField := boundRef.Field()
 	effectiveField, ok := v.schema.FindFieldByID(boundField.ID)
 	if !ok {
@@ -2406,16 +2425,21 @@ func (v boundFilterSchemaVisitor) VisitBound(pred iceberg.BoundPredicate) error 
 			iceberg.ErrInvalidArgument, boundField.ID, boundRef.PosPath(), rebound.Ref().PosPath())
 	}
 
+	if v.validated == nil {
+		v.validated = make(map[iceberg.BoundReference]struct{})
+	}
+	v.validated[boundRef] = struct{}{}
+
 	return nil
 }
 
-func validateBoundFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression) error {
-	if schema == nil {
+func (v *boundFilterSchemaVisitor) validate(filter iceberg.BooleanExpression) error {
+	if v.schema == nil {
 		return fmt.Errorf("%w: cannot validate a bound scan task residual against a nil schema",
 			iceberg.ErrInvalidArgument)
 	}
 
-	validationErr, visitErr := iceberg.VisitExpr(filter, boundFilterSchemaVisitor{schema: schema})
+	validationErr, visitErr := iceberg.VisitExpr(filter, v)
 	if visitErr != nil {
 		return visitErr
 	}
@@ -2427,6 +2451,12 @@ func validateBoundFilter(schema *iceberg.Schema, filter iceberg.BooleanExpressio
 // produces a new expression. When changed is false, the returned expression is
 // the exact input value, after validating any already-bound predicates.
 func bindTaskFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression, caseSensitive bool) (iceberg.BooleanExpression, bool, error) {
+	return bindTaskFilterWith(&boundFilterSchemaVisitor{schema: schema}, filter, caseSensitive)
+}
+
+// bindTaskFilterWith is bindTaskFilter with a validator that callers can reuse
+// across residuals bound against the same schema.
+func bindTaskFilterWith(v *boundFilterSchemaVisitor, filter iceberg.BooleanExpression, caseSensitive bool) (iceberg.BooleanExpression, bool, error) {
 	if filter == nil {
 		return nil, false, nil
 	}
@@ -2440,7 +2470,7 @@ func bindTaskFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression, ca
 	}
 	if !state.hasUnbound {
 		if state.hasBound {
-			if err := validateBoundFilter(schema, filter); err != nil {
+			if err := v.validate(filter); err != nil {
 				return nil, false, err
 			}
 		}
@@ -2448,7 +2478,7 @@ func bindTaskFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression, ca
 		return filter, false, nil
 	}
 
-	bound, err := iceberg.BindExpr(schema, filter, caseSensitive)
+	bound, err := iceberg.BindExpr(v.schema, filter, caseSensitive)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2489,7 +2519,7 @@ func fieldIndexByID(schema *arrow.Schema, fieldID int) int {
 	return -1
 }
 
-// rowPositionSource holds the surviving row groups for a single file read.
+// rowPositionSource holds the spans of rows read for a single file read.
 // processRecords populates spans (via the row-group tester) before any record is
 // read, then every position-keyed pipeline step takes its own cursor over the
 // shared, immutable spans. One source, many cursors: each step advances
@@ -2505,15 +2535,15 @@ func (s *rowPositionSource) cursor() *rowPositionCursor {
 	return &rowPositionCursor{src: s}
 }
 
-// pruned reports whether any row group was skipped, i.e. whether emitted rows
+// pruned reports whether any row was skipped, i.e. whether emitted rows
 // are non-contiguous. Read only after spans are populated.
 func (s *rowPositionSource) pruned() bool {
 	return len(s.spans) > 0
 }
 
 // rowPositionCursor maps each emitted row back to its original position in the
-// data file. Surviving row groups are visited in file order, so positions jump
-// across the gaps left by pruned groups, keeping _row_id = first_row_id +
+// data file. Spans are visited in file order, so positions jump across the
+// gaps left by skipped rows, keeping _row_id = first_row_id +
 // original position correct even while row-group pruning is active.
 type rowPositionCursor struct {
 	src      *rowPositionSource
@@ -4000,7 +4030,7 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 		}
 		tableProperties[ParquetBatchSizeKey] = batchSize
 	}
-	for _, key := range []string{ParquetMaxCompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesKey, ParquetCoalesceReadsKey, ParquetPreallocBinaryKey} {
+	for _, key := range []string{ParquetMaxCompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesKey, ParquetCoalesceReadsKey, ParquetPreallocBinaryKey, ParquetLateMaterializationKey} {
 		if value, ok := as.options[key]; ok {
 			tableProperties = maps.Clone(tableProperties)
 			if tableProperties == nil {

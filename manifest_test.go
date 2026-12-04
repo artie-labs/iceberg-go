@@ -27,6 +27,7 @@ import (
 	"io"
 	"io/fs"
 	"iter"
+	"maps"
 	"math"
 	"math/big"
 	"strconv"
@@ -1441,6 +1442,73 @@ func (m *ManifestTestSuite) TestNewManifestReaderMissingFormatVersion() {
 	m.Require().NoError(err)
 	m.Equal(1, reader.Version())
 	m.NoError(reader.Close())
+}
+
+func writeManifestWithMetadata(t *testing.T, meta map[string][]byte) bytes.Buffer {
+	t.Helper()
+
+	spec := NewPartitionSpec()
+	partitionSchema, err := partitionTypeToAvroSchema(spec.PartitionType(testSchema))
+	require.NoError(t, err)
+	entrySchema, err := internal.NewManifestEntrySchema(partitionSchema, 2)
+	require.NoError(t, err)
+
+	allMeta := map[string][]byte{
+		"format-version":    []byte("2"),
+		"partition-spec":    []byte("[]"),
+		"partition-spec-id": []byte("0"),
+		"content":           []byte("data"),
+	}
+	maps.Copy(allMeta, meta)
+
+	var buf bytes.Buffer
+	w, err := ocf.NewWriter(&buf, entrySchema, ocf.WithMetadata(allMeta))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	return buf
+}
+
+func (m *ManifestTestSuite) TestManifestReaderSchemaIDFallback() {
+	schemaWithID := `{"type":"struct","schema-id":3,"fields":[{"id":1,"name":"x","type":"long","required":true}]}`
+	schemaNoID := `{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true}]}`
+
+	open := func(meta map[string][]byte) *ManifestReader {
+		buf := writeManifestWithMetadata(m.T(), meta)
+		rd, err := NewManifestReader(&manifestFile{version: 2}, &buf)
+		m.Require().NoError(err)
+
+		return rd
+	}
+
+	expectID := func(rd *ManifestReader, want int) {
+		sc, err := rd.Schema()
+		m.Require().NoError(err)
+		m.Equal(want, sc.ID)
+		id, err := rd.SchemaID()
+		m.Require().NoError(err)
+		m.Equal(want, id)
+	}
+
+	m.Run("missing key uses schema JSON id", func() {
+		expectID(open(map[string][]byte{"schema": []byte(schemaWithID)}), 3)
+	})
+
+	m.Run("key wins over JSON", func() {
+		expectID(open(map[string][]byte{"schema": []byte(schemaWithID), "schema-id": []byte("5")}), 5)
+	})
+
+	m.Run("malformed key errors", func() {
+		rd := open(map[string][]byte{"schema": []byte(schemaWithID), "schema-id": []byte("abc")})
+		_, err := rd.Schema()
+		m.ErrorContains(err, "'schema-id' metadata is invalid")
+		_, err = rd.SchemaID()
+		m.ErrorContains(err, "'schema-id' metadata is invalid")
+	})
+
+	m.Run("neither key nor JSON id defaults to 0", func() {
+		expectID(open(map[string][]byte{"schema": []byte(schemaNoID)}), 0)
+	})
 }
 
 func (m *ManifestTestSuite) TestNewManifestReaderRejectsUnsupportedFormatVersion() {
