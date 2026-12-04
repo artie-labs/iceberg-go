@@ -46,3 +46,30 @@ func TestDeflateCodecMatchesOCFDeflate(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkDeflateCodec(b *testing.B) {
+	var src []byte
+	for i := 0; len(src) < 64<<10; i++ {
+		src = append(src, "manifest entry "...)
+		src = append(src, byte(i), byte(i>>8), byte(i*7919))
+	}
+	codec := NewDeflateCodec()
+	for _, size := range []struct {
+		name string
+		n    int
+	}{
+		{"4KiB", 4 << 10},
+		{"64KiB", 64 << 10},
+	} {
+		b.Run(size.name, func(b *testing.B) {
+			in := src[:size.n]
+			b.ReportAllocs()
+			b.SetBytes(int64(len(in)))
+			for b.Loop() {
+				if _, err := codec.Compress(in); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

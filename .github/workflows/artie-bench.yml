@@ -17,10 +17,10 @@
 
 name: artie-bench
 
-# Runs a fixed set of scan and delete benchmarks on the PR head and on its base,
-# writes a benchstat comparison to the job summary, and fails on a perf
-# regression (see dev/artie-bench-verdict.py for the limits). Upstream sync PRs
-# auto-merge only when this job passes.
+# Runs a fixed set of scan, delete, write and manifest benchmarks on the PR head
+# and on its base, writes a benchstat comparison to the job summary, and fails
+# on a perf regression (see dev/artie-bench-verdict.py for the limits). Upstream
+# sync PRs auto-merge only when this job passes.
 on:
   workflow_dispatch:
     inputs:
@@ -51,10 +51,16 @@ jobs:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
       GOCACHE: ${{ github.workspace }}/.gocache/build
       BASE_REF: ${{ github.base_ref || inputs.base }}
-      BENCH: '^Benchmark(ArrowScan|LazyPositionDeleteLoading|ProcessPositionalDeletes|ReadDeletes|CollectPosDeletePositions|GroupPosDeletesByFilePath|ReadDVs|SerializeDV|ConflictValidation|DecideDeadEqualityDeletes|SlicePacker|AddSurvivorWithSpec|CanonicalPartitionKey|PhysicalSchemaKey|KeepMask)'
+      BENCH: '^Benchmark(ArrowScan|LazyPositionDeleteLoading|ProcessPositionalDeletes|ReadDeletes|CollectPosDeletePositions|GroupPosDeletesByFilePath|ReadDVs|SerializeDV|ConflictValidation|DecideDeadEqualityDeletes|SlicePacker|AddSurvivorWithSpec|CanonicalPartitionKey|PhysicalSchemaKey|KeepMask|InclusiveMetrics(Unfiltered|EvalRawBounds|EvaluatorLargeIn)$|ManifestEntryProjection|DeflateCodec|DVWriterFlush|FanoutTypedPartitionKeys|WriterFactoryCloseAll)'
       # The legacy "before" variants take seconds per op and only measure old code.
       SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$'
-      PKGS: ./table/ ./table/dv/ ./table/compaction/ ./internal/
+      PKGS: . ./table/ ./table/dv/ ./table/compaction/ ./internal/
+      # The slowest benchmarks, dealt first so that no two share a shard.
+      HEAVY: >-
+        BenchmarkGroupPosDeletesByFilePathSorted BenchmarkSlicePackerFIFO
+        BenchmarkKeepMaskForRange BenchmarkManifestEntryProjection
+        BenchmarkGroupPosDeletesByFilePath BenchmarkAddSurvivorWithSpec
+        BenchmarkSlicePackerPackEnd BenchmarkConflictValidationDataFilesExist
       SHARD: ${{ matrix.shard }}
       SHARDS: 8
     steps:
@@ -78,20 +84,21 @@ jobs:
           go-ubuntu-latest-go1.27.1-
     - name: Check out base
       run: git worktree add "$RUNNER_TEMP/base" "origin/$BASE_REF"
-    # Top-level benchmarks are dealt round-robin over the shards. Base and head
-    # of a benchmark run on the same runner, alternating so drift hits both.
+    # Top-level benchmarks are dealt round-robin over the shards, HEAVY ones
+    # first. Base and head of a benchmark run on the same runner, alternating
+    # so drift hits both.
     - name: Run benchmarks
       run: |
         mkdir -p "$RUNNER_TEMP/bench"
-        i=0
+        all=$(for pkg in $PKGS; do go test -list "$BENCH" "$pkg" | grep '^Benchmark' | sed "s|^|$pkg |"; done)
+        mine=$({
+          for h in $HEAVY; do echo "$all" | awk -v n="$h" '$2 == n'; done
+          echo "$all" | awk -v h=" $HEAVY " 'index(h, " " $2 " ") == 0'
+        } | awk -v s="$SHARD" -v n="$SHARDS" 'NR % n == s - 1')
         plan=
         for pkg in $PKGS; do
-          names=
-          for name in $(go test -list "$BENCH" "$pkg" | grep '^Benchmark'); do
-            i=$((i + 1))
-            if [ $((i % SHARDS)) -eq $((SHARD - 1)) ]; then names="$names|$name"; fi
-          done
-          if [ -n "$names" ]; then plan="$plan $pkg=^(${names#|})\$"; fi
+          names=$(echo "$mine" | awk -v p="$pkg" '$1 == p { print $2 }' | paste -sd'|' -)
+          if [ -n "$names" ]; then plan="$plan $pkg=^($names)\$"; fi
         done
         echo "Plan:$plan"
         for r in 1 2 3 4 5 6; do
@@ -120,7 +127,7 @@ jobs:
       GOCACHE: ${{ github.workspace }}/.gocache/build
       BASE_REF: ${{ github.base_ref || inputs.base }}
       SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$'
-      PKGS: ./table/ ./table/dv/ ./table/compaction/ ./internal/
+      PKGS: . ./table/ ./table/dv/ ./table/compaction/ ./internal/
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
