@@ -102,7 +102,11 @@ func (t *Transaction) commitRoutedUpsertDeletes(ctx context.Context, fieldIDs []
 		return nil
 	}
 
-	scan, err := t.Scan(WithRowFilter(filter), WithSnapshotID(t.planningSnapshot(meta).SnapshotID))
+	// Bind the filter to the current schema, which names the key columns.
+	scan, err := t.Scan(WithRowFilter(filter), WithSnapshotID(t.planningSnapshot(meta).SnapshotID), func(scan *Scan) {
+		useSnapshotSchema := false
+		scan.useSnapshotSchema = &useSnapshotSchema
+	})
 	if err != nil {
 		return err
 	}

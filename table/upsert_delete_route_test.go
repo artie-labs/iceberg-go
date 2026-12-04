@@ -356,6 +356,32 @@ func TestUpsertDeleteRoute(t *testing.T) {
 		}
 	})
 
+	t.Run("renamed key column", func(t *testing.T) {
+		tbl := seedUpsertFiles(t, newUpsertRouteTable(t, upsertRouteSchema, 2, nil), 1, 10)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.UpdateSchema(true, false).RenameColumn([]string{"id"}, "pk").Commit())
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		keySc, err := table.SchemaToArrowSchema(iceberg.NewSchema(0, tbl.Schema().Field(0)), nil, true, false)
+		require.NoError(t, err)
+		keys, release := makeEqDeleteRecords(t, keySc, `[{"pk": 2}]`)
+		defer release()
+		tx = tbl.NewTransaction()
+		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "added-position-delete-files", upsertDeleteKind(tbl, 1))
+		_, itr, err := tbl.Scan(table.WithSelectedFields("pk")).ToArrowRecords(t.Context())
+		require.NoError(t, err)
+		var n int64
+		for rec, err := range itr {
+			require.NoError(t, err)
+			n += rec.NumRows()
+			rec.Release()
+		}
+		assert.Equal(t, int64(9), n)
+	})
+
 	t.Run("composite key deletes only exact key rows", func(t *testing.T) {
 		tbl := seedUpsertFiles(t, newUpsertRouteTable(t, upsertRouteSchema, 2, nil), 1, 10)
 		keySc, err := table.SchemaToArrowSchema(upsertRouteSchema, nil, true, false)
