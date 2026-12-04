@@ -302,7 +302,6 @@ func TestPlanDataManifestTasksWithProjectionRetainsEqualityDeletePruning(t *test
 		eqDeleteIndex,
 		true,
 		true,
-		nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, tasks, 2)
@@ -350,7 +349,6 @@ func TestPlanDataManifestTasksWithProjectionRetainsEqualityDeletePruning(t *test
 		emptyEqDeleteIndex,
 		true,
 		false,
-		nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, tasks, 2)

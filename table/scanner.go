@@ -1437,12 +1437,31 @@ func (scan *Scan) planDataManifestTasks(
 	eqDeleteIndex *equalityDeleteIndex,
 ) ([]FileScanTask, error) {
 	return scan.planDataManifestTasksWithOptions(
-		ctx, manifestList, schema, &scanMetricsAccumulator{}, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex, false, false, nil)
+		ctx, manifestList, schema, &scanMetricsAccumulator{}, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex, false, false)
 }
 
 // planDataManifestTasksWithOptions merges the data entries its manifest
 // workers reject into acc.skippedDataFiles once all workers finish.
 func (scan *Scan) planDataManifestTasksWithOptions(
+	ctx context.Context,
+	manifestList []iceberg.ManifestFile,
+	schema *iceberg.Schema,
+	acc *scanMetricsAccumulator,
+	minSeqNum int64,
+	posDeleteIndex *positionalDeleteIndex,
+	dvIndex map[string]iceberg.ManifestEntry,
+	eqDeleteIndex *equalityDeleteIndex,
+	projectScanColumns bool,
+	retainDataFileStats bool,
+) ([]FileScanTask, error) {
+	return scan.planPrefetchedDataManifestTasks(
+		ctx, manifestList, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
+		projectScanColumns, retainDataFileStats, nil)
+}
+
+// planPrefetchedDataManifestTasks reads prefetched[i] in place of opening
+// manifestList[i] when that prefetch succeeded.
+func (scan *Scan) planPrefetchedDataManifestTasks(
 	ctx context.Context,
 	manifestList []iceberg.ManifestFile,
 	schema *iceberg.Schema,
@@ -1876,7 +1895,7 @@ func (scan *Scan) planFilesLocal(
 
 	// Step 4: Stream data entries into per-manifest task batches, then flatten
 	// them in manifest order.
-	plannedTasks, err := scan.planDataManifestTasksWithOptions(
+	plannedTasks, err := scan.planPrefetchedDataManifestTasks(
 		ctx, dataManifests, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
 		projectScanColumns, retainDataFileStats, prefetched)
 	if err != nil {
