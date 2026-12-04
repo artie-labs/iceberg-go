@@ -18,9 +18,13 @@
 package table
 
 import (
+	"context"
 	"sync"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -322,4 +326,48 @@ func TestPhysicalSchemaKeySupportsParameterizedPrimitiveTypes(t *testing.T) {
 	changed, err := physicalSchemaKey(other)
 	require.NoError(t, err)
 	assert.NotEqual(t, original, changed)
+}
+
+func TestCompiledFileFilterPlanTimestampFilterOnDateFile(t *testing.T) {
+	const day = 19723
+	const usPerDay = int64(86_400_000_000)
+	tableSchema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp})
+	fileSchema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.Date})
+
+	bldr := array.NewDate32Builder(memory.DefaultAllocator)
+	defer bldr.Release()
+	bldr.AppendValues([]arrow.Date32{day, day + 1}, nil)
+	bldr.AppendNull()
+	col := bldr.NewArray()
+	defer col.Release()
+	rec := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{
+		{Name: "ts", Type: arrow.FixedWidthTypes.Date32, Nullable: true},
+	}, nil), []arrow.Array{col}, 3)
+	defer rec.Release()
+
+	ts := iceberg.Reference("ts")
+	noon := iceberg.Timestamp(day*usPerDay + usPerDay/2)
+	tests := []struct {
+		name string
+		expr iceberg.BooleanExpression
+		want int64
+	}{
+		{"less than noon", iceberg.LessThan(ts, noon), 1},
+		{"equal noon", iceberg.EqualTo(ts, noon), 0},
+		{"not equal noon", iceberg.NotEqualTo(ts, noon), 2},
+		{"not of equal noon skips null", iceberg.NewNot(iceberg.EqualTo(ts, noon)), 2},
+		{"in noon or next midnight", iceberg.IsIn(ts, noon, iceberg.Timestamp((day+1)*usPerDay)), 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filter, err := iceberg.BindExpr(tableSchema, tt.expr, true)
+			require.NoError(t, err)
+			plan, err := compileFileFilterPlan(fileSchema, filter, true, true, true)
+			require.NoError(t, err)
+
+			got, err := plan.rowMatcher(context.Background())(rec)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
