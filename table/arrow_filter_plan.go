@@ -112,6 +112,26 @@ func (p *compiledFileFilterPlan) rowGroupTester() *tblutils.ParquetRowGroupTeste
 		StatsFieldIDs:   p.statsFieldIDs,
 		BloomPreds:      p.bloomPreds,
 		DictionaryPreds: p.dictionaryPreds,
+		PageRanges:      p.pageRanges(),
+	}
+}
+
+func (p *compiledFileFilterPlan) pageRanges() func(*metadata.RowGroupMetaData, *metadata.RowGroupPageIndexReader, map[int]int) ([]tblutils.RowRange, error) {
+	if p == nil || p.statsFilter == nil || p.statsFilter.Equals(iceberg.AlwaysTrue{}) {
+		return nil
+	}
+
+	return func(rg *metadata.RowGroupMetaData, idx *metadata.RowGroupPageIndexReader, fieldIDToCol map[int]int) ([]tblutils.RowRange, error) {
+		ranges, err := pageRowRanges(p.statsFilter, p.statsSortedInSets, rg, idx, fieldIDToCol)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]tblutils.RowRange, len(ranges))
+		for i, r := range ranges {
+			out[i] = tblutils.RowRange{Start: r.start, End: r.end}
+		}
+
+		return out, nil
 	}
 }
 

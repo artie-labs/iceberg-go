@@ -121,6 +121,10 @@ const (
 	// matches, when no projected column is repeated and all have a page index.
 	ParquetLateMaterializationKey     = "read.parquet.late-materialization.enabled"
 	ParquetLateMaterializationDefault = false
+
+	// Skips pages that the page index proves hold no matching row.
+	ParquetPageIndexReadKey     = "read.parquet.page-index.enabled"
+	ParquetPageIndexReadDefault = false
 )
 
 type parquetFormat struct{}
@@ -2347,6 +2351,9 @@ type ParquetRowGroupTester struct {
 	// groups that AllMatch proves, adjacent spans merged. Positions count only
 	// the rows read, in the order the reader emits them.
 	Matched *[]RowGroupSpan
+	// PageRanges, if set, returns the rows of a row group that might match,
+	// from its page index. It is used only when ParquetPageIndexReadKey is on.
+	PageRanges func(rg *metadata.RowGroupMetaData, idx *metadata.RowGroupPageIndexReader, fieldIDToCol map[int]int) ([]RowRange, error)
 }
 
 // RowGroupRowFilter is a row filter that reads only its own leaf columns.
@@ -2368,7 +2375,7 @@ type RowGroupSpan struct {
 // filter or delete check.
 func (t *ParquetRowGroupTester) prunes() bool {
 	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 ||
-		t.FullyDeleted != nil || t.RowFilter != nil || t.AllMatch != nil
+		t.FullyDeleted != nil || t.RowFilter != nil || t.AllMatch != nil || t.PageRanges != nil
 }
 
 // RowGroupChecker applies a ParquetRowGroupTester's statistics, dictionary and
@@ -2392,7 +2399,8 @@ type RowGroupChecker struct {
 func NewRowGroupChecker(tester *ParquetRowGroupTester, rdr *file.Reader, cols []int) *RowGroupChecker {
 	c := &RowGroupChecker{tester: tester, fileMeta: rdr.MetaData(), cols: cols}
 	if (tester.StatsFn != nil && len(tester.StatsFieldIDs) > 0) ||
-		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 || tester.AllMatch != nil {
+		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 || tester.AllMatch != nil ||
+		tester.PageRanges != nil {
 		c.fieldIDToColIdx = buildFieldIDToColIdx(c.fileMeta)
 	}
 	for _, fieldID := range tester.AllMatchFieldIDs {
@@ -2676,6 +2684,12 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 			}
 		}
 
+		// Page ranges are skipped once the row filter narrowed a group: its
+		// survivors are then per range, and its ranges come from the data.
+		if ranges == nil && TablePropertiesFromContext(ctx).GetBool(ParquetPageIndexReadKey, ParquetPageIndexReadDefault) {
+			rgList, ranges = w.pageRanges(rowGroupTester, checker.fieldIDToColIdx, cols, rgList, proven)
+		}
+
 		if proven != nil {
 			*rowGroupTester.Matched = matchedSpans((*rowGroupTester.Matched)[:0], fileMeta, rgList, ranges, proven)
 		}
@@ -2696,6 +2710,61 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	}
 
 	return w.GetRecordReader(ctx, cols, rgList)
+}
+
+// pageRanges drops the groups of rgList whose page index rules out every row
+// and finds the rows to read of the others. Survivors become one span per
+// range. Nil ranges mean every kept group is read whole. Groups proven to
+// match, groups without a page index and index errors keep the whole group.
+func (w wrapPqArrowReader) pageRanges(
+	t *ParquetRowGroupTester, fieldIDToCol map[int]int, cols, rgList []int, proven []bool,
+) ([]int, [][]RowRange) {
+	idxReader := w.ParquetReader().GetPageIndexReader()
+	if t.PageRanges == nil || idxReader == nil {
+		return rgList, nil
+	}
+	meta := w.ParquetReader().MetaData()
+	for _, c := range orAll(cols, meta.Schema.NumColumns()) {
+		if meta.Schema.Column(c).MaxRepetitionLevel() > 0 {
+			return rgList, nil
+		}
+	}
+
+	kept := rgList[:0]
+	ranges := make([][]RowRange, 0, len(rgList))
+	var spans []RowGroupSpan
+	narrowed := false
+	for i, rg := range rgList {
+		rgMeta := meta.RowGroup(rg)
+		r := []RowRange{{0, rgMeta.NumRows()}}
+		if proven == nil || !proven[rg] {
+			if idx, err := idxReader.RowGroup(rg); err == nil && idx != nil {
+				if got, err := t.PageRanges(rgMeta, idx, fieldIDToCol); err == nil {
+					r = got
+				}
+			}
+		}
+		if len(r) == 0 {
+			continue
+		}
+		narrowed = narrowed || r[0].Start != 0 || r[0].End != rgMeta.NumRows()
+		kept = append(kept, rg)
+		ranges = append(ranges, r)
+		if t.Survivors != nil {
+			first := (*t.Survivors)[i].FirstRowPos
+			for _, rr := range r {
+				spans = append(spans, RowGroupSpan{FirstRowPos: first + rr.Start, NumRows: rr.End - rr.Start})
+			}
+		}
+	}
+	if t.Survivors != nil {
+		*t.Survivors = append((*t.Survivors)[:0], spans...)
+	}
+	if !narrowed {
+		return kept, nil
+	}
+
+	return kept, ranges
 }
 
 // matchedSpans appends to spans the proven groups of rgList, in emitted-row
