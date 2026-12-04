@@ -1895,6 +1895,9 @@ func (as *arrowScan) addTaskProjectedFieldIDs(invariants *arrowScanInvariants, t
 	return nil
 }
 
+// maxInFlightTasksPerWorker bounds how many tasks per worker may have records
+// in the reorder heap. A worker opens its next file before it holds a credit;
+// the credit gates decoding and sends.
 const maxInFlightTasksPerWorker = 1
 
 type taskCredits chan struct{}
@@ -1937,7 +1940,7 @@ func newRecordSink(out chan<- enumeratedRecord) *recordSink {
 }
 
 func (s *recordSink) reserve(ctx context.Context) error {
-	if s.credits == nil {
+	if s.credits == nil || s.held {
 		return nil
 	}
 	if err := s.credits.acquire(ctx); err != nil {
@@ -2892,6 +2895,9 @@ func (as *arrowScan) processRecordsWithPlans(
 		testRowGroups = tester
 	}
 
+	if err := sink.reserve(ctx); err != nil {
+		return err
+	}
 	recRdr, err = rdr.GetRecords(ctx, columns, testRowGroups)
 	if err != nil {
 		return err
@@ -3347,6 +3353,9 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		if err != nil {
 			return err
 		}
+		if err = sink.reserve(ctx); err != nil {
+			return err
+		}
 		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
 			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
 		}})
@@ -3505,6 +3514,9 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		var emptySchema *arrow.Schema
 		emptySchema, err = SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, false, as.useLargeTypes)
 		if err != nil {
+			return err
+		}
+		if err = sink.reserve(ctx); err != nil {
 			return err
 		}
 		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
@@ -3723,9 +3735,6 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 				}
 				sink.readAhead = readAhead
 				for {
-					if err := sink.reserve(scanCtx); err != nil {
-						return
-					}
 					select {
 					case <-scanCtx.Done():
 						return

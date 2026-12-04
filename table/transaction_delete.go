@@ -1664,9 +1664,6 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 				defer wg.Done()
 				sink := newRecordSink(records)
 				for {
-					if err := sink.reserve(scanCtx); err != nil {
-						return
-					}
 					select {
 					case <-scanCtx.Done():
 						return

@@ -50,6 +50,7 @@ type reorderGateIO struct {
 	closes     chan<- struct{}
 	released   bool
 	closed     int
+	opened     int
 }
 
 func (g *reorderGateIO) arm(headPath string, closes chan<- struct{}) {
@@ -65,6 +66,7 @@ func (g *reorderGateIO) arm(headPath string, closes chan<- struct{}) {
 
 func (g *reorderGateIO) Open(_ context.Context, name string) (iceio.File, error) {
 	g.mu.Lock()
+	g.opened++
 	headPath, gate := g.headPath, g.gate
 	g.mu.Unlock()
 
@@ -127,6 +129,13 @@ func (g *reorderGateIO) gatedCloses() int {
 	defer g.mu.Unlock()
 
 	return g.closed
+}
+
+func (g *reorderGateIO) opens() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.opened
 }
 
 func (g *reorderGateIO) release() {
@@ -292,6 +301,56 @@ func TestArrowScanReorderHeapBoundedWhileHeadTaskLags(t *testing.T) {
 	})
 }
 
+func TestArrowScanOrderedOpensNextFileWhileWaitingForCredit(t *testing.T) {
+	const (
+		files       = 32
+		rowsPerFile = 256
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(ctx, tasks)
+		require.NoError(t, err)
+
+		done := make(chan error, 1)
+		var rows int64
+		go func() {
+			for rec, err := range records {
+				if err != nil {
+					done <- err
+
+					return
+				}
+				rows += rec.NumRows()
+				rec.Release()
+			}
+			done <- nil
+		}()
+
+		synctest.Wait()
+		if got, want := gateIO.gatedCloses(), numWorkers-1; got != want {
+			t.Errorf("%d tasks fully read while task 0 was gated, want %d", got, want)
+		}
+		// Task 0, plus on each other worker the file it read and the next one
+		// it opened while it waits for its credit.
+		if got, want := gateIO.opens(), 2*numWorkers-1; got != want {
+			t.Errorf("%d files opened while task 0 was gated, want %d", got, want)
+		}
+
+		gateIO.release()
+		require.NoError(t, <-done)
+		require.Equal(t, int64(files*rowsPerFile), rows)
+		mem.AssertSize(t, 0)
+	})
+}
+
 func TestArrowScanReorderCancelWhileWorkersWaitForTaskCredits(t *testing.T) {
 	const (
 		files       = 16
@@ -367,6 +426,11 @@ func TestRecordSinkHandsOffCreditOnce(t *testing.T) {
 	require.ErrorIs(t, sink.reserve(blocked), context.Canceled)
 	last.credits.release()
 	require.NoError(t, sink.reserve(ctx))
+
+	t.Run("reserve while held", func(t *testing.T) {
+		require.NoError(t, sink.reserve(blocked))
+		require.NoError(t, sink.reserve(ctx))
+	})
 }
 
 func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {

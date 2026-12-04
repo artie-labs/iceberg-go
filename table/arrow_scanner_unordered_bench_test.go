@@ -27,17 +27,19 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 )
 
-// latencyIO adds a fixed delay to every Open, and a longer one for headPath.
+// latencyIO adds a fixed delay to every Open, and headDelay for headPath and
+// slowPaths.
 type latencyIO struct {
 	iceio.LocalFS
 
 	headPath  string
+	slowPaths map[string]bool
 	headDelay time.Duration
 	delay     time.Duration
 }
 
 func (l *latencyIO) Open(ctx context.Context, name string) (iceio.File, error) {
-	if name == l.headPath {
+	if name == l.headPath || l.slowPaths[name] {
 		time.Sleep(l.headDelay)
 	} else {
 		time.Sleep(l.delay)
@@ -87,5 +89,46 @@ func BenchmarkArrowScanUnorderedSlowHeadTask(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkArrowScanOrderedOpenLatency reads an ordered scan where every 5th
+// file is slow to open. Workers behind a slow file wait for their task credit
+// and can open their next file during that wait.
+func BenchmarkArrowScanOrderedOpenLatency(b *testing.B) {
+	const (
+		files       = 32
+		rowsPerFile = 2048
+		numWorkers  = 4
+		slowEvery   = 5
+	)
+
+	dir := filepath.ToSlash(b.TempDir())
+	fs := &latencyIO{delay: 2 * time.Millisecond, headDelay: 12 * time.Millisecond, slowPaths: map[string]bool{}}
+	tbl, tasks := newReorderScanFixture(b, dir, files, rowsPerFile, fs)
+	for i, task := range tasks {
+		if i%slowEvery == 0 {
+			fs.slowPaths[task.File.FilePath()] = true
+		}
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(ctx, tasks)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var rows int64
+		for rec, err := range records {
+			if err != nil {
+				b.Fatal(err)
+			}
+			rows += rec.NumRows()
+			rec.Release()
+		}
+		if rows != files*rowsPerFile {
+			b.Fatalf("read %d rows, want %d", rows, files*rowsPerFile)
+		}
 	}
 }
