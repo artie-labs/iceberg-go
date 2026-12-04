@@ -498,7 +498,7 @@ func (l *lazyPositionDeleteLoader) release() {
 // perFileDVBitmaps maps each data-file path to the deletion-vector bitmap
 // that applies to it. Kept separate from perFilePosDeletes so the row-filter
 // pipeline can use compute.Filter on a Boolean mask built from Contains()
-// directly, instead of materializing positions into a set[int64] + Take.
+// directly, instead of materializing positions into a position map + Take.
 type perFileDVBitmaps = map[string]*dv.RoaringPositionBitmap
 
 // lazyDeletionVectorLoader indexes deletion-vector metadata for a scan, but
@@ -995,60 +995,6 @@ func groupPosDeletesByFilePath(ctx context.Context, filePathCol, posCol *arrow.C
 	return acc.finish(), nil
 }
 
-const maxPositionalDeletePreallocation = 64 * 1024
-
-// collectPosDeletePositions serves producePosDeletesFromTask when a
-// transaction creates new delete records. Scan tasks use cached bitmaps instead.
-func collectPosDeletePositions(positionalDeletes positionDeletes) (set[int64], error) {
-	totalPositions := 0
-	for _, chunk := range positionalDeletes {
-		if chunk == nil {
-			continue
-		}
-		// The set only reserves a bounded hint. Stop summing once that
-		// hint is reached so a large collection of chunks cannot overflow
-		// int before the cap is applied.
-		if chunk.Len() >= maxPositionalDeletePreallocation-totalPositions {
-			totalPositions = maxPositionalDeletePreallocation
-
-			break
-		}
-		totalPositions += chunk.Len()
-	}
-
-	deletes := make(set[int64], min(totalPositions, maxPositionalDeletePreallocation))
-	for _, chunk := range positionalDeletes {
-		if chunk == nil {
-			return nil, fmt.Errorf("%w: nil pos column chunk in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-		if chunk.DataType().ID() != arrow.INT64 {
-			return nil, fmt.Errorf("%w: unsupported pos column type %s in position delete file",
-				iceberg.ErrInvalidSchema, chunk.DataType())
-		}
-		for _, arr := range chunk.Chunks() {
-			posArr, ok := arr.(*array.Int64)
-			if !ok {
-				return nil, fmt.Errorf("%w: unsupported pos chunk array type %T in position delete file",
-					iceberg.ErrInvalidSchema, arr)
-			}
-			if posArr.NullN() > 0 {
-				return nil, fmt.Errorf("%w: null pos in position delete file",
-					iceberg.ErrInvalidSchema)
-			}
-			for _, v := range posArr.Int64Values() {
-				if v < 0 {
-					return nil, fmt.Errorf("%w: negative pos %d in position delete file",
-						iceberg.ErrInvalidSchema, v)
-				}
-				deletes[v] = struct{}{}
-			}
-		}
-	}
-
-	return deletes, nil
-}
-
 func releasePosDeletes(deletes map[string]*arrow.Chunked) {
 	for _, chunk := range deletes {
 		if chunk != nil {
@@ -1318,46 +1264,6 @@ func positionDeleteProjectionIndices(schema *arrow.Schema, reader tblutils.FileR
 
 type set[T comparable] map[T]struct{}
 
-// combinePositionalDeletes builds the surviving-row index list for a single record
-// batch. The deletes set holds file-relative (global) positions; cursor maps each
-// batch row to its original file position (jumping across pruned row groups), and
-// the appended indices are batch-local (the loop counter): they index into the
-// batch handed to compute.Take, not into the whole file. Without batch-local
-// indices, the second and later batches of a file would pass indices >= the batch
-// length and compute.Take would fail with "index error: N out of bounds".
-//
-// A nil result means that no row in the batch was deleted. The index builder is
-// allocated lazily after the first deleted row so clean batches can pass through
-// without reconstructing their columns.
-func combinePositionalDeletes(mem memory.Allocator, deletes set[int64], cursor *rowPositionCursor, nrows int64) arrow.Array {
-	var bldr *array.Int64Builder
-
-	for i := range nrows {
-		if _, deleted := deletes[cursor.next()]; deleted {
-			if bldr == nil {
-				bldr = array.NewInt64Builder(mem)
-				bldr.Reserve(int(i))
-				for j := range i {
-					bldr.Append(j)
-				}
-			}
-
-			continue
-		}
-
-		if bldr != nil {
-			bldr.Append(i)
-		}
-	}
-
-	if bldr == nil {
-		return nil
-	}
-	defer bldr.Release()
-
-	return bldr.NewArray()
-}
-
 type recProcessFn func(arrow.RecordBatch) (arrow.RecordBatch, error)
 
 func combinePositionalDeleteBitmap(
@@ -1426,30 +1332,6 @@ func processPositionalDeleteBitmap(
 		defer r.Release()
 
 		indices := combinePositionalDeleteBitmap(mem, deletes, cursor, r.NumRows())
-		if indices == nil {
-			r.Retain()
-
-			return r, nil
-		}
-		defer indices.Release()
-
-		out, err := compute.Take(ctx, *compute.DefaultTakeOptions(),
-			compute.NewDatumWithoutOwning(r), compute.NewDatumWithoutOwning(indices))
-		if err != nil {
-			return nil, err
-		}
-
-		return out.(*compute.RecordDatum).Value, nil
-	}
-}
-
-func processPositionalDeletes(ctx context.Context, deletes set[int64], cursor *rowPositionCursor) recProcessFn {
-	mem := compute.GetAllocator(ctx)
-
-	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
-		defer r.Release()
-
-		indices := combinePositionalDeletes(mem, deletes, cursor, r.NumRows())
 		if indices == nil {
 			r.Retain()
 
@@ -3530,12 +3412,12 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	pipeline := make([]recProcessFn, 0, 2)
 	pipeline = append(pipeline, enrichRecordsWithPosDeleteFields(ctx, task.Value.File, posSource.cursor()))
 	if len(positionalDeletes) > 0 {
-		deletes, err := collectPosDeletePositions(positionalDeletes)
+		deletes, err := collectPosDeleteBitmap(positionalDeletes)
 		if err != nil {
 			return err
 		}
 
-		pipeline = append(pipeline, processPositionalDeletes(ctx, deletes, posSource.cursor()))
+		pipeline = append(pipeline, processPositionalDeleteBitmap(ctx, deletes, posSource.cursor()))
 	}
 	if as.existingDeleteBitmaps != nil {
 		if existingDV := as.existingDeleteBitmaps[task.Value.File.FilePath()]; existingDV != nil && !existingDV.IsEmpty() {

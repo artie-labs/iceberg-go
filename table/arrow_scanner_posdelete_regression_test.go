@@ -1511,81 +1511,6 @@ func TestGroupPosDeletesByFilePathReleasesBuildersAfterError(t *testing.T) {
 	assert.Contains(t, err.Error(), "null file_path dictionary value")
 }
 
-func TestCollectPosDeletePositionsRejectsUnsupportedPosType(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
-
-	posArr := int32Array(mem, 1, 2)
-	defer posArr.Release()
-
-	posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int32, []arrow.Array{posArr})
-	defer posCol.Release()
-
-	_, err := collectPosDeletePositions(positionDeletes{posCol})
-	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
-	assert.Contains(t, err.Error(), "unsupported pos column type")
-}
-
-func TestCollectPosDeletePositionsRejectsNegativePositions(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
-
-	posArr := int64Array(mem, -1)
-	defer posArr.Release()
-
-	posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, []arrow.Array{posArr})
-	defer posCol.Release()
-
-	_, err := collectPosDeletePositions(positionDeletes{posCol})
-	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
-	assert.Contains(t, err.Error(), "negative pos -1")
-}
-
-func TestCollectPosDeletePositionsRejectsNullPositions(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
-
-	bldr := array.NewInt64Builder(mem)
-	bldr.AppendNull()
-	posArr := bldr.NewInt64Array()
-	bldr.Release()
-	defer posArr.Release()
-
-	posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, []arrow.Array{posArr})
-	defer posCol.Release()
-
-	_, err := collectPosDeletePositions(positionDeletes{posCol})
-	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
-	assert.Contains(t, err.Error(), "null pos in position delete file")
-}
-
-func TestCollectPosDeletePositionsDeduplicatesAcrossChunks(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
-
-	first := int64Array(mem, 1, 2, 2)
-	defer first.Release()
-	second := int64Array(mem, 3, 4)
-	defer second.Release()
-	third := int64Array(mem, 4, 5)
-	defer third.Release()
-
-	firstColumn := arrow.NewChunked(arrow.PrimitiveTypes.Int64, []arrow.Array{first, second})
-	defer firstColumn.Release()
-	secondColumn := arrow.NewChunked(arrow.PrimitiveTypes.Int64, []arrow.Array{third})
-	defer secondColumn.Release()
-
-	got, err := collectPosDeletePositions(positionDeletes{firstColumn, secondColumn})
-	require.NoError(t, err)
-	assert.Equal(t, set[int64]{1: {}, 2: {}, 3: {}, 4: {}, 5: {}}, got)
-}
-
-func TestCollectPosDeletePositionsRejectsNilChunk(t *testing.T) {
-	_, err := collectPosDeletePositions(positionDeletes{nil})
-	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
-	assert.Contains(t, err.Error(), "nil pos column chunk")
-}
-
 func TestReadDeletesRejectsNullPos(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	ctx := compute.WithAllocator(t.Context(), mem)
@@ -1618,120 +1543,58 @@ func TestReadDeletesRejectsNullPos(t *testing.T) {
 	assert.Contains(t, err.Error(), "null pos in position delete file")
 }
 
-// TestProcessPositionalDeletesAcrossBatches is the regression net for the
-// positional-delete index bug: processPositionalDeletes applies deletes one Arrow
-// batch at a time, but the surviving-row indices must index into the *current
-// batch*, not into the whole file. combinePositionalDeletes therefore has to
-// rebase the global file positions [start, end) to batch-local coordinates.
-//
-// Before the rebase, the second and later batches of a single data file passed
-// indices >= the batch length into compute.Take and the scan failed with
-// "index error: N out of bounds" (N being a multiple of the parquet batch size,
-// e.g. 131072). This test feeds two consecutive batches with a delete located in
-// the *second* batch — exactly the case the old code got wrong.
-func TestProcessPositionalDeletesAcrossBatches(t *testing.T) {
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "val", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-	}, nil)
-
-	// Two batches: global positions 0,1,2 then 3,4. Delete global position 3
-	// (the first row of the SECOND batch). The survivors are 0,1,2 and 4.
-	batches := []arrow.RecordBatch{
-		mustLoadRecordBatchFromJSON(schema, `[{"val": 10}, {"val": 11}, {"val": 12}]`),
-		mustLoadRecordBatchFromJSON(schema, `[{"val": 13}, {"val": 14}]`),
-	}
-	expected := []string{
-		`[{"val":10},{"val":11},{"val":12}]`,
-		`[{"val":14}]`,
-	}
-
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	ctx := compute.WithAllocator(t.Context(), mem)
-	defer mem.AssertSize(t, 0)
-
-	// processPositionalDeletes owns (releases) each input batch it is handed.
-	deletes := set[int64]{3: {}}
-	processFn := processPositionalDeletes(ctx, deletes, (&rowPositionSource{}).cursor())
-
-	for i, b := range batches {
-		out, err := processFn(b)
-		require.NoErrorf(t, err, "batch %d must not return an out-of-bounds error", i)
-
-		gotJSON, err := out.MarshalJSON()
-		require.NoError(t, err)
-		assert.JSONEq(t, expected[i], string(gotJSON))
-
-		out.Release()
-	}
-}
-
-func TestProcessPositionalDeletesNoOpRetainsBatch(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
-
-	ctx := compute.WithAllocator(t.Context(), mem)
-	batch := checkedInt64RecordBatch(mem, 0, 1, 2)
-
-	process := processPositionalDeletes(ctx, set[int64]{99: {}}, (&rowPositionSource{}).cursor())
-	out, err := process(batch)
-	require.NoError(t, err)
-	assert.Same(t, batch, out)
-	out.Release()
-}
-
 func TestProcessPositionalDeletes(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		deletes   set[int64]
+		deletes   [][]int64
 		spans     []internal.RowGroupSpan
 		batches   [][]int64
 		expecteds [][]int64
 	}{
 		{
 			name:      "zero deletes",
-			deletes:   set[int64]{},
 			batches:   [][]int64{{0, 1, 2}},
 			expecteds: [][]int64{{0, 1, 2}},
 		},
 		{
 			name:      "first deletion",
-			deletes:   set[int64]{0: {}},
+			deletes:   [][]int64{{0}},
 			batches:   [][]int64{{0, 1, 2, 3}},
 			expecteds: [][]int64{{1, 2, 3}},
 		},
 		{
 			name:      "middle deletion",
-			deletes:   set[int64]{2: {}},
+			deletes:   [][]int64{{2}},
 			batches:   [][]int64{{0, 1, 2, 3}},
 			expecteds: [][]int64{{0, 1, 3}},
 		},
 		{
 			name:      "last deletion",
-			deletes:   set[int64]{3: {}},
+			deletes:   [][]int64{{3}},
 			batches:   [][]int64{{0, 1, 2, 3}},
 			expecteds: [][]int64{{0, 1, 2}},
 		},
 		{
 			name:      "all but last row deleted",
-			deletes:   set[int64]{0: {}, 1: {}, 2: {}},
+			deletes:   [][]int64{{0, 1, 2}},
 			batches:   [][]int64{{0, 1, 2, 3}},
 			expecteds: [][]int64{{3}},
 		},
 		{
 			name:      "batch boundary deletion",
-			deletes:   set[int64]{4: {}},
+			deletes:   [][]int64{{4}},
 			batches:   [][]int64{{0, 1, 2, 3}, {4, 5, 6}},
 			expecteds: [][]int64{{0, 1, 2, 3}, {5, 6}},
 		},
 		{
 			name:      "all rows deleted",
-			deletes:   set[int64]{0: {}, 1: {}, 2: {}},
+			deletes:   [][]int64{{0, 1, 2}},
 			batches:   [][]int64{{0, 1}, {2}},
 			expecteds: [][]int64{{}, {}},
 		},
 		{
 			name:    "pruned row group positions",
-			deletes: set[int64]{4: {}},
+			deletes: [][]int64{{4}},
 			spans: []internal.RowGroupSpan{
 				{FirstRowPos: 0, NumRows: 2},
 				{FirstRowPos: 4, NumRows: 2},
@@ -1739,13 +1602,49 @@ func TestProcessPositionalDeletes(t *testing.T) {
 			batches:   [][]int64{{0, 1}, {4, 5}},
 			expecteds: [][]int64{{0, 1}, {5}},
 		},
+		{
+			name:      "duplicate positions",
+			deletes:   [][]int64{{2, 2, 2}},
+			batches:   [][]int64{{0, 1, 2, 3}},
+			expecteds: [][]int64{{0, 1, 3}},
+		},
+		{
+			name:      "unsorted positions",
+			deletes:   [][]int64{{3, 0, 2}},
+			batches:   [][]int64{{0, 1, 2, 3}},
+			expecteds: [][]int64{{1}},
+		},
+		{
+			name:      "multi-chunk positions",
+			deletes:   [][]int64{{5}, {0}, {2, 0}},
+			batches:   [][]int64{{0, 1, 2}, {3, 4, 5}},
+			expecteds: [][]int64{{1}, {3, 4}},
+		},
+		{
+			name:      "position beyond batch",
+			deletes:   [][]int64{{99}},
+			batches:   [][]int64{{0, 1, 2}},
+			expecteds: [][]int64{{0, 1, 2}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 			defer mem.AssertSize(t, 0)
 			ctx := compute.WithAllocator(t.Context(), mem)
-			process := processPositionalDeletes(ctx, tc.deletes, (&rowPositionSource{spans: tc.spans}).cursor())
 
+			chunks := make([]arrow.Array, len(tc.deletes))
+			for i, positions := range tc.deletes {
+				chunks[i] = int64Array(mem, positions...)
+			}
+			posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, chunks)
+			defer posCol.Release()
+			for _, chunk := range chunks {
+				chunk.Release()
+			}
+			bitmap, err := collectPosDeleteBitmap(positionDeletes{posCol})
+			require.NoError(t, err)
+
+			process := processPositionalDeleteBitmap(ctx, bitmap, (&rowPositionSource{spans: tc.spans}).cursor())
 			for i, values := range tc.batches {
 				batch := checkedInt64RecordBatch(mem, values...)
 				out, err := process(batch)
