@@ -127,13 +127,9 @@ func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arr
 		}
 		switch sourceType.(type) {
 		case iceberg.Int32Type:
-			return keys(func(v int64) int64 {
-				v32 := int32(v)
-
-				return int64(v32 - floorMod(v32, w))
-			}, box)
+			return keys(func(v int64) int64 { return int64(internal.FloorDiv(int32(v), w) * w) }, box)
 		case iceberg.Int64Type:
-			return keys(func(v int64) int64 { return v - floorMod(v, int64(w)) }, box)
+			return keys(func(v int64) int64 { return internal.FloorDiv(v, int64(w)) * int64(w) }, box)
 		}
 	}
 
@@ -185,15 +181,6 @@ func int32Param(v int) (int32, bool) {
 
 func bucketKey(hash uint32, n int32) int64 {
 	return int64((int32(hash) & math.MaxInt32) % n)
-}
-
-func floorMod[T int32 | int64](v, w T) T {
-	r := v % w
-	if r < 0 {
-		r += w
-	}
-
-	return r
 }
 
 type intKeyBinder func(fn func(int64) int64) func(arrow.Array) func(int) partitionKey
