@@ -19,6 +19,7 @@ package table_test
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 	"testing"
 
@@ -83,6 +84,9 @@ func BenchmarkWideTableWriteMetrics(b *testing.B) {
 			})
 			if err != nil {
 				b.Fatal(err)
+			}
+			if c, ok := cat.(io.Closer); ok {
+				b.Cleanup(func() { _ = c.Close() })
 			}
 			if err := cat.CreateNamespace(ctx, table.Identifier{"benchmark"}, iceberg.Properties{}); err != nil {
 				b.Fatal(err)
