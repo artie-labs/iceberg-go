@@ -1454,6 +1454,26 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 	projectScanColumns bool,
 	retainDataFileStats bool,
 ) ([]FileScanTask, error) {
+	return scan.planPrefetchedDataManifestTasks(
+		ctx, manifestList, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
+		projectScanColumns, retainDataFileStats, nil)
+}
+
+// planPrefetchedDataManifestTasks reads prefetched[i] in place of opening
+// manifestList[i] when that prefetch succeeded.
+func (scan *Scan) planPrefetchedDataManifestTasks(
+	ctx context.Context,
+	manifestList []iceberg.ManifestFile,
+	schema *iceberg.Schema,
+	acc *scanMetricsAccumulator,
+	minSeqNum int64,
+	posDeleteIndex *positionalDeleteIndex,
+	dvIndex map[string]iceberg.ManifestEntry,
+	eqDeleteIndex *equalityDeleteIndex,
+	projectScanColumns bool,
+	retainDataFileStats bool,
+	prefetched []prefetchedManifest,
+) ([]FileScanTask, error) {
 	metricsEval, err := newInclusiveMetricsEvaluator(
 		schema,
 		scan.rowFilter,
@@ -1527,6 +1547,19 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 				return err
 			}
 			fs = scan.manifestContentCache.wrap(gctx, fs, manifest)
+			if index < len(prefetched) && prefetched[index].done != nil {
+				slot := &prefetched[index]
+				select {
+				case <-slot.done:
+				case <-gctx.Done():
+					return gctx.Err()
+				}
+				// A failed prefetch falls back to the ordinary open.
+				if slot.err == nil {
+					fs = &prefetchedManifestIO{IO: fs, path: manifest.FilePath(), content: slot.content}
+					slot.content = nil
+				}
+			}
 			partEval, err := partitionEvaluators.Get(int(manifest.PartitionSpecID()))
 			if err != nil {
 				return fmt.Errorf("failed to build partition evaluator for spec %d: %w", manifest.PartitionSpecID(), err)
@@ -1826,6 +1859,10 @@ func (scan *Scan) planFilesLocal(
 	// Step 2: Read delete manifests first so data entries can be turned into
 	// tasks immediately after their delete indexes are ready.
 	dataManifests, deleteManifests := splitManifestList(manifestList)
+	// Data manifest bytes are read while the delete manifests are read. The
+	// deferred stop runs before closePlanIO above.
+	prefetched, stopPrefetch := scan.startDataManifestPrefetch(ctx, dataManifests, len(deleteManifests))
+	defer stopPrefetch()
 	minSeqNum := minSequenceNum(manifestList)
 	deleteEntries := newManifestEntries()
 	if len(deleteManifests) > 0 {
@@ -1858,9 +1895,9 @@ func (scan *Scan) planFilesLocal(
 
 	// Step 4: Stream data entries into per-manifest task batches, then flatten
 	// them in manifest order.
-	plannedTasks, err := scan.planDataManifestTasksWithOptions(
+	plannedTasks, err := scan.planPrefetchedDataManifestTasks(
 		ctx, dataManifests, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
-		projectScanColumns, retainDataFileStats)
+		projectScanColumns, retainDataFileStats, prefetched)
 	if err != nil {
 		return nil, err
 	}
