@@ -139,9 +139,18 @@ func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arr
 func bindStringPartitionKeys(transform iceberg.Transform) *partitionKeyBinder {
 	switch transform := transform.(type) {
 	case iceberg.IdentityTransform:
-		return &partitionKeyBinder{bind: bindStringKeys(func(s string) partitionKey {
-			return partitionKey{kind: partitionKeyString, s: s}
-		})}
+		// Direct on purpose: a per-row call through a captured func is not inlined.
+		return &partitionKeyBinder{bind: func(col arrow.Array) func(int) partitionKey {
+			strs := col.(*array.String)
+
+			return func(row int) partitionKey {
+				if strs.IsNull(row) {
+					return partitionKey{}
+				}
+
+				return partitionKey{kind: partitionKeyString, s: strs.Value(row)}
+			}
+		}}
 	case iceberg.BucketTransform:
 		if n, ok := int32Param(transform.NumBuckets); ok {
 			return &partitionKeyBinder{bind: bindStringKeys(func(s string) partitionKey {
