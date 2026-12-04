@@ -3566,6 +3566,7 @@ func (s *SqliteCatalogTestSuite) TestCommitTable() {
 
 		s.EqualValues(1, internal.ParseMetadataVersion(updated.MetadataLocation()))
 		s.GreaterOrEqual(updated.Metadata().LastUpdatedMillis(), originalLastUpdated)
+		s.Equal(updated.CurrentSnapshot().TimestampMs, updated.Metadata().LastUpdatedMillis())
 		logs := slices.Collect(updated.Metadata().PreviousFiles())
 		s.Len(logs, 1)
 		s.Equal(originalMetadataLocation, logs[0].MetadataFile)
