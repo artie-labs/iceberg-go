@@ -1140,6 +1140,46 @@ func TestRewriteDataFiles_KeepsStartingSequenceNumber(t *testing.T) {
 	})
 }
 
+// TestRewriteFiles_ConcurrentEqDeleteAgainstDataSequenceNumber checks that
+// an explicit RewriteFiles data sequence number S lets a concurrent equality
+// delete above S commit with the delete still applied, and that a delete at
+// S, which does not apply to files at S, still conflicts.
+func TestRewriteFiles_ConcurrentEqDeleteAgainstDataSequenceNumber(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		seqAbove int64
+		conflict bool
+	}{
+		{name: "delete above the data sequence number commits", seqAbove: 0},
+		{name: "delete at the data sequence number conflicts", seqAbove: 1, conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedEqualityDelete, 2, 1)
+			seq := tbl.CurrentSnapshot().SequenceNumber + tc.seqAbove
+			gr, err := table.ExecuteCompactionGroup(t.Context(), tbl, groups[1])
+			require.NoError(t, err)
+
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.NewRewrite(nil).ApplyResult(gr).DataSequenceNumber(seq).Commit(t.Context()))
+			final, err := tx.Commit(t.Context())
+			require.Nil(t, cat.beforeCommit, "the peer commit must have landed during the rewrite")
+			if tc.conflict {
+				require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+				final, err = cat.LoadTable(t.Context(), tbl.Identifier())
+				require.NoError(t, err)
+				assert.ElementsMatch(t, []int64{1, 2, 4}, scanIDs(t, final))
+
+				return
+			}
+			require.NoError(t, err)
+
+			assert.ElementsMatch(t, []int64{1, 2, 4}, scanIDs(t, final))
+			require.Len(t, gr.NewDataFiles, 1)
+			assert.Equal(t, seq, currentManifestEntry(t, final, gr.NewDataFiles[0].FilePath()).DataSequenceNumber())
+		})
+	}
+}
+
 // stageUpsert stages an equality delete on id, then a new data file holding id.
 func stageUpsert(t *testing.T, tx *table.Transaction, tbl *table.Table, id int64) {
 	t.Helper()
