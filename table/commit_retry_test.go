@@ -1597,3 +1597,76 @@ func TestTransactionCommit_TerminalOnUnknownState(t *testing.T) {
 	assert.ErrorContains(t, err, "already been committed")
 	assert.Equal(t, int32(1), cat.attempts.Load(), "terminal failure must not reach the catalog again")
 }
+
+// landedThenRejectedCatalog applies every commit but answers the first one
+// with rejectErr, like a catalog that commits and then throttles (429).
+type landedThenRejectedCatalog struct {
+	metadata  Metadata
+	rejectErr error
+	commits   int
+}
+
+func (c *landedThenRejectedCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	return New(ident, c.metadata, "", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
+}
+
+func (c *landedThenRejectedCatalog) CommitTable(_ context.Context, _ Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
+	for _, r := range reqs {
+		if err := r.Validate(c.metadata); err != nil {
+			return nil, "", fmt.Errorf("%w: %w", ErrCommitFailed, err)
+		}
+	}
+	meta, err := UpdateTableMetadata(c.metadata, updates, "")
+	if err != nil {
+		return nil, "", err
+	}
+	c.metadata = meta
+	c.commits++
+	if c.commits == 1 {
+		return nil, "", c.rejectErr
+	}
+
+	return meta, "", nil
+}
+
+// A rejected commit is resumable, so a catalog that applied the commit and
+// still answered with a rejection must not get the append a second time.
+func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	wfs := newMemIO(1<<20, nil)
+	meta, err := NewMetadata(simpleSchema(), &spec, UnsortedSortOrder, "mem://default/table-location",
+		iceberg.Properties{PropertyFormatVersion: "2", CommitNumRetriesKey: "0"})
+	require.NoError(t, err)
+	cat := &landedThenRejectedCatalog{
+		metadata:  meta,
+		rejectErr: fmt.Errorf("too many requests: %w", ErrCommitRejected),
+	}
+	tbl := newOCCTable(t, meta, wfs, cat)
+
+	const dataPath = "mem://default/table-location/data/f.parquet"
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, dataPath, nil)}, nil))
+
+	_, err = tx.Commit(t.Context())
+	require.ErrorIs(t, err, ErrCommitRejected)
+	landed := cat.metadata.CurrentSnapshot()
+	require.NotNil(t, landed)
+
+	_, err = tx.Commit(t.Context())
+	assert.ErrorIs(t, err, ErrTransactionUnusable)
+	assert.Equal(t, 1, cat.commits, "the resume must not resubmit a commit that already landed")
+	assert.Len(t, cat.metadata.Snapshots(), 1)
+	assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
+	assert.Contains(t, wfs.files, landed.ManifestList, "the failed resume must keep the landed snapshot's files")
+
+	var live []string
+	manifests, err := cat.metadata.CurrentSnapshot().Manifests(t.Context(), wfs)
+	require.NoError(t, err)
+	for _, m := range manifests {
+		for entry, entryErr := range m.Entries(t.Context(), wfs, true) {
+			require.NoError(t, entryErr)
+			live = append(live, entry.DataFile().FilePath())
+		}
+	}
+	assert.Equal(t, []string{dataPath}, live, "the appended file must be live exactly once")
+}
