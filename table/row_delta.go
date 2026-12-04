@@ -282,9 +282,9 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		if !IsDeletionVector(f) {
 			continue
 		}
-		key, err := dvPartitionKey(f.SpecID(), dataFilePartition(f))
+		key, err := dvPartitionKey(f)
 		if err != nil {
-			return fmt.Errorf("building partition key for deletion vector %s (spec %d): %w", f.FilePath(), f.SpecID(), err)
+			return err
 		}
 		dvs[explicitReferencedDataFile(f)] = dvStamp{path: f.FilePath(), key: key}
 	}

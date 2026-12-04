@@ -2495,6 +2495,14 @@ func TestRowDeltaRejectsMisstampedDeletionVector(t *testing.T) {
 
 		return files[0]
 	}
+	nullTarget := func(t *testing.T, tbl *table.Table) iceberg.DataFile {
+		t.Helper()
+		tasks, err := tbl.Scan(table.WithRowFilter(iceberg.IsNull(iceberg.Reference("category")))).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+
+		return tasks[0].File
+	}
 	buildXDataFile := func(t *testing.T, tbl *table.Table) iceberg.DataFile {
 		t.Helper()
 		b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentData,
@@ -2569,30 +2577,24 @@ func TestRowDeltaRejectsMisstampedDeletionVector(t *testing.T) {
 
 	t.Run("correct stamp with null partition value", func(t *testing.T) {
 		tbl, _ := setup(t)
-		tasks, err := tbl.Scan(table.WithRowFilter(iceberg.IsNull(iceberg.Reference("category")))).PlanFiles(t.Context())
-		require.NoError(t, err)
-		require.Len(t, tasks, 1)
-		target := tasks[0].File
+		target := nullTarget(t, tbl)
 		dvFile := writeStampedDV(t, tbl, target.FilePath(), target.SpecID(), target.Partition())
 
 		tx := tbl.NewTransaction()
 		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
-		tbl, err = tx.Commit(t.Context())
+		tbl, err := tx.Commit(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, []int64{1, 2, 3, 4}, idsInTable(t, tbl))
 	})
 
 	t.Run("correct stamp that omits a null partition field", func(t *testing.T) {
 		tbl, _ := setup(t)
-		tasks, err := tbl.Scan(table.WithRowFilter(iceberg.IsNull(iceberg.Reference("category")))).PlanFiles(t.Context())
-		require.NoError(t, err)
-		require.Len(t, tasks, 1)
-		target := tasks[0].File
+		target := nullTarget(t, tbl)
 		dvFile := writeStampedDV(t, tbl, target.FilePath(), target.SpecID(), nil)
 
 		tx := tbl.NewTransaction()
 		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
-		tbl, err = tx.Commit(t.Context())
+		tbl, err := tx.Commit(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, []int64{1, 2, 3, 4}, idsInTable(t, tbl))
 	})
