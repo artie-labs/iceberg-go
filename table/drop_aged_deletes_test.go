@@ -18,6 +18,7 @@
 package table_test
 
 import (
+	"os"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -159,6 +160,56 @@ func TestOverwriteDropsAgedDeleteFiles(t *testing.T) {
 
 		require.ElementsMatch(t, []string{a.posDel.FilePath(), a.eqDel.FilePath()}, liveDeleteFiles(t, a.tbl))
 		require.Equal(t, "2", a.tbl.CurrentSnapshot().Summary.Properties["total-delete-files"])
+	})
+
+	t.Run("keeps deletes that apply to live data with an old data sequence", func(t *testing.T) {
+		tbl, cat := newConcurrentRewriteTestTable(t)
+		a := &agedDeleteTable{tbl: tbl, cat: cat}
+		rowsA := `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}]`
+		a.dataA = a.appendData(t, "a", rowsA)
+		a.seqA = currentManifestEntry(t, a.tbl, a.dataA).DataSequenceNumber()
+
+		idSchema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+		eqSchema, err := table.SchemaToArrowSchemaWithOptions(idSchema, table.ArrowSchemaOptions{IncludeFieldIDs: true})
+		require.NoError(t, err)
+		eqPath := tbl.Location() + "/data/eq-del.parquet"
+		writeParquetFile(t, eqPath, eqSchema, `[{"id": 1}]`)
+		stat, err := os.Stat(eqPath)
+		require.NoError(t, err)
+		eqBuilder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+			eqPath, iceberg.ParquetFile, nil, nil, nil, 1, stat.Size())
+		require.NoError(t, err)
+		eqDel := eqBuilder.EqualityFieldIDs([]int{1}).Build()
+		a.commit(t, func(tx *table.Transaction) error {
+			return tx.NewRowDelta(nil).AddDeletes(eqDel).Commit(t.Context())
+		})
+		a.appendData(t, "b", `[{"id": 3, "data": "c"}, {"id": 4, "data": "d"}]`)
+
+		// A compaction that keeps the old data sequence, so the delete still applies.
+		sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+		require.NoError(t, err)
+		rewrittenPath := tbl.Location() + "/data/a-rewritten.parquet"
+		writeParquetFile(t, rewrittenPath, sc, rowsA)
+		rewritten, err := table.FileToDataFile(t.Context(), iceio.LocalFS{}, rewrittenPath,
+			tbl.Schema(), *iceberg.UnpartitionedSpec, 0, tbl.Properties())
+		require.NoError(t, err)
+		a.commit(t, func(tx *table.Transaction) error {
+			return tx.NewRewrite(nil).
+				DeleteFile(currentManifestEntry(t, a.tbl, a.dataA).DataFile()).
+				AddDataFile(rewritten).
+				DataSequenceNumber(a.seqA).
+				Commit(t.Context())
+		})
+		require.ElementsMatch(t, []int64{2, 3, 4}, scanIDs(t, a.tbl))
+
+		a.deleteWhere(t, iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(3)))
+
+		require.Equal(t, []int64{2}, scanIDs(t, a.tbl))
+		require.Equal(t, a.seqA, currentManifestEntry(t, a.tbl, rewrittenPath).DataSequenceNumber())
+		require.Equal(t, []string{eqDel.FilePath()}, liveDeleteFiles(t, a.tbl))
+		props := a.tbl.CurrentSnapshot().Summary.Properties
+		require.Equal(t, "1", props["total-delete-files"])
+		require.Empty(t, props["removed-delete-files"])
 	})
 
 	t.Run("retry recomputes the dropped deletes against the new parent", func(t *testing.T) {
