@@ -27,12 +27,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/awsconfig"
 	"github.com/artie-labs/iceberg-go/catalog"
@@ -3610,6 +3614,36 @@ func requireGlueMetadataMatchesLoad(t *testing.T, cat *Catalog, ident table.Iden
 	require.JSONEq(t, string(want), string(got))
 }
 
+func appendGlueTestRow(t *testing.T, tbl *table.Table, foo string) *table.Table {
+	t.Helper()
+	sc := arrow.NewSchema([]arrow.Field{{Name: "foo", Type: arrow.BinaryTypes.String}}, nil)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, sc, []string{fmt.Sprintf(`[{"foo": %q}]`, foo)})
+	require.NoError(t, err)
+	defer data.Release()
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.AppendTable(context.Background(), data, data.NumRows(), nil))
+	next, err := tx.Commit(context.Background())
+	require.NoError(t, err)
+
+	return next
+}
+
+func readGlueTestRows(t *testing.T, tbl *table.Table) []string {
+	t.Helper()
+	data, err := tbl.Scan().ToArrowTable(context.Background())
+	require.NoError(t, err)
+	defer data.Release()
+	var rows []string
+	for _, chunk := range data.Column(0).Data().Chunks() {
+		for i := range chunk.Len() {
+			rows = append(rows, chunk.ValueStr(i))
+		}
+	}
+	slices.Sort(rows)
+
+	return rows
+}
+
 func TestGlueCommitReusesBaseMetadata(t *testing.T) {
 	ctx := context.Background()
 	ident := TableIdentifier("test_database", "test_table")
@@ -3692,6 +3726,26 @@ func TestGlueCommitReusesBaseMetadata(t *testing.T) {
 		require.Equal(t, "mine", next.Properties()["key"])
 		require.Equal(t, "1", next.Properties()["other"])
 		requireGlueMetadataMatchesLoad(t, cat, ident, next.Metadata(), next.MetadataLocation())
+	})
+
+	t.Run("append from a stale handle keeps the other writer's rows", func(t *testing.T) {
+		cat, g := newStatefulGlueCatalog(t)
+		stale, err := cat.LoadTable(ctx, ident)
+		require.NoError(t, err)
+		other, err := cat.LoadTable(ctx, ident)
+		require.NoError(t, err)
+		other = appendGlueTestRow(t, other, "b")
+		g.updates = 0
+
+		next := appendGlueTestRow(t, stale, "a")
+		require.Equal(t, 1, g.updates) // the stale attempt fails its requirements before UpdateTable
+		require.Equal(t, []string{"a", "b"}, readGlueTestRows(t, next))
+		require.Len(t, next.Metadata().Snapshots(), 2)
+		require.Equal(t, other.CurrentSnapshot().SnapshotID, *next.CurrentSnapshot().ParentSnapshotID)
+		requireGlueMetadataMatchesLoad(t, cat, ident, next.Metadata(), next.MetadataLocation())
+		fresh, err := cat.LoadTable(ctx, ident)
+		require.NoError(t, err)
+		require.Equal(t, []string{"a", "b"}, readGlueTestRows(t, fresh))
 	})
 
 	t.Run("newer metadata in glue is read instead of the base", func(t *testing.T) {

@@ -1602,10 +1602,12 @@ func TestTransactionCommit_TerminalOnUnknownState(t *testing.T) {
 type baseCommitCatalog struct {
 	flakyCatalog
 	baseLocs []string
+	refsOnly bool
 }
 
 func (c *baseCommitCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
-	return New(ident, c.metadata, "fresh.metadata.json", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
+	return New(ident, c.metadata, "fresh.metadata.json", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c,
+		WithSnapshotHistoryLimitedToRefs(c.refsOnly)), nil
 }
 
 func (c *baseCommitCatalog) CommitTableFromBase(ctx context.Context, ident Identifier, _ Metadata, baseLoc string, reqs []Requirement, updates []Update) (Metadata, string, error) {
@@ -1651,5 +1653,22 @@ func TestDoCommitBaseMetadataCommitter(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, cat.baseLocs)
 		assert.Equal(t, int32(1), cat.attempts.Load())
+	})
+
+	t.Run("retry from a refs-only refresh uses CommitTable", func(t *testing.T) {
+		cat := &baseCommitCatalog{refsOnly: true, flakyCatalog: flakyCatalog{
+			failUntilAttempt: 1,
+			failWith:         ErrCommitFailed,
+		}}
+		tbl := newRetryTestTable(t, cat, iceberg.Properties{
+			CommitMinRetryWaitMsKey: "1",
+			CommitMaxRetryWaitMsKey: "2",
+		})
+		cat.metadata = tbl.Metadata()
+
+		_, err := tbl.doCommit(t.Context(), nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{tbl.MetadataLocation()}, cat.baseLocs)
+		assert.Equal(t, int32(2), cat.attempts.Load())
 	})
 }
