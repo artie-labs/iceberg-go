@@ -32,9 +32,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type pageScanRow struct{ pos, rowID int64 }
+type pageScanRow struct{ pos, rowID, x int64 }
 
-// scanPageRows returns _pos and _row_id (-1 without row lineage) by id.
+// scanPageRows returns _pos, _row_id (-1 without row lineage) and s.x by id.
 func scanPageRows(t *testing.T, tbl *table.Table, lineage bool, opts ...table.ScanOption) map[int64]pageScanRow {
 	t.Helper()
 	opts = append(opts, table.WithRowPosition())
@@ -49,8 +49,9 @@ func scanPageRows(t *testing.T, tbl *table.Table, lineage bool, opts ...table.Sc
 		require.NoError(t, err)
 		ids := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.Int64)
 		pos := rec.Column(rec.Schema().FieldIndices(iceberg.RowPositionColumnName)[0]).(*array.Int64)
+		x := rec.Column(rec.Schema().FieldIndices("s")[0]).(*array.Struct).Field(0).(*array.Int64)
 		for i := range int(rec.NumRows()) {
-			row := pageScanRow{pos: pos.Value(i), rowID: -1}
+			row := pageScanRow{pos: pos.Value(i), rowID: -1, x: x.Value(i)}
 			if lineage {
 				row.rowID = rec.Column(rec.Schema().FieldIndices(iceberg.RowIDColumnName)[0]).(*array.Int64).Value(i)
 			}
@@ -63,11 +64,11 @@ func scanPageRows(t *testing.T, tbl *table.Table, lineage bool, opts ...table.Sc
 }
 
 // TestScanPageIndexMatchesFullRead writes ids 0..399 sorted, in 2 row groups of
-// 10 pages each, with n null for ids 200..239. Deletes hit pages that the
-// filters keep and pages they skip.
+// 20-row pages, with n null for ids 160..199: the last page of n in group 0 is a
+// null page. Deletes hit pages that the filters keep and pages they skip.
 func TestScanPageIndexMatchesFullRead(t *testing.T) {
 	ref := func(name string) iceberg.UnboundTerm { return iceberg.Reference(name) }
-	deleted := map[int64]bool{5: true, 47: true, 110: true, 250: true, 300: true, 395: true}
+	deleted := map[int64]bool{5: true, 47: true, 110: true, 170: true, 250: true, 300: true, 395: true}
 	filters := []struct {
 		name  string
 		expr  iceberg.BooleanExpression
@@ -87,10 +88,10 @@ func TestScanPageIndexMatchesFullRead(t *testing.T) {
 			func(id int64) bool { return id < 10 || id > 390 },
 		},
 		{"not", iceberg.NewNot(iceberg.GreaterThanEqual(ref("id"), int64(20))), func(id int64) bool { return id < 20 }},
-		{"null pages", iceberg.IsNull(ref("n")), func(id int64) bool { return id >= 200 && id < 240 }},
+		{"null pages", iceberg.IsNull(ref("n")), func(id int64) bool { return id >= 160 && id < 200 }},
 		{
-			"skips null pages", iceberg.NewAnd(iceberg.GreaterThanEqual(ref("n"), int64(230)), iceberg.LessThan(ref("id"), int64(260))),
-			func(id int64) bool { return id >= 240 && id < 260 },
+			"range next to null page", iceberg.NewAnd(iceberg.GreaterThanEqual(ref("n"), int64(150)), iceberg.LessThan(ref("id"), int64(260))),
+			func(id int64) bool { return (id >= 150 && id < 160) || (id >= 200 && id < 260) },
 		},
 	}
 
@@ -100,7 +101,7 @@ func TestScanPageIndexMatchesFullRead(t *testing.T) {
 			lineage := version == "3"
 			tbl := newPageIndexTable(t, version)
 			tbl = appendPageIndexRows(t, tbl)
-			requirePages(t, tbl, 2, 8)
+			requirePages(t, tbl)
 			var del []int64
 			for id := range deleted {
 				del = append(del, id)
@@ -113,9 +114,9 @@ func TestScanPageIndexMatchesFullRead(t *testing.T) {
 					want := map[int64]pageScanRow{}
 					for id := range int64(400) {
 						if f.match(id) && !deleted[id] {
-							want[id] = pageScanRow{pos: id, rowID: -1}
+							want[id] = pageScanRow{pos: id, rowID: -1, x: id}
 							if lineage {
-								want[id] = pageScanRow{pos: id, rowID: id}
+								want[id] = pageScanRow{pos: id, rowID: id, x: id}
 							}
 						}
 					}
@@ -137,7 +138,31 @@ func TestScanPageIndexMatchesFullRead(t *testing.T) {
 				got := scanPageRows(t, tbl, lineage, table.WithRowFilter(iceberg.GreaterThan(ref("id"), int64(320))))
 				require.Len(t, got, 400-321-2)
 				require.NotContains(t, got, int64(333))
-				require.Equal(t, int64(334), got[334].pos)
+				require.Equal(t, pageScanRow{pos: 334, rowID: got[334].rowID, x: 334}, got[334])
+			})
+
+			// The rewrite prunes with the keep filter, so the deleted page
+			// [320,340) of group 1 is skipped.
+			t.Run("copy-on-write delete with page index on", func(t *testing.T) {
+				tbl := appendPageIndexRows(t, newPageIndexTable(t, version))
+				tx := tbl.NewTransaction()
+				require.NoError(t, tx.SetProperties(iceberg.Properties{
+					table.ParquetPageIndexReadKey: "true",
+					table.WriteDeleteModeKey:      table.WriteModeCopyOnWrite,
+				}))
+				tbl, err := tx.Commit(ctx)
+				require.NoError(t, err)
+				tbl, err = tbl.Delete(ctx, iceberg.NewAnd(iceberg.GreaterThanEqual(ref("id"), int64(320)), iceberg.LessThan(ref("id"), int64(340))), nil)
+				require.NoError(t, err)
+				got := scanPageRows(t, tbl, lineage)
+				require.Len(t, got, 380)
+				for id, row := range got {
+					require.False(t, id >= 320 && id < 340, id)
+					require.Equal(t, id, row.x)
+					if lineage {
+						require.Equal(t, id, row.rowID)
+					}
+				}
 			})
 		})
 	}
@@ -148,6 +173,9 @@ func newPageIndexTable(t *testing.T, version string) *table.Table {
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "n", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 3, Name: "s", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+			{ID: 4, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		}}},
 	)
 	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location,
 		iceberg.Properties{
@@ -169,16 +197,20 @@ func appendPageIndexRows(t *testing.T, tbl *table.Table) *table.Table {
 	sc := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "n", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "s", Type: arrow.StructOf(arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Int64}), Nullable: true},
 	}, nil)
 	b := array.NewRecordBuilder(memory.DefaultAllocator, sc)
 	defer b.Release()
 	for id := range int64(400) {
 		b.Field(0).(*array.Int64Builder).Append(id)
-		if id >= 200 && id < 240 {
+		if id >= 160 && id < 200 {
 			b.Field(1).AppendNull()
 		} else {
 			b.Field(1).(*array.Int64Builder).Append(id)
 		}
+		s := b.Field(2).(*array.StructBuilder)
+		s.Append(true)
+		s.FieldBuilder(0).(*array.Int64Builder).Append(id)
 	}
 	rec := b.NewRecordBatch()
 	defer rec.Release()
@@ -191,23 +223,28 @@ func appendPageIndexRows(t *testing.T, tbl *table.Table) *table.Table {
 	return tbl
 }
 
-// requirePages checks the file's row groups and that each column chunk has at
-// least minPages pages.
-func requirePages(t *testing.T, tbl *table.Table, groups, minPages int) {
+// requirePages checks that the file has 2 row groups, that each column chunk
+// has at least 9 pages and that n ends group 0 with a null page.
+func requirePages(t *testing.T, tbl *table.Table) {
 	tasks, err := tbl.Scan().PlanFiles(context.Background())
 	require.NoError(t, err)
 	require.Len(t, tasks, 1)
 	rdr, err := file.OpenParquetFile(tasks[0].File.FilePath(), false)
 	require.NoError(t, err)
 	defer rdr.Close()
-	require.Equal(t, groups, rdr.NumRowGroups())
-	for rg := range groups {
+	require.Equal(t, 2, rdr.NumRowGroups())
+	for rg := range 2 {
 		idx, err := rdr.GetPageIndexReader().RowGroup(rg)
 		require.NoError(t, err)
-		for col := range 2 {
+		for col := range rdr.MetaData().Schema.NumColumns() {
 			oi, err := idx.GetOffsetIndex(col)
 			require.NoError(t, err)
-			require.GreaterOrEqual(t, len(oi.GetPageLocations()), minPages)
+			require.GreaterOrEqual(t, len(oi.GetPageLocations()), 9)
 		}
 	}
+	idx, err := rdr.GetPageIndexReader().RowGroup(0)
+	require.NoError(t, err)
+	ci, err := idx.GetColumnIndex(1)
+	require.NoError(t, err)
+	require.Equal(t, []bool{false, false, false, false, false, false, false, false, true}, ci.GetNullPages())
 }
