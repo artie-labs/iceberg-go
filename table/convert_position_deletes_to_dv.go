@@ -20,6 +20,7 @@ package table
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/artie-labs/iceberg-go"
@@ -34,14 +35,14 @@ type PositionDeleteToDVResult struct {
 	// transaction callers, including after the transaction commits.
 	Table *Table
 
-	// RemovedPositionDeleteFiles is the number of live Parquet position delete
-	// files removed by the rewrite.
+	// RemovedPositionDeleteFiles is the number of live position delete files,
+	// not counting deletion vectors, removed by the rewrite.
 	RemovedPositionDeleteFiles int
 	// AddedDeletionVectors is the number of deletion vectors added.
 	AddedDeletionVectors int
 }
 
-// ConvertPositionDeletesToDeletionVectors replaces the Parquet position deletes
+// ConvertPositionDeletesToDeletionVectors replaces the position delete files
 // on the main branch of a v3 table with deletion vectors in one replace
 // snapshot. See [Transaction.ConvertPositionDeletesToDeletionVectors] for its
 // limitations.
@@ -70,16 +71,17 @@ func (t Table) ConvertPositionDeletesToDeletionVectors(ctx context.Context) (*Po
 }
 
 // ConvertPositionDeletesToDeletionVectors stages a rewrite on the
-// transaction's branch that replaces every live Parquet position delete file
-// with one deletion vector per affected data file. Commit the transaction to
-// publish the replace snapshot.
+// transaction's branch that replaces every live position delete file that is
+// not a deletion vector with one deletion vector per affected data file.
+// Commit the transaction to publish the replace snapshot. The rewrite does not
+// set the default name mapping property.
 //
 // Only v3 tables are supported. Data files that already have a deletion vector
-// keep it: readers already ignore their Parquet position deletes, so those
-// files are only removed. All vectors stay in memory until one Puffin file is
+// keep it: readers already ignore their position delete files, so those files
+// are only removed. All vectors stay in memory until one Puffin file is
 // written. A concurrent commit is not replayed against a refreshed plan and
-// may make Commit return [ErrCommitFailed]. If a transaction is abandoned
-// after staging, its Puffin file may remain for orphan cleanup. Equality
+// may make Commit return [ErrCommitFailed]. If the transaction is abandoned
+// or its Commit fails, the Puffin file may remain for orphan cleanup. Equality
 // deletes are not changed; see
 // [Transaction.ConvertEqualityDeletesToDeletionVectors].
 func (t *Transaction) ConvertPositionDeletesToDeletionVectors(ctx context.Context) (*PositionDeleteToDVResult, error) {
@@ -172,7 +174,13 @@ func (t *Transaction) ConvertPositionDeletesToDeletionVectors(ctx context.Contex
 	seqByDataPath := make(map[string]int64)
 	seenDataPaths := make(map[string]struct{}, len(tasks))
 	for i, task := range tasks {
-		if len(task.DeleteFiles) == 0 || len(task.DeletionVectorFiles) > 0 || task.File == nil {
+		if len(task.DeleteFiles) == 0 {
+			continue
+		}
+		if task.File == nil {
+			return nil, fmt.Errorf("%w: scan task with position deletes has no data file", ErrInvalidMetadata)
+		}
+		if len(task.DeletionVectorFiles) > 0 {
 			continue
 		}
 		path := task.File.FilePath()
@@ -208,7 +216,7 @@ func (t *Transaction) ConvertPositionDeletesToDeletionVectors(ctx context.Contex
 			_ = writeFS.Remove(context.WithoutCancel(ctx), outputPath)
 		}
 	}()
-	var deletionVectors []iceberg.DataFile
+	var additions []rewriteDeleteFileAddition
 	if writer != nil {
 		locationProvider, err := LoadLocationProvider(meta.loc, meta.props)
 		if err != nil {
@@ -216,33 +224,32 @@ func (t *Transaction) ConvertPositionDeletesToDeletionVectors(ctx context.Contex
 		}
 		outputPath = locationProvider.NewDataLocation(
 			"00000-0-"+uuid.New().String()+"-position-delete-conversion.puffin", "")
-		if deletionVectors, err = writer.Flush(ctx, outputPath); err != nil {
+		deletionVectors, err := writer.Flush(ctx, outputPath)
+		if err != nil {
 			return nil, err
+		}
+		for _, file := range deletionVectors {
+			seq := seqByDataPath[*file.ReferencedDataFile()]
+			additions = append(additions, rewriteDeleteFileAddition{file: file, dataSequenceNumber: &seq})
 		}
 	}
 
 	if err := t.AssertRefSnapshotID(""); err != nil {
 		return nil, err
 	}
-	rewrite := t.NewRewrite(nil)
-	paths := make([]string, 0, len(positionDeleteFiles))
-	for path := range positionDeleteFiles {
-		paths = append(paths, path)
+	paths := slices.Sorted(maps.Keys(positionDeleteFiles))
+	removals := make([]iceberg.DataFile, len(paths))
+	for i, path := range paths {
+		removals[i] = positionDeleteFiles[path]
 	}
-	slices.Sort(paths)
-	for _, path := range paths {
-		rewrite.DeleteFile(positionDeleteFiles[path])
-	}
-	for _, file := range deletionVectors {
-		rewrite.AddDeleteFileWithDataSequenceNumber(file, seqByDataPath[*file.ReferencedDataFile()])
-	}
-	if err := rewrite.Commit(ctx); err != nil {
+	if err := t.replaceFiles(ctx, nil, nil, removals, nil, additions, nil,
+		withRewriteSemantics(), WithoutAutoNameMapping()); err != nil {
 		return nil, err
 	}
 	staged = true
 
 	return &PositionDeleteToDVResult{
 		RemovedPositionDeleteFiles: len(positionDeleteFiles),
-		AddedDeletionVectors:       len(deletionVectors),
+		AddedDeletionVectors:       len(additions),
 	}, nil
 }
