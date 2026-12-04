@@ -851,27 +851,31 @@ func (c *ManifestReader) ManifestContent() ManifestContent {
 	return c.content
 }
 
-// SchemaID returns the schema ID encoded in the avro file's metadata.
+// SchemaID returns the schema ID from the avro file's "schema-id" metadata
+// when present, and otherwise the ID in the "schema" metadata JSON.
 func (c *ManifestReader) SchemaID() (int, error) {
-	id, err := strconv.Atoi(string(c.rd.Metadata()["schema-id"]))
+	sc, err := c.Schema()
 	if err != nil {
-		return 0, fmt.Errorf("manifest file's 'schema-id' metadata is invalid: %w", err)
+		return 0, err
 	}
 
-	return id, nil
+	return sc.ID, nil
 }
 
 // Schema returns the schema encoded in the avro file's metadata.
 func (c *ManifestReader) Schema() (*Schema, error) {
 	if !c.schemaLoaded {
-		schemaID, err := c.SchemaID()
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(c.rd.Metadata()["schema"], &c.schema); err != nil {
+		meta := c.rd.Metadata()
+		if err := json.Unmarshal(meta["schema"], &c.schema); err != nil {
 			return nil, fmt.Errorf("manifest file's 'schema' metadata is invalid: %w", err)
 		}
-		c.schema.ID = schemaID
+		if raw, ok := meta["schema-id"]; ok {
+			id, err := strconv.Atoi(string(raw))
+			if err != nil {
+				return nil, fmt.Errorf("manifest file's 'schema-id' metadata is invalid: %w", err)
+			}
+			c.schema.ID = id
+		}
 		c.schemaLoaded = true
 	}
 
