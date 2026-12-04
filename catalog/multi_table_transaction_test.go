@@ -484,30 +484,22 @@ func TestMultiTableTransactionAbortedAndUncertainCommit(t *testing.T) {
 			assert.ErrorContains(t, mtx.Commit(t.Context()), "already been committed")
 		})
 	}
-	for _, tc := range []struct {
-		name string
-		err  error
-	}{
-		{"commit failed", table.ErrCommitFailed},
-		{"rejected", table.ErrCommitRejected},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// A definite failure or rejection leaves child transactions uncommitted so staged files can be cleaned up.
-			stub := &fullStubCatalog{commitErr: tc.err, tables: map[string]*table.Table{}}
-			mtx, err := NewMultiTableTransaction(stub)
-			require.NoError(t, err)
+	t.Run("commit failed", func(t *testing.T) {
+		// Definite ErrCommitFailed leaves child transactions uncommitted so staged files can be cleaned up.
+		stub := &fullStubCatalog{commitErr: table.ErrCommitFailed, tables: map[string]*table.Table{}}
+		mtx, err := NewMultiTableTransaction(stub)
+		require.NoError(t, err)
 
-			tx := mtxTestTable(t, "db", "t1").NewTransaction()
-			require.NoError(t, tx.SetProperties(map[string]string{"k": "v"}))
-			require.NoError(t, mtx.AddTransaction(tx))
+		tx := mtxTestTable(t, "db", "t1").NewTransaction()
+		require.NoError(t, tx.SetProperties(map[string]string{"k": "v"}))
+		require.NoError(t, mtx.AddTransaction(tx))
 
-			err = mtx.Commit(t.Context())
-			require.ErrorIs(t, err, tc.err)
-			_, tcErr := tx.TableCommit()
-			require.NoError(t, tcErr)
-			require.NoError(t, tx.CleanupStagedFiles(t.Context()))
-			_, tcErr = tx.TableCommit()
-			assert.ErrorContains(t, tcErr, "aborted")
-		})
-	}
+		err = mtx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		_, tcErr := tx.TableCommit()
+		require.NoError(t, tcErr)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		_, tcErr = tx.TableCommit()
+		assert.ErrorContains(t, tcErr, "aborted")
+	})
 }

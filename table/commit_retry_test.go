@@ -1598,21 +1598,21 @@ func TestTransactionCommit_TerminalOnUnknownState(t *testing.T) {
 	assert.Equal(t, int32(1), cat.attempts.Load(), "terminal failure must not reach the catalog again")
 }
 
-// landedThenRejectedCatalog applies every commit but answers the first one
-// with rejectErr, like a catalog that commits and then throttles (429).
+// landedThenThrottledCatalog applies every commit but answers the first one
+// with throttleErr, like a catalog that commits and then throttles (429).
 // With conflictFirst, a peer property change wins the first call (409).
-type landedThenRejectedCatalog struct {
+type landedThenThrottledCatalog struct {
 	metadata      Metadata
-	rejectErr     error
+	throttleErr   error
 	commits       int
 	conflictFirst bool
 }
 
-func (c *landedThenRejectedCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+func (c *landedThenThrottledCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
 	return New(ident, c.metadata, "", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
 }
 
-func (c *landedThenRejectedCatalog) CommitTable(_ context.Context, _ Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
+func (c *landedThenThrottledCatalog) CommitTable(_ context.Context, _ Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
 	if c.conflictFirst {
 		c.conflictFirst = false
 		meta, err := UpdateTableMetadata(c.metadata, []Update{NewSetPropertiesUpdate(iceberg.Properties{"peer": "1"})}, "")
@@ -1635,13 +1635,13 @@ func (c *landedThenRejectedCatalog) CommitTable(_ context.Context, _ Identifier,
 	c.metadata = meta
 	c.commits++
 	if c.commits == 1 {
-		return nil, "", c.rejectErr
+		return nil, "", c.throttleErr
 	}
 
 	return meta, "", nil
 }
 
-func assertLandedReadable(t *testing.T, meta Metadata, wfs *memIO, dataPath string) {
+func assertLandedReadable(t *testing.T, meta Metadata, wfs *memIO, dataPaths ...string) {
 	t.Helper()
 	exists := func(path string) bool {
 		_, ok := wfs.files[path]
@@ -1661,46 +1661,15 @@ func assertLandedReadable(t *testing.T, meta Metadata, wfs *memIO, dataPath stri
 			live = append(live, entry.DataFile().FilePath())
 		}
 	}
-	assert.Equal(t, []string{dataPath}, live, "the appended file must be live exactly once")
+	assert.ElementsMatch(t, dataPaths, live, "each data file must be live exactly once")
 }
 
-// A throttled commit is resumable, so a catalog that applied the commit and
-// still answered with a 429 must not get the append a second time.
-func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
-	spec := iceberg.NewPartitionSpec()
-	wfs := newMemIO(1<<20, nil)
-	meta, err := NewMetadata(simpleSchema(), &spec, UnsortedSortOrder, "mem://default/table-location",
-		iceberg.Properties{PropertyFormatVersion: "2", CommitNumRetriesKey: "0"})
-	require.NoError(t, err)
-	cat := &landedThenRejectedCatalog{
-		metadata:  meta,
-		rejectErr: fmt.Errorf("too many requests: %w", ErrCommitThrottled),
-	}
-	tbl := newOCCTable(t, meta, wfs, cat)
-
-	const dataPath = "mem://default/table-location/data/f.parquet"
-	tx := tbl.NewTransaction()
-	require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, dataPath, nil)}, nil))
-
-	_, err = tx.Commit(t.Context())
-	require.ErrorIs(t, err, ErrCommitThrottled)
-	landed := cat.metadata.CurrentSnapshot()
-	require.NotNil(t, landed)
-
-	_, err = tx.Commit(t.Context())
-	assert.ErrorIs(t, err, ErrTransactionUnusable)
-	assert.Equal(t, 1, cat.commits, "the resume must not resubmit a commit that already landed")
-	assert.Len(t, cat.metadata.Snapshots(), 1)
-	assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
-	assertLandedReadable(t, cat.metadata, wfs, dataPath)
-}
-
-func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
+func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 	const dataPath = "mem://default/table-location/data/f.parquet"
 	throttled := fmt.Errorf("too many requests: %w", ErrCommitThrottled)
 	spec := iceberg.NewPartitionSpec()
 
-	setup := func(t *testing.T, conflictFirst bool) (*Transaction, *landedThenRejectedCatalog, *memIO) {
+	setup := func(t *testing.T, conflictFirst bool) (*Transaction, *landedThenThrottledCatalog, *memIO) {
 		wfs := newMemIO(1<<20, nil)
 		meta, err := NewMetadata(simpleSchema(), &spec, UnsortedSortOrder, "mem://default/table-location",
 			iceberg.Properties{
@@ -1708,7 +1677,7 @@ func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
 				CommitMinRetryWaitMsKey: "1", CommitMaxRetryWaitMsKey: "2",
 			})
 		require.NoError(t, err)
-		cat := &landedThenRejectedCatalog{metadata: meta, rejectErr: throttled, conflictFirst: conflictFirst}
+		cat := &landedThenThrottledCatalog{metadata: meta, throttleErr: throttled, conflictFirst: conflictFirst}
 		tx := newOCCTable(t, meta, wfs, cat).NewTransaction()
 		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, dataPath, nil)}, nil))
 
@@ -1722,12 +1691,18 @@ func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
 		assertLandedReadable(t, cat.metadata, wfs, dataPath)
 	})
 
-	t.Run("cleanup after failed resume", func(t *testing.T) {
+	t.Run("resume does not commit again", func(t *testing.T) {
 		tx, cat, wfs := setup(t, false)
 		_, err := tx.Commit(t.Context())
 		require.ErrorIs(t, err, throttled)
+		landed := cat.metadata.CurrentSnapshot()
+		require.NotNil(t, landed)
+
 		_, err = tx.Commit(t.Context())
 		require.ErrorIs(t, err, ErrTransactionUnusable)
+		assert.Equal(t, 1, cat.commits, "the resume must not resubmit a commit that already landed")
+		assert.Len(t, cat.metadata.Snapshots(), 1)
+		assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
 		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
 		assertLandedReadable(t, cat.metadata, wfs, dataPath)
 	})
@@ -1740,5 +1715,28 @@ func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
 		require.NotNil(t, cat.metadata.CurrentSnapshot())
 		assert.NotContains(t, staged, cat.metadata.CurrentSnapshot().ManifestList, "the landed list must be a rebuilt one")
 		assertLandedReadable(t, cat.metadata, wfs, dataPath)
+	})
+
+	t.Run("resume after merge append rebuilt by 409 then 429", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", iceberg.Properties{ManifestMergeEnabledKey: "true", ManifestMinMergeCountKey: "2"})
+		cat := &landedThenThrottledCatalog{metadata: f.h1, throttleErr: throttled}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		landed := cat.metadata.CurrentSnapshot()
+		require.NotNil(t, landed)
+		manifests, err := landed.Manifests(t.Context(), f.wfs)
+		require.NoError(t, err)
+		require.Len(t, manifests, 1, "the rebuild must merge the peer's manifests")
+
+		_, err = tx.Commit(t.Context())
+		require.Error(t, err)
+		assert.Equal(t, 1, cat.commits)
+		assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
+		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
+			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f3.parquet",
+			retryCleanupLocation+"/data/f4.parquet")
 	})
 }
