@@ -18,6 +18,7 @@
 package table
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync/atomic"
@@ -99,12 +100,61 @@ func TestManifestClusterPrefetch(t *testing.T) {
 		}
 	})
 
+	t.Run("pairs each manifest with its own bytes", func(t *testing.T) {
+		spec0 := iceberg.NewPartitionSpec()
+		spec1 := iceberg.NewPartitionSpecID(1)
+		fs := &mergeReadIO{memIO: newMemIO(1<<20, nil)}
+		txn := createTestTransaction(t, fs, spec0)
+		txn.meta.specs = append(txn.meta.specs, spec1)
+		prod := newRewriteManifestsProducer(txn, fs, iceberg.Properties{}, rewriteManifestsCfg{targetSizeBytes: 8 << 20})
+
+		var manifests []iceberg.ManifestFile
+		for i, spec := range []iceberg.PartitionSpec{spec0, spec1} {
+			seq := int64(10 + i)
+			df := newTestDataFile(t, spec, fmt.Sprintf("file://spec-%d.parquet", i), nil)
+			entry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &prod.snapshotID, &seq, nil, df)
+			path := fmt.Sprintf("table-location/metadata/spec-%d.avro", i)
+			var buf bytes.Buffer
+			mf, err := iceberg.WriteManifest(path, &buf, 2, spec, simpleSchema(), prod.snapshotID, []iceberg.ManifestEntry{entry})
+			require.NoError(t, err)
+			require.NoError(t, fs.WriteFile(context.Background(), path, buf.Bytes()))
+			manifests = append(manifests, mf)
+		}
+		fs.before = func(_ context.Context, name string) error {
+			if name == manifests[0].FilePath() {
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			return nil
+		}
+
+		mgr := manifestMergeManager{targetSizeBytes: 8 << 20, mergeEnabled: true, clusterBy: func(iceberg.DataFile) any { return "same" }, snap: prod}
+		clustered, err := mgr.mergeManifests(manifests)
+		require.NoError(t, err)
+		require.Len(t, clustered, 2)
+		fs.before = nil
+		for _, mf := range clustered {
+			specID := int64(mf.PartitionSpecID())
+			n := 0
+			for entry, err := range mf.Entries(context.Background(), fs, false) {
+				require.NoError(t, err)
+				require.Equal(t, fmt.Sprintf("file://spec-%d.parquet", specID), entry.DataFile().FilePath())
+				require.Equal(t, 10+specID, entry.DataSequenceNumber())
+				n++
+			}
+			require.Equal(t, 1, n)
+		}
+	})
+
 	t.Run("returns the open error and joins reads", func(t *testing.T) {
 		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+		var inFlight atomic.Int64
 		fs := &mergeReadIO{memIO: newMemIO(1<<30, nil)}
 		mgr, manifests, _ := newMergeReadManager(t, fs, 12, 1)
 		mgr.clusterBy = clusterByManifestIndex
 		fs.before = func(ctx context.Context, name string) error {
+			inFlight.Add(1)
+			defer inFlight.Add(-1)
 			switch {
 			case name == manifests[3].FilePath():
 				return errMergeReadOpen
@@ -122,6 +172,7 @@ func TestManifestClusterPrefetch(t *testing.T) {
 		before := memKeys(fs.memIO)
 		_, err := mgr.mergeManifests(manifests)
 		require.ErrorIs(t, err, errMergeReadOpen)
+		require.Zero(t, inFlight.Load())
 		require.Equal(t, before, memKeys(fs.memIO), "clustered outputs must be removed")
 	})
 }
