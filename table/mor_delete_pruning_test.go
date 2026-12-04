@@ -377,47 +377,6 @@ func TestMergeOnReadDeleteSkipsRowsAlreadyDeleted(t *testing.T) {
 
 // A merge-on-read delete must not write a position delete or DV bit for a row an equality delete already removed.
 func TestMergeOnReadDeleteSkipsEqualityDeletedRows(t *testing.T) {
-	run := func(t *testing.T, tbl *table.Table, preDelete bool, wantTotal string) {
-		tbl = setDeleteMode(t, tbl, table.WriteModeMergeOnRead)
-		tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}, {"id": 4, "data": "d"}, {"id": 5, "data": "e"}]`)
-		var err error
-		if preDelete {
-			tbl, err = tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(5)), nil)
-			require.NoError(t, err)
-		}
-
-		records, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), `[{"id": 2}]`)
-		tx := tbl.NewTransaction()
-		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, records, nil))
-		tbl, err = tx.Commit(t.Context())
-		release()
-		require.NoError(t, err)
-
-		tbl, err = tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(3)), nil)
-		require.NoError(t, err)
-
-		want := []int64{1, 4, 5}
-		if preDelete {
-			want = []int64{1, 4}
-		}
-		assert.Equal(t, want, sortedIDs(t, tbl))
-		summary := tbl.CurrentSnapshot().Summary.Properties
-		assert.Equal(t, wantTotal, summary["total-position-deletes"])
-		if !preDelete {
-			assert.Equal(t, "1", summary["added-position-deletes"], "id=2 was already deleted")
-		}
-	}
-
-	t.Run("v2", func(t *testing.T) {
-		run(t, newV2RowLineageTestTable(t), false, "1")
-	})
-	t.Run("v3", func(t *testing.T) {
-		run(t, newV3RowLineageTestTable(t), false, "1")
-	})
-	t.Run("v3 with existing DV", func(t *testing.T) {
-		run(t, newV3RowLineageTestTable(t), true, "2")
-	})
-
 	eqDelete := func(t *testing.T, tbl *table.Table, fieldIDs []int, sc *arrow.Schema, rows string) *table.Table {
 		t.Helper()
 		records, release := makeEqDeleteRecords(t, sc, rows)
@@ -436,6 +395,36 @@ func TestMergeOnReadDeleteSkipsEqualityDeletedRows(t *testing.T) {
 
 		return tbl, tbl.CurrentSnapshot().Summary.Properties["added-position-deletes"]
 	}
+	run := func(t *testing.T, tbl *table.Table, preDelete bool, wantTotal string) {
+		tbl = setDeleteMode(t, tbl, table.WriteModeMergeOnRead)
+		tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}, {"id": 4, "data": "d"}, {"id": 5, "data": "e"}]`)
+		if preDelete {
+			tbl, _ = deleteIDs(t, tbl, 5)
+		}
+		tbl = eqDelete(t, tbl, []int{1}, idKeyArrowSchema(t), `[{"id": 2}]`)
+		tbl, added := deleteIDs(t, tbl, 2, 3)
+
+		want := []int64{1, 4, 5}
+		if preDelete {
+			want = []int64{1, 4}
+		}
+		assert.Equal(t, want, sortedIDs(t, tbl))
+		assert.Equal(t, wantTotal, tbl.CurrentSnapshot().Summary.Properties["total-position-deletes"])
+		if !preDelete {
+			assert.Equal(t, "1", added, "id=2 was already deleted")
+		}
+	}
+
+	t.Run("v2", func(t *testing.T) {
+		run(t, newV2RowLineageTestTable(t), false, "1")
+	})
+	t.Run("v3", func(t *testing.T) {
+		run(t, newV3RowLineageTestTable(t), false, "1")
+	})
+	t.Run("v3 with existing DV", func(t *testing.T) {
+		run(t, newV3RowLineageTestTable(t), true, "2")
+	})
+
 	const tenRows = `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}, {"id": 4, "data": "d"}, {"id": 5, "data": "e"},
 		{"id": 6, "data": "f"}, {"id": 7, "data": "g"}, {"id": 8, "data": "h"}, {"id": 9, "data": "i"}, {"id": 10, "data": "j"}]`
 

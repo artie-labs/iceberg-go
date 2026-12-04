@@ -3524,23 +3524,21 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		if err != nil {
 			return err
 		}
-		convert := func(to, from *iceberg.Schema) recProcessFn {
-			return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
-				defer r.Release()
-
-				return ToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties})
-			}
-		}
-		if eqSchema != enrichedIcebergSchema {
-			pipeline = append(pipeline, convert(eqSchema, enrichedIcebergSchema))
-		}
 		eqFn, err := processEqualityDeletesColumnarForFile(ctx, eqDeleteSets, eqSchema, task.Value.File.FilePath())
 		if err != nil {
 			return err
 		}
-		pipeline = append(pipeline, eqFn)
-		if eqSchema != enrichedIcebergSchema {
-			pipeline = append(pipeline, convert(enrichedIcebergSchema, eqSchema))
+		if eqSchema == enrichedIcebergSchema {
+			pipeline = append(pipeline, eqFn)
+		} else {
+			convert := func(to, from *iceberg.Schema) recProcessFn {
+				return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+					defer r.Release()
+
+					return ToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties})
+				}
+			}
+			pipeline = append(pipeline, convert(eqSchema, enrichedIcebergSchema), eqFn, convert(enrichedIcebergSchema, eqSchema))
 		}
 	}
 	if as.deleteMatcher != nil {
