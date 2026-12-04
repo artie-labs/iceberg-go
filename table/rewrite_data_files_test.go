@@ -1146,10 +1146,9 @@ func stageUpsert(t *testing.T, tx *table.Transaction, tbl *table.Table, id int64
 	eqSchema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
 	eqArrowSc, err := table.SchemaToArrowSchema(eqSchema, nil, true, false)
 	require.NoError(t, err)
-	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, eqArrowSc, strings.NewReader(fmt.Sprintf(`[{"id": %d}]`, id)))
-	require.NoError(t, err)
-	defer rec.Release()
-	deletes, err := tx.WriteEqualityDeletes(t.Context(), []int{1}, func(yield func(arrow.RecordBatch, error) bool) { yield(rec, nil) })
+	records, release := makeEqDeleteRecords(t, eqArrowSc, fmt.Sprintf(`[{"id": %d}]`, id))
+	defer release()
+	deletes, err := tx.WriteEqualityDeletes(t.Context(), []int{1}, records)
 	require.NoError(t, err)
 	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(deletes...).Commit(t.Context()))
 
