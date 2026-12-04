@@ -20,6 +20,7 @@ package table
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -1626,6 +1627,12 @@ func TestProcessPositionalDeletes(t *testing.T) {
 			batches:   [][]int64{{0, 1, 2}},
 			expecteds: [][]int64{{0, 1, 2}},
 		},
+		{
+			name:      "few survivors in large batches",
+			deletes:   [][]int64{positionsExcept(10000, 7, 6000, 9999)},
+			batches:   [][]int64{positionsExcept(5000), positionsExcept(10000)[5000:]},
+			expecteds: [][]int64{{7}, {6000, 9999}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
@@ -1659,6 +1666,18 @@ func TestProcessPositionalDeletes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// positionsExcept returns 0..n-1 without the given positions.
+func positionsExcept(n int64, except ...int64) []int64 {
+	out := make([]int64, 0, n)
+	for pos := range n {
+		if !slices.Contains(except, pos) {
+			out = append(out, pos)
+		}
+	}
+
+	return out
 }
 
 func checkedInt64RecordBatch(mem memory.Allocator, values ...int64) arrow.RecordBatch {

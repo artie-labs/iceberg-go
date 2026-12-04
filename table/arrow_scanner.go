@@ -1266,6 +1266,11 @@ type set[T comparable] map[T]struct{}
 
 type recProcessFn func(arrow.RecordBatch) (arrow.RecordBatch, error)
 
+// denseDeleteSurvivorRatio picks the mask-free path when at most
+// nrows/denseDeleteSurvivorRatio rows of a batch survive. Past that, walking
+// the deleted positions costs more time than building a mask.
+const denseDeleteSurvivorRatio = 2048
+
 func combinePositionalDeleteBitmap(
 	mem memory.Allocator,
 	deletes *dv.RoaringPositionBitmap,
@@ -1279,9 +1284,27 @@ func combinePositionalDeleteBitmap(
 	var mask []byte
 	if !cursor.src.pruned() && cursor.consumed >= 0 && nrows >= 0 &&
 		nrows <= math.MaxInt64-cursor.consumed {
-		start := cursor.consumed
+		start, end := uint64(cursor.consumed), uint64(cursor.consumed+nrows)
 		cursor.consumed += nrows
-		mask = deletes.KeepMaskForRange(uint64(start), uint64(cursor.consumed))
+		deleted := deletes.CardinalityInRange(start, end)
+		if deleted == 0 {
+			return nil
+		}
+		// With few survivors a mask (one bit per row) costs more memory than
+		// the survivor indices, so visit the survivors directly.
+		if kept := nrows - int64(deleted); kept <= nrows/denseDeleteSurvivorRatio {
+			bldr := array.NewInt64Builder(mem)
+			defer bldr.Release()
+			if kept > 0 {
+				bldr.Resize(int(kept))
+			}
+			deletes.ForEachUnsetInRange(start, end, func(offset uint64) {
+				bldr.UnsafeAppend(int64(offset))
+			})
+
+			return bldr.NewArray()
+		}
+		mask = deletes.KeepMaskForRange(start, end)
 	} else {
 		mask = cursor.keepMask(deletes, nrows, math.MaxInt64)
 	}

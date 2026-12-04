@@ -187,3 +187,53 @@ func assertKeepMaskForRange(t *testing.T, bitmap *RoaringPositionBitmap, start, 
 		}
 	}
 }
+
+func TestForEachUnsetInRangeMatchesKeepMask(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for _, tc := range []struct {
+		name       string
+		start, end uint64
+		keepEvery  int
+		bucketBase uint64
+	}{
+		{"bitmap container", 0, 65536, 4096, 0},
+		{"unaligned", 1234, 70001, 64, 0},
+		{"half", 7, 130000, 2, 0},
+		{"run container", 0, 65536, 1 << 30, 0},
+		{"cross bucket", 1<<32 - 5000, 1<<32 + 5000, 16, 1<<32 - 5000},
+		{"bucket end", 1<<32 - 3000, 1 << 32, 8, 1<<32 - 3000},
+		{"missing bucket", 2 << 32, 2<<32 + 100, 2, 1 << 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bm := NewRoaringPositionBitmap()
+			for pos := tc.bucketBase; pos < tc.end+100 && pos < tc.bucketBase+200000; pos++ {
+				if r.Intn(tc.keepEvery) != 0 {
+					bm.Set(pos)
+				}
+			}
+			if tc.keepEvery > 1<<20 {
+				bm.RunLengthEncode()
+			}
+			mask := bm.KeepMaskForRange(tc.start, tc.end)
+			var want []uint64
+			for off := range tc.end - tc.start {
+				if mask == nil || mask[off>>3]&(1<<(off&7)) != 0 {
+					want = append(want, off)
+				}
+			}
+			var got []uint64
+			bm.ForEachUnsetInRange(tc.start, tc.end, func(off uint64) { got = append(got, off) })
+			if len(got) != len(want) {
+				t.Fatalf("got %d unset, want %d", len(got), len(want))
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					t.Fatalf("offset %d: got %d, want %d", i, got[i], want[i])
+				}
+			}
+			if card := bm.CardinalityInRange(tc.start, tc.end); card != tc.end-tc.start-uint64(len(want)) {
+				t.Fatalf("cardinality %d, want %d", card, tc.end-tc.start-uint64(len(want)))
+			}
+		})
+	}
+}

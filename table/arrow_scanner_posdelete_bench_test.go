@@ -561,6 +561,17 @@ func BenchmarkProcessPositionalDeletes(b *testing.B) {
 	deleteHeavy.SetRange(0, numRows-1)
 	allDeleted := dv.NewRoaringPositionBitmap()
 	allDeleted.SetRange(0, numRows)
+	// Built like the write path (SetInt64s, no run encoding): every 4096th row survives.
+	scattered := dv.NewRoaringPositionBitmap()
+	positions := make([]int64, 0, numRows)
+	for pos := range int64(numRows) {
+		if pos%4096 != 4095 {
+			positions = append(positions, pos)
+		}
+	}
+	if err := scattered.SetInt64s(positions); err != nil {
+		b.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name    string
@@ -570,6 +581,7 @@ func BenchmarkProcessPositionalDeletes(b *testing.B) {
 		{name: "partial", deletes: partial},
 		{name: "delete-heavy", deletes: deleteHeavy},
 		{name: "all-deleted", deletes: allDeleted},
+		{name: "scattered-survivors", deletes: scattered},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			batch := benchmarkPositionalDeleteBatch(memory.DefaultAllocator, numRows)
