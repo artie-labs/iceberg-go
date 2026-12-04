@@ -33,7 +33,7 @@ func (scan *Scan) startDataManifestPrefetch(
 	dataManifests []iceberg.ManifestFile,
 	deleteManifests int,
 ) (slots []prefetchedManifest, stop func()) {
-	spare := scan.concurrency - min(scan.concurrency, deleteManifests)
+	spare := scan.concurrency - deleteManifests
 	if deleteManifests == 0 || len(dataManifests) == 0 || spare <= 0 || scan.manifestEntryCache != nil {
 		return nil, func() {}
 	}
