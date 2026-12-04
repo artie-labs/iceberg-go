@@ -873,9 +873,52 @@ func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema,
 	if spec == nil {
 		return nil, fmt.Errorf("%w: id %d", ErrPartitionSpecNotFound, specID)
 	}
-	project := newInclusiveProjection(schema, *spec, caseSensitive)
+	project := &inclusiveProjection{projectionEvaluator{
+		spec:          *spec,
+		schema:        schema,
+		caseSensitive: caseSensitive,
+		skip:          promotedDateSourceFields(meta.Schemas(), schema, *spec),
+	}}
 
-	return project(rowFilter)
+	return project.Project(rowFilter)
+}
+
+// promotedDateSourceFields returns the partition field IDs whose source was
+// promoted from date to timestamp and whose transform value changes with that
+// promotion (identity, bucket). Their partition values mix days from older
+// files with timestamps from newer ones, so they cannot prune or simplify.
+// Hour cannot apply to a date, so its values all come after the promotion.
+func promotedDateSourceFields(schemas []*iceberg.Schema, schema *iceberg.Schema, spec iceberg.PartitionSpec) map[int]struct{} {
+	var skip map[int]struct{}
+	for _, f := range spec.Fields() {
+		switch f.Transform.(type) {
+		case iceberg.YearTransform, iceberg.MonthTransform, iceberg.DayTransform, iceberg.HourTransform, iceberg.VoidTransform:
+			continue
+		}
+		typ, ok := schema.FindTypeByID(f.FirstSourceID())
+		if !ok {
+			continue
+		}
+		switch typ.(type) {
+		case iceberg.TimestampType, iceberg.TimestampNsType:
+		default:
+			continue
+		}
+		wasDate := slices.ContainsFunc(schemas, func(s *iceberg.Schema) bool {
+			old, ok := s.FindTypeByID(f.FirstSourceID())
+
+			return ok && old.Equals(iceberg.PrimitiveTypes.Date)
+		})
+		if !wasDate {
+			continue
+		}
+		if skip == nil {
+			skip = make(map[int]struct{})
+		}
+		skip[f.FieldID] = struct{}{}
+	}
+
+	return skip
 }
 
 func buildManifestEvaluator(specID int, metadata Metadata, schema *iceberg.Schema, partitionFilters *keyDefaultMapErr[int, iceberg.BooleanExpression], caseSensitive bool) (func(iceberg.ManifestFile) (bool, error), error) {

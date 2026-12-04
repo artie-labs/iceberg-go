@@ -18,6 +18,7 @@
 package table
 
 import (
+	"math"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -45,6 +46,27 @@ func TestPromotedNumericBoundsInManifestAndFileMetrics(t *testing.T) {
 			oldBound: iceberg.Float32Literal(-1.25),
 			matching: iceberg.EqualTo(iceberg.Reference("value"), float64(-1.25)),
 			outside:  iceberg.EqualTo(iceberg.Reference("value"), float64(99)),
+		},
+		{
+			name:     "date to timestamp",
+			typ:      iceberg.PrimitiveTypes.Timestamp,
+			oldBound: iceberg.DateLiteral(19723),
+			matching: iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(19723*86_400_000_000)),
+			outside:  iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(19728*86_400_000_000)),
+		},
+		{
+			name:     "date before epoch to timestamp",
+			typ:      iceberg.PrimitiveTypes.Timestamp,
+			oldBound: iceberg.DateLiteral(-3),
+			matching: iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(-3*86_400_000_000)),
+			outside:  iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(2*86_400_000_000)),
+		},
+		{
+			name:     "date to timestamp_ns",
+			typ:      iceberg.PrimitiveTypes.TimestampNs,
+			oldBound: iceberg.DateLiteral(19723),
+			matching: iceberg.EqualTo(iceberg.Reference("value"), iceberg.TimestampNano(19723*86_400_000_000_000)),
+			outside:  iceberg.EqualTo(iceberg.Reference("value"), iceberg.TimestampNano(19728*86_400_000_000_000)),
 		},
 	}
 
@@ -102,6 +124,56 @@ func TestPromotedNumericBoundsInManifestAndFileMetrics(t *testing.T) {
 					require.Equal(t, testCase.want, fileMatches, "file bounds")
 				})
 			}
+		})
+	}
+}
+
+func TestPromotedDateBoundsOutOfTimestampNsRange(t *testing.T) {
+	ts := iceberg.Reference("value")
+	maxTs := iceberg.TimestampNano(math.MaxInt64)
+	minTs := iceberg.TimestampNano(math.MinInt64)
+	schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "value", Type: iceberg.PrimitiveTypes.TimestampNs})
+
+	tests := []struct {
+		name      string
+		days      int32
+		strict    iceberg.BooleanExpression
+		inclusive iceberg.BooleanExpression
+	}{
+		{"equal max after 2262", 2932896, iceberg.EqualTo(ts, maxTs), iceberg.GreaterThan(ts, maxTs)},
+		{"less than or equal max after 2262", 2932896, iceberg.LessThanEqual(ts, maxTs), iceberg.GreaterThan(ts, maxTs)},
+		{"in max after 2262", 2932896, iceberg.IsIn(ts, maxTs, iceberg.TimestampNano(5)), iceberg.GreaterThan(ts, maxTs)},
+		{"equal min before 1677", -2932896, iceberg.EqualTo(ts, minTs), iceberg.LessThan(ts, minTs)},
+		{"greater than or equal min before 1677", -2932896, iceberg.GreaterThanEqual(ts, minTs), iceberg.LessThan(ts, minTs)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := iceberg.DateLiteral(tt.days).MarshalBinary()
+			require.NoError(t, err)
+			builder, err := iceberg.NewDataFileBuilder(
+				iceberg.NewPartitionSpec(), iceberg.EntryContentData, "file.parquet",
+				iceberg.ParquetFile, nil, nil, nil, 1, 1,
+			)
+			require.NoError(t, err)
+			file := builder.
+				ValueCounts(map[int]int64{1: 1}).
+				NullValueCounts(map[int]int64{1: 0}).
+				LowerBoundValues(map[int][]byte{1: raw}).
+				UpperBoundValues(map[int][]byte{1: raw}).
+				Build()
+
+			strictEval, err := newStrictMetricsEvaluator(schema, tt.strict, true, false)
+			require.NoError(t, err)
+			allMatch, err := strictEval(file)
+			require.NoError(t, err)
+			require.False(t, allMatch, "strict")
+
+			inclusiveEval, err := newInclusiveMetricsEvaluator(schema, tt.inclusive, true, false)
+			require.NoError(t, err)
+			mightMatch, err := inclusiveEval(file)
+			require.NoError(t, err)
+			require.True(t, mightMatch, "inclusive")
 		})
 	}
 }

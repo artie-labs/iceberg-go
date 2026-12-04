@@ -126,7 +126,7 @@ func runPosDeleteConflictCheck(t *testing.T, rewrittenFiles []iceberg.DataFile, 
 	ctx := buildPartitionedContext(t, writerBaseMeta, listPath, writerBaseID, concSnapshotID)
 	require.Len(t, ctx.concurrent, 1)
 
-	return validateNoNewDeletesForRewrittenFiles(ctx, rewrittenFiles)
+	return validateNoNewDeletesForRewrittenFiles(ctx, rewrittenFiles, nil)
 }
 
 func TestReadIsolationLevel(t *testing.T) {
@@ -485,12 +485,12 @@ func TestValidateNoNewDeletesForRewrittenFiles_EmptyInputs(t *testing.T) {
 	require.NoError(t, err)
 
 	// Empty rewrittenFiles.
-	require.NoError(t, validateNoNewDeletesForRewrittenFiles(ctx, nil))
-	require.NoError(t, validateNoNewDeletesForRewrittenFiles(ctx, []iceberg.DataFile{}))
+	require.NoError(t, validateNoNewDeletesForRewrittenFiles(ctx, nil, nil))
+	require.NoError(t, validateNoNewDeletesForRewrittenFiles(ctx, []iceberg.DataFile{}, nil))
 
 	// Non-empty rewrittenFiles but no concurrent snapshots.
 	rewritten := newTestDataFile(t, *iceberg.UnpartitionedSpec, "a.parquet", nil)
-	require.NoError(t, validateNoNewDeletesForRewrittenFiles(ctx, []iceberg.DataFile{rewritten}))
+	require.NoError(t, validateNoNewDeletesForRewrittenFiles(ctx, []iceberg.DataFile{rewritten}, nil))
 }
 
 // posDeleteBoundsFile builds a position-delete DataFile whose file_path
@@ -798,6 +798,30 @@ func TestValidateNoNewDeletesForRewrittenFiles_EqDeleteAlwaysConflicts(t *testin
 	err = runPosDeleteConflictCheck(t, []iceberg.DataFile{rewritten}, eqDel)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrConflictingDeleteFiles)
+}
+
+func TestRewrittenFileSetEqDeleteFloor(t *testing.T) {
+	floor := int64(5)
+	for _, tc := range []struct {
+		name     string
+		floor    *int64
+		seq      int64
+		conflict bool
+	}{
+		{name: "no floor", seq: 6, conflict: true},
+		{name: "delete at floor", floor: &floor, seq: 5, conflict: true},
+		{name: "delete above floor", floor: &floor, seq: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := rewrittenFileSet{eqDeleteFloor: tc.floor}
+			err := set.conflict(addedDelete{path: "eq.parquet", dataSeq: tc.seq, content: iceberg.EntryContentEqDeletes})
+			if tc.conflict {
+				require.ErrorIs(t, err, ErrConflictingDeleteFiles)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestValidateNoNewDeletesForRewrittenFiles_EqDeleteOtherSpecConflicts(t *testing.T) {

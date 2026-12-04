@@ -48,7 +48,7 @@ func boundPartitionResidualEvaluator(
 	bound, err := iceberg.BindExpr(schema, filter, true)
 	require.NoError(t, err)
 
-	evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
+	evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, evaluator)
 
@@ -135,7 +135,7 @@ func TestPartitionResidualEvaluatorLeavesMismatchedTransformsUnchanged(t *testin
 	)
 	bound, err := iceberg.BindExpr(schema, filter, true)
 	require.NoError(t, err)
-	evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
+	evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true, nil)
 	require.NoError(t, err)
 	assert.Nil(t, evaluator)
 }
@@ -148,7 +148,7 @@ func TestPartitionResidualEvaluatorSkipsInvalidBuiltInMultiSourceField(t *testin
 		iceberg.EqualTo(iceberg.Reference("tenant_id"), "acme"), true)
 	require.NoError(t, err)
 
-	evaluator, err := newPartitionResidualEvaluator(schema, &spec, filter, true)
+	evaluator, err := newPartitionResidualEvaluator(schema, &spec, filter, true, nil)
 	require.NoError(t, err)
 	assert.Nil(t, evaluator, "an invalid historical field must not simplify row filters")
 }
@@ -367,7 +367,7 @@ func TestPartitionResidualEvaluatorLeavesUnpartitionedFiltersUnchanged(t *testin
 
 	bound, err := iceberg.BindExpr(schema, filter, true)
 	require.NoError(t, err)
-	evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
+	evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true, nil)
 	require.NoError(t, err)
 	assert.Nil(t, evaluator)
 }
@@ -446,7 +446,7 @@ func TestPartitionResidualEvaluatorPreservesRowsAtTransformBoundaries(t *testing
 				t.Run(filter.String(), func(t *testing.T) {
 					bound, err := iceberg.BindExpr(schema, filter, true)
 					require.NoError(t, err)
-					residualEvaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
+					residualEvaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true, nil)
 					require.NoError(t, err)
 					if residualEvaluator == nil {
 						return

@@ -1333,11 +1333,14 @@ func eqDeletePartitionsToFilter(files []iceberg.DataFile, meta Metadata) (iceber
 //     falls back to indexing partition-scoped deletes by (specId,
 //     partition).
 //
-//   - An equality-delete added by a concurrent snapshot. A rewrite can move
-//     rows to another partition spec while preserving an older data sequence
-//     number, so a delete that did not apply to the original file may apply
-//     to its replacement. Reject concurrent equality deletes conservatively.
-func validateNoNewDeletesForRewrittenFiles(cc *conflictContext, rewrittenFiles []iceberg.DataFile) error {
+//   - An equality-delete added by a concurrent snapshot, unless
+//     eqDeleteFloor is set and the delete's data sequence number is greater.
+//     The caller sets eqDeleteFloor to the replacement files' data sequence
+//     number only when the rewritten and added files share one spec, so such
+//     a delete applies to the replacements as it did to the originals. A
+//     rewrite that moves rows to another spec while keeping an older data
+//     sequence number could change which rows a delete covers.
+func validateNoNewDeletesForRewrittenFiles(cc *conflictContext, rewrittenFiles []iceberg.DataFile, eqDeleteFloor *int64) error {
 	if len(rewrittenFiles) == 0 || len(cc.concurrent) == 0 {
 		return nil
 	}
@@ -1346,9 +1349,10 @@ func validateNoNewDeletesForRewrittenFiles(cc *conflictContext, rewrittenFiles [
 	if err != nil {
 		return err
 	}
+	rewritten.eqDeleteFloor = eqDeleteFloor
 
 	return cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, e iceberg.ManifestEntry) error {
-		added, err := newAddedDelete(snap, e.DataFile())
+		added, err := newAddedDelete(snap, e)
 		if err != nil {
 			return err
 		}
@@ -1364,6 +1368,7 @@ type addedDelete struct {
 	snapshotID int64
 	path       string
 	specID     int32
+	dataSeq    int64
 	content    iceberg.ManifestEntryContent
 	// refPath is the data file a position delete targets, or "" when the
 	// delete is partition-scoped.
@@ -1372,11 +1377,13 @@ type addedDelete struct {
 	partitionKey string
 }
 
-func newAddedDelete(snap Snapshot, df iceberg.DataFile) (addedDelete, error) {
+func newAddedDelete(snap Snapshot, e iceberg.ManifestEntry) (addedDelete, error) {
+	df := e.DataFile()
 	added := addedDelete{
 		snapshotID: snap.SnapshotID,
 		path:       df.FilePath(),
 		specID:     df.SpecID(),
+		dataSeq:    e.DataSequenceNumber(),
 		content:    df.ContentType(),
 	}
 	if added.content != iceberg.EntryContentPosDeletes {
@@ -1402,6 +1409,10 @@ func newAddedDelete(snap Snapshot, df iceberg.DataFile) (addedDelete, error) {
 type rewrittenFileSet struct {
 	paths      map[string]struct{}
 	partitions map[string]struct{}
+	// eqDeleteFloor, when set, is the data sequence number of the
+	// replacement files. Equality deletes above it apply to them as they
+	// did to the rewritten files.
+	eqDeleteFloor *int64
 }
 
 func newRewrittenFileSet(files []iceberg.DataFile) (rewrittenFileSet, error) {
@@ -1442,10 +1453,10 @@ func (s rewrittenFileSet) conflict(d addedDelete) error {
 		}
 
 	case iceberg.EntryContentEqDeletes:
-		// Conservative: any concurrent eq-delete is a conflict
-		// for a rewrite, because the predicate could cover a
-		// rewritten file. Follow-up: accept partition-overlap
-		// hints to narrow this.
+		if s.eqDeleteFloor != nil && d.dataSeq > *s.eqDeleteFloor {
+			return nil
+		}
+
 		return fmt.Errorf("%w: snapshot %d added equality delete %s during rewrite",
 			ErrConflictingDeleteFiles, d.snapshotID, d.path)
 	}

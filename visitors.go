@@ -969,9 +969,103 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 			return AlwaysFalse{}
 		}
 		ref = Reference(fileColName)
+		_, isRef := pred.Term().(BoundReference)
+		if field, ok := t.fileSchema.FindFieldByID(pred.Term().Ref().Field().ID); ok && isRef && field.Type.Equals(PrimitiveTypes.Date) {
+			if expr := timestampPredicateOnDate(pred, ref); expr != nil {
+				return expr
+			}
+		}
 	}
 
 	return unbindPredicate(pred, ref)
+}
+
+// timestampPredicateOnDate rewrites a timestamp predicate for a file that
+// stores the column as a date, before promotion. Casting the literal to a date
+// would round it down, so a value inside a day needs the comparison adjusted.
+// It never folds to a constant: the result must stay NULL for null rows.
+func timestampPredicateOnDate(pred BoundPredicate, ref Reference) BooleanExpression {
+	var unitsPerDay int64
+	switch pred.Term().Type().(type) {
+	case TimestampType:
+		unitsPerDay = microsPerDay
+	case TimestampNsType:
+		unitsPerDay = nanosPerDay
+	default:
+		return nil
+	}
+
+	toDay := func(lit Literal) (DateLiteral, bool, bool) {
+		var v int64
+		switch l := lit.(type) {
+		case TimestampLiteral:
+			v = int64(l)
+		case TimestampNsLiteral:
+			v = int64(l)
+		default:
+			return 0, false, false
+		}
+		day := internal.FloorDiv(v, unitsPerDay)
+
+		return DateLiteral(day), day*unitsPerDay == v, true
+	}
+	cmp := func(op Operation, day DateLiteral) BooleanExpression {
+		return LiteralPredicate(op, ref, day)
+	}
+	never := func(day DateLiteral) BooleanExpression {
+		return NewAnd(cmp(OpGT, day), cmp(OpLTEQ, day))
+	}
+	always := func(day DateLiteral) BooleanExpression {
+		return NewOr(cmp(OpLTEQ, day), cmp(OpGT, day))
+	}
+
+	switch p := pred.(type) {
+	case BoundLiteralPredicate:
+		day, exact, ok := toDay(p.Literal())
+		if !ok {
+			return nil
+		}
+		op := p.Op()
+		if !exact {
+			switch op {
+			case OpLT:
+				op = OpLTEQ
+			case OpGTEQ:
+				op = OpGT
+			case OpEQ:
+				return never(day)
+			case OpNEQ:
+				return always(day)
+			}
+		}
+		switch op {
+		case OpLT, OpLTEQ, OpGT, OpGTEQ, OpEQ, OpNEQ:
+			return cmp(op, day)
+		}
+	case BoundSetPredicate:
+		var days []Literal
+		var last DateLiteral
+		for _, m := range boundSetLiteralsForVisit(p).Members() {
+			day, exact, ok := toDay(m)
+			if !ok {
+				return nil
+			}
+			last = day
+			if exact {
+				days = append(days, day)
+			}
+		}
+		switch {
+		case len(days) > 0:
+			return SetPredicate(p.Op(), ref, days)
+		case p.Op() == OpIn:
+			return never(last)
+		default:
+			return always(last)
+		}
+	}
+
+	return nil
 }
 
 // sanitizedLiteralMask is the placeholder substituted for every literal value in
