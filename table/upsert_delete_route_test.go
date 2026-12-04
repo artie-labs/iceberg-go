@@ -272,15 +272,17 @@ func TestUpsertDeleteRoute(t *testing.T) {
 	t.Run("serializable conflict only on a file that may hold a key", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
+			key      int64
 			peerID   int64
 			conflict bool
 		}{
-			{name: "peer file holds a key", peerID: 2, conflict: true},
-			{name: "peer file holds no key", peerID: 50},
+			{name: "peer file holds a key", key: 2, peerID: 2, conflict: true},
+			{name: "peer file holds a key no file held", key: 100, peerID: 100, conflict: true},
+			{name: "peer file holds no key", key: 2, peerID: 50},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				tbl := seedUpsertFiles(t, newUpsertRouteTable(t, upsertRouteSchema, 2, nil), 1, 10)
-				leader := upsertBatch(t, tbl, []int64{2}, nil, "")
+				leader := upsertBatch(t, tbl, []int64{tc.key}, []int64{tc.key}, "new")
 				commitUpsertBatch(t, tbl, nil, []int64{tc.peerID}, "peer")
 
 				tbl, err := leader.Commit(t.Context())
@@ -291,7 +293,7 @@ func TestUpsertDeleteRoute(t *testing.T) {
 				}
 				require.NoError(t, err)
 				assert.Equal(t, "added-position-delete-files", upsertDeleteKind(tbl, 1))
-				assert.Len(t, upsertRowsByID(t, tbl), 10)
+				assert.Len(t, upsertRowsByID(t, tbl), 11)
 			})
 		}
 	})
