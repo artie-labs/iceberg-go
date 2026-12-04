@@ -125,13 +125,23 @@ func (t *Transaction) commitRoutedUpsertDeletes(ctx context.Context, fieldIDs []
 		candidateFiles:  len(files),
 		candidateRows:   rows,
 	})
-	// Commit skips validators when nothing is staged, so an empty delete
-	// alone would not fail on a concurrent append of a key.
 	if kind == upsertDeleteEquality || kind == upsertDeleteNone && len(meta.updates) == 0 {
 		return t.commitEqualityDeleteFiles(ctx, fieldIDs, replay, snapshotProps)
 	}
+	if err := t.Delete(ctx, filter, snapshotProps, WithDeleteRowMatcher(names, upsertKeyMatcher(names, keys))); err != nil {
+		return err
+	}
+	// Commit skips validators when nothing is staged, so a delete that
+	// matched no row would not fail on a concurrent append of a key.
+	meta, err = t.txnMeta()
+	if err != nil {
+		return err
+	}
+	if len(meta.updates) == 0 {
+		return t.commitEqualityDeleteFiles(ctx, fieldIDs, replay, snapshotProps)
+	}
 
-	return t.Delete(ctx, filter, snapshotProps, WithDeleteRowMatcher(names, upsertKeyMatcher(names, keys)))
+	return nil
 }
 
 // upsertKeyFilter returns the encoded distinct keys of recs and an AND of one
