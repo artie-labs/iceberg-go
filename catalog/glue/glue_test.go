@@ -32,6 +32,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/awsconfig"
 	"github.com/artie-labs/iceberg-go/catalog"
@@ -2558,6 +2560,105 @@ func TestGlueCommitTableRejectsOnlyFailuresBeforeMetadataWrite(t *testing.T) {
 		require.Equal(t, "value", committed.Properties()["key"])
 		mockGlueSvc.AssertExpectations(t)
 	})
+
+	// The first commit of each case fails at GetTable, so the next commit
+	// resumes and rebuilds its manifest list before Glue is called.
+	appendAfterRejectedCommit := func(t *testing.T, m *mockGlueClient) (*table.Transaction, *types.Table, string, []string) {
+		glueTable := newGlueTable(t)
+		expectGetTable(m, glueTable, nil)
+		expectGetTable(m, nil, errors.New("ThrottlingException: rate exceeded"))
+		expectGetTable(m, glueTable, nil)
+		tbl, err := (&Catalog{glueSvc: m}).LoadTable(ctx, ident)
+		require.NoError(t, err)
+		arrSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+		require.NoError(t, err)
+		rows, err := array.TableFromJSON(memory.DefaultAllocator, arrSchema, []string{`[{"foo": "a"}, {"foo": "b"}]`})
+		require.NoError(t, err)
+		defer rows.Release()
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.AppendTable(ctx, rows, rows.NumRows(), nil))
+		_, err = tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrCommitRejected)
+		metadataDir := filepath.Join(tbl.Location(), "metadata")
+
+		return tx, glueTable, metadataDir, listDir(t, metadataDir)
+	}
+	scanFoo := func(t *testing.T, tbl *table.Table) []string {
+		require.Len(t, tbl.Metadata().Snapshots(), 1)
+		got, err := tbl.Scan().ToArrowTable(ctx)
+		require.NoError(t, err)
+		defer got.Release()
+		var foo []string
+		for _, chunk := range got.Column(0).Data().Chunks() {
+			for i := range chunk.Len() {
+				foo = append(foo, chunk.(*array.String).Value(i))
+			}
+		}
+
+		return foo
+	}
+
+	t.Run("rejected resume writes nothing and the next commit lands once", func(t *testing.T) {
+		mockGlueSvc := &mockGlueClient{}
+		tx, glueTable, metadataDir, before := appendAfterRejectedCommit(t, mockGlueSvc)
+		missing := gluePurgeTable(filepath.Join(t.TempDir(), "v1.metadata.json"))
+		missing.VersionId = aws.String("v1")
+		expectGetTable(mockGlueSvc, &missing, nil)
+
+		_, err := tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrCommitRejected)
+		require.Equal(t, before, listDir(t, metadataDir), "the rebuilt manifest list must be removed")
+
+		expectGetTable(mockGlueSvc, glueTable, nil)
+		expectGetTable(mockGlueSvc, glueTable, nil)
+		mockGlueSvc.On("UpdateTable", mock.Anything, mock.Anything, mock.Anything).
+			Return(&glue.UpdateTableOutput{}, nil).Once()
+		committed, err := tx.Commit(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"a", "b"}, scanFoo(t, committed))
+		mockGlueSvc.AssertExpectations(t)
+	})
+
+	t.Run("update failure after metadata write keeps the sent metadata readable", func(t *testing.T) {
+		mockGlueSvc := &mockGlueClient{}
+		tx, glueTable, metadataDir, before := appendAfterRejectedCommit(t, mockGlueSvc)
+		expectGetTable(mockGlueSvc, glueTable, nil)
+		var sent string
+		mockGlueSvc.On("UpdateTable", mock.Anything, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) {
+				sent = args.Get(1).(*glue.UpdateTableInput).TableInput.Parameters[tableParamMetadataLocation]
+			}).
+			Return(&glue.UpdateTableOutput{}, errors.New("InternalServiceException")).Once()
+
+		_, err := tx.Commit(ctx)
+		require.ErrorContains(t, err, "InternalServiceException")
+		require.NotErrorIs(t, err, table.ErrCommitRejected)
+		require.Greater(t, len(listDir(t, metadataDir)), len(before)+1, "the resume must write a manifest list and metadata")
+
+		// Glue may have applied the update.
+		landed := gluePurgeTable(sent)
+		landed.VersionId = aws.String("v2")
+		expectGetTable(mockGlueSvc, &landed, nil)
+		tbl, err := (&Catalog{glueSvc: mockGlueSvc}).LoadTable(ctx, ident)
+		require.NoError(t, err)
+		require.Equal(t, []string{"a", "b"}, scanFoo(t, tbl))
+
+		_, err = tx.Commit(ctx)
+		require.Error(t, err)
+		mockGlueSvc.AssertExpectations(t)
+	})
+}
+
+func listDir(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+
+	return names
 }
 
 func cleanupTable(t *testing.T, ctlg catalog.Catalog, tbIdent table.Identifier, awsCfg aws.Config) {
