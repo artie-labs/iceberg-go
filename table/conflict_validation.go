@@ -858,8 +858,21 @@ func addLive(live map[string]string, dvs map[string]dvStamp, df iceberg.DataFile
 	return err
 }
 
+// dvPartitionKey is canonicalPartitionKey without null values, so a partition
+// map that omits a null field matches one that holds it as nil.
+func dvPartitionKey(specID int32, partition map[int]any) (string, error) {
+	nonNull := make(map[int]any, len(partition))
+	for id, v := range partition {
+		if v != nil {
+			nonNull[id] = v
+		}
+	}
+
+	return canonicalPartitionKey(specID, nonNull)
+}
+
 func dvTargetKey(df iceberg.DataFile) (string, error) {
-	key, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
+	key, err := dvPartitionKey(df.SpecID(), dataFilePartition(df))
 	if err != nil {
 		return "", fmt.Errorf("building partition key for deletion vector target %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
 	}

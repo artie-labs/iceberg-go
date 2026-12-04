@@ -2582,4 +2582,42 @@ func TestRowDeltaRejectsMisstampedDeletionVector(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []int64{1, 2, 3, 4}, idsInTable(t, tbl))
 	})
+
+	t.Run("correct stamp that omits a null partition field", func(t *testing.T) {
+		tbl, _ := setup(t)
+		tasks, err := tbl.Scan(table.WithRowFilter(iceberg.IsNull(iceberg.Reference("category")))).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		target := tasks[0].File
+		dvFile := writeStampedDV(t, tbl, target.FilePath(), target.SpecID(), nil)
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, []int64{1, 2, 3, 4}, idsInTable(t, tbl))
+	})
+
+	t.Run("correct stamp for target staged earlier", func(t *testing.T) {
+		tbl, _ := setup(t)
+		added := buildXDataFile(t, tbl)
+		dvFile := writeStampedDV(t, tbl, added.FilePath(), added.SpecID(), map[int]any{1000: "x"})
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddRows(added).Commit(t.Context()))
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+	})
+
+	t.Run("correct stamp that omits a null field for target staged earlier", func(t *testing.T) {
+		tbl, _ := setup(t)
+		b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentData,
+			tbl.Location()+"/data/added-null.parquet", iceberg.ParquetFile, nil, nil, nil, 3, 1024)
+		require.NoError(t, err)
+		added := b.Build()
+		dvFile := writeStampedDV(t, tbl, added.FilePath(), added.SpecID(), added.Partition())
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddRows(added).Commit(t.Context()))
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+	})
 }
