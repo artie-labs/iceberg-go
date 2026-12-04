@@ -370,4 +370,12 @@ func TestCompiledFileFilterPlanTimestampFilterOnDateFile(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+
+	t.Run("transform term is not rewritten", func(t *testing.T) {
+		expr := iceberg.LessThan(iceberg.NewUnboundTransform(iceberg.VoidTransform{}, ts), noon)
+		filter, err := iceberg.BindExpr(tableSchema, expr, true)
+		require.NoError(t, err)
+		_, err = compileFileFilterPlan(fileSchema, filter, true, true, true)
+		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	})
 }

@@ -969,7 +969,8 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 			return AlwaysFalse{}
 		}
 		ref = Reference(fileColName)
-		if field, ok := t.fileSchema.FindFieldByID(pred.Term().Ref().Field().ID); ok && field.Type.Equals(PrimitiveTypes.Date) {
+		_, isRef := pred.Term().(BoundReference)
+		if field, ok := t.fileSchema.FindFieldByID(pred.Term().Ref().Field().ID); ok && isRef && field.Type.Equals(PrimitiveTypes.Date) {
 			if expr := timestampPredicateOnDate(pred, ref); expr != nil {
 				return expr
 			}
