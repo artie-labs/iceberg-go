@@ -423,21 +423,6 @@ func openManifestWithReadOptions(
 	return out, nil
 }
 
-// streamManifest reads live entries from a manifest, applying partition and
-// metrics filters before passing each match to visit. It deliberately does not
-// retain the entries, so callers can choose the smallest representation needed
-// for the next planning step.
-func streamManifest(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
-	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
-	projection *iceberg.ManifestEntryProjection,
-	dropColumnStats bool,
-	visit func(iceberg.ManifestEntry) error,
-) error {
-	return streamManifestWithReadOptions(ctx,
-		manifestIO, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
-		true, false, nil, visit)
-}
-
 func streamManifestWithReadOptions(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
 	projection *iceberg.ManifestEntryProjection,
