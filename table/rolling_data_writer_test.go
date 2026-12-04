@@ -305,6 +305,46 @@ func (s *RollingDataWriterTestSuite) TestCloseAllFinishesQueuedRecordsWithoutCan
 	s.Equal(expectedRows, actualRows, "all queued records should be flushed when closeAll is used")
 }
 
+func (s *RollingDataWriterTestSuite) TestAddWithRetryFollowsEvictedWriter() {
+	arrSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	factory, _ := s.createWriterFactory(filepath.ToSlash(s.T().TempDir()), arrSchema, 1024*1024)
+	factory.maxLive = 1
+	outputCh := make(chan iceberg.DataFile, 10)
+	writerFor := func(partition string) (*RollingDataWriter, error) {
+		return factory.getOrCreateRollingDataWriter(s.ctx, partition, nil, outputCh, factory.currentSpec)
+	}
+
+	stale, err := writerFor("a")
+	s.Require().NoError(err)
+	_, err = writerFor("b")
+	s.Require().NoError(err)
+	s.Require().True(stale.evicted.Load())
+
+	record := s.buildRecord(arrSchema, 3)
+	defer record.Release()
+	calls := 0
+	s.Require().NoError(addWithRetry(record, func() (*RollingDataWriter, error) {
+		calls++
+		if calls == 1 {
+			return stale, nil
+		}
+
+		return writerFor("a")
+	}))
+	s.Equal(2, calls)
+	s.Require().NoError(factory.closeAll())
+
+	close(outputCh)
+	var rows int64
+	for df := range outputCh {
+		rows += df.Count()
+	}
+	s.EqualValues(3, rows)
+}
+
 func (s *RollingDataWriterTestSuite) TestConcurrentGetOrCreateCreatesOneWriter() {
 	const goroutineCount = 32
 

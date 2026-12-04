@@ -65,7 +65,8 @@ func WithTargetFileSize(size int64) WriteRecordOption {
 
 // WithMaxLiveWriters overrides the table's write.fanout.max-live-writers
 // property for this write: the fanout writer keeps at most n partition
-// writers open and closes the least recently used one to open another.
+// writers open (or one per write worker, if that is more) and closes the
+// least recently used one to open another.
 // Extra files appear only when more than n partitions are live at once.
 // A negative n removes the cap; 0 is ignored.
 func WithMaxLiveWriters(n int) WriteRecordOption {
