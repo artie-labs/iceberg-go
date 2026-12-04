@@ -229,6 +229,11 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		if dvs, err = buildDVIndex(classified.dvEntries); err != nil {
 			return nil, err
 		}
+		for _, entry := range withPartialDeletions {
+			if _, err := matchDVToData(entry, dvs); err != nil {
+				return nil, err
+			}
+		}
 		folded, err = foldPositionDeletes(ctx, fs, withPartialDeletions, classified.positionalDeleteEntries, dvs)
 		if err != nil {
 			return nil, err
