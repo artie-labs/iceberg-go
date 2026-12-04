@@ -636,6 +636,7 @@ All defined in `table/internal/parquet_files.go` and read by the Parquet writer:
 | `write.parquet.stats-enabled.column.<name>` | `true` (per-column Parquet statistics toggle) |
 | `parquet.enable.dictionary` | `true` (global dictionary encoding switch; same key as Iceberg Java) |
 | `write.parquet.dict-encoding-enabled.column.<name>` | (per-column toggle, prefix-matched; overrides the global switch) |
+| `write.parquet.page-index.enabled` | `true` (write column and offset indexes; Iceberg Java always writes them) |
 | `write.parquet.shred-variants` | `false` (opt-in shredding of top-level variant columns) |
 | `write.parquet.variant-inference-buffer-size` | 100 rows (buffered per file to infer the shredding schema) |
 
@@ -690,5 +691,6 @@ settings, while position deletes always retain full `file_path` and `pos` bounds
 | `read.parquet.batch-size` | Arrow record-batch size used by the Parquet reader. |
 | `read.parquet.max-compressed-page-size-bytes` | Maximum compressed page body. Default: 64 MiB. |
 | `read.parquet.max-uncompressed-page-size-bytes` | Maximum uncompressed page body. Default: 256 MiB. |
+| `read.parquet.late-materialization.enabled` | Read only the filter batches of a row group where the row filter matches. Needs a page index and no repeated (list or map) projected column. Also applies to copy-on-write delete scans. Default: `false`. |
 
 The page limits are Go-specific reader settings; Iceberg Java ignores them. Explicit values must be integers from `1` to `2147483647`, the largest size representable in a Parquet page header. Table properties apply to scans, deletes, delete-file inspection and maintenance. A scan can override them through `table.WithOptions` without changing saved metadata. Compressed and uncompressed limits are independent; raising one does not raise the other.

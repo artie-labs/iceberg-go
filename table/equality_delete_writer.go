@@ -182,7 +182,11 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 // transaction; call [Transaction.Commit] to make it durable in the
 // catalog. Conflict detection runs at that point.
 //
-// It adds no behavior of its own beyond that composition. In particular:
+// With write.equality-delete.auto-position-deletes set, it may instead
+// delete the matching rows with position deletes or deletion vectors; see
+// [WriteEqualityDeleteAutoPositionKey].
+//
+// Otherwise it adds no behavior of its own beyond that composition. In particular:
 //   - the format-version >= 2 requirement is enforced by WriteEqualityDeletes;
 //   - equality field IDs are validated by WriteEqualityDeletes and again by
 //     RowDelta.Commit;
@@ -204,6 +208,14 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 //	}
 //	_, err := tx.Commit(ctx)
 func (t *Transaction) CommitEqualityDeletes(ctx context.Context, equalityFieldIDs []int, records iter.Seq2[arrow.RecordBatch, error], snapshotProps iceberg.Properties) error {
+	if names, ok := t.upsertRouteKeyNames(equalityFieldIDs); ok {
+		return t.commitRoutedUpsertDeletes(ctx, equalityFieldIDs, names, records, snapshotProps)
+	}
+
+	return t.commitEqualityDeleteFiles(ctx, equalityFieldIDs, records, snapshotProps)
+}
+
+func (t *Transaction) commitEqualityDeleteFiles(ctx context.Context, equalityFieldIDs []int, records iter.Seq2[arrow.RecordBatch, error], snapshotProps iceberg.Properties) error {
 	deleteFiles, err := t.WriteEqualityDeletes(ctx, equalityFieldIDs, records)
 	if err != nil {
 		return err

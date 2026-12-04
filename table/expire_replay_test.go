@@ -995,6 +995,92 @@ func TestExpireReplayFailsWhenPeerDisablesGC(t *testing.T) {
 	})
 }
 
+func TestExpireReplayWithSnapshotIDs(t *testing.T) {
+	stage := func(t *testing.T) (*memIO, *reqValidatingCatalog, *Transaction, []int64) {
+		t.Helper()
+		fs, cat, tbl := newExpireReplayTable(t, nil)
+		ids := make([]int64, 3)
+		for i, name := range []string{"s1", "s2", "s3"} {
+			tbl, ids[i] = appendOnBranch(t, tbl, MainBranch, name)
+		}
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.ExpireSnapshots(WithExpireSnapshotIDs(ids[1]), WithPostCommit(false)))
+
+		return fs, cat, tx, ids
+	}
+
+	t.Run("expires the ID after a peer append", func(t *testing.T) {
+		fs, cat, tx, ids := stage(t)
+		peer := peerAppend(t, fs, cat, MainBranch, "p")
+
+		out, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, sortedIDs(ids[0], ids[2], peer), survivors(out.Metadata()))
+	})
+
+	t.Run("fails when a peer tags the ID", func(t *testing.T) {
+		fs, cat, tx, ids := stage(t)
+		peerUpdate(t, cat, NewSetSnapshotRefUpdate("t", ids[1], TagRef, 0, 0, 0))
+		peerAppend(t, fs, cat, MainBranch, "p")
+		before := cat.metadata
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.NotErrorIs(t, err, ErrCommitFailed)
+		assert.ErrorContains(t, err, "refs [t]")
+		assert.Same(t, before, cat.metadata)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		assert.Same(t, before, cat.metadata)
+	})
+}
+
+// Cleanup after a replayed expiry by ID must keep every file a snapshot in the
+// committed table reads, including a file a concurrent append re-added.
+func TestExpireReplayWithSnapshotIDsCleansUpAgainstCommittedTable(t *testing.T) {
+	fs, cat, tbl := newExpireReplayTable(t, nil)
+	file := func(name string) iceberg.DataFile {
+		f := retryCleanupFile(t, name)
+		require.NoError(t, fs.WriteFile(t.Context(), f.FilePath(), nil))
+
+		return f
+	}
+	a, b, c := file("a"), file("b"), file("c")
+	commit := func(fn func(tx *Transaction) error) int64 {
+		tx := tbl.NewTransaction()
+		require.NoError(t, fn(tx))
+		var err error
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		return tbl.CurrentSnapshot().SnapshotID
+	}
+	first := commit(func(tx *Transaction) error { return tx.AddDataFiles(t.Context(), []iceberg.DataFile{a}, nil) })
+	middle := commit(func(tx *Transaction) error {
+		return tx.ReplaceDataFiles(t.Context(), []iceberg.DataFile{a}, []iceberg.DataFile{b}, nil)
+	})
+	last := commit(func(tx *Transaction) error {
+		return tx.ReplaceDataFiles(t.Context(), []iceberg.DataFile{b}, []iceberg.DataFile{c}, nil)
+	})
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.ExpireSnapshots(WithExpireSnapshotIDs(middle)))
+	peer := peerAppend(t, fs, cat, MainBranch, "b")
+
+	out, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	meta := out.Metadata()
+	assert.Equal(t, sortedIDs(first, last, peer), survivors(meta))
+	assert.Equal(t, []string{"b", "c"}, branchFiles(t, fs, meta, MainBranch))
+	for _, f := range []iceberg.DataFile{a, b, c} {
+		_, ok := fs.files[f.FilePath()]
+		assert.True(t, ok, "deleted %s", f.FilePath())
+	}
+	assertOnlyManifestList(t, fs, manifestListsOf(meta, first, last, peer)...)
+}
+
 func TestExpireReplayNoOpExpiryIgnoresDisabledGC(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs, cat, tbl := newExpireReplayTable(t, nil)

@@ -247,12 +247,39 @@ func readDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile, check
 		}
 	}
 
-	f, err := fs.Open(ctx, filePath)
+	f, sized, err := openDVFile(ctx, fs, dvFiles[0])
 	if err != nil {
+		return nil, fmt.Errorf("open DV file %s: %w", filePath, err)
+	}
+	bitmaps, err := readDVsFromFile(f, dvFiles, checkFooter)
+	_ = f.Close()
+	if err == nil || !sized || ctx.Err() != nil {
+		return bitmaps, err
+	}
+
+	// The manifest's file size may be wrong; retry with the store's size.
+	if f, err = fs.Open(ctx, filePath); err != nil {
 		return nil, fmt.Errorf("open DV file %s: %w", filePath, err)
 	}
 	defer f.Close()
 
+	return readDVsFromFile(f, dvFiles, checkFooter)
+}
+
+// openDVFile skips the full-object read of a plain Open when the store can
+// trust the manifest's file size. It reports whether it did.
+func openDVFile(ctx context.Context, fs iceio.IO, dvFile iceberg.DataFile) (iceio.File, bool, error) {
+	if sfs, ok := fs.(iceio.SizedOpenIO); ok && dvFile.FileSizeBytes() > 0 {
+		f, err := sfs.OpenSized(ctx, dvFile.FilePath(), dvFile.FileSizeBytes())
+
+		return f, true, err
+	}
+	f, err := fs.Open(ctx, dvFile.FilePath())
+
+	return f, false, err
+}
+
+func readDVsFromFile(f iceio.File, dvFiles []iceberg.DataFile, checkFooter bool) ([]*RoaringPositionBitmap, error) {
 	if !checkFooter {
 		return readDVsAtOffsets(f, dvFiles)
 	}
@@ -262,7 +289,7 @@ func readDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile, check
 		return readBareDVs(f, dvFiles)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("create puffin reader for %s: %w", filePath, err)
+		return nil, fmt.Errorf("create puffin reader for %s: %w", dvFiles[0].FilePath(), err)
 	}
 
 	blobsByOffset := indexBlobMetadataByOffset(reader.Blobs())
@@ -281,8 +308,9 @@ func readDVs(ctx context.Context, fs iceio.IO, dvFiles []iceberg.DataFile, check
 	return readDVRanges(reader, dvFiles)
 }
 
-// readDVsAtOffsets checks that every blob range lies inside f, so a bad
-// manifest entry cannot cause a large allocation, then reads the ranges.
+// readDVsAtOffsets checks that every blob range lies inside f, then reads the
+// ranges. After a sized open, f's size is the manifest's file size, so one
+// range can still allocate up to puffin.DefaultMaxBlobSize before the read fails.
 func readDVsAtOffsets(f iceio.File, dvFiles []iceberg.DataFile) ([]*RoaringPositionBitmap, error) {
 	fileSize, err := f.Seek(0, io.SeekEnd)
 	if err != nil {

@@ -89,6 +89,7 @@ const (
 	totalRecordsKey           = "total-records"
 	totalFileSizeKey          = "total-files-size"
 	changedPartitionCountProp = "changed-partition-count"
+	partitionSummaryProp      = "partition-summaries-included"
 	changedPartitionPrefix    = "partitions."
 )
 
@@ -835,7 +836,8 @@ func (s *SnapshotSummaryCollector) build() iceberg.Properties {
 	props := s.metrics.toProps()
 	changedPartitionsSize := len(s.partitionMetrics)
 	setWhenPositive(props, changedPartitionCountProp, int64(changedPartitionsSize))
-	if changedPartitionsSize <= s.maxChangedPartitionsForSummaries {
+	if changedPartitionsSize > 0 && changedPartitionsSize <= s.maxChangedPartitionsForSummaries {
+		props[partitionSummaryProp] = "true"
 		for partPath, updateMetricsPart := range s.partitionMetrics {
 			if summary := s.partitionSummary(&updateMetricsPart); len(summary) > 0 {
 				props[changedPartitionPrefix+partPath] = summary

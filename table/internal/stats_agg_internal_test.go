@@ -64,7 +64,6 @@ func TestStatsAggTruncateKeepsFullBoundsForNonStringTypes(t *testing.T) {
 		{"double", iceberg.PrimitiveTypes.Float64, "DOUBLE", feedStatsAgg(1.5, 99.25)},
 		{"long", iceberg.PrimitiveTypes.Int64, "INT64", feedStatsAgg[int64](37, 99)},
 		{"decimal as int32", iceberg.MustDecimalTypeOf(9, 2), "INT32", feedStatsAgg[int32](37, 99)},
-		{"fixed", iceberg.MustFixedTypeOf(20), "FIXED_LEN_BYTE_ARRAY", feedStatsAgg(bytes.Repeat([]byte{1}, 20), bytes.Repeat([]byte{9}, 20))},
 		{"uuid", iceberg.PrimitiveTypes.UUID, "FIXED_LEN_BYTE_ARRAY", feedStatsAgg(uuid.MustParse("00000000-0000-0000-0000-000000000001"), uuid.MustParse("ffffffff-0000-0000-0000-000000000001"))},
 	}
 	for _, tt := range tests {
@@ -87,5 +86,20 @@ func TestStatsAggTruncateStringAndBinary(t *testing.T) {
 		lo, hi := statsAggBounds(t, iceberg.PrimitiveTypes.Binary, "BYTE_ARRAY", 4, feedStatsAgg([]byte{1, 2, 3, 4, 5, 6}, []byte{1, 2, 3, 9, 9, 9}))
 		assert.Equal(t, []byte{1, 2, 3, 4}, lo)
 		assert.Equal(t, []byte{1, 2, 3, 10}, hi)
+	})
+	t.Run("fixed", func(t *testing.T) {
+		lo, hi := statsAggBounds(t, iceberg.MustFixedTypeOf(6), "FIXED_LEN_BYTE_ARRAY", 4, feedStatsAgg([]byte{1, 2, 3, 4, 5, 6}, []byte{1, 2, 3, 9, 9, 9}))
+		assert.Equal(t, []byte{1, 2, 3, 4}, lo)
+		assert.Equal(t, []byte{1, 2, 3, 10}, hi)
+	})
+	t.Run("fixed shorter than truncate length", func(t *testing.T) {
+		lo, hi := statsAggBounds(t, iceberg.MustFixedTypeOf(4), "FIXED_LEN_BYTE_ARRAY", 16, feedStatsAgg([]byte{1, 2, 3, 4}, []byte{5, 6, 7, 8}))
+		assert.Equal(t, []byte{1, 2, 3, 4}, lo)
+		assert.Equal(t, []byte{5, 6, 7, 8}, hi)
+	})
+	t.Run("fixed upper prefix all 0xFF", func(t *testing.T) {
+		lo, hi := statsAggBounds(t, iceberg.MustFixedTypeOf(6), "FIXED_LEN_BYTE_ARRAY", 4, feedStatsAgg([]byte{1, 2, 3, 4, 5, 6}, bytes.Repeat([]byte{0xFF}, 6)))
+		assert.Equal(t, []byte{1, 2, 3, 4}, lo)
+		assert.Nil(t, hi)
 	})
 }

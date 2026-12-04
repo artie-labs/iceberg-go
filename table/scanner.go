@@ -423,21 +423,6 @@ func openManifestWithReadOptions(
 	return out, nil
 }
 
-// streamManifest reads live entries from a manifest, applying partition and
-// metrics filters before passing each match to visit. It deliberately does not
-// retain the entries, so callers can choose the smallest representation needed
-// for the next planning step.
-func streamManifest(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
-	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
-	projection *iceberg.ManifestEntryProjection,
-	dropColumnStats bool,
-	visit func(iceberg.ManifestEntry) error,
-) error {
-	return streamManifestWithReadOptions(ctx,
-		manifestIO, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
-		true, false, nil, visit)
-}
-
 func streamManifestWithReadOptions(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
 	projection *iceberg.ManifestEntryProjection,
@@ -1046,29 +1031,21 @@ func buildDVIndex(dvEntries []iceberg.ManifestEntry) (map[string]iceberg.Manifes
 }
 
 // matchDVToData returns the deletion vector that applies to the given data
-// entry, if any. A DV applies when the data file's sequence number is less
-// than or equal to the DV's sequence number.
-//
-// SequenceNum reports the -1 sentinel when an entry's sequence number is
-// unset (see manifest.go). Entries arrive here already inherited, so a
-// committed ADDED entry always carries a real (>= 0) sequence number; an
-// unset value comes from an EXISTING/DELETED entry missing its required
-// explicit sequence number, or a not-yet-committed manifest. Such an
-// indeterminate sequence number — on either side — is treated as "applies":
-// comparing a real data sequence number against an unset DV sequence (-1)
-// would never satisfy dataSeq <= -1 and would silently drop the DV,
-// resurfacing deleted rows; an unset data sequence likewise satisfies
-// -1 <= dvSeq for any known DV sequence.
-func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) []iceberg.DataFile {
+// entry, if any. A DV whose sequence number is lower than its data file's is
+// invalid metadata and returns an error. An unset sequence number (-1) on
+// either side is indeterminate, so the DV applies.
+func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) ([]iceberg.DataFile, error) {
 	dvEntry, ok := dvIndex[dataEntry.DataFile().FilePath()]
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	if dvSeq := dvEntry.DataSequenceNumber(); dvSeq < 0 || dataEntry.DataSequenceNumber() <= dvSeq {
-		return []iceberg.DataFile{dvEntry.DataFile()}
+	dvSeq, dataSeq := dvEntry.DataSequenceNumber(), dataEntry.DataSequenceNumber()
+	if dvSeq < 0 || dataSeq < 0 || dataSeq <= dvSeq {
+		return []iceberg.DataFile{dvEntry.DataFile()}, nil
 	}
 
-	return nil
+	return nil, fmt.Errorf("%w: deletion vector %s data sequence number (%d) must be greater than or equal to data file %s sequence number (%d)",
+		ErrInvalidMetadata, dvEntry.DataFile().FilePath(), dvSeq, dataEntry.DataFile().FilePath(), dataSeq)
 }
 
 // fetchPartitionSpecFilteredManifests retrieves the table's current snapshot,
@@ -1454,6 +1431,26 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 	projectScanColumns bool,
 	retainDataFileStats bool,
 ) ([]FileScanTask, error) {
+	return scan.planPrefetchedDataManifestTasks(
+		ctx, manifestList, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
+		projectScanColumns, retainDataFileStats, nil)
+}
+
+// planPrefetchedDataManifestTasks reads prefetched[i] in place of opening
+// manifestList[i] when that prefetch succeeded.
+func (scan *Scan) planPrefetchedDataManifestTasks(
+	ctx context.Context,
+	manifestList []iceberg.ManifestFile,
+	schema *iceberg.Schema,
+	acc *scanMetricsAccumulator,
+	minSeqNum int64,
+	posDeleteIndex *positionalDeleteIndex,
+	dvIndex map[string]iceberg.ManifestEntry,
+	eqDeleteIndex *equalityDeleteIndex,
+	projectScanColumns bool,
+	retainDataFileStats bool,
+	prefetched []prefetchedManifest,
+) ([]FileScanTask, error) {
 	metricsEval, err := newInclusiveMetricsEvaluator(
 		schema,
 		scan.rowFilter,
@@ -1527,6 +1524,19 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 				return err
 			}
 			fs = scan.manifestContentCache.wrap(gctx, fs, manifest)
+			if index < len(prefetched) && prefetched[index].done != nil {
+				slot := &prefetched[index]
+				select {
+				case <-slot.done:
+				case <-gctx.Done():
+					return gctx.Err()
+				}
+				// A failed prefetch falls back to the ordinary open.
+				if slot.err == nil {
+					fs = &prefetchedManifestIO{IO: fs, path: manifest.FilePath(), content: slot.content}
+					slot.content = nil
+				}
+			}
 			partEval, err := partitionEvaluators.Get(int(manifest.PartitionSpecID()))
 			if err != nil {
 				return fmt.Errorf("failed to build partition evaluator for spec %d: %w", manifest.PartitionSpecID(), err)
@@ -1648,10 +1658,12 @@ func fileScanTaskForDataEntry(
 	// would be wasteful I/O, and on a buggy writer whose DV omits prior
 	// positions, applying both would over-delete. Mirrors Java's
 	// DeleteFileIndex.forDataFile.
-	dvFiles := matchDVToData(entry, dvIndex)
+	dvFiles, err := matchDVToData(entry, dvIndex)
+	if err != nil {
+		return FileScanTask{}, err
+	}
 	var deleteFiles []iceberg.DataFile
 	if len(dvFiles) == 0 {
-		var err error
 		deleteFiles, err = posDeleteIndex.forDataFile(entry)
 		if err != nil {
 			return FileScanTask{}, err
@@ -1826,6 +1838,10 @@ func (scan *Scan) planFilesLocal(
 	// Step 2: Read delete manifests first so data entries can be turned into
 	// tasks immediately after their delete indexes are ready.
 	dataManifests, deleteManifests := splitManifestList(manifestList)
+	// Data manifest bytes are read while the delete manifests are read. The
+	// deferred stop runs before closePlanIO above.
+	prefetched, stopPrefetch := scan.startDataManifestPrefetch(ctx, dataManifests, len(deleteManifests))
+	defer stopPrefetch()
 	minSeqNum := minSequenceNum(manifestList)
 	deleteEntries := newManifestEntries()
 	if len(deleteManifests) > 0 {
@@ -1858,9 +1874,9 @@ func (scan *Scan) planFilesLocal(
 
 	// Step 4: Stream data entries into per-manifest task batches, then flatten
 	// them in manifest order.
-	plannedTasks, err := scan.planDataManifestTasksWithOptions(
+	plannedTasks, err := scan.planPrefetchedDataManifestTasks(
 		ctx, dataManifests, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
-		projectScanColumns, retainDataFileStats)
+		projectScanColumns, retainDataFileStats, prefetched)
 	if err != nil {
 		return nil, err
 	}
@@ -2213,12 +2229,13 @@ func bindReadTasksResiduals(
 ) ([]FileScanTask, error) {
 	readTasks := tasks
 	clonedTasks := false
+	validator := &boundFilterSchemaVisitor{schema: schema}
 	for i := range tasks {
 		if tasks[i].Residual == nil {
 			continue
 		}
 
-		boundResidual, changed, err := bindTaskFilter(schema, tasks[i].Residual, caseSensitive)
+		boundResidual, changed, err := bindTaskFilterWith(validator, tasks[i].Residual, caseSensitive)
 		if err != nil {
 			return nil, fmt.Errorf("bind residual for task %d: %w", i, err)
 		}

@@ -111,6 +111,9 @@ integration-dynamodb:
 integration-oracle:
 	go test -tags=integration -count=1 -timeout=30m -v -run="^TestSparkIntegration$$/^TestRoundTripOracle$$" ./table
 
+integration-oracle-partition:
+	go test -tags=integration -count=1 -timeout=30m -v -run="^TestSparkIntegration$$/^TestPartitionOracle$$" ./table
+
 integration-oracle-glue:
 	ORACLE_CATALOG=glue go test -tags=integration -count=1 -timeout=60m -v -run="^TestGlueRoundTripOracle$$" ./table
 

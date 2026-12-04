@@ -563,7 +563,7 @@ func (c *Catalog) CommitTableFromBase(ctx context.Context, identifier table.Iden
 
 	currentGlueTable, err := c.getTable(ctx, database, tableName)
 	if err != nil && !errors.Is(err, catalog.ErrNoSuchTable) {
-		return nil, "", err
+		return nil, "", internal.RejectUnlessConflict(err)
 	}
 
 	var current *table.Table
@@ -574,7 +574,7 @@ func (c *Catalog) CommitTableFromBase(ctx context.Context, identifier table.Iden
 			current, err = c.convertGlueToIceberg(ctx, currentGlueTable)
 		}
 		if err != nil {
-			return nil, "", err
+			return nil, "", internal.RejectUnlessConflict(err)
 		}
 	}
 

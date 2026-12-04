@@ -265,6 +265,18 @@ func (d *DataFileStatistics) partitionValueWithSourceType(field iceberg.Partitio
 	return lowerT.Val.Any()
 }
 
+// mayHaveNonNullValues reports whether the file has the column but its stats
+// cannot show that every value is null.
+func (d *DataFileStatistics) mayHaveNonNullValues(fieldID int) bool {
+	values, ok := d.ValueCounts[fieldID]
+	if !ok || values == 0 {
+		return false
+	}
+	nulls, ok := d.NullValueCounts[fieldID]
+
+	return !ok || nulls < values
+}
+
 // DataFileOpts groups the fields needed to finalize a DataFile from
 // DataFileStatistics. Collapsing the former positional arguments into a
 // struct keeps call sites readable and makes future additions source-
@@ -306,8 +318,12 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 				// prioritizing caller-supplied value.
 				fieldIDToPartitionData[field.FieldID] = partitionVal
 			case field.Transform.PreservesOrder() && sourceFieldFound:
-				fieldIDToPartitionData[field.FieldID] = d.partitionValueWithSourceType(
-					field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
+				val := d.partitionValueWithSourceType(field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
+				if val == nil && d.mayHaveNonNullValues(field.FirstSourceID()) {
+					panic(fmt.Errorf("%w: cannot infer partition value for field %q (id %d): stats do not prove the source column is all null",
+						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
+				}
+				fieldIDToPartitionData[field.FieldID] = val
 			case field.Transform.PreservesOrder():
 				// Preserve the existing error path for an invalid schema. This branch
 				// is not part of the valid hot path because sourceFieldFound is false.
@@ -465,7 +481,7 @@ type statsAggregator[T iceberg.LiteralType] struct {
 func newStatAgg[T iceberg.LiteralType](typ iceberg.PrimitiveType, trunc int) StatsAgg {
 	var z T
 	switch typ.(type) {
-	case iceberg.StringType, iceberg.BinaryType:
+	case iceberg.StringType, iceberg.BinaryType, iceberg.FixedType:
 	default:
 		trunc = 0
 	}
@@ -521,6 +537,15 @@ func (s *statsAggregator[T]) MinAsBytes() ([]byte, error) {
 	}
 
 	if s.truncLen > 0 {
+		if _, ok := s.primitiveType.(iceberg.FixedType); ok {
+			b, ok := any(s.curMin.Value()).([]byte)
+			if !ok {
+				return nil, errors.New("expected current min to be bytes")
+			}
+
+			return slices.Clone(b[:min(len(b), s.truncLen)]), nil
+		}
+
 		return s.toBytes((&iceberg.TruncateTransform{Width: s.truncLen}).
 			Apply(iceberg.Optional[iceberg.Literal]{Valid: true, Val: s.curMin}).Val)
 	}
@@ -550,15 +575,14 @@ func (s *statsAggregator[T]) MaxAsBytes() ([]byte, error) {
 		}
 
 		return nil, nil
-	case iceberg.BinaryType:
-		if !s.curMax.Type().Equals(s.primitiveType) {
-			return nil, errors.New("expected current max to be a binary")
+	case iceberg.BinaryType, iceberg.FixedType:
+		curMax, ok := any(s.curMax.Value()).([]byte)
+		if !ok {
+			return nil, errors.New("expected current max to be bytes")
 		}
 
-		curMax := any(s.curMax.Value()).([]byte)
-		result := TruncateUpperBoundBinary(curMax, s.truncLen)
-		if len(result) > 0 {
-			return s.toBytes(iceberg.BinaryLiteral(result))
+		if result := TruncateUpperBoundBinary(curMax, s.truncLen); len(result) > 0 {
+			return result, nil
 		}
 
 		return nil, nil
@@ -579,6 +603,13 @@ func truncateString(s string, width int) (string, bool) {
 	}
 
 	return s, false
+}
+
+// TruncateString returns the prefix containing at most width UTF-8 code points.
+func TruncateString(s string, width int) string {
+	result, _ := truncateString(s, width)
+
+	return result
 }
 
 func TruncateUpperBoundText(s string, trunc int) string {
