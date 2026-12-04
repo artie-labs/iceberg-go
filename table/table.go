@@ -91,6 +91,9 @@ var ErrCommitRejected = errors.New("commit rejected")
 // ErrCommitRejected.
 var ErrCommitThrottled = errors.New("commit throttled")
 
+var errSnapshotHistoryIncompleteForThrottle = errors.New(
+	"cannot resume a throttled commit from refs-only snapshot history: it may have landed")
+
 // ErrTransactionUnusable means this transaction can't be committed again,
 // because after a refresh the commit fails a check that every later attempt
 // would fail too. An error can match both ErrTransactionUnusable and
@@ -859,8 +862,11 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// the new branch head so re-submission is not rejected
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
+			// A throttled commit that landed is found by its snapshot ID,
+			// which a refs-only load misses once a peer commits on top.
+			needHistory := co.replay.hasExpirationRecords() || co.mayHaveLanded
 			load := t.cat.LoadTable
-			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && co.replay.hasExpirationRecords() {
+			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && needHistory {
 				load = loader.LoadTableWithFullSnapshotHistory
 			}
 			fresh, refreshErr := load(retryCtx, slices.Clone(t.identifier))
@@ -874,6 +880,9 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			}
 			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
 				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForExpiration)
+			}
+			if fresh.snapshotHistoryRefsOnly && co.mayHaveLanded {
+				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForThrottle)
 			}
 			current, currentLoc = fresh.metadata, fresh.metadataLocation
 			reqs = rewriteRefSnapshotRequirements(reqs, co.branch, current, pinned)

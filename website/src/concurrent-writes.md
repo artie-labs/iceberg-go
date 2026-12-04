@@ -83,7 +83,10 @@ A REST 429 fails with `table.ErrCommitThrottled`. The catalog may still have
 applied the commit. Calling `Commit` again resumes it, and fails with
 `table.ErrTransactionUnusable` if the commit already landed.
 `CleanupStagedFiles` keeps the staged files, so only orphan file removal
-deletes them.
+deletes them. The resume loads the full snapshot history to find the landed
+snapshot. A REST catalog that can only load the refs fails the resume with
+`table.ErrTransactionUnusable`. If a peer expires the landed snapshot before
+the resume, the resume can't find it and commits the same changes again.
 
 ## Isolation levels
 

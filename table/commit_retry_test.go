@@ -1606,9 +1606,42 @@ type landedThenThrottledCatalog struct {
 	throttleErr   error
 	commits       int
 	conflictFirst bool
+	// refsOnly makes LoadTable return only the branch head, like a REST
+	// load with snapshot-loading-mode=refs.
+	refsOnly bool
 }
 
 func (c *landedThenThrottledCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	if !c.refsOnly {
+		return New(ident, c.metadata, "", fsF, c), nil
+	}
+	b, err := MetadataBuilderFromBase(c.metadata, "")
+	if err != nil {
+		return nil, err
+	}
+	var older []int64
+	for _, s := range c.metadata.Snapshots() {
+		if s.SnapshotID != c.metadata.CurrentSnapshot().SnapshotID {
+			older = append(older, s.SnapshotID)
+		}
+	}
+	if err := b.RemoveSnapshots(older, false); err != nil {
+		return nil, err
+	}
+	partial, err := b.Build()
+	if err != nil {
+		return nil, err
+	}
+
+	return New(ident, partial, "", fsF, c, WithSnapshotHistoryLimitedToRefs(true)), nil
+}
+
+type landedThenThrottledFullHistoryCatalog struct {
+	*landedThenThrottledCatalog
+}
+
+func (c landedThenThrottledFullHistoryCatalog) LoadTableWithFullSnapshotHistory(_ context.Context, ident Identifier) (*Table, error) {
 	return New(ident, c.metadata, "", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
 }
 
@@ -1707,6 +1740,41 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		assertLandedReadable(t, cat.metadata, wfs, dataPath)
 	})
 
+	resumeAfterPeerInRefsMode := func(t *testing.T, cat CatalogIO, ltc *landedThenThrottledCatalog, tx *Transaction, wfs *memIO) {
+		t.Helper()
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		landed := ltc.metadata.CurrentSnapshot()
+		require.NotNil(t, landed)
+
+		const peerPath = "mem://default/table-location/data/peer.parquet"
+		peer := newOCCTable(t, ltc.metadata, wfs, cat).NewTransaction()
+		require.NoError(t, peer.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, peerPath, nil)}, nil))
+		_, err = peer.Commit(t.Context())
+		require.NoError(t, err)
+		peerHead := ltc.metadata.CurrentSnapshot().SnapshotID
+		ltc.refsOnly = true
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		assert.Equal(t, 2, ltc.commits, "the resume must not resubmit a commit that already landed")
+		assert.Equal(t, peerHead, ltc.metadata.CurrentSnapshot().SnapshotID)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assertLandedReadable(t, ltc.metadata, wfs, dataPath, peerPath)
+	}
+
+	t.Run("resume in refs mode after a peer commit", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		resumeAfterPeerInRefsMode(t, cat, cat, tx, wfs)
+	})
+
+	t.Run("resume in refs mode with full history loader after a peer commit", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		full := landedThenThrottledFullHistoryCatalog{cat}
+		tx.tbl.cat = full
+		resumeAfterPeerInRefsMode(t, full, cat, tx, wfs)
+	})
+
 	t.Run("rebuilt list after 409 then 429", func(t *testing.T) {
 		tx, cat, wfs := setup(t, true)
 		staged := stagedManifestLists(tx.meta.updates)
@@ -1732,7 +1800,7 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		require.Len(t, manifests, 1, "the rebuild must merge the peer's manifests")
 
 		_, err = tx.Commit(t.Context())
-		require.Error(t, err)
+		require.ErrorIs(t, err, ErrTransactionUnusable)
 		assert.Equal(t, 1, cat.commits)
 		assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
 		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
