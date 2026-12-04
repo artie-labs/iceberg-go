@@ -2622,3 +2622,117 @@ func TestRowDeltaRejectsMisstampedDeletionVector(t *testing.T) {
 		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
 	})
 }
+
+// Two writers each add the first deletion vector for one data file in a
+// partitioned table. The writer that retries must fail on the concurrent DV
+// even when the two DVs stamp the same partition differently (a null field
+// omitted or held as nil), so the table keeps exactly one live DV for the file.
+func TestRowDeltaRejectsConcurrentDVWithOtherPartitionStamp(t *testing.T) {
+	localFS := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	ident := table.Identifier{"db", "row_delta_concurrent_dv_partitioned"}
+
+	run := func(t *testing.T, category any, peerStamp, ownStamp func(iceberg.DataFile) map[int]any, want []int64) {
+		t.Helper()
+		location := filepath.ToSlash(t.TempDir())
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String},
+		)
+		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+			SourceIDs: []int{2}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "category",
+		})
+		meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location, iceberg.Properties{
+			table.PropertyFormatVersion:        "3",
+			table.CommitMinRetryWaitMsKey:      "0",
+			table.CommitMaxRetryWaitMsKey:      "0",
+			table.CommitTotalRetryTimeoutMsKey: "60000",
+			table.CommitNumRetriesKey:          "2",
+		})
+		require.NoError(t, err)
+
+		baseCat := &occScenarioCatalog{current: meta, location: location}
+		tbl := table.New(ident, meta, location+"/metadata/v1.metadata.json", localFS, baseCat)
+		arrowSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
+		require.NoError(t, err)
+		data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+			`[{"id":1,"category":"x"},{"id":2,"category":"x"},{"id":3,"category":null},{"id":4,"category":null}]`,
+		})
+		require.NoError(t, err)
+		defer data.Release()
+		tbl, err = tbl.Append(t.Context(), array.NewTableReader(data, -1), nil)
+		require.NoError(t, err)
+
+		filter := iceberg.BooleanExpression(iceberg.IsNull(iceberg.Reference("category")))
+		if category != nil {
+			filter = iceberg.EqualTo(iceberg.Reference("category"), category.(string))
+		}
+		tasks, err := tbl.Scan(table.WithRowFilter(filter)).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		target := tasks[0].File
+
+		writeDVFor := func(name string, pos int64, partition map[int]any) iceberg.DataFile {
+			w := dv.NewDVWriter(iceio.LocalFS{}, func(id int32) *iceberg.PartitionSpec {
+				return meta.PartitionSpecByID(int(id))
+			})
+			require.NoError(t, w.Add(target.FilePath(), []int64{pos}, target.SpecID(), partition))
+			files, err := w.Flush(t.Context(), location+"/data/"+name)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+
+			return files[0]
+		}
+
+		peerDV := writeDVFor("dv-peer.puffin", 0, peerStamp(target))
+		addPeerDV := func(current table.Metadata) table.Metadata {
+			peerCat := &occScenarioCatalog{current: current, location: location}
+			peerTbl := table.New(ident, current, location+"/metadata/peer.metadata.json", localFS, peerCat)
+			ptx := peerTbl.NewTransaction()
+			require.NoError(t, ptx.NewRowDelta(nil).AddDeletes(peerDV).Commit(t.Context()))
+			_, err := ptx.Commit(t.Context())
+			require.NoError(t, err)
+
+			return peerCat.current
+		}
+
+		catA := &occScenarioCatalog{
+			current:       baseCat.current,
+			conflictsLeft: 1,
+			location:      location,
+			onConflict:    addPeerDV,
+		}
+		writerA := table.New(ident, baseCat.current, location+"/metadata/base.metadata.json", localFS, catA)
+		txA := writerA.NewTransaction()
+		require.NoError(t, txA.NewRowDelta(nil).AddDeletes(writeDVFor("dv-writer-a.puffin", 1, ownStamp(target))).Commit(t.Context()))
+
+		_, err = txA.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		assert.Equal(t, int32(1), catA.commitTableCalls.Load())
+
+		final := table.New(ident, catA.current, location+"/metadata/final.metadata.json", localFS, catA)
+		live, _ := snapshotDeleteEntryFiles(t, final.CurrentSnapshot(), iceio.LocalFS{})
+		var dvPaths []string
+		for _, f := range live {
+			if ref := f.ReferencedDataFile(); ref != nil && *ref == target.FilePath() {
+				dvPaths = append(dvPaths, f.FilePath())
+			}
+		}
+		assert.Equal(t, []string{peerDV.FilePath()}, dvPaths)
+		assert.Equal(t, want, idsInTable(t, final))
+	}
+	withNil := func(df iceberg.DataFile) map[int]any { return df.Partition() }
+	omitted := func(iceberg.DataFile) map[int]any { return nil }
+
+	t.Run("same partition stamp", func(t *testing.T) {
+		run(t, "x", withNil, withNil, []int64{2, 3, 4})
+	})
+
+	t.Run("own stamp omits the null partition field", func(t *testing.T) {
+		run(t, nil, withNil, omitted, []int64{1, 2, 4})
+	})
+
+	t.Run("peer stamp omits the null partition field", func(t *testing.T) {
+		run(t, nil, omitted, withNil, []int64{1, 2, 4})
+	})
+}
