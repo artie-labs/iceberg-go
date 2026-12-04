@@ -158,6 +158,13 @@ const (
 	ParquetCoalesceReadsKey     = internal.ParquetCoalesceReadsKey
 	ParquetCoalesceReadsDefault = internal.ParquetCoalesceReadsDefault
 
+	// ParquetLateMaterializationKey reads, from each row group the row filter
+	// checks, only the batches where it matches. It applies when no projected
+	// column is repeated and all have a page index, also to the scans of
+	// copy-on-write deletes. WithOptions overrides it per scan.
+	ParquetLateMaterializationKey     = internal.ParquetLateMaterializationKey
+	ParquetLateMaterializationDefault = internal.ParquetLateMaterializationDefault
+
 	ManifestMergeEnabledKey     = "commit.manifest-merge.enabled"
 	ManifestMergeEnabledDefault = false
 
@@ -175,6 +182,12 @@ const (
 
 	WriteDeleteModeKey     = "write.delete.mode"
 	WriteDeleteModeDefault = WriteModeCopyOnWrite
+
+	// WriteEqualityDeleteAutoPositionKey lets Transaction.CommitEqualityDeletes
+	// write position deletes or deletion vectors instead of equality deletes
+	// when the keys hit few data files.
+	WriteEqualityDeleteAutoPositionKey     = "write.equality-delete.auto-position-deletes"
+	WriteEqualityDeleteAutoPositionDefault = false
 
 	MetadataDeleteAfterCommitEnabledKey     = "write.metadata.delete-after-commit.enabled"
 	MetadataDeleteAfterCommitEnabledDefault = false

@@ -2031,6 +2031,61 @@ func (t *TableWritingTestSuite) TestExpireSnapshots() {
 	t.Require().Equal(2, len(slices.Collect(tbl.Metadata().SnapshotLogs())))
 }
 
+// Expiring a middle snapshot by ID deletes only the files that no retained
+// snapshot reads, including files an older retained snapshot still reads.
+func (t *TableWritingTestSuite) TestExpireSnapshotsWithSnapshotIDsKeepsOlderSnapshotFiles() {
+	fs := iceio.LocalFS{}
+	files := make([]string, 0)
+	for i := range 4 {
+		filePath := fmt.Sprintf("%s/expire_ids_v%d/data-%d.parquet", t.location, t.formatVersion, i)
+		t.writeParquet(fs, filePath, t.arrTablePromotedTypes)
+		files = append(files, filePath)
+	}
+
+	ident := table.Identifier{"default", "expire_ids_v" + strconv.Itoa(t.formatVersion)}
+	meta, err := table.NewMetadata(t.tableSchemaPromotedTypes, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, t.location, iceberg.Properties{table.PropertyFormatVersion: strconv.Itoa(t.formatVersion)})
+	t.Require().NoError(err)
+	ctx := context.Background()
+	tbl := table.New(ident, meta, t.getMetadataLoc(),
+		func(ctx context.Context) (iceio.IO, error) { return fs, nil }, &mockedCatalog{meta})
+
+	commit := func(fn func(tx *table.Transaction) error) int64 {
+		tx := tbl.NewTransaction()
+		t.Require().NoError(fn(tx))
+		tbl, err = tx.Commit(ctx)
+		t.Require().NoError(err)
+
+		return tbl.CurrentSnapshot().SnapshotID
+	}
+	first := commit(func(tx *table.Transaction) error { return tx.AddDataFilesByPath(ctx, files[0:2], nil, false) })
+	middle := commit(func(tx *table.Transaction) error { return tx.ReplaceDataFilesByPath(ctx, files[0:1], files[2:3], nil) })
+	last := commit(func(tx *table.Transaction) error { return tx.ReplaceDataFilesByPath(ctx, files[2:3], files[3:4], nil) })
+
+	commit(func(tx *table.Transaction) error { return tx.ExpireSnapshots(table.WithExpireSnapshotIDs(middle)) })
+
+	var ids []int64
+	for _, s := range tbl.Metadata().Snapshots() {
+		ids = append(ids, s.SnapshotID)
+	}
+	t.Equal([]int64{first, last}, ids)
+
+	exists := func(p string) bool {
+		_, err := os.Stat(p)
+
+		return err == nil
+	}
+	t.True(exists(files[0]), "read by the first snapshot")
+	t.True(exists(files[1]), "read by every snapshot")
+	t.False(exists(files[2]), "read only by the expired snapshot")
+	t.True(exists(files[3]), "read by the last snapshot")
+
+	arr, err := tbl.Scan(table.WithSnapshotID(first)).ToArrowTable(ctx)
+	t.Require().NoError(err)
+	defer arr.Release()
+	t.Equal(2*t.arrTablePromotedTypes.NumRows(), arr.NumRows())
+}
+
 // TestExpireSnapshotsNoOpWhenNothingToExpire verifies that when there are no
 // snapshots to expire, no new metadata file is created. This prevents unnecessary
 // metadata file proliferation when the maintenance job runs but finds nothing to do.

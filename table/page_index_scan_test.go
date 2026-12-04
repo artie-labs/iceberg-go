@@ -120,10 +120,13 @@ func TestScanPageIndexMatchesFullRead(t *testing.T) {
 							}
 						}
 					}
-					for _, on := range []string{"false", "true"} {
-						got := scanPageRows(t, tbl, lineage, table.WithRowFilter(f.expr),
-							table.WithOptions(iceberg.Properties{table.ParquetPageIndexReadKey: on}))
-						require.Equal(t, want, got, "page index %s", on)
+					for _, opts := range []iceberg.Properties{
+						{table.ParquetPageIndexReadKey: "false"},
+						{table.ParquetPageIndexReadKey: "true"},
+						{table.ParquetPageIndexReadKey: "true", table.ParquetLateMaterializationKey: "true"},
+					} {
+						got := scanPageRows(t, tbl, lineage, table.WithRowFilter(f.expr), table.WithOptions(opts))
+						require.Equal(t, want, got, "options %v", opts)
 					}
 				})
 			}

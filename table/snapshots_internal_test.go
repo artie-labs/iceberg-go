@@ -88,16 +88,66 @@ func TestSnapshotSummaryCollectorWithPartition(t *testing.T) {
 
 	ssc.setPartitionSummaryLimit(10)
 	assert.Equal(t, iceberg.Properties{
-		"added-files-size":        "1234",
-		"removed-files-size":      "5555",
-		"added-data-files":        "1",
-		"deleted-data-files":      "2",
-		"added-records":           "100",
-		"deleted-records":         "300",
-		"changed-partition-count": "2",
-		"partitions.int_field=1":  "added-data-files=1,added-files-size=1234,added-records=100,deleted-data-files=1,deleted-records=100,removed-files-size=1234",
-		"partitions.int_field=2":  "deleted-data-files=1,deleted-records=200,removed-files-size=4321",
+		"added-files-size":             "1234",
+		"removed-files-size":           "5555",
+		"added-data-files":             "1",
+		"deleted-data-files":           "2",
+		"added-records":                "100",
+		"deleted-records":              "300",
+		"changed-partition-count":      "2",
+		"partition-summaries-included": "true",
+		"partitions.int_field=1":       "added-data-files=1,added-files-size=1234,added-records=100,deleted-data-files=1,deleted-records=100,removed-files-size=1234",
+		"partitions.int_field=2":       "deleted-data-files=1,deleted-records=200,removed-files-size=4321",
 	}, ssc.build())
+}
+
+func TestSnapshotSummaryCollectorPartitionSummaryFlag(t *testing.T) {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "int_field", Type: iceberg.PrimitiveTypes.Int32},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		Name: "int_field", SourceIDs: []int{1}, FieldID: 1000, Transform: iceberg.IdentityTransform{},
+	})
+	partitioned := func(path string, val int32) iceberg.DataFile {
+		return must(iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, path,
+			iceberg.ParquetFile, map[int]any{1000: val}, nil, nil, 1, 10)).Build()
+	}
+
+	t.Run("over limit", func(t *testing.T) {
+		var ssc SnapshotSummaryCollector
+		ssc.setPartitionSummaryLimit(1)
+		require.NoError(t, ssc.addFile(partitioned("/a.parquet", 1), sc, spec))
+		require.NoError(t, ssc.addFile(partitioned("/b.parquet", 2), sc, spec))
+
+		props := ssc.build()
+		assert.Equal(t, "2", props["changed-partition-count"])
+		assert.NotContains(t, props, "partition-summaries-included")
+		assert.NotContains(t, props, "partitions.int_field=1")
+	})
+
+	t.Run("unpartitioned", func(t *testing.T) {
+		var ssc SnapshotSummaryCollector
+		ssc.setPartitionSummaryLimit(10)
+		df := must(iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			"/a.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 10)).Build()
+		require.NoError(t, ssc.addFile(df, sc, *iceberg.UnpartitionedSpec))
+
+		props := ssc.build()
+		assert.NotContains(t, props, "partition-summaries-included")
+		assert.NotContains(t, props, "changed-partition-count")
+	})
+
+	t.Run("at limit", func(t *testing.T) {
+		var ssc SnapshotSummaryCollector
+		ssc.setPartitionSummaryLimit(2)
+		require.NoError(t, ssc.addFile(partitioned("/a.parquet", 1), sc, spec))
+		require.NoError(t, ssc.addFile(partitioned("/b.parquet", 2), sc, spec))
+
+		props := ssc.build()
+		assert.Equal(t, "true", props["partition-summaries-included"])
+		assert.Contains(t, props, "partitions.int_field=1")
+		assert.Contains(t, props, "partitions.int_field=2")
+	})
 }
 
 func TestSnapshotSummaryCollectorTimePartitionPath(t *testing.T) {

@@ -32,6 +32,7 @@ type fakeRangeFile struct {
 	iceio.File
 	data    []byte
 	reads   atomic.Int64
+	bytes   atomic.Int64
 	failAt  int64
 	blockAt int64
 	gate    chan struct{}
@@ -41,6 +42,7 @@ var errFakeRead = errors.New("fake read failed")
 
 func (f *fakeRangeFile) ReadAt(p []byte, off int64) (int, error) {
 	f.reads.Add(1)
+	f.bytes.Add(int64(len(p)))
 	if off == f.blockAt && f.gate != nil {
 		<-f.gate
 	}
@@ -182,6 +184,72 @@ func TestCoalescingReader(t *testing.T) {
 		}
 		close(f.gate)
 		require.NoError(t, <-done)
+	})
+}
+
+func readTail(t *testing.T, r *tailReader, f *fakeRangeFile, off, length int64) error {
+	t.Helper()
+	p := make([]byte, length)
+	n, err := r.ReadAt(p, off)
+	if err == nil {
+		require.Equal(t, len(p), n)
+		require.Equal(t, f.data[off:off+length], p)
+	}
+
+	return err
+}
+
+func TestTailReader(t *testing.T) {
+	const large = 2 * tailFetchSize
+	t.Run("footer reads take one fetch", func(t *testing.T) {
+		f := newFakeRangeFile(large)
+		r := &tailReader{File: f, size: large}
+		require.NoError(t, readTail(t, r, f, large-8, 8))
+		require.NoError(t, readTail(t, r, f, large-1000, 992))
+		require.Equal(t, int64(1), f.reads.Load())
+	})
+
+	t.Run("small file served whole", func(t *testing.T) {
+		f := newFakeRangeFile(1000)
+		r := &tailReader{File: f, size: 1000}
+		require.NoError(t, readTail(t, r, f, 0, 100))
+		require.NoError(t, readTail(t, r, f, 500, 100))
+		require.NoError(t, readTail(t, r, f, 992, 8))
+		require.Equal(t, int64(1), f.reads.Load())
+	})
+
+	t.Run("read not ending at end of file does not fetch", func(t *testing.T) {
+		f := newFakeRangeFile(large)
+		r := &tailReader{File: f, size: large}
+		require.NoError(t, readTail(t, r, f, large-100, 50))
+		require.Equal(t, int64(1), f.reads.Load())
+		require.Nil(t, r.buf.Load())
+	})
+
+	t.Run("read straddling the tail fetches only its part before the tail", func(t *testing.T) {
+		f := newFakeRangeFile(large)
+		r := &tailReader{File: f, size: large}
+		require.NoError(t, readTail(t, r, f, large-8, 8))
+		require.NoError(t, readTail(t, r, f, tailFetchSize-10, 20))
+		require.Equal(t, int64(2), f.reads.Load())
+		require.Equal(t, int64(tailFetchSize+10), f.bytes.Load())
+	})
+
+	t.Run("short fetch serves the bytes it got", func(t *testing.T) {
+		f := newFakeRangeFile(1000)
+		r := &tailReader{File: f, size: 1100}
+		require.NoError(t, readTail(t, r, f, 0, 100))
+		require.NoError(t, readTail(t, r, f, 900, 100))
+		require.Equal(t, int64(1), f.reads.Load())
+	})
+
+	t.Run("failed fetch falls back to the file", func(t *testing.T) {
+		f := newFakeRangeFile(large)
+		f.failAt = large - tailFetchSize
+		r := &tailReader{File: f, size: large}
+		require.NoError(t, readTail(t, r, f, large-8, 8))
+		require.NoError(t, readTail(t, r, f, large-8, 8))
+		require.Equal(t, int64(3), f.reads.Load())
 	})
 }
 

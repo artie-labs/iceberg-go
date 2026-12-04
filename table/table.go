@@ -93,13 +93,16 @@ var ErrCommitRejected = errors.New("commit rejected")
 // concurrent commit, a diverged base snapshot, files to rewrite that a
 // concurrent commit removed, a commit branch that became a tag or was
 // deleted, a replaced table, or a staged update that cannot apply after
-// refresh. With snapshot expiry, they also include disabled GC and replanning
-// that changes whether a commit branch other than main is removed. Only the
+// refresh. With snapshot expiry, they also include disabled GC, a ref that now
+// points at a snapshot ID to expire, and replanning that changes whether a
+// commit branch other than main is removed. Only the
 // commit branch's head assertion is rebased. A staged update that cannot
 // apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
-// missing (ErrDataFilesMissing), or when a RowDelta retry detects a duplicate
-// live data file path (ErrDuplicateDataFiles).
+// missing (ErrDataFilesMissing), when a RowDelta retry detects a duplicate
+// live data file path (ErrDuplicateDataFiles), or when a RowDelta deletion
+// vector's partition does not match its data file on the branch head
+// (ErrInvalidOperation).
 var ErrTransactionUnusable = errors.New("transaction cannot be committed again")
 
 // ErrWriteIORequired is returned by write paths when the table's file system
@@ -950,7 +953,8 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			for _, v := range co.validators {
 				if vErr := v(cc); vErr != nil {
 					// Conflicts and duplicate live paths end the transaction, as
-					// do missing referenced data files. Other validator errors,
+					// do missing referenced data files. Errors that already wrap
+					// ErrTransactionUnusable end it too. Other validator errors,
 					// such as read failures, stay resumable.
 					if errors.Is(vErr, ErrCommitFailed) {
 						return nil, fmt.Errorf("%w: validation conflict: %w", ErrTransactionUnusable, vErr)

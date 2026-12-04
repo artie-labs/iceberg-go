@@ -156,6 +156,13 @@ var ErrConflictingDataFiles = fmt.Errorf("%w: concurrent data files added", ErrC
 // resolve a collision. The caller must use a different data file path.
 var ErrDuplicateDataFiles = errors.New("duplicate data file path")
 
+// ErrDuplicateDeleteFiles is returned when a RowDelta adds the same delete
+// file twice: a regular delete file path, a deletion vector's path, content
+// offset and size for different referenced data files, or one path as both a
+// deletion vector and a regular delete file. Two deletion vectors for the same
+// referenced data file get the one-DV-per-data-file error instead.
+var ErrDuplicateDeleteFiles = errors.New("duplicate delete file path")
+
 // ErrConflictingDeleteFiles is returned when a concurrent commit added
 // delete files that could mask rows the committer is writing or replacing.
 // It wraps ErrCommitFailed: a new transaction built from a reloaded table
@@ -602,7 +609,7 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 // Cost is O(all data manifests × all entries) regardless of
 // len(referencedPaths); callers MUST batch referenced paths into a
 // single call rather than calling once per path.
-func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error {
+func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs map[string]dvStamp) error {
 	if len(referencedPaths) == 0 {
 		return nil
 	}
@@ -630,6 +637,7 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 	var (
 		mu        sync.Mutex
 		remaining atomic.Int64
+		mismatch  error
 	)
 	remaining.Store(int64(len(needed)))
 	readIO := cc.manifestReadIO()
@@ -656,6 +664,10 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 			if _, ok := needed[path]; ok {
 				delete(needed, path)
 				foundLast = remaining.Add(-1) == 0
+				if err := checkDVTarget(dvs, entry.DataFile()); err != nil && mismatch == nil {
+					// The data file cannot change, so a mismatch ends the transaction.
+					mismatch = fmt.Errorf("%w: validation failed: %w", ErrTransactionUnusable, err)
+				}
 			}
 			mu.Unlock()
 		}
@@ -678,12 +690,15 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 		}
 		err := g.Wait()
 		if remaining.Load() == 0 {
-			return nil
+			return mismatch
 		}
 		if err != nil {
 			return err
 		}
 		start = end
+	}
+	if mismatch != nil {
+		return mismatch
 	}
 
 	missing := make([]string, 0, len(needed))
@@ -732,7 +747,7 @@ func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, h
 //
 // A retry sees the same changes: it reuses the staged snapshots' added manifests and
 // fails if a file one of them removes is gone from the fresh parent (checkRemovedFiles).
-func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile) ([]string, error) {
+func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, dvs map[string]dvStamp) ([]string, error) {
 	if len(referenced) == 0 {
 		return nil, nil
 	}
@@ -761,7 +776,7 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 	slices.Reverse(chain)
 
-	live := make(map[string]struct{}, len(added))
+	live := make(map[string]iceberg.DataFile, len(added))
 	removed := make(map[string]struct{})
 	for _, su := range chain {
 		id := su.Snapshot.SnapshotID
@@ -795,20 +810,24 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 				if err != nil {
 					return nil, fmt.Errorf("iterating data files added by staged snapshot %d: %w", id, err)
 				}
-				path := entry.DataFile().FilePath()
-				live[path] = struct{}{}
+				df := entry.DataFile()
+				live[df.FilePath()] = df
 			}
 		}
 	}
 	for _, df := range added {
-		live[df.FilePath()] = struct{}{}
+		live[df.FilePath()] = df
 	}
 
 	head := make([]string, 0, len(referenced))
 	var missing []string
 	for _, path := range referenced {
 		// Not committed yet, so no concurrent commit can remove it.
-		if _, ok := live[path]; ok {
+		if df, ok := live[path]; ok {
+			if err := checkDVTarget(dvs, df); err != nil {
+				return nil, err
+			}
+
 			continue
 		}
 		if _, ok := removed[path]; ok {
@@ -823,6 +842,49 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 
 	return head, nil
+}
+
+// dvStamp is the path and partition key (dvPartitionKey) of a deletion
+// vector, which must equal the key of the data file it references.
+type dvStamp struct {
+	path, key string
+}
+
+// dvPartitionKey is canonicalPartitionKey without null values, so a partition
+// map that omits a null field matches one that holds it as nil.
+func dvPartitionKey(df iceberg.DataFile) (string, error) {
+	partition := dataFilePartition(df)
+	nonNull := make(map[int]any, len(partition))
+	for id, v := range partition {
+		if v != nil {
+			nonNull[id] = v
+		}
+	}
+	key, err := canonicalPartitionKey(df.SpecID(), nonNull)
+	if err != nil {
+		return "", fmt.Errorf("building partition key for %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
+	}
+
+	return key, nil
+}
+
+// checkDVTarget returns ErrInvalidOperation if df is the target of a deletion
+// vector in dvs stamped with another spec or partition.
+func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
+	dv, ok := dvs[df.FilePath()]
+	if !ok {
+		return nil
+	}
+	key, err := dvPartitionKey(df)
+	if err != nil {
+		return err
+	}
+	if key != dv.key {
+		return fmt.Errorf("%w: deletion vector %s has partition spec or values that do not match referenced data file %s",
+			ErrInvalidOperation, dv.path, df.FilePath())
+	}
+
+	return nil
 }
 
 // dataFilesMissingError reports the referenced data files a delete cannot apply to,
