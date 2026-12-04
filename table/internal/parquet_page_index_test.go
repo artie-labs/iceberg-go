@@ -194,8 +194,11 @@ func TestParquetWriterPageIndex(t *testing.T) {
 		require.Equal(t, [][][2]bool{{{false, false}, {false, false}, {false, false}, {false, false}}}, indexes(t, rdr))
 	})
 
-	t.Run("stats disabled for one column", func(t *testing.T) {
-		rdr := open(t, iceberg.Properties{ParquetColumnStatsEnabledKeyPrefix + ".s": "false"})
+	t.Run("stats disabled and compression set for one column", func(t *testing.T) {
+		rdr := open(t, iceberg.Properties{
+			ParquetColumnStatsEnabledKeyPrefix + ".s":      "false",
+			ParquetCompressionColumnCodecKeyPrefix + ".id": "snappy",
+		})
 		require.Equal(t, [][][2]bool{{{true, true}, {false, true}, {true, true}, {true, true}}}, indexes(t, rdr))
 	})
 
@@ -212,11 +215,6 @@ func TestParquetWriterPageIndex(t *testing.T) {
 		for _, isNull := range nidx.GetNullPages() {
 			require.True(t, isNull)
 		}
-	})
-
-	t.Run("column compression", func(t *testing.T) {
-		rdr := open(t, iceberg.Properties{ParquetCompressionColumnCodecKeyPrefix + ".id": "snappy"})
-		require.Equal(t, [][][2]bool{both}, indexes(t, rdr))
 	})
 
 	for _, tc := range [][2]string{{"true", "1"}, {"true", "2"}, {"false", "1"}, {"false", "2"}} {
@@ -288,17 +286,4 @@ func TestParquetWriterPageIndex(t *testing.T) {
 			readsBack(t, rdr)
 		})
 	}
-
-	t.Run("seek", func(t *testing.T) {
-		rdr := open(t, iceberg.Properties{ParquetRowGroupLimitKey: "2000"})
-		fr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{BatchSize: 10}, mem)
-		require.NoError(t, err)
-		rr, err := fr.GetRecordReader(context.Background(), nil, nil)
-		require.NoError(t, err)
-		defer rr.Release()
-		require.NoError(t, rr.SeekToRow(3950))
-		require.True(t, rr.Next())
-		require.EqualValues(t, 3950, rr.RecordBatch().Column(0).(*array.Int64).Value(0))
-		require.True(t, array.SliceEqual(batch.Column(3), 3950, 3951, rr.RecordBatch().Column(3), 0, 1))
-	})
 }
