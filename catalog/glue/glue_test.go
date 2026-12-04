@@ -2112,15 +2112,14 @@ func TestGlueRegisterTableAlreadyExists(t *testing.T) {
 func TestRegisterTableMetadataNotFound(t *testing.T) {
 	assert := require.New(t)
 	mockGlueSvc := &mockGlueClient{}
-	awsCfg, err := config.LoadDefaultConfig(context.TODO())
-	assert.NoError(err)
 	cat := &Catalog{
 		glueSvc: mockGlueSvc,
-		awsCfg:  &awsCfg,
+		awsCfg:  &aws.Config{},
 	}
-	_, err = cat.RegisterTable(context.Background(), catalog.ToIdentifier("test_db", "test_table"), "s3://nonexistent-bucket/metadata/metadata.json")
+	metadataLocation := "file://" + filepath.Join(t.TempDir(), "metadata", "metadata.json")
+	_, err := cat.RegisterTable(context.Background(), catalog.ToIdentifier("test_db", "test_table"), metadataLocation)
 	assert.Error(err)
-	assert.Contains(err.Error(), "failed to read table metadata from s3://nonexistent-bucket/metadata/metadata.json")
+	assert.Contains(err.Error(), "failed to read table metadata from "+metadataLocation)
 }
 
 func TestRegisterTableIntegration(t *testing.T) {
