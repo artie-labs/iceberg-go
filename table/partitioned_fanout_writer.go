@@ -545,6 +545,10 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 	partitionMap := newPartitionMapNode()
 	keys := make([]partitionKey, len(p.fields))
 	batchKeys := make([]func(int) partitionKey, len(p.fields))
+	// sharedKeys holds fields whose transform maps many source values to one
+	// key, so a changed source is worth comparing by key. Identity fields stay
+	// in batchKeys: a different source value is always a different key.
+	sharedKeys := make([]func(int) partitionKey, len(p.fields))
 	var previousPartition *partitionInfo
 
 	// we track these separately to avoid traversing the chain for top level fields.
@@ -556,7 +560,12 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 		case 1:
 			topLevelColumns[i] = record.Column(fieldInfo.columnPath[0])
 			if fieldInfo.keys != nil {
-				batchKeys[i] = fieldInfo.keys.bind(topLevelColumns[i])
+				bound := fieldInfo.keys.bind(topLevelColumns[i])
+				if _, ok := fieldInfo.sourceField.Transform.(iceberg.IdentityTransform); ok {
+					batchKeys[i] = bound
+				} else {
+					sharedKeys[i] = bound
+				}
 			}
 		default:
 			chain, err := resolveColumnChain(record, fieldInfo.columnPath)
@@ -582,7 +591,15 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 					continue
 				}
 				if batchKeys[i] != nil {
-					if key := batchKeys[i](int(row)); key != keys[i] {
+					unchanged = false
+					keys[i] = batchKeys[i](int(row))
+
+					continue
+				}
+				if sharedKeys[i] != nil {
+					// Binder keys never set v, so kind, i and s identify them.
+					key := sharedKeys[i](int(row))
+					if key.kind != keys[i].kind || key.i != keys[i].i || key.s != keys[i].s {
 						unchanged = false
 						keys[i] = key
 					}
