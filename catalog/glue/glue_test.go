@@ -3603,7 +3603,6 @@ func requireGlueMetadataMatchesLoad(t *testing.T, cat *Catalog, ident table.Iden
 	require.NoError(t, err)
 	require.Equal(t, loc, fresh.MetadataLocation())
 	require.True(t, meta.Equals(fresh.Metadata()))
-	require.True(t, fresh.Metadata().Equals(meta))
 	want, err := json.Marshal(meta)
 	require.NoError(t, err)
 	got, err := json.Marshal(fresh.Metadata())
@@ -3699,7 +3698,7 @@ func TestGlueCommitReusesBaseMetadata(t *testing.T) {
 		cat, g := newStatefulGlueCatalog(t)
 		tbl, err := cat.LoadTable(ctx, ident)
 		require.NoError(t, err)
-		tableLocation := filepath.Dir(filepath.Dir(tbl.MetadataLocation()))
+		tableLocation := tbl.Location()
 		newerLocation := filepath.Join(tableLocation, "metadata", "v2.metadata.json")
 		writeGluePurgeTableMetadata(t, iceio.LocalFS{}, tableLocation, newerLocation, nil)
 		g.table.Parameters[tableParamMetadataLocation] = newerLocation

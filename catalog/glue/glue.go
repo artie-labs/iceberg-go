@@ -550,16 +550,12 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 }
 
 func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
-	return c.commitTable(ctx, identifier, nil, "", requirements, updates)
+	return c.CommitTableFromBase(ctx, identifier, nil, "", requirements, updates)
 }
 
 // CommitTableFromBase commits like CommitTable, but uses base instead of
 // reading baseLocation when Glue still points at baseLocation.
 func (c *Catalog) CommitTableFromBase(ctx context.Context, identifier table.Identifier, base table.Metadata, baseLocation string, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
-	return c.commitTable(ctx, identifier, base, baseLocation, requirements, updates)
-}
-
-func (c *Catalog) commitTable(ctx context.Context, identifier table.Identifier, base table.Metadata, baseLocation string, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
 	database, tableName, err := identifierToGlueTable(identifier)
 	if err != nil {
 		return nil, "", err
