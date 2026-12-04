@@ -35,25 +35,30 @@ import (
 
 const rangeGroupRows = 100
 
-func writeRangeFile(t *testing.T, pageIndex bool) []byte {
-	sc := arrow.NewSchema([]arrow.Field{
+func writeRangeFile(t *testing.T, pageIndex, withList bool) []byte {
+	fields := []arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "s", Type: arrow.BinaryTypes.String},
 		{Name: "n", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
-		{Name: "l", Type: arrow.ListOf(arrow.PrimitiveTypes.Int32), Nullable: true},
-	}, nil)
+	}
+	if withList {
+		fields = append(fields, arrow.Field{Name: "l", Type: arrow.ListOf(arrow.PrimitiveTypes.Int32), Nullable: true})
+	}
+	sc := arrow.NewSchema(fields, nil)
 	b := array.NewRecordBuilder(memory.DefaultAllocator, sc)
 	defer b.Release()
-	lb := b.Field(3).(*array.ListBuilder)
 	for i := range 3 * rangeGroupRows {
 		b.Field(0).(*array.Int64Builder).Append(int64(i % 40))
 		b.Field(1).(*array.StringBuilder).Append(fmt.Sprintf("row-%d", i))
-		lb.Append(true)
-		lb.ValueBuilder().(*array.Int32Builder).Append(int32(i))
 		if i%7 == 0 {
 			b.Field(2).AppendNull()
 		} else {
 			b.Field(2).(*array.Int32Builder).Append(int32(i))
+		}
+		if withList {
+			lb := b.Field(3).(*array.ListBuilder)
+			lb.Append(true)
+			lb.ValueBuilder().(*array.Int32Builder).Append(int32(i))
 		}
 	}
 	rec := b.NewRecordBatch()
@@ -77,6 +82,12 @@ func openRangeFile(t *testing.T, src parquet.ReaderAtSeeker) *pqarrow.FileReader
 	require.NoError(t, err)
 
 	return fr
+}
+
+func plannedRangeFile(t *testing.T, f *countingFile) wrapPqArrowReader {
+	c := &coalescingReader{File: f, sem: make(chan struct{}, coalesceConcurrency)}
+
+	return wrapPqArrowReader{FileReader: openRangeFile(t, c), coalescer: c}
 }
 
 func rangeRows(t *testing.T, rr array.RecordReader) (rows [][]string, sizes []int64) {
@@ -112,7 +123,7 @@ func wantRows(all [][]string, rowGroups []int, ranges [][]RowRange) [][]string {
 func TestRowRangeReader(t *testing.T) {
 	ctx := t.Context()
 	cols := []int{0, 1, 2}
-	indexed := writeRangeFile(t, true)
+	indexed := writeRangeFile(t, true, true)
 
 	meta := openRangeFile(t, bytes.NewReader(indexed)).ParquetReader()
 	require.Equal(t, 3, meta.NumRowGroups())
@@ -141,13 +152,13 @@ func TestRowRangeReader(t *testing.T) {
 		t.Run(fmt.Sprintf("page index %v", pageIndex), func(t *testing.T) {
 			data := indexed
 			if !pageIndex {
-				data = writeRangeFile(t, false)
+				data = writeRangeFile(t, false, true)
 			}
 			all, _ := rangeRows(t, must(openRangeFile(t, bytes.NewReader(data)).GetRecordReader(ctx, cols, nil)))
 			require.Len(t, all, 3*rangeGroupRows)
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					rr, err := newRowRangeReader(ctx, openRangeFile(t, bytes.NewReader(data)), cols, tc.rowGroups, tc.ranges, 16)
+					rr, err := wrapPqArrowReader{FileReader: openRangeFile(t, bytes.NewReader(data))}.readRowRanges(ctx, cols, tc.rowGroups, tc.ranges)
 					require.NoError(t, err)
 					rows, sizes := rangeRows(t, rr)
 					require.Equal(t, wantRows(all, tc.rowGroups, tc.ranges), rows)
@@ -172,13 +183,25 @@ func TestRowRangeReader(t *testing.T) {
 			{"empty range", []int{0}, [][]RowRange{{{3, 3}}}, cols},
 			{"past group end", []int{0}, [][]RowRange{{{90, 101}}}, cols},
 			{"bad row group", []int{3}, [][]RowRange{{{0, 1}}}, cols},
+			{"negative row group", []int{-1}, [][]RowRange{{{0, 1}}}, cols},
 			{"list column", []int{0}, [][]RowRange{{{5, 6}}}, []int{0, 3}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := newRowRangeReader(ctx, openRangeFile(t, bytes.NewReader(indexed)), tc.cols, tc.rowGroups, tc.ranges, 16)
+				w := plannedRangeFile(t, newCountingFile(indexed))
+				_, err := w.readRowRanges(ctx, tc.cols, tc.rowGroups, tc.ranges)
 				require.Error(t, err)
 			})
 		}
+	})
+
+	t.Run("nil cols", func(t *testing.T) {
+		data := writeRangeFile(t, true, false)
+		all, _ := rangeRows(t, must(openRangeFile(t, bytes.NewReader(data)).GetRecordReader(ctx, nil, nil)))
+		rowGroups, ranges := []int{0, 2}, [][]RowRange{{{10, 20}}, {{50, 60}}}
+		rr, err := wrapPqArrowReader{FileReader: openRangeFile(t, bytes.NewReader(data))}.readRowRanges(ctx, nil, rowGroups, ranges)
+		require.NoError(t, err)
+		rows, _ := rangeRows(t, rr)
+		require.Equal(t, wantRows(all, rowGroups, ranges), rows)
 	})
 }
 
@@ -186,6 +209,10 @@ type countingFile struct {
 	*bytes.Reader
 	mu    sync.Mutex
 	reads map[int64]int
+}
+
+func newCountingFile(data []byte) *countingFile {
+	return &countingFile{Reader: bytes.NewReader(data), reads: map[int64]int{}}
 }
 
 func (f *countingFile) ReadAt(p []byte, off int64) (int, error) {
@@ -201,7 +228,7 @@ func (f *countingFile) Close() error               { return nil }
 
 func TestCoalescingReaderOffsetIndexOnce(t *testing.T) {
 	ctx := t.Context()
-	data := writeRangeFile(t, true)
+	data := writeRangeFile(t, true, true)
 	cols := []int{0, 1, 2}
 	rowGroups := []int{0, 2}
 	ranges := [][]RowRange{{{5, 10}, {30, 35}}, {{20, 25}, {70, 75}}}
@@ -215,14 +242,11 @@ func TestCoalescingReaderOffsetIndexOnce(t *testing.T) {
 
 	for _, planned := range []bool{true, false} {
 		t.Run(fmt.Sprintf("planned %v", planned), func(t *testing.T) {
-			f := &countingFile{Reader: bytes.NewReader(data), reads: map[int64]int{}}
-			var w wrapPqArrowReader
-			var src parquet.ReaderAtSeeker = f
+			f := newCountingFile(data)
+			w := wrapPqArrowReader{FileReader: openRangeFile(t, f)}
 			if planned {
-				w.coalescer = &coalescingReader{File: f, sem: make(chan struct{}, coalesceConcurrency)}
-				src = w.coalescer
+				w = plannedRangeFile(t, f)
 			}
-			w.FileReader = openRangeFile(t, src)
 			rr, err := w.readRowRanges(ctx, cols, rowGroups, ranges)
 			require.NoError(t, err)
 			rows, _ := rangeRows(t, rr)

@@ -27,21 +27,12 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
 // RowRange is a half-open range of rows in a row group.
 type RowRange struct{ Start, End int64 }
-
-func (w wrapPqArrowReader) readRowRanges(ctx context.Context, cols, rowGroups []int, ranges [][]RowRange) (array.RecordReader, error) {
-	if w.coalescer != nil {
-		meta := w.ParquetReader().MetaData()
-		w.coalescer.plan(meta, cols, rowGroups)
-		w.coalescer.planOffsetIndex(meta, rowGroups)
-	}
-
-	return newRowRangeReader(ctx, w.FileReader, cols, rowGroups, ranges, w.Props.BatchSize)
-}
 
 // rowRangeReader reads row ranges, at most batch rows per record. It seeks the
 // columns to a range start unless the previous read ended there.
@@ -58,45 +49,27 @@ type rowRangeReader struct {
 	err    error
 }
 
-// newRowRangeReader reads ranges[i] of rowGroups[i]. Each list of ranges is
-// sorted and its ranges do not overlap. A batch of 0 reads each range whole.
-// Nil cols means all columns. Repeated columns are not supported.
-func newRowRangeReader(ctx context.Context, fr *pqarrow.FileReader, cols, rowGroups []int, ranges [][]RowRange, batch int64) (array.RecordReader, error) {
-	if len(ranges) != len(rowGroups) {
-		return nil, fmt.Errorf("got %d range lists for %d row groups", len(ranges), len(rowGroups))
-	}
-	if batch <= 0 {
-		batch = math.MaxInt64
-	}
-	meta := fr.ParquetReader().MetaData()
-	cols = orAll(cols, meta.Schema.NumColumns())
-	for _, c := range cols {
-		if c < 0 || c >= meta.Schema.NumColumns() || meta.Schema.Column(c).MaxRepetitionLevel() > 0 {
-			// Seeking a list column only moves its item reader.
-			return nil, fmt.Errorf("column %d cannot be read by row range", c)
-		}
-	}
-	var stream []RowRange
-	var base int64
-	for i, rg := range rowGroups {
-		if rg < 0 || rg >= meta.NumRowGroups() {
-			return nil, fmt.Errorf("invalid row group %d, file has %d", rg, meta.NumRowGroups())
-		}
-		numRows := meta.RowGroup(rg).NumRows()
-		var prev int64
-		for _, r := range ranges[i] {
-			if r.Start < prev || r.End <= r.Start || r.End > numRows {
-				return nil, fmt.Errorf("invalid row range [%d, %d) in row group %d with %d rows", r.Start, r.End, rg, numRows)
-			}
-			prev = r.End
-			stream = append(stream, RowRange{base + r.Start, base + r.End})
-		}
-		base += numRows
-	}
-
-	fields, sc, err := fr.GetFieldReaders(ctx, cols, rowGroups)
+// readRowRanges reads ranges[i] of rowGroups[i]. Each list of ranges is
+// sorted and its ranges do not overlap. A batch size of 0 reads each range
+// whole. Nil cols means all columns. Repeated columns are not supported.
+func (w wrapPqArrowReader) readRowRanges(ctx context.Context, cols, rowGroups []int, ranges [][]RowRange) (array.RecordReader, error) {
+	meta := w.ParquetReader().MetaData()
+	cols, stream, err := rowRangeStream(meta, cols, rowGroups, ranges)
 	if err != nil {
 		return nil, err
+	}
+	if w.coalescer != nil {
+		w.coalescer.plan(meta, cols, rowGroups)
+		w.coalescer.planOffsetIndex(meta, rowGroups)
+	}
+
+	fields, sc, err := w.GetFieldReaders(ctx, cols, rowGroups)
+	if err != nil {
+		return nil, err
+	}
+	batch := w.Props.BatchSize
+	if batch <= 0 {
+		batch = math.MaxInt64
 	}
 	r := &rowRangeReader{
 		sc: sc, fields: fields, mem: compute.GetAllocator(ctx), batch: batch, ranges: stream,
@@ -104,6 +77,40 @@ func newRowRangeReader(ctx context.Context, fr *pqarrow.FileReader, cols, rowGro
 	r.refCount.Add(1)
 
 	return r, nil
+}
+
+// rowRangeStream checks the input and returns the columns to read and the
+// ranges as row positions in the stream of the listed groups.
+func rowRangeStream(meta *metadata.FileMetaData, cols, rowGroups []int, ranges [][]RowRange) ([]int, []RowRange, error) {
+	if len(ranges) != len(rowGroups) {
+		return nil, nil, fmt.Errorf("got %d range lists for %d row groups", len(ranges), len(rowGroups))
+	}
+	cols = orAll(cols, meta.Schema.NumColumns())
+	for _, c := range cols {
+		if c < 0 || c >= meta.Schema.NumColumns() || meta.Schema.Column(c).MaxRepetitionLevel() > 0 {
+			// Seeking a list column only moves its item reader.
+			return nil, nil, fmt.Errorf("column %d cannot be read by row range", c)
+		}
+	}
+	var stream []RowRange
+	var base int64
+	for i, rg := range rowGroups {
+		if rg < 0 || rg >= meta.NumRowGroups() {
+			return nil, nil, fmt.Errorf("invalid row group %d, file has %d", rg, meta.NumRowGroups())
+		}
+		numRows := meta.RowGroup(rg).NumRows()
+		var prev int64
+		for _, r := range ranges[i] {
+			if r.Start < prev || r.End <= r.Start || r.End > numRows {
+				return nil, nil, fmt.Errorf("invalid row range [%d, %d) in row group %d with %d rows", r.Start, r.End, rg, numRows)
+			}
+			prev = r.End
+			stream = append(stream, RowRange{base + r.Start, base + r.End})
+		}
+		base += numRows
+	}
+
+	return cols, stream, nil
 }
 
 func (r *rowRangeReader) Next() bool {
