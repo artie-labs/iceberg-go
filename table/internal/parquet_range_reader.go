@@ -32,7 +32,9 @@ import (
 const (
 	// ParquetCoalesceReadsKey turns on fetching all projected column chunks of
 	// a row group at once, merging nearby ranges and reading them concurrently,
-	// and fetching the following row groups ahead of the reader.
+	// and fetching the following row groups ahead of the reader. It also
+	// reads the footer, or all of a small file, with one request for the
+	// last 512 KiB.
 	// It only applies to files that are not local regular files.
 	ParquetCoalesceReadsKey     = "read.parquet.coalesce-reads.enabled"
 	ParquetCoalesceReadsDefault = true
@@ -45,6 +47,8 @@ const (
 	// Row groups after the one being read are fetched ahead while their
 	// planned bytes fit in this budget.
 	coalesceReadAheadBytes = 32 << 20
+	// Matches iceberg-rust's default metadata size hint.
+	tailFetchSize = 512 << 10
 )
 
 type byteRange struct{ start, end int64 }
@@ -83,11 +87,55 @@ func newCoalescingReader(ctx context.Context, f iceio.File) iceio.File {
 	if !TablePropertiesFromContext(ctx).GetBool(ParquetCoalesceReadsKey, ParquetCoalesceReadsDefault) {
 		return f
 	}
-	if info, err := f.Stat(); err != nil || info == nil || info.Mode().IsRegular() {
+	info, err := f.Stat()
+	if err != nil || info == nil || info.Mode().IsRegular() {
 		return f
+	}
+	if info.Size() > 0 {
+		f = &tailReader{File: f, size: info.Size()}
 	}
 
 	return &coalescingReader{File: f, sem: make(chan struct{}, coalesceConcurrency)}
+}
+
+// tailReader serves reads in the last tailFetchSize bytes of a file from one
+// buffered request. It fetches on the first read that ends at the end of the
+// file, as the footer read does, or on any read of a file that fits in the
+// buffer. A read that ends in the buffer takes only its part before the buffer
+// from the file. Other reads, and reads after a failed fetch, go to the file.
+type tailReader struct {
+	iceio.File
+
+	size int64
+	once sync.Once
+	buf  atomic.Pointer[[]byte]
+}
+
+func (r *tailReader) ReadAt(p []byte, off int64) (int, error) {
+	start := r.size - min(r.size, tailFetchSize)
+	end := off + int64(len(p))
+	if end == r.size || r.size <= tailFetchSize {
+		r.once.Do(func() {
+			buf := make([]byte, r.size-start)
+			// A short read keeps what it got, which a stale larger size causes.
+			if got, _ := r.File.ReadAt(buf, start); got > 0 {
+				buf = buf[:got]
+				r.buf.Store(&buf)
+			}
+		})
+	}
+	buf := r.buf.Load()
+	if buf == nil || end <= start || end > start+int64(len(*buf)) {
+		return r.File.ReadAt(p, off)
+	}
+	if off >= start {
+		return copy(p, (*buf)[off-start:]), nil
+	}
+	if n, err := r.File.ReadAt(p[:start-off], off); n < int(start-off) {
+		return n, err
+	}
+
+	return int(start-off) + copy(p[start-off:], *buf), nil
 }
 
 // plan replaces the planned chunks with the given leaf columns of the given
