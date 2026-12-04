@@ -193,12 +193,33 @@ func TestGetRecordsFilterRanges(t *testing.T) {
 	sc := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "s", Type: arrow.BinaryTypes.String},
+		{Name: "st", Nullable: true, Type: arrow.StructOf(
+			arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			arrow.Field{Name: "b", Type: arrow.BinaryTypes.String, Nullable: true},
+		)},
 	}, nil)
 	b := array.NewRecordBuilder(memory.DefaultAllocator, sc)
 	defer b.Release()
+	st := b.Field(2).(*array.StructBuilder)
 	for i := range 2 * rows {
 		b.Field(0).(*array.Int64Builder).Append(int64(i))
 		b.Field(1).(*array.StringBuilder).Append(fmt.Sprintf("%064d", i))
+		if i%7 == 0 {
+			st.AppendNull()
+
+			continue
+		}
+		st.Append(true)
+		if a := st.FieldBuilder(0).(*array.Int64Builder); i%5 == 0 {
+			a.AppendNull()
+		} else {
+			a.Append(int64(i))
+		}
+		if s := st.FieldBuilder(1).(*array.StringBuilder); i%3 == 0 {
+			s.AppendNull()
+		} else {
+			s.Append(strconv.Itoa(i))
+		}
 	}
 	rec := b.NewRecordBatch()
 	defer rec.Release()
@@ -223,11 +244,10 @@ func TestGetRecordsFilterRanges(t *testing.T) {
 		return n, nil
 	}}
 	wantSpans := []RowGroupSpan{{0, 8192}, {24576, rows - 24576}, {rows + 16384, 8192}}
-	var wantIDs []string
+	all, _ := rangeRows(t, must(openRangeFile(t, bytes.NewReader(buf.Bytes())).GetRecordReader(t.Context(), nil, nil)))
+	var want [][]string
 	for _, s := range wantSpans {
-		for id := s.FirstRowPos; id < s.FirstRowPos+s.NumRows; id++ {
-			wantIDs = append(wantIDs, strconv.FormatInt(id, 10))
-		}
+		want = append(want, all[s.FirstRowPos:s.FirstRowPos+s.NumRows]...)
 	}
 	ctx := WithTableProperties(t.Context(), iceberg.Properties{ParquetLateMaterializationKey: "true"})
 
@@ -245,11 +265,7 @@ func TestGetRecordsFilterRanges(t *testing.T) {
 			require.NoError(t, err)
 			got, _ := rangeRows(t, rr)
 			require.Equal(t, wantSpans, spans)
-			ids := make([]string, len(got))
-			for i, row := range got {
-				ids[i] = row[0]
-			}
-			require.Equal(t, wantIDs, ids)
+			require.Equal(t, want, got)
 		})
 	}
 }

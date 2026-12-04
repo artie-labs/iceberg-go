@@ -154,8 +154,9 @@ const (
 	ParquetCoalesceReadsDefault = internal.ParquetCoalesceReadsDefault
 
 	// ParquetLateMaterializationKey reads, from each row group the row filter
-	// checks, only the batches where it matches. It applies when the projected
-	// columns are flat and have a page index. WithOptions overrides it per scan.
+	// checks, only the batches where it matches. It applies when no projected
+	// column is repeated and all have a page index, also to the scans of
+	// copy-on-write deletes. WithOptions overrides it per scan.
 	ParquetLateMaterializationKey     = internal.ParquetLateMaterializationKey
 	ParquetLateMaterializationDefault = internal.ParquetLateMaterializationDefault
 

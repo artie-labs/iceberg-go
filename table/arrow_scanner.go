@@ -2502,7 +2502,7 @@ func fieldIndexByID(schema *arrow.Schema, fieldID int) int {
 	return -1
 }
 
-// rowPositionSource holds the surviving row groups for a single file read.
+// rowPositionSource holds the spans of rows read for a single file read.
 // processRecords populates spans (via the row-group tester) before any record is
 // read, then every position-keyed pipeline step takes its own cursor over the
 // shared, immutable spans. One source, many cursors: each step advances
@@ -2518,15 +2518,15 @@ func (s *rowPositionSource) cursor() *rowPositionCursor {
 	return &rowPositionCursor{src: s}
 }
 
-// pruned reports whether any row group was skipped, i.e. whether emitted rows
+// pruned reports whether any row was skipped, i.e. whether emitted rows
 // are non-contiguous. Read only after spans are populated.
 func (s *rowPositionSource) pruned() bool {
 	return len(s.spans) > 0
 }
 
 // rowPositionCursor maps each emitted row back to its original position in the
-// data file. Surviving row groups are visited in file order, so positions jump
-// across the gaps left by pruned groups, keeping _row_id = first_row_id +
+// data file. Spans are visited in file order, so positions jump across the
+// gaps left by skipped rows, keeping _row_id = first_row_id +
 // original position correct even while row-group pruning is active.
 type rowPositionCursor struct {
 	src      *rowPositionSource

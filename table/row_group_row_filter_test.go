@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,6 +40,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -307,6 +309,8 @@ func TestScanFilterBatchRanges(t *testing.T) {
 		// Row g+3616 is where row g+20000 lands if its range start is lost.
 		{name: "deletion vector", filter: key(g+20000, g+20001, 2*g+5), dv: []int64{g + 20001, g + 3616}, want: []int64{g + 20000, 2*g + 5}},
 		{name: "position deletes", filter: key(g+20000, g+20001, 2*g+5), pos: []int64{g + 20001, g + 3616}, want: []int64{g + 20000, 2*g + 5}},
+		// Every group is kept and narrowed; row 8192+3616 is where row g+20000 lands if the spans are dropped.
+		{name: "deletion vector, every group narrowed", filter: key(5, g+20000, g+20001, 2*g+5), dv: []int64{g + 20001, 8192 + 3616}, want: []int64{5, g + 20000, 2*g + 5}},
 		{
 			name:   "group proven by statistics after a narrowed group",
 			filter: iceberg.NewOr(key(100, 2*g+100), idIn(g, 2*g)),
@@ -327,16 +331,88 @@ func TestScanFilterBatchRanges(t *testing.T) {
 			if tc.pos != nil {
 				task.DeleteFiles = []iceberg.DataFile{writePositionDeletes(t, path, tc.pos)}
 			}
+			want := make([]string, len(tc.want))
+			for i, id := range tc.want {
+				want[i] = strconv.FormatInt(id, 10)
+			}
+			read := func(on bool) [][]string {
+				scan := newRowFilterScanOf(t, sc, tc.filter)
+				// Small read batches let a misplaced proven span pass rows unfiltered.
+				scan.options = iceberg.Properties{ParquetLateMaterializationKey: strconv.FormatBool(on), ParquetBatchSizeKey: "1000"}
+
+				return scanRows(t, scan, task)
+			}
 			for _, on := range []bool{false, true} {
 				t.Run(fmt.Sprintf("late materialization %t", on), func(t *testing.T) {
-					scan := newRowFilterScanOf(t, sc, tc.filter)
-					// Small read batches let a misplaced proven span pass rows unfiltered.
-					scan.options = iceberg.Properties{ParquetLateMaterializationKey: strconv.FormatBool(on), ParquetBatchSizeKey: "1000"}
-					require.Equal(t, tc.want, scanIDs(t, scan, []FileScanTask{task}))
+					rows := read(on)
+					ids := make([]string, len(rows))
+					for i, row := range rows {
+						ids[i] = row[0]
+					}
+					require.Equal(t, want, ids)
+					if on {
+						require.Equal(t, read(false), rows, "every column matches a read without late materialization")
+					}
 				})
 			}
 		})
 	}
+
+	// The cases above pass without narrowing too: check that this file shape is narrowed.
+	t.Run("reader narrows this file shape", func(t *testing.T) {
+		data := writeRowFilterParquetWith(t, filepath.Join(t.TempDir(), "data.parquet"), rowFilterTestSchema, 3, g, 40,
+			parquet.WithPageIndexEnabled(true))
+		ctx := internal.WithTableProperties(t.Context(), iceberg.Properties{ParquetLateMaterializationKey: "true"})
+		src, err := internal.GetFile(ctx, iceio.LocalFS{}, data, false)
+		require.NoError(t, err)
+		rdr, err := src.GetReader(ctx)
+		require.NoError(t, err)
+		defer rdr.Close()
+		rf := &internal.RowGroupRowFilter{Cols: []int{1}, Match: func(rec arrow.RecordBatch) (int64, error) {
+			if slices.Contains(rec.Column(0).(*array.Int64).Int64Values(), 100) {
+				return 1, nil
+			}
+
+			return 0, nil
+		}}
+		var spans []internal.RowGroupSpan
+		rr, err := rdr.GetRecords(ctx, nil, &internal.ParquetRowGroupTester{
+			RowFilter: func() *internal.RowGroupRowFilter { return rf },
+			Survivors: &spans,
+		})
+		require.NoError(t, err)
+		rr.Release()
+		require.Equal(t, []internal.RowGroupSpan{{FirstRowPos: 0, NumRows: filterBatchRows}}, spans)
+	})
+
+	t.Run("scan option reaches the reader", func(t *testing.T) {
+		scan := newRowFilterScan(t, key(0))
+		scan.options = iceberg.Properties{ParquetLateMaterializationKey: "maybe"}
+		_, _, err := scan.GetRecords(t.Context(), []FileScanTask{{File: &mockDataFile{format: iceberg.ParquetFile}}})
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	})
+}
+
+// scanRows returns every column of the rows scan reads.
+func scanRows(tb testing.TB, scan *arrowScan, task FileScanTask) [][]string {
+	tb.Helper()
+
+	_, records, err := scan.GetRecords(tb.Context(), []FileScanTask{task})
+	require.NoError(tb, err)
+	var rows [][]string
+	for rec, err := range records {
+		require.NoError(tb, err)
+		for j := range int(rec.NumRows()) {
+			row := make([]string, rec.NumCols())
+			for i := range row {
+				row[i] = rec.Column(i).ValueStr(j)
+			}
+			rows = append(rows, row)
+		}
+		rec.Release()
+	}
+
+	return rows
 }
 
 func BenchmarkArrowScanFilterBatchRanges(b *testing.B) {

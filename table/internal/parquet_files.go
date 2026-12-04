@@ -118,7 +118,7 @@ const (
 	ParquetPreallocBinaryDefault = false
 
 	// Reads only the filter batches of a row group where the row filter
-	// matches, when the projected columns are flat and have a page index.
+	// matches, when no projected column is repeated and all have a page index.
 	ParquetLateMaterializationKey     = "read.parquet.late-materialization.enabled"
 	ParquetLateMaterializationDefault = false
 )
@@ -2293,10 +2293,12 @@ type ParquetRowGroupTester struct {
 	// re-deriving them from the opened Parquet footer. Sparse split-offset lists
 	// fall back to the footer offsets.
 	PlanningSplitOffsets []int64
-	// Survivors, if non-nil, is reset and then filled with one span per row group
-	// that survives pruning, in file order, with positions relative to the full
-	// file. It lets callers reconstruct each emitted row's original position even
-	// when pruning skips groups. Set to nil when no group is skipped.
+	// Survivors, if non-nil, is reset and then filled with one span per run of
+	// rows read, in file order, with positions relative to the full file: a row
+	// group that survives pruning, or each row range read from it when late
+	// materialization narrows it. It lets callers reconstruct each emitted row's
+	// original position even when pruning skips rows. Set to nil when no row is
+	// skipped.
 	Survivors *[]RowGroupSpan
 	// FullyDeleted, if set, reports whether every row in a row group is deleted,
 	// given the absolute position of its first row and its row count. Such groups
@@ -2312,7 +2314,7 @@ type ParquetRowGroupTester struct {
 	AllMatchFieldIDs []int
 	// Matched, if non-nil, is reset and then filled with the spans of surviving
 	// groups that AllMatch proves, adjacent spans merged. Positions count only
-	// the rows of surviving groups, in the order the reader emits them.
+	// the rows read, in the order the reader emits them.
 	Matched *[]RowGroupSpan
 }
 
@@ -2324,7 +2326,7 @@ type RowGroupRowFilter struct {
 	Match func(arrow.RecordBatch) (int64, error)
 }
 
-// RowGroupSpan locates a surviving row group within the data file: the absolute
+// RowGroupSpan locates a run of rows read from the data file: the absolute
 // position of its first row and the number of rows it holds.
 type RowGroupSpan struct {
 	FirstRowPos int64
@@ -2748,26 +2750,17 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 	}
 
 	meta := w.ParquetReader().MetaData()
-	var spans []RowGroupSpan
-	if survivors != nil {
-		spans = slices.Clone(*survivors)
-		*survivors = (*survivors)[:0]
-	}
 	kept := rgList[:0]
-	var ranges [][]RowRange
+	var ranges [][]RowRange // with byRange, one entry per kept group; nil is the whole group
 	planned, narrowed := 0, 0
 	dense := false
 	for i, rg := range rgList {
 		if ctx.Err() != nil {
 			return nil, nil, context.Cause(ctx)
 		}
-		numRows := meta.RowGroup(rg).NumRows()
-		if numRows == 0 {
-			continue
-		}
-		r := []RowRange{{0, numRows}}
 		skipped := i - len(kept) + narrowed
 		match := dense || (len(kept) >= 2 && len(kept) > 2*skipped)
+		var r []RowRange
 		if !match {
 			// Plan only the groups that are sure to be checked, so read-ahead
 			// does not fetch filter columns past the point the checks stop.
@@ -2788,19 +2781,37 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 		if !match {
 			continue
 		}
-		if len(r) > 1 || r[0].End-r[0].Start < numRows {
+		if len(r) > 1 || (len(r) == 1 && r[0].End-r[0].Start < meta.RowGroup(rg).NumRows()) {
 			narrowed++
 		}
 		if survivors != nil {
-			for _, rr := range r {
-				*survivors = append(*survivors, RowGroupSpan{FirstRowPos: spans[i].FirstRowPos + rr.Start, NumRows: rr.End - rr.Start})
-			}
+			(*survivors)[len(kept)] = (*survivors)[i]
 		}
 		kept = append(kept, rg)
-		ranges = append(ranges, r)
+		if byRange {
+			ranges = append(ranges, r)
+		}
+	}
+	if survivors != nil {
+		*survivors = (*survivors)[:len(kept)]
 	}
 	if narrowed == 0 {
-		ranges = nil
+		return kept, nil, nil
+	}
+
+	var spans []RowGroupSpan
+	for i, rg := range kept {
+		if numRows := meta.RowGroup(rg).NumRows(); ranges[i] == nil && numRows > 0 {
+			ranges[i] = []RowRange{{0, numRows}}
+		}
+		if survivors != nil {
+			for _, r := range ranges[i] {
+				spans = append(spans, RowGroupSpan{FirstRowPos: (*survivors)[i].FirstRowPos + r.Start, NumRows: r.End - r.Start})
+			}
+		}
+	}
+	if survivors != nil {
+		*survivors = spans
 	}
 
 	return kept, ranges, nil
