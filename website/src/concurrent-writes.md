@@ -88,7 +88,12 @@ A REST 429 fails with `table.ErrCommitThrottled`. The catalog may still have
 applied the commit. Calling `Commit` again resumes it, and fails with
 `table.ErrCommitLanded` if the refreshed table already holds the staged
 snapshot. The transaction is then committed: do not rebuild the operation,
-which would apply it twice.
+which would apply it twice. `ErrCommitLanded` returns a nil table, so reload
+the table. It does not run post-commit hooks or delete the files of expired
+snapshots: orphan file removal deletes those files later.
+After a throttle, the transaction refuses to stage more changes, with an error
+that matches `table.ErrCommitThrottled`. Call `Commit` to resume, and put new
+changes in a new transaction after the commit lands.
 `CleanupStagedFiles` keeps the staged files, so only orphan file removal
 deletes them, and it does not abort the transaction: `Commit` can still
 resume it. The resume loads the full snapshot history to find the landed
@@ -106,9 +111,18 @@ the parent IDs from the branch head:
   table with full snapshot history and look for the snapshot ID of
   `Transaction.StagedTable` first.
 
-If a peer expires the landed snapshot before the resume, or resets the branch
-to the snapshot the commit was built on, the resume can't find it and commits
-the same changes again.
+If the refreshed table holds only some of the staged snapshots, for example
+because a peer expired one of them, `Commit` fails with the same error.
+If a peer expires all the landed snapshots before the resume, or resets the
+branch to the snapshot the commit was built on, the resume can't find them and
+commits the same changes again.
+
+The `Table.Append`, `Table.Overwrite` and `Table.Delete` shortcuts, and the
+other `Table` shortcuts that commit, do not return their transaction, so they
+can't resume after `ErrCommitThrottled`. Use `NewTransaction` and
+`Transaction.Commit` to resume. After a shortcut fails with
+`ErrCommitThrottled`, reload the table and check whether the change landed
+before you run it again.
 
 A throttled `MultiTableTransaction.Commit` does not resume. It marks its
 transactions committed, so calling `Commit` again on them fails. Reload the

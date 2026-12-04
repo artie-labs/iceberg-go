@@ -156,8 +156,24 @@ func (t *Transaction) checkActive() error {
 	return t.checkUsable()
 }
 
+// checkUsable reports whether the transaction can stage more work. After a
+// throttled commit only Commit may resume it: a later change would be lost if
+// the resume finds the commit landed, or would stop the resume from finding it.
 // The caller must hold t.mx.
 func (t *Transaction) checkUsable() error {
+	if err := t.checkCommittable(); err != nil {
+		return err
+	}
+	if t.mayHaveLanded {
+		return fmt.Errorf("%w: a previous commit was throttled and may have landed: call Commit to resume it, or reload the table if it returns ErrCommitLanded",
+			ErrCommitThrottled)
+	}
+
+	return nil
+}
+
+// The caller must hold t.mx.
+func (t *Transaction) checkCommittable() error {
 	if t.committed {
 		return errors.New("transaction has already been committed")
 	}
@@ -2896,7 +2912,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 		return nil, err
 	}
 
-	if err := t.checkUsable(); err != nil {
+	if err := t.checkCommittable(); err != nil {
 		return nil, err
 	}
 

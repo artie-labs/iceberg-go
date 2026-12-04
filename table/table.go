@@ -89,10 +89,11 @@ var ErrCommitRejected = errors.New("commit rejected")
 // refreshes and resumes, and returns ErrCommitLanded if the snapshot already
 // landed. Transaction.CleanupStagedFiles keeps the staged files. A multi-table
 // commit does not resume: it marks its transactions committed. It does not
-// match ErrCommitRejected.
+// match ErrCommitRejected. After a throttle, the transaction refuses to
+// stage more changes with an error that matches ErrCommitThrottled.
 //
-// If the refreshed table holds only its refs and can't show whether the
-// commit landed, Commit fails with an error that matches both
+// If the refreshed table can't show whether the commit landed, for example
+// because it holds only its refs, Commit fails with an error that matches both
 // ErrCommitThrottled and ErrTransactionUnusable. The commit may have landed,
 // so do not rebuild the operation: reload the table with full snapshot
 // history and look for the snapshot ID of Transaction.StagedTable first.
@@ -105,8 +106,8 @@ var ErrCommitThrottled = errors.New("commit throttled")
 // ErrTransactionUnusable.
 var ErrCommitLanded = errors.New("commit already landed")
 
-var errSnapshotHistoryIncompleteForThrottle = errors.New(
-	"cannot tell from refs-only snapshot history whether the throttled commit landed: do not rebuild it")
+var errThrottledCommitLandingUnknown = errors.New(
+	"cannot tell from the refreshed snapshot history whether the throttled commit landed: do not rebuild it")
 
 // ErrTransactionUnusable means this transaction can't be committed again,
 // because after a refresh the commit fails a check that every later attempt
@@ -909,7 +910,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 				}
 				if !known {
 					return nil, fmt.Errorf("%w: %w: %w", ErrTransactionUnusable, ErrCommitThrottled,
-						errSnapshotHistoryIncompleteForThrottle)
+						errThrottledCommitLandingUnknown)
 				}
 			}
 			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
@@ -1925,8 +1926,9 @@ func landedSnapshots(meta Metadata, updates []Update) bool {
 }
 
 // throttledCommitLanded reports whether a throttled commit of updates is in
-// meta. known is false when a refs-only meta can't tell whether the commit
-// landed below a later snapshot on branch.
+// meta. known is false when meta can't tell: a refs-only meta that does not
+// show whether the commit landed below a later snapshot on branch, or a meta
+// that holds only some of the staged snapshots.
 func throttledCommitLanded(meta Metadata, refsOnly bool, branch string, updates []Update) (landed, known bool) {
 	if landedSnapshots(meta, updates) {
 		return true, true
@@ -1941,7 +1943,17 @@ func throttledCommitLanded(meta Metadata, refsOnly bool, branch string, updates 
 			added[su.Snapshot.SnapshotID] = struct{}{}
 		}
 	}
-	if len(added) == 0 || !refsOnly {
+	if len(added) == 0 {
+		return false, true
+	}
+	if !refsOnly {
+		// A peer may have expired part of a landed commit.
+		for id := range added {
+			if meta.SnapshotByID(id) != nil {
+				return false, false
+			}
+		}
+
 		return false, true
 	}
 	// If the commit landed on branch, a walk down from the head meets its
@@ -1956,7 +1968,9 @@ func throttledCommitLanded(meta Metadata, refsOnly bool, branch string, updates 
 		}
 		s := meta.SnapshotByID(*id)
 		if _, ok := added[*id]; ok {
-			// A loaded snapshot with this ID failed the manifest list check.
+			// Reached by a parent ID but not loaded: the commit landed. If it is
+			// loaded, landedSnapshots failed because another staged snapshot is
+			// not loaded or its manifest list is from another commit.
 			return s == nil, s == nil
 		}
 		if s == nil {
