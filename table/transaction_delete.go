@@ -1711,7 +1711,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 						eqDeleteSets, err := eqLoader.load(scanCtx, task.Value)
 						if err != nil {
-							sink.fail(task, err)
+							sink.fail(scanCtx, task, err)
 							cancel(err)
 
 							return

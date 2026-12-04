@@ -249,7 +249,7 @@ func TestPositionDeleteRecordsOpenNextFileWhileWaitingForCredit(t *testing.T) {
 					dataFiles[i] = task.File
 				}
 
-				records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil,
+				records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil, nil,
 					tc.filter, true, numWorkers, nil)
 				require.NoError(t, err)
 				done := countRows(records)
@@ -297,7 +297,7 @@ func TestPositionDeleteRecordsTailFilesWithoutMatchesKeepExactPositions(t *testi
 			iceberg.LessThan(iceberg.Reference("id"), int64((files-numWorkers)*rowsPerFile)),
 			iceberg.GreaterThanEqual(iceberg.Reference("id"), int64((files-1)*rowsPerFile)))
 
-		records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil,
+		records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil, nil,
 			filter, true, numWorkers, nil)
 		require.NoError(t, err)
 		type result struct {
