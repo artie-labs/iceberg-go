@@ -74,8 +74,7 @@ jobs:
             exit 0
           fi
           tag=$prev
-          base=$(tail -2 <<<"$tags" | head -1)
-          [ "$base" = "$prev" ] && base=
+          base=$(grep -vx "$prev" <<<"$tags" | tail -1 || true)
           echo "HEAD $sha is tagged $prev but has no release"
         else
           tag="v0.8.$(( ${prev##*.} + 1 ))"
