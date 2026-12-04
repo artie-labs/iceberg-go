@@ -56,6 +56,7 @@ func TestMergeAppendDeleteManifestsFailureCleanup(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, w.Add(iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, &seq, nil, builder.Build())))
 			path := "table-location/metadata/" + name + ".avro"
+			require.NoError(t, w.Close())
 			mf, err := w.ToManifestFile(path, counter.Count)
 			require.NoError(t, err)
 			require.NoError(t, fs.WriteFile(t.Context(), path, buf.Bytes()))

@@ -167,26 +167,30 @@ func TestMergeAppendDeleteManifests(t *testing.T) {
 	}
 
 	t.Run("equality delete sequence", func(t *testing.T) {
-		tbl := appendIDRange(t, newMergeDeletesTable(t, "2", true), 1, 5)
-		for _, id := range []int64{3, 1} {
+		eqDelete := func(tbl *table.Table, id int64) *table.Table {
 			records, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), fmt.Sprintf(`[{"id": %d}]`, id))
+			defer release()
 			tx := tbl.NewTransaction()
 			require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, records, nil))
-			var err error
-			tbl, err = tx.Commit(t.Context())
+			tbl, err := tx.Commit(t.Context())
 			require.NoError(t, err)
-			release()
+
+			return tbl
 		}
+		tbl := appendIDRange(t, newMergeDeletesTable(t, "2", true), 1, 5)
+		tbl = eqDelete(tbl, 3)
+		// The new id=3 is newer than the delete and must survive the merge.
+		tbl = appendIDRange(t, tbl, 3, 3)
+		tbl = eqDelete(tbl, 1)
 		before, liveBefore := deleteManifestState(t, tbl)
 		require.Len(t, before, 2)
 
-		// This append adds id=3 again and merges both delete manifests.
-		tbl = appendIDRange(t, tbl, 3, 3)
+		tbl = appendIDRange(t, tbl, 6, 6)
 
 		after, liveAfter := deleteManifestState(t, tbl)
 		require.Len(t, after, 1)
 		require.Equal(t, liveBefore, liveAfter)
-		require.Equal(t, []int64{2, 3, 4, 5}, idsInTable(t, tbl))
+		require.Equal(t, []int64{2, 3, 4, 5, 6}, idsInTable(t, tbl))
 	})
 
 	t.Run("merge disabled", func(t *testing.T) {
