@@ -1641,6 +1641,29 @@ func (c *landedThenRejectedCatalog) CommitTable(_ context.Context, _ Identifier,
 	return meta, "", nil
 }
 
+func assertLandedReadable(t *testing.T, meta Metadata, wfs *memIO, dataPath string) {
+	t.Helper()
+	exists := func(path string) bool {
+		_, ok := wfs.files[path]
+
+		return ok
+	}
+	landed := meta.CurrentSnapshot()
+	require.NotNil(t, landed)
+	require.True(t, exists(landed.ManifestList), "landed manifest list %s was deleted", landed.ManifestList)
+	manifests, err := landed.Manifests(t.Context(), wfs)
+	require.NoError(t, err)
+	var live []string
+	for _, m := range manifests {
+		require.True(t, exists(m.FilePath()), "landed manifest %s was deleted", m.FilePath())
+		for entry, entryErr := range m.Entries(t.Context(), wfs, true) {
+			require.NoError(t, entryErr)
+			live = append(live, entry.DataFile().FilePath())
+		}
+	}
+	assert.Equal(t, []string{dataPath}, live, "the appended file must be live exactly once")
+}
+
 // A throttled commit is resumable, so a catalog that applied the commit and
 // still answered with a 429 must not get the append a second time.
 func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
@@ -1669,18 +1692,7 @@ func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
 	assert.Equal(t, 1, cat.commits, "the resume must not resubmit a commit that already landed")
 	assert.Len(t, cat.metadata.Snapshots(), 1)
 	assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
-	assert.Contains(t, wfs.files, landed.ManifestList, "the failed resume must keep the landed snapshot's files")
-
-	var live []string
-	manifests, err := cat.metadata.CurrentSnapshot().Manifests(t.Context(), wfs)
-	require.NoError(t, err)
-	for _, m := range manifests {
-		for entry, entryErr := range m.Entries(t.Context(), wfs, true) {
-			require.NoError(t, entryErr)
-			live = append(live, entry.DataFile().FilePath())
-		}
-	}
-	assert.Equal(t, []string{dataPath}, live, "the appended file must be live exactly once")
+	assertLandedReadable(t, cat.metadata, wfs, dataPath)
 }
 
 func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
@@ -1702,34 +1714,12 @@ func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
 
 		return tx, cat, wfs
 	}
-	assertLandedReadable := func(t *testing.T, cat *landedThenRejectedCatalog, wfs *memIO) {
-		exists := func(path string) bool {
-			_, ok := wfs.files[path]
-
-			return ok
-		}
-		landed := cat.metadata.CurrentSnapshot()
-		require.NotNil(t, landed)
-		require.True(t, exists(landed.ManifestList), "landed manifest list %s was deleted", landed.ManifestList)
-		manifests, err := landed.Manifests(t.Context(), wfs)
-		require.NoError(t, err)
-		var live []string
-		for _, m := range manifests {
-			require.True(t, exists(m.FilePath()), "landed manifest %s was deleted", m.FilePath())
-			for entry, entryErr := range m.Entries(t.Context(), wfs, true) {
-				require.NoError(t, entryErr)
-				live = append(live, entry.DataFile().FilePath())
-			}
-		}
-		assert.Equal(t, []string{dataPath}, live)
-	}
-
 	t.Run("cleanup after throttle", func(t *testing.T) {
 		tx, cat, wfs := setup(t, false)
 		_, err := tx.Commit(t.Context())
 		require.ErrorIs(t, err, throttled)
 		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
-		assertLandedReadable(t, cat, wfs)
+		assertLandedReadable(t, cat.metadata, wfs, dataPath)
 	})
 
 	t.Run("cleanup after failed resume", func(t *testing.T) {
@@ -1739,7 +1729,7 @@ func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
 		_, err = tx.Commit(t.Context())
 		require.ErrorIs(t, err, ErrTransactionUnusable)
 		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
-		assertLandedReadable(t, cat, wfs)
+		assertLandedReadable(t, cat.metadata, wfs, dataPath)
 	})
 
 	t.Run("rebuilt list after 409 then 429", func(t *testing.T) {
@@ -1749,6 +1739,6 @@ func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
 		require.ErrorIs(t, err, throttled)
 		require.NotNil(t, cat.metadata.CurrentSnapshot())
 		assert.NotContains(t, staged, cat.metadata.CurrentSnapshot().ManifestList, "the landed list must be a rebuilt one")
-		assertLandedReadable(t, cat, wfs)
+		assertLandedReadable(t, cat.metadata, wfs, dataPath)
 	})
 }
