@@ -133,8 +133,8 @@ func TestParquetGetReaderSizedOpen(t *testing.T) {
 	}{
 		// One tail read serves the footer and the column chunk.
 		{name: "exact size", size: size, rangeGets: 2},
-		{name: "stale larger size falls back", size: size + 100, fullGets: 1, rangeGets: -1},
-		{name: "stale smaller size falls back", size: size - 100, fullGets: 1, rangeGets: -1},
+		{name: "stale larger size falls back", size: size + 100, fullGets: 1, rangeGets: 4},
+		{name: "stale smaller size falls back", size: size - 100, fullGets: 1, rangeGets: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, stats := newFakeS3(t, data, 0)
@@ -151,9 +151,7 @@ func TestParquetGetReaderSizedOpen(t *testing.T) {
 				require.NoError(t, rdr.Close())
 			}
 			assert.Equal(t, tc.fullGets, stats.fullGets.Load())
-			if tc.rangeGets >= 0 {
-				assert.Equal(t, tc.rangeGets, stats.rangeGets.Load())
-			}
+			assert.Equal(t, tc.rangeGets, stats.rangeGets.Load())
 		})
 	}
 

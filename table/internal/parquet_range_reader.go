@@ -93,7 +93,8 @@ func newCoalescingReader(ctx context.Context, f iceio.File) iceio.File {
 // tailReader serves reads in the last tailFetchSize bytes of a file from one
 // buffered request. It fetches on the first read that ends at the end of the
 // file, as the footer read does, or on any read of a file that fits in the
-// buffer. Other reads, and reads after a failed fetch, go to the file.
+// buffer. A read that ends in the buffer takes only its part before the buffer
+// from the file. Other reads, and reads after a failed fetch, go to the file.
 type tailReader struct {
 	iceio.File
 
@@ -103,22 +104,30 @@ type tailReader struct {
 }
 
 func (r *tailReader) ReadAt(p []byte, off int64) (int, error) {
-	n := min(r.size, tailFetchSize)
-	start := r.size - n
+	start := r.size - min(r.size, tailFetchSize)
 	end := off + int64(len(p))
 	if end == r.size || r.size <= tailFetchSize {
 		r.once.Do(func() {
-			buf := make([]byte, n)
-			if got, _ := r.File.ReadAt(buf, start); got == len(buf) {
+			buf := make([]byte, r.size-start)
+			// A short read keeps what it got, which a stale larger size causes.
+			if got, _ := r.File.ReadAt(buf, start); got > 0 {
+				buf = buf[:got]
 				r.buf.Store(&buf)
 			}
 		})
 	}
-	if buf := r.buf.Load(); buf != nil && off >= start && end <= r.size {
+	buf := r.buf.Load()
+	if buf == nil || end <= start || end > start+int64(len(*buf)) {
+		return r.File.ReadAt(p, off)
+	}
+	if off >= start {
 		return copy(p, (*buf)[off-start:]), nil
 	}
+	if n, err := r.File.ReadAt(p[:start-off], off); n < int(start-off) {
+		return n, err
+	}
 
-	return r.File.ReadAt(p, off)
+	return int(start-off) + copy(p[start-off:], *buf), nil
 }
 
 // plan replaces the planned chunks with the given leaf columns of the given
