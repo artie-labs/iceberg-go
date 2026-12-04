@@ -206,6 +206,7 @@ func TestDeleteParquetSettingsInheritance(t *testing.T) {
 		ParquetCompressionKey: "gzip", ParquetCompressionLevelKey: "3",
 		ParquetRowGroupSizeBytesKey: "4096", ParquetPageSizeBytesKey: "256",
 		ParquetPageRowLimitKey: "7", ParquetDictSizeBytesKey: "512", ParquetPageVersionKey: "1",
+		ParquetPageIndexEnabledKey:                                    "false",
 		ParquetBloomFilterColumnEnabledKeyPrefix + ".value":           "true",
 		tblutils.ParquetDictEncodingColumnEnabledKeyPrefix + ".value": "false",
 	}
@@ -225,6 +226,7 @@ func TestDeleteParquetSettingsInheritance(t *testing.T) {
 			assert.EqualValues(t, 4096, size)
 			assert.False(t, wp.BloomFilterEnabledFor("value"))
 			assert.True(t, wp.DictionaryEnabledFor("value"), "data-column dictionary overrides do not apply to deletes")
+			assert.False(t, wp.PageIndexEnabled())
 		})
 	}
 	effective, err := parquetPropsFor(iceberg.EntryContentData, props)

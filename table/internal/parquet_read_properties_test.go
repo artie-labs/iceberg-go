@@ -55,6 +55,32 @@ func TestParquetReadPageLimitDefaultsAndValidation(t *testing.T) {
 			require.NoError(t, ValidateParquetReadProperties(iceberg.Properties{key: valid}))
 		}
 	}
+	t.Run(ParquetPreallocBinaryKey+"/maybe", func(t *testing.T) {
+		err := ValidateParquetReadProperties(iceberg.Properties{ParquetPreallocBinaryKey: "maybe"})
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.ErrorContains(t, err, ParquetPreallocBinaryKey)
+	})
+}
+
+func TestParquetPreallocBinaryReaderProperty(t *testing.T) {
+	data, _ := pageLimitFixture(t, false, false)
+	_, source := pageLimitSource(t, data)
+	for _, tc := range []struct {
+		name  string
+		props iceberg.Properties
+		want  bool
+	}{
+		{name: "default", props: nil, want: false},
+		{name: "true", props: iceberg.Properties{ParquetPreallocBinaryKey: "true"}, want: true},
+		{name: "false", props: iceberg.Properties{ParquetPreallocBinaryKey: "false"}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, err := source.GetReader(WithTableProperties(t.Context(), tc.props))
+			require.NoError(t, err)
+			defer reader.Close()
+			require.Equal(t, tc.want, reader.(wrapPqArrowReader).Props.PreAllocBinaryData)
+		})
+	}
 }
 
 func pageLimitFixture(t *testing.T, compressed, dictionary bool) ([]byte, []byte) {

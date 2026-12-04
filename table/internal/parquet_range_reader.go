@@ -20,6 +20,7 @@ package internal
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,12 @@ const (
 
 type byteRange struct{ start, end int64 }
 
+type indexRange struct {
+	end  int64
+	once sync.Once
+	data []byte
+}
+
 type coalesceGroup struct {
 	once    sync.Once
 	started atomic.Bool
@@ -67,6 +74,7 @@ type coalescingReader struct {
 
 	mu       sync.Mutex
 	groups   map[int64]*coalesceGroup
+	indexes  map[int64]*indexRange
 	sem      chan struct{}
 	inflight sync.WaitGroup
 }
@@ -130,6 +138,9 @@ func orAll(idx []int, n int) []int {
 }
 
 func (r *coalescingReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.readIndex(p, off) {
+		return len(p), nil
+	}
 	r.mu.Lock()
 	g := r.groups[off]
 	r.mu.Unlock()
@@ -221,4 +232,45 @@ func mergeRanges(ranges []byteRange) []mergedRange {
 	}
 
 	return merged
+}
+
+// planOffsetIndex plans the offset index range of each given row group, as
+// arrow reads it: over all columns. Each range is fetched once and kept, since
+// every column reads it again at each seek.
+func (r *coalescingReader) planOffsetIndex(meta *metadata.FileMetaData, rowGroups []int) {
+	indexes := make(map[int64]*indexRange)
+	for _, rg := range orAll(rowGroups, meta.NumRowGroups()) {
+		rgMeta := meta.RowGroup(rg)
+		start, end := int64(math.MaxInt64), int64(-1)
+		for c := range rgMeta.NumColumns() {
+			if loc, ok := rgMeta.OffsetIndexLocation(c); ok {
+				start = min(start, loc.Offset)
+				end = max(end, loc.Offset+int64(loc.Length))
+			}
+		}
+		if end > start {
+			indexes[start] = &indexRange{end: end}
+		}
+	}
+
+	r.mu.Lock()
+	r.indexes = indexes
+	r.mu.Unlock()
+}
+
+func (r *coalescingReader) readIndex(p []byte, off int64) bool {
+	r.mu.Lock()
+	idx := r.indexes[off]
+	r.mu.Unlock()
+	if idx == nil || off+int64(len(p)) > idx.end {
+		return false
+	}
+	idx.once.Do(func() {
+		buf := make([]byte, idx.end-off)
+		if n, _ := r.File.ReadAt(buf, off); n == len(buf) {
+			idx.data = buf
+		}
+	})
+
+	return copy(p, idx.data) == len(p)
 }

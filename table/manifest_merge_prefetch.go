@@ -36,35 +36,65 @@ type prefetchedManifest struct {
 }
 
 // prefetchManifests yields the bytes of each manifest in bin order. It keeps up
-// to manifestMergePrefetchLimit reads running ahead of the caller and starts
-// the next one only when the caller takes a manifest. Once the loop ends, reads
-// not yet started are skipped and reads in flight are joined.
-func prefetchManifests(ctx context.Context, fs iceio.IO, bin []iceberg.ManifestFile) iter.Seq2[[]byte, error] {
+// to manifestMergePrefetchLimit reads running ahead of the caller. Each read
+// holds a token from tokens until the caller takes its bytes, so bins that
+// share tokens share one limit, plus the one manifest each caller is decoding.
+// A nil tokens gives the bin its own limit. Once the loop ends, reads not yet
+// started are skipped, reads in flight are joined and held tokens are returned.
+func prefetchManifests(ctx context.Context, fs iceio.IO, bin []iceberg.ManifestFile, tokens chan struct{}) iter.Seq2[[]byte, error] {
+	if tokens == nil {
+		tokens = make(chan struct{}, manifestMergePrefetchLimit)
+	}
+
 	return func(yield func([]byte, error) bool) {
 		ctx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
+		held, next := 0, 0
 		defer func() {
 			cancel()
 			wg.Wait()
+			for range held {
+				<-tokens
+			}
 		}()
 
 		slots := make([]prefetchedManifest, len(bin))
-		start := func(i int) {
-			if i >= len(bin) {
-				return
-			}
+		start := func() {
+			i := next
 			slot := &slots[i]
 			slot.done = make(chan struct{})
+			held++
+			next++
 			wg.Go(func() {
 				defer close(slot.done)
 				slot.content, slot.err = readManifestBytes(ctx, fs, bin[i])
 			})
 		}
-		for i := range manifestMergePrefetchLimit {
-			start(i)
+		startAhead := func(end int) {
+			for next < min(end, len(bin)) {
+				select {
+				case tokens <- struct{}{}:
+					start()
+				default:
+					return
+				}
+			}
 		}
+		startAhead(manifestMergePrefetchLimit)
 
 		for i := range slots {
+			// Starts are in bin order, so a bin waits here only when it holds
+			// no tokens.
+			if next == i {
+				select {
+				case tokens <- struct{}{}:
+					start()
+				case <-ctx.Done():
+					yield(nil, ctx.Err())
+
+					return
+				}
+			}
 			slot := &slots[i]
 			select {
 			case <-slot.done:
@@ -78,9 +108,11 @@ func prefetchManifests(ctx context.Context, fs iceio.IO, bin []iceberg.ManifestF
 
 				return
 			}
-			start(i + manifestMergePrefetchLimit)
 			content := slot.content
 			slot.content = nil
+			<-tokens
+			held--
+			startAhead(i + 1 + manifestMergePrefetchLimit)
 			if !yield(content, nil) {
 				return
 			}

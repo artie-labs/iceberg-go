@@ -99,6 +99,9 @@ const (
 	ParquetDictEnabledDefault                 = true
 	ParquetDictEncodingColumnEnabledKeyPrefix = "write.parquet.dict-encoding-enabled.column"
 
+	ParquetPageIndexEnabledKey     = "write.parquet.page-index.enabled"
+	ParquetPageIndexEnabledDefault = true
+
 	ParquetShredVariantsKey     = "write.parquet.shred-variants"
 	ParquetShredVariantsDefault = false
 	// Rows buffered per file to infer shredding (held per open partition writer).
@@ -107,6 +110,12 @@ const (
 
 	ParquetBatchSizeKey     = "read.parquet.batch-size"
 	ParquetBatchSizeDefault = 1 << 17 // 131072 rows
+
+	// Reserves each string/binary batch buffer up front from column chunk
+	// sizes. Off by default: buffers are not shrunk, so a short last batch
+	// keeps the full-batch reservation.
+	ParquetPreallocBinaryKey     = "read.parquet.prealloc-binary.enabled"
+	ParquetPreallocBinaryDefault = false
 )
 
 type parquetFormat struct{}
@@ -401,6 +410,12 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		dictEnabled = javaBool(val)
 	}
 	writerProps = append(writerProps, parquet.WithDictionaryDefault(dictEnabled))
+
+	pageIndexEnabled := ParquetPageIndexEnabledDefault
+	if val, ok := props[ParquetPageIndexEnabledKey]; ok {
+		pageIndexEnabled = javaBool(val)
+	}
+	writerProps = append(writerProps, parquet.WithPageIndexEnabled(pageIndexEnabled))
 
 	// Dictionary overrides use physical Parquet paths. Table writers resolve
 	// Bloom filter and statistics settings from logical names before building these properties.
@@ -1981,7 +1996,7 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 			stats = wrapStatsForType(stats, statsCol.IcebergTyp)
 
-			if !stats.HasMinMax() {
+			if !stats.HasMinMax() || hasNaNBound(stats) {
 				invalidateCol[fieldID] = struct{}{}
 				delete(colAggs, fieldID)
 
@@ -2018,6 +2033,18 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		VariantLowerBounds: vlo,
 		VariantUpperBounds: vup,
 	}
+}
+
+// hasNaNBound reports whether float min or max is NaN, so the row group's range is unknown.
+func hasNaNBound(stats metadata.TypedStatistics) bool {
+	switch s := stats.(type) {
+	case *metadata.Float32Statistics:
+		return math.IsNaN(float64(s.Min())) || math.IsNaN(float64(s.Max()))
+	case *metadata.Float64Statistics:
+		return math.IsNaN(s.Min()) || math.IsNaN(s.Max())
+	}
+
+	return false
 }
 
 // wrapStatsForType adapts Parquet stats so a StatsAgg reads Iceberg-typed min/max.
@@ -3295,8 +3322,9 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	coalescer, _ := src.(*coalescingReader)
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
-		Parallel:  true,
-		BatchSize: int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		Parallel:           true,
+		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		PreAllocBinaryData: props.GetBool(ParquetPreallocBinaryKey, ParquetPreallocBinaryDefault),
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {
