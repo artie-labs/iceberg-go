@@ -60,7 +60,7 @@ type rowRangeReader struct {
 
 // newRowRangeReader reads ranges[i] of rowGroups[i]. Each list of ranges is
 // sorted and its ranges do not overlap. A batch of 0 reads each range whole.
-// Repeated columns are not supported.
+// Nil cols means all columns. Repeated columns are not supported.
 func newRowRangeReader(ctx context.Context, fr *pqarrow.FileReader, cols, rowGroups []int, ranges [][]RowRange, batch int64) (array.RecordReader, error) {
 	if len(ranges) != len(rowGroups) {
 		return nil, fmt.Errorf("got %d range lists for %d row groups", len(ranges), len(rowGroups))
@@ -69,7 +69,8 @@ func newRowRangeReader(ctx context.Context, fr *pqarrow.FileReader, cols, rowGro
 		batch = math.MaxInt64
 	}
 	meta := fr.ParquetReader().MetaData()
-	for _, c := range orAll(cols, meta.Schema.NumColumns()) {
+	cols = orAll(cols, meta.Schema.NumColumns())
+	for _, c := range cols {
 		if c < 0 || c >= meta.Schema.NumColumns() || meta.Schema.Column(c).MaxRepetitionLevel() > 0 {
 			// Seeking a list column only moves its item reader.
 			return nil, fmt.Errorf("column %d cannot be read by row range", c)
