@@ -156,7 +156,8 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // on one data file (a replacement added while the superseded live DV is not
 // removed, or two added replacements for one data file), if an added data
 // file path is repeated in this delta or remains live after a concurrent
-// snapshot adds it during retry (ErrDuplicateDataFiles), if a position delete
+// snapshot adds it during retry (ErrDuplicateDataFiles), if an added delete
+// file path is repeated (ErrDuplicateDeleteFiles), if a position delete
 // references a data file that an earlier transaction operation removed
 // (ErrDataFilesMissing), or if the table format version does not support
 // delete files.
@@ -164,8 +165,9 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 //
 // The spec says writers need not check uniqueness at commit time, but duplicate
 // live entries leave snapshot behavior undefined. Java's BaseRowDelta keeps the
-// first file with the same spec ID and path; this implementation returns an
-// error.
+// first data file with the same spec ID and path, and the first delete file
+// with the same path and content offset and size; this implementation returns
+// an error.
 //
 // With removals present the staged commit is non-replayable: an
 // optimistic-concurrency conflict fails the transaction's Commit with
@@ -221,11 +223,21 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	}
 
 	schema := meta.CurrentSchema()
+	seenDeletePaths := make(map[string]struct{}, len(rd.delFiles))
 	for _, f := range rd.delFiles {
 		ct := f.ContentType()
 		if ct != iceberg.EntryContentPosDeletes && ct != iceberg.EntryContentEqDeletes {
 			return fmt.Errorf("expected delete file, got content type %s: %s",
 				ct, f.FilePath())
+		}
+
+		// DVs may share one Puffin path; validateAddedDeletionVectors checks them.
+		if !IsDeletionVector(f) {
+			path := f.FilePath()
+			if _, ok := seenDeletePaths[path]; ok {
+				return fmt.Errorf("%w: RowDelta adds %q more than once", ErrDuplicateDeleteFiles, path)
+			}
+			seenDeletePaths[path] = struct{}{}
 		}
 
 		if IsDeletionVector(f) {
