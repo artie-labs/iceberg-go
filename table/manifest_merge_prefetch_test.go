@@ -210,7 +210,7 @@ func TestManifestMergePrefetch(t *testing.T) {
 		mgr.targetSizeBytes = 8*maxManifestLength(manifests) + maxManifestLength(manifests)/2
 		fs.before = func(context.Context, string) error {
 			opens.Add(1)
-			// Nothing is consumed until release, so this counts reads and buffers.
+			// No open returns until release, so this counts reads in flight.
 			once.Do(func() {
 				time.AfterFunc(100*time.Millisecond, func() {
 					opensAtRelease.Store(opens.Load())
@@ -328,6 +328,103 @@ func TestManifestMergePrefetch(t *testing.T) {
 			t.Fatal("other bin did not get the tokens back")
 		}
 		require.Zero(t, len(tokens))
+	})
+
+	t.Run("caps manifests buffered across bins while the consumers wait", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+		var opens, parked atomic.Int64
+		fs := &mergeReadIO{memIO: newMemIO(1<<30, nil), before: func(context.Context, string) error {
+			opens.Add(1)
+
+			return nil
+		}}
+		_, manifests, _ := newMergeReadManager(t, fs, 16, 1)
+		tokens := make(chan struct{}, manifestMergePrefetchLimit)
+		resume := make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		read := make(chan int, 2)
+		consume := func(bin []iceberg.ManifestFile) {
+			n := 0
+			for _, err := range prefetchManifests(context.Background(), fs, bin, tokens) {
+				if err != nil {
+					break
+				}
+				if n == 0 {
+					parked.Add(1)
+					<-resume
+				}
+				n++
+			}
+			read <- n
+		}
+
+		go consume(manifests[:8])
+		require.True(t, waitFor(func() bool { return parked.Load() == 1 }))
+		go consume(manifests[8:])
+		require.True(t, waitFor(func() bool { return parked.Load() == 2 }))
+		// Give reads that are not bounded by the tokens time to start.
+		time.Sleep(20 * time.Millisecond)
+		// Each bin also holds the manifest it has yielded.
+		require.LessOrEqual(t, opens.Load(), int64(manifestMergePrefetchLimit+2))
+
+		release()
+		for range 2 {
+			require.Equal(t, 8, <-read)
+		}
+		require.Zero(t, len(tokens))
+	})
+
+	t.Run("a bin waiting for a token returns when its operation is cancelled", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+		fs := &mergeReadIO{memIO: newMemIO(1<<30, nil)}
+		_, manifests, _ := newMergeReadManager(t, fs, 16, 1)
+		holding := manifests[:8]
+		hold := make(chan struct{})
+		fs.before = func(_ context.Context, name string) error {
+			// These opens ignore ctx, so the first bin keeps every token.
+			if slices.ContainsFunc(holding, func(m iceberg.ManifestFile) bool { return m.FilePath() == name }) {
+				<-hold
+			}
+
+			return nil
+		}
+		tokens := make(chan struct{}, manifestMergePrefetchLimit)
+
+		firstDone := make(chan struct{})
+		go func() {
+			defer close(firstDone)
+			for _, err := range prefetchManifests(context.Background(), fs, holding, tokens) {
+				if err != nil {
+					return
+				}
+			}
+		}()
+		defer func() { <-firstDone }()
+		unblock := sync.OnceFunc(func() { close(hold) })
+		defer unblock()
+		require.True(t, waitFor(func() bool { return len(tokens) == cap(tokens) }))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errs := make(chan error, 1)
+		go func() {
+			for _, err := range prefetchManifests(ctx, fs, manifests[8:], tokens) {
+				errs <- err
+
+				return
+			}
+		}()
+		// Let the second bin reach the wait for a token.
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-errs:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("bin waiting for a token did not return after cancel")
+		}
+		require.Len(t, tokens, cap(tokens))
 	})
 }
 

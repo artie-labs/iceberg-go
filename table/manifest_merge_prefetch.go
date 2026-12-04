@@ -38,9 +38,9 @@ type prefetchedManifest struct {
 // prefetchManifests yields the bytes of each manifest in bin order. It keeps up
 // to manifestMergePrefetchLimit reads running ahead of the caller. Each read
 // holds a token from tokens until the caller takes its bytes, so bins that
-// share tokens share one limit. A nil tokens gives the bin its own limit. Once
-// the loop ends, reads not yet started are skipped, reads in flight are joined
-// and held tokens are returned.
+// share tokens share one limit, plus the one manifest each caller is decoding.
+// A nil tokens gives the bin its own limit. Once the loop ends, reads not yet
+// started are skipped, reads in flight are joined and held tokens are returned.
 func prefetchManifests(ctx context.Context, fs iceio.IO, bin []iceberg.ManifestFile, tokens chan struct{}) iter.Seq2[[]byte, error] {
 	if tokens == nil {
 		tokens = make(chan struct{}, manifestMergePrefetchLimit)

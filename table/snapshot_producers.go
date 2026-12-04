@@ -554,7 +554,7 @@ type manifestMergeManager struct {
 	clusterBy        func(iceberg.DataFile) any
 	snap             *snapshotProducer
 	// prefetchTokens limits manifests read or buffered across the bins of one
-	// merge group.
+	// merge group. Each bin also holds the one manifest it is decoding.
 	prefetchTokens chan struct{}
 }
 
