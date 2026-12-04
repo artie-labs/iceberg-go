@@ -124,6 +124,7 @@ var (
 	errCommitUnauthorized = fmt.Errorf("%w: %w", ErrUnauthorized, table.ErrCommitRejected)
 	errCommitForbidden    = fmt.Errorf("%w: %w", ErrForbidden, table.ErrCommitRejected)
 	errCommitNoSuchTable  = fmt.Errorf("%w: %w", catalog.ErrNoSuchTable, table.ErrCommitRejected)
+	errCommitThrottled    = fmt.Errorf("%w: too many requests: %w", ErrRESTError, table.ErrCommitRejected)
 
 	// errNotSupported is a 406 or 501. It keeps ErrRESTError, which a 406
 	// matched before it also became iceberg.ErrNotImplemented. A 501 gains
@@ -1896,6 +1897,7 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 			http.StatusForbidden:           errCommitForbidden,
 			http.StatusNotFound:            errCommitNoSuchTable,
 			http.StatusConflict:            ErrCommitFailed,
+			http.StatusTooManyRequests:     errCommitThrottled,
 			http.StatusInternalServerError: ErrCommitStateUnknown,
 			http.StatusBadGateway:          ErrCommitStateUnknown,
 			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
@@ -1984,6 +1986,7 @@ func (r *Catalog) CommitTransaction(ctx context.Context, commits []table.TableCo
 		map[int]error{
 			http.StatusNotFound:            catalog.ErrNoSuchTable,
 			http.StatusConflict:            ErrCommitFailed,
+			http.StatusTooManyRequests:     errCommitThrottled,
 			http.StatusInternalServerError: ErrCommitStateUnknown,
 			http.StatusBadGateway:          ErrCommitStateUnknown,
 			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
@@ -2140,6 +2143,7 @@ func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requi
 		map[int]error{
 			http.StatusNotFound:            catalog.ErrNoSuchTable,
 			http.StatusConflict:            ErrCommitFailed,
+			http.StatusTooManyRequests:     errCommitThrottled,
 			http.StatusInternalServerError: ErrCommitStateUnknown,
 			http.StatusBadGateway:          ErrCommitStateUnknown,
 			http.StatusServiceUnavailable:  ErrCommitStateUnknown,

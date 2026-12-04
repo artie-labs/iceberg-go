@@ -74,7 +74,7 @@ case errors.Is(err, table.ErrCommitRejected):
 
 A commit can also fail with `table.ErrCommitRejected`, which means the catalog
 rejected it before writing anything, for example an update the catalog can't
-apply or a REST 400, 401, 403 or 404. The commit is not retried, and the
+apply or a REST 400, 401, 403, 404 or 429. The commit is not retried, and the
 transaction can still be committed.
 
 ## Isolation levels

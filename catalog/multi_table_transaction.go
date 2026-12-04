@@ -107,6 +107,7 @@ func (m *MultiTableTransaction) AddTransaction(tx *table.Transaction) error {
 // commits them atomically. On success, all transactions are marked
 // as committed. On a definite conflict ([table.ErrCommitFailed]), no
 // transactions are marked committed so staged files may be cleaned up.
+// A rejected commit ([table.ErrCommitRejected]) also leaves them uncommitted.
 // On any other failure whose catalog outcome is uncertain, all
 // transactions are marked committed to prevent reuse or deletion of
 // potentially referenced files.
@@ -148,7 +149,7 @@ func (m *MultiTableTransaction) Commit(ctx context.Context) error {
 
 	if len(commits) > 0 {
 		if err := m.cat.CommitTransaction(ctx, commits); err != nil {
-			if !errors.Is(err, table.ErrCommitFailed) {
+			if !errors.Is(err, table.ErrCommitFailed) && !errors.Is(err, table.ErrCommitRejected) {
 				m.committed = true
 				for _, tx := range m.txns {
 					tx.MarkCommitted()

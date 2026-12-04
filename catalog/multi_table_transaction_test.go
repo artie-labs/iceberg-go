@@ -20,6 +20,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
 	"testing"
@@ -437,7 +438,7 @@ func TestMultiTableTransactionSkipsTransactionsWithoutUpdates(t *testing.T) {
 }
 
 func TestMultiTableTransactionAbortedAndUncertainCommit(t *testing.T) {
-	{
+	t.Run("aborted", func(t *testing.T) {
 		// Aborted transaction is rejected by AddTransaction and Commit.
 		stub := &fullStubCatalog{tables: map[string]*table.Table{}}
 		mtx, err := NewMultiTableTransaction(stub)
@@ -454,8 +455,8 @@ func TestMultiTableTransactionAbortedAndUncertainCommit(t *testing.T) {
 		require.NoError(t, laterAbortedTx.CleanupStagedFiles(t.Context()))
 		assert.ErrorContains(t, mtx.Commit(t.Context()), "aborted")
 		assert.Empty(t, stub.commits)
-	}
-	{
+	})
+	t.Run("uncertain", func(t *testing.T) {
 		// Uncertain CommitTransaction error marks child transactions committed so cleanup is a no-op.
 		uncertainErr := errors.New("gateway timeout")
 		stub := &fullStubCatalog{commitErr: uncertainErr, tables: map[string]*table.Table{}}
@@ -471,8 +472,8 @@ func TestMultiTableTransactionAbortedAndUncertainCommit(t *testing.T) {
 		_, tcErr := tx.TableCommit()
 		assert.ErrorContains(t, tcErr, "already been committed")
 		assert.ErrorContains(t, mtx.Commit(t.Context()), "already been committed")
-	}
-	{
+	})
+	t.Run("commit failed", func(t *testing.T) {
 		// Definite ErrCommitFailed leaves child transactions uncommitted so staged files can be cleaned up.
 		stub := &fullStubCatalog{commitErr: table.ErrCommitFailed, tables: map[string]*table.Table{}}
 		mtx, err := NewMultiTableTransaction(stub)
@@ -489,5 +490,23 @@ func TestMultiTableTransactionAbortedAndUncertainCommit(t *testing.T) {
 		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
 		_, tcErr = tx.TableCommit()
 		assert.ErrorContains(t, tcErr, "aborted")
-	}
+	})
+	t.Run("rejected", func(t *testing.T) {
+		// A rejected commit did not change the tables, so the transactions stay uncommitted.
+		stub := &fullStubCatalog{commitErr: fmt.Errorf("%w: throttled", table.ErrCommitRejected), tables: map[string]*table.Table{}}
+		mtx, err := NewMultiTableTransaction(stub)
+		require.NoError(t, err)
+
+		tx := mtxTestTable(t, "db", "t1").NewTransaction()
+		require.NoError(t, tx.SetProperties(map[string]string{"k": "v"}))
+		require.NoError(t, mtx.AddTransaction(tx))
+
+		err = mtx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrCommitRejected)
+		_, tcErr := tx.TableCommit()
+		require.NoError(t, tcErr)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		_, tcErr = tx.TableCommit()
+		assert.ErrorContains(t, tcErr, "aborted")
+	})
 }
