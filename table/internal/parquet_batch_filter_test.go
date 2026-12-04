@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -146,14 +147,14 @@ func TestMatchingRanges(t *testing.T) {
 }
 
 func TestRangeReadable(t *testing.T) {
-	meta := func(data []byte) *file.Reader {
+	open := func(data []byte) *file.Reader {
 		rdr, err := file.NewParquetReader(bytes.NewReader(data))
 		require.NoError(t, err)
 
 		return rdr
 	}
-	indexed := meta(writeRangeFile(t, true, true)).MetaData()
-	plain := meta(writeRangeFile(t, false, false)).MetaData()
+	indexed := open(writeRangeFile(t, true, true)).MetaData()
+	plain := open(writeRangeFile(t, false, false)).MetaData()
 
 	t.Run("flat columns with a page index", func(t *testing.T) {
 		require.True(t, rangeReadable(indexed, []int{0, 1, 2}, 1))
@@ -178,11 +179,5 @@ func openFilterFile(t *testing.T, data []byte, batch int64) *pqarrow.FileReader 
 }
 
 func inRanges(ranges []RowRange, row int64) bool {
-	for _, r := range ranges {
-		if r.Start <= row && row < r.End {
-			return true
-		}
-	}
-
-	return false
+	return slices.ContainsFunc(ranges, func(r RowRange) bool { return r.Start <= row && row < r.End })
 }
