@@ -92,17 +92,22 @@ func TestConvertPositionDeletesToDeletionVectors(t *testing.T) {
 			`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"}]`)
 		tbl = deleteIDs(t, tbl, 1)
 		tbl = deleteIDs(t, tbl, 2)
-		maxSeq := tbl.CurrentSnapshot().SequenceNumber
+		firstSeq := tbl.CurrentSnapshot().SequenceNumber
+		tbl = appendRows(t, tbl, `[{"id":4,"data":"d"},{"id":5,"data":"e"}]`)
+		tbl = deleteIDs(t, tbl, 4)
+		secondSeq := tbl.CurrentSnapshot().SequenceNumber
 		tbl = upgrade(t, tbl)
-		require.Equal(t, 2, liveDeleteFileCount(t, tbl, iceberg.EntryContentPosDeletes))
+		require.Equal(t, 3, liveDeleteFileCount(t, tbl, iceberg.EntryContentPosDeletes))
 
 		result := convert(t, tbl)
-		require.Equal(t, []int64{3}, idsInTable(t, result.Table))
-		require.Equal(t, 2, result.RemovedPositionDeleteFiles)
-		require.Equal(t, 1, result.AddedDeletionVectors)
-		dvs := liveDVEntries(t, result.Table)
-		require.Len(t, dvs, 1)
-		require.Equal(t, maxSeq, dvs[0].DataSequenceNumber())
+		require.Equal(t, []int64{3, 5}, idsInTable(t, result.Table))
+		require.Equal(t, 3, result.RemovedPositionDeleteFiles)
+		require.Equal(t, 2, result.AddedDeletionVectors)
+		var seqs []int64
+		for _, dv := range liveDVEntries(t, result.Table) {
+			seqs = append(seqs, dv.DataSequenceNumber())
+		}
+		require.ElementsMatch(t, []int64{firstSeq, secondSeq}, seqs)
 	})
 
 	t.Run("existing deletion vector supersedes delete file", func(t *testing.T) {
@@ -199,7 +204,7 @@ func TestConvertPositionDeletesToDeletionVectors(t *testing.T) {
 		require.Zero(t, liveDVCount(t, tbl))
 	})
 
-	t.Run("concurrent commit fails and a rerun converts", func(t *testing.T) {
+	t.Run("concurrent commit fails and a rerun succeeds", func(t *testing.T) {
 		cases := []struct {
 			name       string
 			commit     func(t *testing.T, tbl *table.Table) *table.Table
