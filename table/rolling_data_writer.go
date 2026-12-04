@@ -38,6 +38,7 @@ import (
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // ErrWriterClosed is returned when records are added to a writer after its
@@ -48,7 +49,9 @@ var ErrWriterClosed = errors.New("writer is closed")
 // writer's record channel. Each buffered record batch is retained until
 // the stream goroutine writes it, so this bound is what caps the memory
 // a stalled writer can hold. Override per write with
-// [WithRecordBatchBufferSize].
+// [WithRecordBatchBufferSize]. Queued batches are also bounded by
+// write.max-queued-bytes, which is shared by all partition writers of the
+// write.
 const rollingDataWriterQueueCapacity = 64
 
 // rollCloseSlots caps how many rolled files a factory finalizes in the
@@ -93,6 +96,11 @@ type writerFactory struct {
 	// recordBufferSize overrides the rolling writers' record channel
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
+
+	// queueBudget bounds the bytes queued across all writers of this
+	// factory (write.max-queued-bytes). Nil turns the budget off.
+	queueBudget      *semaphore.Weighted
+	queueBudgetBytes int64
 
 	// rollCloses holds one token per rolled file being finalized in the
 	// background. Nil finalizes every file inline.
@@ -288,6 +296,11 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		}
 	}
 
+	if n := meta.props.GetInt64(WriteMaxQueuedBytesKey, WriteMaxQueuedBytesDefault); n > 0 {
+		f.queueBudget = semaphore.NewWeighted(n)
+		f.queueBudgetBytes = n
+	}
+
 	// Shred top-level variant columns on data writes only.
 	f.shredBufferRows = max(meta.props.GetInt(ParquetVariantBufferSizeKey, ParquetVariantBufferSizeDefault), 1)
 	if f.content == iceberg.EntryContentData &&
@@ -351,7 +364,7 @@ type RollingDataWriter struct {
 	partitionKey    string
 	partitionID     int
 	fileCount       atomic.Int64
-	recordCh        chan arrow.RecordBatch
+	recordCh        chan queuedRecord
 	errorCh         chan error
 	factory         *writerFactory
 	partitionValues map[int]any
@@ -375,6 +388,45 @@ type RollingDataWriter struct {
 	unregistered atomic.Bool
 }
 
+// queuedRecord carries the budget weight acquired for rec, so the release
+// frees exactly that.
+type queuedRecord struct {
+	rec arrow.RecordBatch
+	n   int64
+}
+
+// queueWeight is the budget weight of rec: its size clamped to the budget,
+// since a larger Acquire would block until ctx ends. Zero when the budget
+// is off.
+func (w *writerFactory) queueWeight(rec arrow.RecordBatch) int64 {
+	if w == nil || w.queueBudget == nil {
+		return 0
+	}
+
+	return max(min(recordNBytes(rec), w.queueBudgetBytes), 1)
+}
+
+func (r *RollingDataWriter) releaseQueued(n int64) {
+	if n > 0 {
+		r.factory.queueBudget.Release(n)
+	}
+}
+
+// stoppedErr returns the stream's error if one is pending, ErrWriterClosed
+// if the stream has exited, else fallback.
+func (r *RollingDataWriter) stoppedErr(fallback error) error {
+	select {
+	case err, ok := <-r.errorCh:
+		if !ok || err == nil {
+			return ErrWriterClosed
+		}
+
+		return err
+	default:
+		return fallback
+	}
+}
+
 func (w *writerFactory) recordQueueCapacity() int {
 	if w.recordBufferSize > 0 {
 		return w.recordBufferSize
@@ -390,7 +442,7 @@ func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition stri
 		key:             rollingWriterKey{spec.ID(), partition},
 		partitionKey:    partition,
 		partitionID:     partitionID,
-		recordCh:        make(chan arrow.RecordBatch, w.recordQueueCapacity()),
+		recordCh:        make(chan queuedRecord, w.recordQueueCapacity()),
 		errorCh:         make(chan error, 1),
 		factory:         w,
 		partitionValues: partitionValues,
@@ -435,8 +487,22 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 	return writer, nil
 }
 
-// Add appends a record to the writer's buffer.
+// Add appends a record to the writer's buffer. It blocks while the
+// factory's queued-bytes budget is used up.
 func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
+	n := r.factory.queueWeight(record)
+	if n > 0 {
+		if err := r.factory.queueBudget.Acquire(r.ctx, n); err != nil {
+			return r.stoppedErr(err)
+		}
+	}
+	enqueued := false
+	defer func() {
+		if !enqueued {
+			r.releaseQueued(n)
+		}
+	}()
+
 	// Read lock held across the whole check-and-enqueue so it is atomic with
 	// stream's shutdown (which takes the write lock): once noMoreSends is set
 	// this returns before retaining, so nothing is enqueued into a dead channel.
@@ -449,7 +515,9 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 
 	record.Retain()
 	select {
-	case r.recordCh <- record:
+	case r.recordCh <- queuedRecord{record, n}:
+		enqueued = true
+
 		return nil
 	case err, ok := <-r.errorCh:
 		record.Release()
@@ -546,11 +614,12 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		r.noMoreSends = true
 		for {
 			select {
-			case record, ok := <-r.recordCh:
+			case item, ok := <-r.recordCh:
 				if !ok {
 					return
 				}
-				record.Release()
+				item.rec.Release()
+				r.releaseQueued(item.n)
 			default:
 				return
 			}
@@ -678,10 +747,10 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		},
 	}
 	for {
-		var record arrow.RecordBatch
+		var item queuedRecord
 		var ok bool
 		select {
-		case record, ok = <-r.recordCh:
+		case item, ok = <-r.recordCh:
 		case err := <-rolled:
 			// A rolled file failed: stop now, as an inline close would.
 			rolled = nil
@@ -696,8 +765,11 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		if !ok {
 			break
 		}
-		converted, err := projection.project(r.ctx, record)
-		record.Release()
+		// The budget bounds the queue only, so release it at dequeue: a
+		// shredding writer can hold converted batches until its buffer fills.
+		converted, err := projection.project(r.ctx, item.rec)
+		item.rec.Release()
+		r.releaseQueued(item.n)
 		if err != nil {
 			r.sendError(err)
 

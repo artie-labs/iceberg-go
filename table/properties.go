@@ -206,6 +206,12 @@ const (
 	WriteDeleteTargetFileSizeBytesKey     = "write.delete.target-file-size-bytes"
 	WriteDeleteTargetFileSizeBytesDefault = 64 * 1024 * 1024 // 64 MB
 
+	// WriteMaxQueuedBytesKey caps the record-batch bytes queued across all
+	// rolling writers of one write. A non-positive value turns the budget
+	// off, so only the per-writer batch count applies.
+	WriteMaxQueuedBytesKey     = "write.max-queued-bytes"
+	WriteMaxQueuedBytesDefault = 256 * 1024 * 1024 // 256 MiB
+
 	ParquetPageIndexEnabledKey      = internal.ParquetPageIndexEnabledKey
 	ParquetPageIndexEnabledDefault  = internal.ParquetPageIndexEnabledDefault
 	ParquetShredVariantsKey         = internal.ParquetShredVariantsKey
