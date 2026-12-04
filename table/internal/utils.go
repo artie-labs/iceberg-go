@@ -671,24 +671,28 @@ func TruncateUpperBoundBinary(val []byte, trunc int) []byte {
 }
 
 func MapExec[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn func(T) (S, error)) iter.Seq2[S, error] {
-	return mapExec(ctx, nWorkers, slice, fn, nil, false)
+	return mapExec(ctx, nWorkers, 0, slice, fn, nil, false)
 }
 
 // MapExecWithDiscard calls discard for queued inputs that no worker consumed.
 // Inputs passed to fn belong to fn, including when fn returns an error.
 // Completed results are delivered even after cancellation so callers can clean up.
 // Callers must consume the iterator to the end to receive every completed result.
+// It queues at most one input because its inputs own buffers.
 func MapExecWithDiscard[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn func(T) (S, error), discard func(T)) iter.Seq2[S, error] {
-	return mapExec(ctx, nWorkers, slice, fn, discard, true)
+	return mapExec(ctx, nWorkers, 1, slice, fn, discard, true)
 }
 
-func mapExec[T, S any](ctx context.Context, nWorkers int, slice iter.Seq[T], fn func(T) (S, error), discard func(T), keepResults bool) iter.Seq2[S, error] {
+func mapExec[T, S any](ctx context.Context, nWorkers, queue int, slice iter.Seq[T], fn func(T) (S, error), discard func(T), keepResults bool) iter.Seq2[S, error] {
 	if nWorkers <= 0 {
 		nWorkers = runtime.GOMAXPROCS(0)
 	}
+	if queue <= 0 {
+		queue = nWorkers
+	}
 
 	g, ctx := errgroup.WithContext(ctx)
-	ch := make(chan T, nWorkers)
+	ch := make(chan T, queue)
 	out := make(chan S, nWorkers)
 
 	for range nWorkers {
