@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -81,18 +82,81 @@ func (c *liveCountingFile) Close() error {
 	return err
 }
 
+// writeInterleaved writes batches records that each hold two rows for every
+// one of partitions partitions, in round-robin order, and returns the number
+// of data files written and the peak of parquet files open at once.
+func writeInterleaved(ctx context.Context, t *testing.T, partitions, batches int, props iceberg.Properties, opts ...WriteRecordOption) (files, peak int) {
+	location := t.TempDir()
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String},
+	)
+	spec := partitionedSpec()
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, location, props)
+	require.NoError(t, err)
+	fs := &liveCountingFS{}
+	tbl := New(Identifier{"test", "live_writers"}, meta, filepath.Join(location, "metadata", "v1.metadata.json"),
+		func(context.Context) (iceio.IO, error) { return fs, nil }, &sequentialCatalog{metadata: meta})
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Metadata: writerFieldIDMeta("1")},
+		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: writerFieldIDMeta("2")},
+	}, nil)
+
+	records := func(yield func(arrow.RecordBatch, error) bool) {
+		for range batches {
+			bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+			for i := range 2 * partitions {
+				bldr.Field(0).(*array.Int64Builder).Append(int64(i % partitions))
+				bldr.Field(1).(*array.StringBuilder).Append("row")
+			}
+			rec := bldr.NewRecordBatch()
+			bldr.Release()
+			if !yield(rec, nil) {
+				return
+			}
+		}
+	}
+
+	rows := map[string]int64{}
+	for df, err := range WriteRecords(ctx, tbl, arrowSchema, records, opts...) {
+		require.NoError(t, err)
+		rows[fmt.Sprint(df.Partition())] += df.Count()
+		files++
+	}
+	require.Len(t, rows, partitions)
+	for part, n := range rows {
+		require.Equal(t, int64(batches*2), n, part)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	return files, fs.peak
+}
+
 func TestFanoutMaxLiveWriters(t *testing.T) {
 	const batches = 4
+	capProps := iceberg.Properties{WriteFanoutMaxLiveWritersKey: "64"}
 	for _, tc := range []struct {
 		name       string
 		partitions int
+		props      iceberg.Properties
 		opts       []WriteRecordOption
-		maxPeak    int // 0: not checked
-		wantFiles  int // 0: not checked
+		maxPeak    int  // 0: not checked
+		wantFiles  int  // 0: not checked
+		moreFiles  bool // more files than partitions: the cost of the cap
 	}{
-		{name: "default cap", partitions: 256, maxPeak: WriteFanoutMaxLiveWritersDefault},
-		{name: "under the cap", partitions: 32, maxPeak: 32, wantFiles: 32},
-		{name: "no cap", partitions: 256, opts: []WriteRecordOption{WithMaxLiveWriters(0)}, wantFiles: 256},
+		{name: "off by default", partitions: 256, wantFiles: 256},
+		{
+			name: "unparseable property is off", partitions: 256,
+			props: iceberg.Properties{WriteFanoutMaxLiveWritersKey: "many"}, wantFiles: 256,
+		},
+		{name: "cap from property", partitions: 256, props: capProps, maxPeak: 64, moreFiles: true},
+		{name: "cap from option", partitions: 256, opts: []WriteRecordOption{WithMaxLiveWriters(64)}, maxPeak: 64, moreFiles: true},
+		{name: "under the cap", partitions: 32, opts: []WriteRecordOption{WithMaxLiveWriters(64)}, maxPeak: 32, wantFiles: 32},
+		{
+			name: "option removes the property cap", partitions: 256,
+			props: capProps, opts: []WriteRecordOption{WithMaxLiveWriters(0)}, wantFiles: 256,
+		},
 		{
 			name: "cap below workers", partitions: 64,
 			opts:    []WriteRecordOption{WithMaxLiveWriters(2), WithMaxWriteWorkers(4)},
@@ -100,56 +164,39 @@ func TestFanoutMaxLiveWriters(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			location := t.TempDir()
-			schema := iceberg.NewSchema(0,
-				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-				iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String},
-			)
-			spec := partitionedSpec()
-			meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, location, nil)
-			require.NoError(t, err)
-			fs := &liveCountingFS{}
-			tbl := New(Identifier{"test", "live_writers"}, meta, filepath.Join(location, "metadata", "v1.metadata.json"),
-				func(context.Context) (iceio.IO, error) { return fs, nil }, &sequentialCatalog{metadata: meta})
-			arrowSchema := arrow.NewSchema([]arrow.Field{
-				{Name: "id", Type: arrow.PrimitiveTypes.Int64, Metadata: writerFieldIDMeta("1")},
-				{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: writerFieldIDMeta("2")},
-			}, nil)
-
-			// Every batch holds two rows for each partition, interleaved.
-			records := func(yield func(arrow.RecordBatch, error) bool) {
-				for range batches {
-					bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
-					for i := range 2 * tc.partitions {
-						bldr.Field(0).(*array.Int64Builder).Append(int64(i % tc.partitions))
-						bldr.Field(1).(*array.StringBuilder).Append("row")
-					}
-					rec := bldr.NewRecordBatch()
-					bldr.Release()
-					if !yield(rec, nil) {
-						return
-					}
-				}
-			}
-
 			opts := append([]WriteRecordOption{WithMaxWriteWorkers(2)}, tc.opts...)
-			rows := map[string]int64{}
-			var files int
-			for df, err := range WriteRecords(t.Context(), tbl, arrowSchema, records, opts...) {
-				require.NoError(t, err)
-				rows[fmt.Sprint(df.Partition())] += df.Count()
-				files++
-			}
-			require.Len(t, rows, tc.partitions)
-			for part, n := range rows {
-				require.Equal(t, int64(batches*2), n, part)
-			}
+			files, peak := writeInterleaved(t.Context(), t, tc.partitions, batches, tc.props, opts...)
 			if tc.wantFiles > 0 {
 				require.Equal(t, tc.wantFiles, files)
 			}
+			if tc.moreFiles {
+				require.Greater(t, files, tc.partitions)
+			}
 			if tc.maxPeak > 0 {
-				require.LessOrEqual(t, fs.peak, tc.maxPeak)
+				require.LessOrEqual(t, peak, tc.maxPeak)
 			}
 		})
 	}
+}
+
+func TestFanoutMaxLiveWritersWorkerFloor(t *testing.T) {
+	t.Run("cap of one with eight workers completes", func(t *testing.T) {
+		// Without the one-slot-per-worker floor, workers evict each other's
+		// new writer before it gets a row, and the write never finishes.
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		done := make(chan int, 1)
+		go func() {
+			defer close(done)
+			_, peak := writeInterleaved(ctx, t, 64, 4, nil, WithMaxLiveWriters(1), WithMaxWriteWorkers(8))
+			done <- peak
+		}()
+		select {
+		case peak, ok := <-done:
+			require.True(t, ok, "write failed")
+			require.LessOrEqual(t, peak, 8)
+		case <-ctx.Done():
+			t.Fatal("write with a cap of one and eight workers did not finish")
+		}
+	})
 }
