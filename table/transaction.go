@@ -122,6 +122,10 @@ type Transaction struct {
 	// mayHaveLanded is set after a throttled commit, which the catalog may
 	// have applied. CleanupStagedFiles then keeps the staged files.
 	mayHaveLanded bool
+
+	// landingUnknown is set when a resume could not tell whether a throttled
+	// commit landed.
+	landingUnknown bool
 }
 
 func (t *Transaction) recordStagedFile(path string) {
@@ -159,6 +163,10 @@ func (t *Transaction) checkUsable() error {
 	}
 	if t.aborted {
 		return errors.New("transaction has been aborted")
+	}
+	if t.unusable && t.landingUnknown {
+		return fmt.Errorf("%w: %w: a previous throttled commit may have landed, check the table before building a new transaction",
+			ErrTransactionUnusable, ErrCommitThrottled)
 	}
 	if t.unusable {
 		return fmt.Errorf("%w: a previous commit failed, build a new transaction",
@@ -2878,6 +2886,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 				t.committed = true
 			case errors.Is(err, ErrTransactionUnusable):
 				t.unusable = true
+				t.landingUnknown = errors.Is(err, ErrCommitThrottled)
 			case errors.As(err, &unknown):
 				t.committed = true
 			case errors.Is(err, ErrCommitThrottled):

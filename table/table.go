@@ -85,11 +85,17 @@ var ErrCommitFailed = errors.New("commit failed, refresh and try again")
 var ErrCommitRejected = errors.New("commit rejected")
 
 // ErrCommitThrottled means the catalog throttled the commit, for example a
-// REST 429, and may still have applied it. A later Commit refreshes and
-// resumes, and returns ErrCommitLanded if the snapshot already landed.
-// Transaction.CleanupStagedFiles keeps the staged files, and a multi-table
-// commit marks its transactions committed. It does not match
-// ErrCommitRejected.
+// REST 429, and may still have applied it. A later Transaction.Commit
+// refreshes and resumes, and returns ErrCommitLanded if the snapshot already
+// landed. Transaction.CleanupStagedFiles keeps the staged files. A multi-table
+// commit does not resume: it marks its transactions committed. It does not
+// match ErrCommitRejected.
+//
+// If the refreshed table holds only its refs and can't show whether the
+// commit landed, Commit fails with an error that matches both
+// ErrCommitThrottled and ErrTransactionUnusable. The commit may have landed,
+// so do not rebuild the operation: reload the table with full snapshot
+// history and look for the snapshot ID of Transaction.StagedTable first.
 var ErrCommitThrottled = errors.New("commit throttled")
 
 // ErrCommitLanded means a throttled commit had already landed: the refreshed
@@ -100,7 +106,7 @@ var ErrCommitThrottled = errors.New("commit throttled")
 var ErrCommitLanded = errors.New("commit already landed")
 
 var errSnapshotHistoryIncompleteForThrottle = errors.New(
-	"cannot resume a throttled commit from refs-only snapshot history: it may have landed")
+	"cannot tell from refs-only snapshot history whether the throttled commit landed: do not rebuild it")
 
 // ErrTransactionUnusable means this transaction can't be committed again,
 // because after a refresh the commit fails a check that every later attempt
@@ -121,7 +127,8 @@ var errSnapshotHistoryIncompleteForThrottle = errors.New(
 // missing (ErrDataFilesMissing), when a RowDelta retry detects a duplicate
 // live data file path (ErrDuplicateDataFiles), or when a RowDelta deletion
 // vector's partition does not match its data file on the branch head
-// (ErrInvalidOperation).
+// (ErrInvalidOperation). An error that also matches ErrCommitThrottled means
+// the commit may have landed, so a new transaction could apply it twice.
 var ErrTransactionUnusable = errors.New("transaction cannot be committed again")
 
 // ErrWriteIORequired is returned by write paths when the table's file system
@@ -898,11 +905,15 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
 				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForExpiration)
 			}
-			if co.mayHaveLanded && landedSnapshots(fresh.metadata, updates) {
-				return nil, fmt.Errorf("%w: the throttled commit is in the refreshed table", ErrCommitLanded)
-			}
-			if fresh.snapshotHistoryRefsOnly && co.mayHaveLanded {
-				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForThrottle)
+			if co.mayHaveLanded {
+				landed, known := throttledCommitLanded(fresh.metadata, fresh.snapshotHistoryRefsOnly, co.branch, updates)
+				if landed {
+					return nil, fmt.Errorf("%w: the throttled commit is in the refreshed table", ErrCommitLanded)
+				}
+				if !known {
+					return nil, fmt.Errorf("%w: %w: %w", ErrTransactionUnusable, ErrCommitThrottled,
+						errSnapshotHistoryIncompleteForThrottle)
+				}
 			}
 			current, currentLoc = fresh.metadata, fresh.metadataLocation
 			currentRefsOnly = fresh.snapshotHistoryRefsOnly
@@ -1911,6 +1922,50 @@ func landedSnapshots(meta Metadata, updates []Update) bool {
 	}
 
 	return found
+}
+
+// throttledCommitLanded reports whether a throttled commit of updates is in
+// meta. known is false when a refs-only meta can't tell whether the commit
+// landed below a later snapshot on branch.
+func throttledCommitLanded(meta Metadata, refsOnly bool, branch string, updates []Update) (landed, known bool) {
+	if landedSnapshots(meta, updates) {
+		return true, true
+	}
+	added := make(map[int64]struct{})
+	var base *int64
+	for _, u := range updates {
+		if su, ok := u.(*addSnapshotUpdate); ok {
+			if len(added) == 0 {
+				base = su.Snapshot.ParentSnapshotID
+			}
+			added[su.Snapshot.SnapshotID] = struct{}{}
+		}
+	}
+	if len(added) == 0 || !refsOnly {
+		return false, true
+	}
+	// If the commit landed on branch, a walk down from the head meets its
+	// snapshot before the snapshot it was built on.
+	var id *int64
+	if head := meta.SnapshotByName(branch); head != nil {
+		id = &head.SnapshotID
+	}
+	for id != nil {
+		if base != nil && *id == *base {
+			return false, true
+		}
+		s := meta.SnapshotByID(*id)
+		if _, ok := added[*id]; ok {
+			// A loaded snapshot with this ID failed the manifest list check.
+			return s == nil, s == nil
+		}
+		if s == nil {
+			return false, false
+		}
+		id = s.ParentSnapshotID
+	}
+
+	return false, base == nil
 }
 
 // sameCommitManifestList reports whether two manifest lists

@@ -47,7 +47,8 @@ state. A failed validation surfaces as one of:
   paths in a new operation.
 - `table.ErrTransactionUnusable` — this transaction can't be committed again.
   If the error also matches `ErrCommitFailed`, retry in a new transaction from a
-  reloaded table.
+  reloaded table. If the error also matches `ErrCommitThrottled`, the commit
+  may have landed: do not build a new transaction before you check the table.
 
 ```go
 import (
@@ -61,6 +62,8 @@ _, err := txn.Commit(context.Background())
 switch {
 case errors.Is(err, table.ErrCommitLanded):
     // a throttled commit already landed: the work is done, do not rebuild it
+case errors.Is(err, table.ErrCommitThrottled) && errors.Is(err, table.ErrTransactionUnusable):
+    // the commit may have landed: check the table before you rebuild it
 case errors.Is(err, table.ErrDuplicateDataFiles):
     // choose different data file paths before building a new RowDelta
 case errors.Is(err, table.ErrTransactionUnusable) && errors.Is(err, table.ErrCommitFailed):
@@ -72,7 +75,7 @@ case errors.Is(err, table.ErrCommitFailed):
 case errors.Is(err, table.ErrCommitRejected):
     // the catalog wrote nothing: fix the cause, then call Commit again
 case errors.Is(err, table.ErrCommitThrottled):
-    // the commit may have landed: call Commit again to resume
+    // the commit may have landed: call Commit again on this transaction to resume
 }
 ```
 
@@ -89,10 +92,27 @@ which would apply it twice.
 `CleanupStagedFiles` keeps the staged files, so only orphan file removal
 deletes them, and it does not abort the transaction: `Commit` can still
 resume it. The resume loads the full snapshot history to find the landed
-snapshot. A REST catalog that can only load the refs fails the resume with
-`table.ErrTransactionUnusable` unless the landed snapshot is the branch head,
-because the commit may have landed below a peer's snapshot. If a peer expires the landed snapshot before
-the resume, the resume can't find it and commits the same changes again.
+snapshot. If the refreshed table holds only its refs, the resume walks down
+the parent IDs from the branch head:
+
+- If it gets to the staged snapshot ID, the commit landed: `Commit` fails with
+  `table.ErrCommitLanded`.
+- If it gets to the snapshot that the commit was built on first, or if the
+  commit adds no snapshot, the commit did not land and the resume commits.
+- If it gets to a snapshot that is not loaded, for example because two peers
+  committed on top, `Commit` fails with an error that matches both
+  `table.ErrTransactionUnusable` and `table.ErrCommitThrottled`. The commit
+  may have landed, so do not rebuild the operation from this error. Reload the
+  table with full snapshot history and look for the snapshot ID of
+  `Transaction.StagedTable` first.
+
+If a peer expires the landed snapshot before the resume, or resets the branch
+to the snapshot the commit was built on, the resume can't find it and commits
+the same changes again.
+
+A throttled `MultiTableTransaction.Commit` does not resume. It marks its
+transactions committed, so calling `Commit` again on them fails. Reload the
+tables and check whether the commit landed before you build new transactions.
 
 ## Isolation levels
 
