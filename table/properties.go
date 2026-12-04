@@ -206,6 +206,12 @@ const (
 	WriteDeleteTargetFileSizeBytesKey     = "write.delete.target-file-size-bytes"
 	WriteDeleteTargetFileSizeBytesDefault = 64 * 1024 * 1024 // 64 MB
 
+	// WriteFanoutMaxLiveWritersKey caps the partition writers a fanout write
+	// keeps open at once. The least recently used writer is closed to make
+	// room. A value <= 0 means no cap.
+	WriteFanoutMaxLiveWritersKey     = "write.fanout.max-live-writers"
+	WriteFanoutMaxLiveWritersDefault = 64
+
 	ParquetPageIndexEnabledKey      = internal.ParquetPageIndexEnabledKey
 	ParquetPageIndexEnabledDefault  = internal.ParquetPageIndexEnabledDefault
 	ParquetShredVariantsKey         = internal.ParquetShredVariantsKey

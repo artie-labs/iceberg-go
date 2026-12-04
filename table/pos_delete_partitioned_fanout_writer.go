@@ -110,19 +110,11 @@ func (p *positionDeletePartitionedFanoutWriter) processBatch(ctx context.Context
 		return
 	}
 
-	columns := batch.Columns()
-	filePathArray := columns[0].(*array.String)
-	rollingDataWriter, err := p.writerFor(writerCtx, filePathArray.ValueStr(0), dataFilesChannel)
-	if err != nil {
-		return err
-	}
+	filePath := batch.Column(0).(*array.String).ValueStr(0)
 
-	err = rollingDataWriter.Add(batch)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return addWithRetry(batch, func() (*RollingDataWriter, error) {
+		return p.writerFor(writerCtx, filePath, dataFilesChannel)
+	})
 }
 
 // writerFor returns the writer for the partition of filePath. Batches of one
