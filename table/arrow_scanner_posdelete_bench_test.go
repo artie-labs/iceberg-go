@@ -414,6 +414,41 @@ func BenchmarkGroupPosDeletesByFilePathSorted(b *testing.B) {
 			}
 		}
 	}
+
+	// 8 one-row runs, then one long run, repeated.
+	for _, longRun := range []int{1024, 4096} {
+		filePaths := make([]string, 0, numRows)
+		positions := make([]int64, numRows)
+		for i := 0; len(filePaths) < numRows; i++ {
+			name := fmt.Sprintf("s3://bucket/table/data/%07d.parquet", i)
+			count := 1
+			if i%9 == 8 {
+				count = longRun
+			}
+			for range min(count, numRows-len(filePaths)) {
+				filePaths = append(filePaths, name)
+			}
+		}
+		for i := range numRows {
+			positions[i] = int64(i)
+		}
+
+		posChunkArrs := makeInt64Chunks(mem, positions, posChunks)
+		posCol := arrow.NewChunked(arrow.PrimitiveTypes.Int64, posChunkArrs)
+		stringChunks := makeStringChunks(mem, filePaths, filePathChunks)
+		stringCol := arrow.NewChunked(arrow.BinaryTypes.String, stringChunks)
+
+		name := fmt.Sprintf("rows=%d/mixed=8x1+1x%d/layout=string/targets=none", numRows, longRun)
+		b.Run(name, func(b *testing.B) {
+			benchmarkGroupPosDeletesByFilePath(b, ctx, stringCol, posCol, groupPosDeletesForTargets(nil))
+		})
+
+		posCol.Release()
+		stringCol.Release()
+		for _, chunk := range append(posChunkArrs, stringChunks...) {
+			chunk.Release()
+		}
+	}
 }
 
 func groupPosDeletesForTargets(targets map[string]struct{}) func(context.Context, *arrow.Chunked, *arrow.Chunked) (map[string]*arrow.Chunked, error) {
