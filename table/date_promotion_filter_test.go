@@ -271,6 +271,21 @@ func TestTimestampFilterOnPartitionedDatePromotedTable(t *testing.T) {
 					_, err := tx.Commit(t.Context())
 					require.ErrorIs(t, err, table.ErrConflictingDataFiles)
 				})
+
+				t.Run("delete after the promotion conflicts with a date file from an append started before it", func(t *testing.T) {
+					tbl := newDateTable(t, &spec, nil, `[{"id": 1, "d": 19723}]`)
+					appendTx := tbl.NewTransaction()
+					rdr := rowsReader(t, tbl, `[{"id": 2, "d": 19723}]`)
+					defer rdr.Release()
+					require.NoError(t, appendTx.Append(t.Context(), rdr, nil))
+
+					tx := promoteDate(t, tbl, target.typ).NewTransaction()
+					require.NoError(t, tx.Delete(t.Context(), iceberg.LiteralPredicate(iceberg.OpEQ, d, midnight), nil))
+					_, err := appendTx.Commit(t.Context())
+					require.NoError(t, err)
+					_, err = tx.Commit(t.Context())
+					require.ErrorIs(t, err, table.ErrConflictingDataFiles)
+				})
 			})
 		}
 	}
