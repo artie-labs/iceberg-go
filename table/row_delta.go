@@ -158,8 +158,9 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // file path is repeated in this delta or remains live after a concurrent
 // snapshot adds it during retry (ErrDuplicateDataFiles), if an added delete
 // file is repeated in this delta (ErrDuplicateDeleteFiles: a regular delete
-// file path, a deletion vector's path, content offset and size, or one path
-// used by both a deletion vector and a regular delete file), if a position delete
+// file path, a deletion vector's path, content offset and size for different
+// referenced data files, or one path used by both a deletion vector and a
+// regular delete file), if a position delete
 // references a data file that an earlier transaction operation removed
 // (ErrDataFilesMissing), or if the table format version does not support
 // delete files.

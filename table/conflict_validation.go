@@ -158,7 +158,9 @@ var ErrDuplicateDataFiles = errors.New("duplicate data file path")
 
 // ErrDuplicateDeleteFiles is returned when a RowDelta adds the same delete
 // file twice: a regular delete file path, a deletion vector's path, content
-// offset and size, or one path as both a deletion vector and a regular delete file.
+// offset and size for different referenced data files, or one path as both a
+// deletion vector and a regular delete file. Two deletion vectors for the same
+// referenced data file get the one-DV-per-data-file error instead.
 var ErrDuplicateDeleteFiles = errors.New("duplicate delete file path")
 
 // ErrConflictingDeleteFiles is returned when a concurrent commit added
