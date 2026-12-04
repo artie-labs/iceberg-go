@@ -18,7 +18,9 @@
 package s3
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -27,7 +29,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -83,13 +87,92 @@ func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, 
 		opts = append(opts, config.WithHTTPClient(sharedS3HTTPClient(key, proxyURL, nil).buildable))
 	}
 
+	credsKey := s3CredsKey(props)
 	awscfg := new(aws.Config)
 	*awscfg, err = config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
 
+	own, ok := awscfg.Credentials.(*aws.CredentialsCache)
+	if ok && !remoteSigningEnabled(props) &&
+		!aws.IsCredentialsProvider(own, credentials.StaticCredentialsProvider{}) {
+		awscfg.Credentials = sharedCredentials{CredentialsCache: own, shared: sharedS3Credentials(credsKey, own)}
+	}
+
 	return awscfg, nil
+}
+
+// s3Creds holds one default-chain credentials cache per distinct setting, so
+// repeated LoadFS calls reuse expiring credentials from STS, IMDS or the
+// container endpoint instead of fetching them each time.
+var (
+	s3CredsMu sync.Mutex
+	s3Creds   = map[[32]byte]*aws.CredentialsCache{}
+)
+
+// sharedCredentials serves credentials that can expire from the shared cache,
+// which refreshes them. Credentials that never expire come from this call's
+// own cache, so a new LoadFS picks up a rotated key as it did before sharing.
+type sharedCredentials struct {
+	*aws.CredentialsCache
+	shared *aws.CredentialsCache
+}
+
+func (c sharedCredentials) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	creds, err := c.shared.Retrieve(ctx)
+	if err != nil || creds.CanExpire {
+		return creds, err
+	}
+
+	return c.CredentialsCache.Retrieve(ctx)
+}
+
+// s3CredsKey hashes everything the default credential chain depends on. It
+// hashes rather than stores the values so no secret is kept as a map key.
+func s3CredsKey(props map[string]string) [32]byte {
+	h := sha256.New()
+	for _, k := range []string{io.S3Region, io.S3ClientRegion, io.S3ProxyURI, io.S3ConnectTimeout} {
+		v, ok := props[k]
+		fmt.Fprintf(h, "%s=%t:%q\n", k, ok, v)
+	}
+
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "AWS_") {
+			env = append(env, kv)
+		}
+	}
+	slices.Sort(env)
+	for _, kv := range env {
+		fmt.Fprintf(h, "%q\n", kv)
+	}
+
+	cfgFile := cmp.Or(os.Getenv("AWS_CONFIG_FILE"), config.DefaultSharedConfigFilename())
+	credsFile := cmp.Or(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), config.DefaultSharedCredentialsFilename())
+	for _, f := range []string{cfgFile, credsFile} {
+		var mtime, size int64
+		if fi, err := os.Stat(f); err == nil {
+			mtime, size = fi.ModTime().UnixNano(), fi.Size()
+		}
+		fmt.Fprintf(h, "%q:%d:%d\n", f, mtime, size)
+	}
+
+	return [32]byte(h.Sum(nil))
+}
+
+func sharedS3Credentials(key [32]byte, p *aws.CredentialsCache) *aws.CredentialsCache {
+	s3CredsMu.Lock()
+	defer s3CredsMu.Unlock()
+	if shared, ok := s3Creds[key]; ok {
+		return shared
+	}
+	if len(s3Creds) >= 64 {
+		clear(s3Creds)
+	}
+	s3Creds[key] = p
+
+	return p
 }
 
 type s3HTTPClientKey struct {
