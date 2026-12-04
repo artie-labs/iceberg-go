@@ -81,6 +81,7 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 		{"Int64_Clustered", "int64", 64, true},
 		{"Float64_Fallback", "float64", 64, false},
 		{"TimestampDay_64", "timestamp", 64, false},
+		{"TimestampDay_Clustered", "timestamp", 64, true},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
