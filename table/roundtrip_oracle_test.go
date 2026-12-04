@@ -789,6 +789,10 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 		table.WriteDeleteModeKey:      table.WriteModeMergeOnRead,
 		table.ParquetRowGroupLimitKey: "5",
 	}
+	if seed%2 == 0 { // even seeds merge manifests on every append, delete manifests included
+		props[table.ManifestMergeEnabledKey] = "true"
+		props[table.ManifestMinMergeCountKey] = "2"
+	}
 	tbl, err := e.cat.CreateTable(e.ctx, ident, iceberg.NewSchema(0, fields...), catalog.WithProperties(props))
 	if err != nil {
 		return fail("create: %v", err)
