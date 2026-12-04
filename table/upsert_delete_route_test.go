@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"iter"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
@@ -93,6 +95,16 @@ func upsertBatch(t *testing.T, tbl *table.Table, keys, rows []int64, data string
 func commitUpsertBatch(t *testing.T, tbl *table.Table, keys, rows []int64, data string) *table.Table {
 	t.Helper()
 	tbl, err := upsertBatch(t, tbl, keys, rows, data).Commit(t.Context())
+	require.NoError(t, err)
+
+	return tbl
+}
+
+func commitKeyDeletes(t *testing.T, tbl *table.Table, fieldIDs []int, keys iter.Seq2[arrow.RecordBatch, error]) *table.Table {
+	t.Helper()
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.CommitEqualityDeletes(t.Context(), fieldIDs, keys, nil))
+	tbl, err := tx.Commit(t.Context())
 	require.NoError(t, err)
 
 	return tbl
@@ -244,10 +256,7 @@ func TestUpsertDeleteRoute(t *testing.T) {
 		require.NoError(t, err)
 		keys, release := makeEqDeleteRecords(t, keySc, `[{"data": "seed"}, {"data": null}]`)
 		defer release()
-		tx := tbl.NewTransaction()
-		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{2}, keys, nil))
-		tbl, err = tx.Commit(t.Context())
-		require.NoError(t, err)
+		tbl = commitKeyDeletes(t, tbl, []int{2}, keys)
 		assert.Equal(t, "added-equality-delete-files", upsertDeleteKind(tbl, 1))
 		assert.Empty(t, upsertRowsByID(t, tbl))
 	})
@@ -262,10 +271,7 @@ func TestUpsertDeleteRoute(t *testing.T) {
 		require.NoError(t, err)
 		keys, release := makeEqDeleteRecords(t, keySc, `[{"id": 2}]`)
 		defer release()
-		tx := tbl.NewTransaction()
-		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
-		tbl, err = tx.Commit(t.Context())
-		require.NoError(t, err)
+		tbl = commitKeyDeletes(t, tbl, []int{1}, keys)
 		assert.Equal(t, "added-equality-delete-files", upsertDeleteKind(tbl, 1))
 	})
 
@@ -366,10 +372,7 @@ func TestUpsertDeleteRoute(t *testing.T) {
 		require.NoError(t, err)
 		keys, release := makeEqDeleteRecords(t, keySc, `[{"pk": 2}]`)
 		defer release()
-		tx = tbl.NewTransaction()
-		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
-		tbl, err = tx.Commit(t.Context())
-		require.NoError(t, err)
+		tbl = commitKeyDeletes(t, tbl, []int{1}, keys)
 		assert.Equal(t, "added-position-delete-files", upsertDeleteKind(tbl, 1))
 		_, itr, err := tbl.Scan(table.WithSelectedFields("pk")).ToArrowRecords(t.Context())
 		require.NoError(t, err)
@@ -389,10 +392,7 @@ func TestUpsertDeleteRoute(t *testing.T) {
 		// The IN filters also match {3, seed}; the matcher must keep it.
 		keys, release := makeEqDeleteRecords(t, keySc, `[{"id": 2, "data": "seed"}, {"id": 3, "data": "other"}]`)
 		defer release()
-		tx := tbl.NewTransaction()
-		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1, 2}, keys, nil))
-		tbl, err = tx.Commit(t.Context())
-		require.NoError(t, err)
+		tbl = commitKeyDeletes(t, tbl, []int{1, 2}, keys)
 		assert.Equal(t, "added-position-delete-files", upsertDeleteKind(tbl, 1))
 		rows := upsertRowsByID(t, tbl)
 		assert.Len(t, rows, 9)
