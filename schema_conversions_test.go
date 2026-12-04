@@ -211,12 +211,23 @@ func TestPartitionTypeToAvroSchemaDuplicateNamedTypes(t *testing.T) {
 				{ID: 2, Name: "b", Type: DecimalType{precision: 10, scale: 2}, Required: false},
 			}},
 		},
+		{
+			"two decimal fields different precision",
+			&StructType{FieldList: []NestedField{
+				{ID: 1, Name: "a", Type: DecimalType{precision: 10, scale: 2}, Required: false},
+				{ID: 2, Name: "b", Type: DecimalType{precision: 12, scale: 2}, Required: false},
+			}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := partitionTypeToAvroSchema(tc.ptyp)
 			require.NoError(t, err)
 			require.NotNil(t, s)
+			for _, v := range []int{2, 3} {
+				_, err := internal.NewManifestEntrySchema(s, v)
+				require.NoError(t, err)
+			}
 		})
 	}
 }

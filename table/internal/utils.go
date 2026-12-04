@@ -464,6 +464,11 @@ type statsAggregator[T iceberg.LiteralType] struct {
 
 func newStatAgg[T iceberg.LiteralType](typ iceberg.PrimitiveType, trunc int) StatsAgg {
 	var z T
+	switch typ.(type) {
+	case iceberg.StringType, iceberg.BinaryType:
+	default:
+		trunc = 0
+	}
 
 	return &statsAggregator[T]{
 		primitiveType: typ,

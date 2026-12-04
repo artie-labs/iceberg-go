@@ -99,6 +99,9 @@ const (
 	ParquetDictEnabledDefault                 = true
 	ParquetDictEncodingColumnEnabledKeyPrefix = "write.parquet.dict-encoding-enabled.column"
 
+	ParquetPageIndexEnabledKey     = "write.parquet.page-index.enabled"
+	ParquetPageIndexEnabledDefault = true
+
 	ParquetShredVariantsKey     = "write.parquet.shred-variants"
 	ParquetShredVariantsDefault = false
 	// Rows buffered per file to infer shredding (held per open partition writer).
@@ -107,6 +110,12 @@ const (
 
 	ParquetBatchSizeKey     = "read.parquet.batch-size"
 	ParquetBatchSizeDefault = 1 << 17 // 131072 rows
+
+	// Reserves each string/binary batch buffer up front from column chunk
+	// sizes. Off by default: buffers are not shrunk, so a short last batch
+	// keeps the full-batch reservation.
+	ParquetPreallocBinaryKey     = "read.parquet.prealloc-binary.enabled"
+	ParquetPreallocBinaryDefault = false
 )
 
 type parquetFormat struct{}
@@ -401,6 +410,12 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		dictEnabled = javaBool(val)
 	}
 	writerProps = append(writerProps, parquet.WithDictionaryDefault(dictEnabled))
+
+	pageIndexEnabled := ParquetPageIndexEnabledDefault
+	if val, ok := props[ParquetPageIndexEnabledKey]; ok {
+		pageIndexEnabled = javaBool(val)
+	}
+	writerProps = append(writerProps, parquet.WithPageIndexEnabled(pageIndexEnabled))
 
 	// Dictionary overrides use physical Parquet paths. Table writers resolve
 	// Bloom filter and statistics settings from logical names before building these properties.
@@ -1657,37 +1672,18 @@ type decAsIntAgg[T int32 | int64] struct {
 	*statsAggregator[T]
 }
 
-func (s *decAsIntAgg[T]) MinAsBytes() ([]byte, error) {
-	if s.curMin == nil {
+func (s *decAsIntAgg[T]) MinAsBytes() ([]byte, error) { return s.decimalBytes(s.curMin) }
+func (s *decAsIntAgg[T]) MaxAsBytes() ([]byte, error) { return s.decimalBytes(s.curMax) }
+
+func (s *decAsIntAgg[T]) decimalBytes(v iceberg.TypedLiteral[T]) ([]byte, error) {
+	if v == nil {
 		return nil, nil
 	}
 
-	lit := iceberg.DecimalLiteral(iceberg.Decimal{
-		Val:   decimal128.FromI64(int64(s.curMin.Value())),
+	return s.toBytes(iceberg.DecimalLiteral(iceberg.Decimal{
+		Val:   decimal128.FromI64(int64(v.Value())),
 		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
-	})
-	if s.truncLen > 0 {
-		return s.toBytes((&iceberg.TruncateTransform{Width: s.truncLen}).
-			Apply(iceberg.Optional[iceberg.Literal]{Valid: true, Val: lit}).Val)
-	}
-
-	return s.toBytes(lit)
-}
-
-func (s *decAsIntAgg[T]) MaxAsBytes() ([]byte, error) {
-	if s.curMax == nil {
-		return nil, nil
-	}
-
-	lit := iceberg.DecimalLiteral(iceberg.Decimal{
-		Val:   decimal128.FromI64(int64(s.curMax.Value())),
-		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
-	})
-	if s.truncLen <= 0 {
-		return s.toBytes(lit)
-	}
-
-	return nil, fmt.Errorf("%s cannot be truncated for upper bound", s.primitiveType)
+	}))
 }
 
 type wrappedBinaryStats struct {
@@ -3314,8 +3310,9 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	coalescer, _ := src.(*coalescingReader)
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
-		Parallel:  true,
-		BatchSize: int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		Parallel:           true,
+		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		PreAllocBinaryData: props.GetBool(ParquetPreallocBinaryKey, ParquetPreallocBinaryDefault),
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {
