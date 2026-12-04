@@ -1371,3 +1371,63 @@ func TestEvaluatorSignedZeroPredicates(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslateColumnNamesPromotedDate(t *testing.T) {
+	const (
+		day      = int64(19723)
+		usPerDay = int64(86_400_000_000)
+		nsPerDay = usPerDay * 1000
+	)
+	ts := iceberg.Reference("ts")
+	midnight := iceberg.Timestamp(day * usPerDay)
+	noon := iceberg.Timestamp(day*usPerDay + usPerDay/2)
+	tomorrow := iceberg.Timestamp((day + 1) * usPerDay)
+	preEpochNoon := iceberg.Timestamp(-3*usPerDay + usPerDay/2)
+	dateRow := rowOf(iceberg.Date(day))
+
+	tests := []struct {
+		name string
+		typ  iceberg.Type
+		expr iceberg.BooleanExpression
+		row  rowTester
+		want bool
+	}{
+		{"less than noon", iceberg.PrimitiveTypes.Timestamp, iceberg.LessThan(ts, noon), dateRow, true},
+		{"less than midnight", iceberg.PrimitiveTypes.Timestamp, iceberg.LessThan(ts, midnight), dateRow, false},
+		{"less than or equal noon", iceberg.PrimitiveTypes.Timestamp, iceberg.LessThanEqual(ts, noon), dateRow, true},
+		{"greater than noon", iceberg.PrimitiveTypes.Timestamp, iceberg.GreaterThan(ts, noon), dateRow, false},
+		{"greater than or equal noon", iceberg.PrimitiveTypes.Timestamp, iceberg.GreaterThanEqual(ts, noon), dateRow, false},
+		{"greater than or equal midnight", iceberg.PrimitiveTypes.Timestamp, iceberg.GreaterThanEqual(ts, midnight), dateRow, true},
+		{"equal noon", iceberg.PrimitiveTypes.Timestamp, iceberg.EqualTo(ts, noon), dateRow, false},
+		{"equal midnight", iceberg.PrimitiveTypes.Timestamp, iceberg.EqualTo(ts, midnight), dateRow, true},
+		{"not equal noon", iceberg.PrimitiveTypes.Timestamp, iceberg.NotEqualTo(ts, noon), dateRow, true},
+		{"in noon or tomorrow", iceberg.PrimitiveTypes.Timestamp, iceberg.IsIn(ts, noon, tomorrow), dateRow, false},
+		{"in noon or tomorrow on tomorrow", iceberg.PrimitiveTypes.Timestamp, iceberg.IsIn(ts, noon, tomorrow), rowOf(iceberg.Date(day + 1)), true},
+		{"not in noon", iceberg.PrimitiveTypes.Timestamp, iceberg.NotIn(ts, noon, noon+1), dateRow, true},
+		{"less than noon before epoch", iceberg.PrimitiveTypes.Timestamp, iceberg.LessThan(ts, preEpochNoon), rowOf(iceberg.Date(-3)), true},
+		{
+			"timestamp_ns less than noon", iceberg.PrimitiveTypes.TimestampNs,
+			iceberg.LessThan(ts, iceberg.TimestampNano(day*nsPerDay+nsPerDay/2)), dateRow, true,
+		},
+	}
+
+	fileSchema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Date})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tableSchema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "ts", Type: tt.typ})
+			bound, err := iceberg.BindExpr(tableSchema, tt.expr, true)
+			require.NoError(t, err)
+
+			translated, err := iceberg.TranslateColumnNames(bound, fileSchema)
+			require.NoError(t, err)
+			rewritten, err := iceberg.RewriteNotExpr(translated)
+			require.NoError(t, err)
+
+			eval, err := iceberg.ExpressionEvaluator(fileSchema, rewritten, true)
+			require.NoError(t, err)
+			got, err := eval(tt.row)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
