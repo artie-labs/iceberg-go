@@ -236,7 +236,9 @@ func LiteralFromBytes(typ Type, data []byte) (Literal, error) {
 	case TimestampType, TimestampTzType:
 		// Old date bounds retain their 4-byte encoding after promotion to timestamp.
 		if _, ok := t.(TimestampType); ok && len(data) == 4 {
-			return TimestampLiteral(daysToUnits(data, 86_400_000_000)), nil
+			v, err := daysToUnits(t, data, 86_400_000_000)
+
+			return TimestampLiteral(v), err
 		}
 
 		var v TimestampLiteral
@@ -245,7 +247,9 @@ func LiteralFromBytes(typ Type, data []byte) (Literal, error) {
 		return v, err
 	case TimestampTzNsType, TimestampNsType:
 		if _, ok := t.(TimestampNsType); ok && len(data) == 4 {
-			return TimestampNsLiteral(daysToUnits(data, 86_400_000_000_000)), nil
+			v, err := daysToUnits(t, data, 86_400_000_000_000)
+
+			return TimestampNsLiteral(v), err
 		}
 
 		var v TimestampNsLiteral
@@ -262,18 +266,15 @@ func LiteralFromBytes(typ Type, data []byte) (Literal, error) {
 	return nil, fmt.Errorf("%w: unsupported type %s", ErrType, typ)
 }
 
-// daysToUnits converts a 4-byte date bound to units since epoch. Values out of
-// int64 range saturate, which keeps bound comparisons conservative.
-func daysToUnits(data []byte, unitsPerDay int64) int64 {
+// daysToUnits converts a 4-byte date bound to units since epoch. A date that
+// the type cannot hold returns ErrBoundOutOfRange, so callers can drop the bound.
+func daysToUnits(typ Type, data []byte, unitsPerDay int64) (int64, error) {
 	days := int64(int32(binary.LittleEndian.Uint32(data)))
 	if v, ok := mulNoOverflow(days, unitsPerDay); ok {
-		return v
-	}
-	if days < 0 {
-		return math.MinInt64
+		return v, nil
 	}
 
-	return math.MaxInt64
+	return 0, fmt.Errorf("%w: date %d as %s", ErrBoundOutOfRange, days, typ)
 }
 
 // convenience to avoid repreating this pattern for primitive types

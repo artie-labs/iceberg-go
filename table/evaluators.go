@@ -105,7 +105,7 @@ func (m *manifestEvalVisitor) Eval(manifest iceberg.ManifestFile) (bool, error) 
 	}
 
 	result, err := iceberg.VisitExprEvaluator(ev.partitionFilter, &ev)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightMatch, nil
 	}
 
@@ -1129,7 +1129,7 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 	}
 
 	result, err := iceberg.VisitExprEvaluator(m.expr, m)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightMatch, nil
 	}
 
@@ -1228,7 +1228,7 @@ func (m *inclusiveMetricsEval) eval(file iceberg.DataFile, fieldIDs []int) (bool
 
 	result, err := iceberg.VisitExprEvaluator(m.expr, &ev)
 	iceberginternal.ReleaseStatsScratch(scratch)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightMatch, nil
 	}
 
@@ -1974,7 +1974,7 @@ func (m *strictMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
 	ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
 
 	result, err := iceberg.VisitExprEvaluator(m.expr, &ev)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightNotMatch, nil
 	}
 

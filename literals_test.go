@@ -2014,16 +2014,19 @@ func TestLiteralFromBytesPromotedDate(t *testing.T) {
 		assert.Equal(t, iceberg.TimestampNsLiteral(19723*86_400_000_000_000), lit)
 	})
 
-	t.Run("timestamp_ns saturates after 2262", func(t *testing.T) {
-		lit, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampNs, dateBytes(t, 2932896))
-		require.NoError(t, err)
-		assert.Equal(t, iceberg.TimestampNsLiteral(math.MaxInt64), lit)
+	t.Run("timestamp_ns out of range after 2262", func(t *testing.T) {
+		_, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampNs, dateBytes(t, 2932896))
+		require.ErrorIs(t, err, iceberg.ErrBoundOutOfRange)
 	})
 
-	t.Run("timestamp_ns saturates before 1677", func(t *testing.T) {
-		lit, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampNs, dateBytes(t, -2932896))
-		require.NoError(t, err)
-		assert.Equal(t, iceberg.TimestampNsLiteral(math.MinInt64), lit)
+	t.Run("timestamp_ns out of range before 1677", func(t *testing.T) {
+		_, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampNs, dateBytes(t, -2932896))
+		require.ErrorIs(t, err, iceberg.ErrBoundOutOfRange)
+	})
+
+	t.Run("timestamp out of range", func(t *testing.T) {
+		_, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.Timestamp, dateBytes(t, math.MaxInt32))
+		require.ErrorIs(t, err, iceberg.ErrBoundOutOfRange)
 	})
 
 	t.Run("timestamptz still needs 8 bytes", func(t *testing.T) {
