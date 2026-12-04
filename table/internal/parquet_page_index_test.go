@@ -74,16 +74,6 @@ func pageIndexBatch(mem memory.Allocator) arrow.RecordBatch {
 	return b.NewRecordBatch()
 }
 
-func pageIndexProps(extra iceberg.Properties) iceberg.Properties {
-	props := iceberg.Properties{
-		ParquetPageSizeBytesKey: "1024",
-		ParquetDictEnabledKey:   "false",
-	}
-	maps.Copy(props, extra)
-
-	return props
-}
-
 func writePageIndexFile(tb testing.TB, fs iceio.WriteFileIO, sc *iceberg.Schema, props iceberg.Properties, batch arrow.RecordBatch) iceberg.DataFile {
 	tb.Helper()
 	names, err := iceberg.IndexByName(sc)
@@ -118,8 +108,10 @@ func TestParquetWriterPageIndex(t *testing.T) {
 	defer batch.Release()
 
 	open := func(t *testing.T, extra iceberg.Properties) *file.Reader {
+		props := iceberg.Properties{ParquetPageSizeBytesKey: "1024", ParquetDictEnabledKey: "false"}
+		maps.Copy(props, extra)
 		fs := iceio.NewMemFS()
-		df := writePageIndexFile(t, fs, pageIndexSchema, pageIndexProps(extra), batch)
+		df := writePageIndexFile(t, fs, pageIndexSchema, props, batch)
 		input, err := fs.Open(context.Background(), df.FilePath())
 		require.NoError(t, err)
 		t.Cleanup(func() { input.Close() })
