@@ -1725,6 +1725,10 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		require.ErrorIs(t, err, throttled)
 		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
 		assertLandedReadable(t, cat.metadata, wfs, dataPath)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded, "cleanup after a throttle must keep the transaction resumable")
+		assert.Equal(t, 1, cat.commits)
 	})
 
 	t.Run("resume does not commit again", func(t *testing.T) {
@@ -1857,6 +1861,22 @@ func TestTransactionCommit_ThrottledCommitThatDidNotLand(t *testing.T) {
 		require.ErrorIs(t, err, ErrCommitThrottled)
 		_, err = tx.Commit(t.Context())
 		require.NoError(t, err)
+		assert.Len(t, cat.metadata.Snapshots(), len(f.h0.Snapshots())+1)
+		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
+			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f4.parquet")
+	})
+
+	t.Run("resume after cleanup commits once", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err, "cleanup after a throttle must keep the transaction resumable")
 		assert.Len(t, cat.metadata.Snapshots(), len(f.h0.Snapshots())+1)
 		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
 			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f4.parquet")

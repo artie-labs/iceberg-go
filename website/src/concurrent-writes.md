@@ -87,7 +87,8 @@ applied the commit. Calling `Commit` again resumes it, and fails with
 snapshot. The transaction is then committed: do not rebuild the operation,
 which would apply it twice.
 `CleanupStagedFiles` keeps the staged files, so only orphan file removal
-deletes them. The resume loads the full snapshot history to find the landed
+deletes them, and it does not abort the transaction: `Commit` can still
+resume it. The resume loads the full snapshot history to find the landed
 snapshot. A REST catalog that can only load the refs fails the resume with
 `table.ErrTransactionUnusable` unless the landed snapshot is the branch head,
 because the commit may have landed below a peer's snapshot. If a peer expires the landed snapshot before

@@ -2928,7 +2928,8 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 // unknown, t.committed is true and CleanupStagedFiles is a no-op so referenced files are never removed. Calling
 // CleanupStagedFiles marks the transaction aborted so it cannot be committed afterwards; if resolving FileIO or
 // removing a subset of files fails, the unremoved paths remain tracked so a retry with a fresh context can complete
-// cleanup. After a commit failed with ErrCommitThrottled, it deletes nothing, since that commit may have landed.
+// cleanup. After a commit failed with ErrCommitThrottled, it deletes nothing and does not abort the transaction,
+// since that commit may have landed: a later Commit still resumes, or returns ErrCommitLanded.
 func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
@@ -2939,12 +2940,13 @@ func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 
 		return nil
 	}
-	t.aborted = true
-	keep := t.mayHaveLanded
-	t.mx.Unlock()
-	if keep {
+	if t.mayHaveLanded {
+		t.mx.Unlock()
+
 		return nil
 	}
+	t.aborted = true
+	t.mx.Unlock()
 
 	t.stagedMu.Lock()
 	paths := t.stagedFiles
