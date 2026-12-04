@@ -19,9 +19,11 @@ package table
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,7 +57,9 @@ func isDeleteManifest(name string) bool { return strings.Contains(name, "/metada
 // deleteOverlapTable builds a v3 table whose data manifest i holds files
 // i-a and i-b at sequence 1. Delete manifest j holds, at sequence 2, a
 // position delete for j-a, a deletion vector for j-b and an equality delete.
-func deleteOverlapTable(t testing.TB, dataManifests, deleteManifests int, onOpen func(context.Context, string) error) *Table {
+func deleteOverlapTable(
+	t testing.TB, dataManifests, deleteManifests int, onOpen func(context.Context, string) error, opts ...Option,
+) *Table {
 	t.Helper()
 	ctx := context.Background()
 	fs := iceio.NewMemFS()
@@ -80,6 +84,7 @@ func deleteOverlapTable(t testing.TB, dataManifests, deleteManifests int, onOpen
 		for _, entry := range entries {
 			require.NoError(t, writer.Add(entry))
 		}
+		require.NoError(t, writer.Close())
 		manifest, err := writer.ToManifestFile(path, int64(buf.Len()), iceberg.WithManifestFileContent(content))
 		require.NoError(t, err)
 		require.NoError(t, fs.WriteFile(ctx, path, buf.Bytes()))
@@ -133,7 +138,7 @@ func deleteOverlapTable(t testing.TB, dataManifests, deleteManifests int, onOpen
 	hooked := &openHookIO{IO: fs, onOpen: onOpen}
 
 	return New(Identifier{"db", "tbl"}, metadata, "metadata.json",
-		func(context.Context) (iceio.IO, error) { return hooked, nil }, nil)
+		func(context.Context) (iceio.IO, error) { return hooked, nil }, nil, opts...)
 }
 
 func taskDeletes(tasks []FileScanTask) []string {
@@ -186,43 +191,75 @@ func TestPlanFilesStartsDataManifestReadsDuringDeletePhase(t *testing.T) {
 }
 
 func TestPlanFilesDataManifestPrefetchMatchesSerialPlan(t *testing.T) {
-	var mu sync.Mutex
-	opens := map[string]int{}
-	tbl := deleteOverlapTable(t, 8, 2, func(_ context.Context, name string) error {
-		if isDataManifest(name) || isDeleteManifest(name) {
+	data0 := deleteOverlapLocation + "/metadata/data-0.avro"
+	// failFirstOpen fails the first open of that manifest, which is its prefetch.
+	newTable := func(t *testing.T, failFirstOpen string, opts ...Option) (*Table, func() map[string]int) {
+		var mu sync.Mutex
+		opens := map[string]int{}
+		tbl := deleteOverlapTable(t, 8, 2, func(_ context.Context, name string) error {
+			if !isDataManifest(name) && !isDeleteManifest(name) {
+				return nil
+			}
 			mu.Lock()
+			defer mu.Unlock()
 			opens[name]++
-			mu.Unlock()
+			if name == failFirstOpen && opens[name] == 1 {
+				return errors.New("prefetch open failed")
+			}
+
+			return nil
+		}, opts...)
+
+		return tbl, func() map[string]int {
+			mu.Lock()
+			defer mu.Unlock()
+			out := maps.Clone(opens)
+			clear(opens)
+
+			return out
 		}
-
-		return nil
-	})
-
-	plan := func(t *testing.T, concurrency int) []string {
-		mu.Lock()
-		clear(opens)
-		mu.Unlock()
+	}
+	plan := func(t *testing.T, tbl *Table, concurrency int) []string {
 		tasks, err := tbl.Scan(WithMaxConcurrency(concurrency)).PlanFiles(t.Context())
 		require.NoError(t, err)
-		mu.Lock()
-		defer mu.Unlock()
-		require.Len(t, opens, 10)
-		for name, n := range opens {
-			require.Equal(t, 1, n, name)
-		}
 
 		return taskDeletes(tasks)
 	}
+	requireOpens := func(t *testing.T, opens map[string]int, want map[string]int) {
+		require.Len(t, opens, 10)
+		for name, n := range opens {
+			require.Equal(t, cmp.Or(want[name], 1), n, name)
+		}
+	}
 
-	serial := plan(t, 1)
-	require.Len(t, serial, 16)
-	joined := strings.Join(serial, "\n")
-	require.Contains(t, joined, "pos-1.parquet")
-	require.Contains(t, joined, "dv-1.puffin")
-	require.Contains(t, joined, "eq-1.parquet")
+	var serial []string
+	t.Run("serial", func(t *testing.T) {
+		tbl, opens := newTable(t, "")
+		serial = plan(t, tbl, 1)
+		requireOpens(t, opens(), nil)
+		require.Len(t, serial, 16)
+		joined := strings.Join(serial, "\n")
+		require.Contains(t, joined, "pos-1.parquet")
+		require.Contains(t, joined, "dv-1.puffin")
+		require.Contains(t, joined, "eq-1.parquet")
+	})
 	for _, concurrency := range []int{4, 8} {
 		t.Run(fmt.Sprintf("concurrency_%d", concurrency), func(t *testing.T) {
-			require.Equal(t, serial, plan(t, concurrency))
+			tbl, opens := newTable(t, "")
+			require.Equal(t, serial, plan(t, tbl, concurrency))
+			requireOpens(t, opens(), nil)
+		})
+		t.Run(fmt.Sprintf("concurrency_%d_content_cache", concurrency), func(t *testing.T) {
+			tbl, opens := newTable(t, "", WithSavedConfig(iceberg.Properties{IOManifestCacheEnabledKey: "true"}))
+			require.Equal(t, serial, plan(t, tbl, concurrency))
+			requireOpens(t, opens(), nil)
+			require.Equal(t, serial, plan(t, tbl, concurrency))
+			require.Empty(t, opens())
+		})
+		t.Run(fmt.Sprintf("concurrency_%d_prefetch_error_falls_back", concurrency), func(t *testing.T) {
+			tbl, opens := newTable(t, data0)
+			require.Equal(t, serial, plan(t, tbl, concurrency))
+			requireOpens(t, opens(), map[string]int{data0: 2})
 		})
 	}
 }
