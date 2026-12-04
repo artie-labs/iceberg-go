@@ -264,3 +264,40 @@ func feedGatedWriters(b *testing.B, sc *arrow.Schema, budget string, partitions,
 
 	return peak
 }
+
+// BenchmarkQueuedBytesBudgetSlicedInput feeds zero-copy slices of one large
+// batch, as array.NewTableReader does for big table chunks. Each slice
+// weighs as its whole parent, so this measures the throughput cost of that.
+func BenchmarkQueuedBytesBudgetSlicedInput(b *testing.B) {
+	const partitions, parentRows, sliceRows = 4, 32 << 20, 64 << 10
+	sc := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	bldr := array.NewInt64Builder(memory.DefaultAllocator)
+	defer bldr.Release()
+	bldr.Reserve(parentRows)
+	for i := range parentRows {
+		bldr.UnsafeAppend(int64(i))
+	}
+	col := bldr.NewArray()
+	parent := array.NewRecordBatch(sc, []arrow.Array{col}, parentRows)
+	col.Release()
+	defer parent.Release()
+
+	for _, budget := range []string{"0", strconv.Itoa(WriteMaxQueuedBytesDefault)} {
+		b.Run("budget_"+budget, func(b *testing.B) {
+			for b.Loop() {
+				factory, _ := newTestWriterFactory(b, filepath.ToSlash(b.TempDir()), sc, 1<<30,
+					iceberg.Properties{WriteMaxQueuedBytesKey: budget})
+				out := make(chan iceberg.DataFile, partitions)
+				for i := range parentRows / sliceRows {
+					w, err := factory.getOrCreateRollingDataWriter(context.Background(), strconv.Itoa(i%partitions), nil, out, factory.currentSpec)
+					require.NoError(b, err)
+					slice := parent.NewSlice(int64(i*sliceRows), int64((i+1)*sliceRows))
+					err = w.Add(slice)
+					slice.Release()
+					require.NoError(b, err)
+				}
+				require.NoError(b, factory.closeAll())
+			}
+		})
+	}
+}

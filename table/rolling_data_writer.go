@@ -767,9 +767,9 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		}
 		// The budget bounds the queue only, so release it at dequeue: a
 		// shredding writer can hold converted batches until its buffer fills.
+		r.releaseQueued(item.n)
 		converted, err := projection.project(r.ctx, item.rec)
 		item.rec.Release()
-		r.releaseQueued(item.n)
 		if err != nil {
 			r.sendError(err)
 

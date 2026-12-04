@@ -1267,6 +1267,7 @@ func (s *RollingDataWriterTestSuite) TestConcurrentAddDuringStreamErrorLeaksNoth
 	checked := s.mem.(*memory.CheckedAllocator)
 	s.Require().Zero(checked.CurrentAlloc(),
 		"no record may be stranded when a send completes after stream's shutdown drain")
+	s.True(factory.queueBudget.TryAcquire(WriteMaxQueuedBytesDefault), "all budget returned")
 }
 
 func (s *RollingDataWriterTestSuite) TestCloseAllFinalizesWritersConcurrently() {
