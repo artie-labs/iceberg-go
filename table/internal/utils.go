@@ -265,6 +265,18 @@ func (d *DataFileStatistics) partitionValueWithSourceType(field iceberg.Partitio
 	return lowerT.Val.Any()
 }
 
+// mayHaveNonNullValues reports whether the file has the column but its stats
+// cannot show that every value is null.
+func (d *DataFileStatistics) mayHaveNonNullValues(fieldID int) bool {
+	values, ok := d.ValueCounts[fieldID]
+	if !ok || values == 0 {
+		return false
+	}
+	nulls, ok := d.NullValueCounts[fieldID]
+
+	return !ok || nulls < values
+}
+
 // DataFileOpts groups the fields needed to finalize a DataFile from
 // DataFileStatistics. Collapsing the former positional arguments into a
 // struct keeps call sites readable and makes future additions source-
@@ -306,8 +318,12 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 				// prioritizing caller-supplied value.
 				fieldIDToPartitionData[field.FieldID] = partitionVal
 			case field.Transform.PreservesOrder() && sourceFieldFound:
-				fieldIDToPartitionData[field.FieldID] = d.partitionValueWithSourceType(
-					field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
+				val := d.partitionValueWithSourceType(field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
+				if val == nil && d.mayHaveNonNullValues(field.FirstSourceID()) {
+					panic(fmt.Errorf("%w: cannot infer partition value for field %q (id %d): stats do not prove the source column is all null",
+						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
+				}
+				fieldIDToPartitionData[field.FieldID] = val
 			case field.Transform.PreservesOrder():
 				// Preserve the existing error path for an invalid schema. This branch
 				// is not part of the valid hot path because sourceFieldFound is false.
