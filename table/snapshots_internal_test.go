@@ -88,12 +88,12 @@ func TestSnapshotSummaryCollectorWithPartition(t *testing.T) {
 
 	ssc.setPartitionSummaryLimit(10)
 	assert.Equal(t, iceberg.Properties{
-		"added-files-size":        "1234",
-		"removed-files-size":      "5555",
-		"added-data-files":        "1",
-		"deleted-data-files":      "2",
-		"added-records":           "100",
-		"deleted-records":         "300",
+		"added-files-size":             "1234",
+		"removed-files-size":           "5555",
+		"added-data-files":             "1",
+		"deleted-data-files":           "2",
+		"added-records":                "100",
+		"deleted-records":              "300",
 		"changed-partition-count":      "2",
 		"partition-summaries-included": "true",
 		"partitions.int_field=1":       "added-data-files=1,added-files-size=1234,added-records=100,deleted-data-files=1,deleted-records=100,removed-files-size=1234",
