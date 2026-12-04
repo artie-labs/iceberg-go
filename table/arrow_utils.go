@@ -1734,8 +1734,7 @@ func (a *arrowStatsCollector) primitiveCollector(dt iceberg.PrimitiveType, isNes
 	metMode := a.resolveColumnMetricsMode(colName)
 
 	switch dt.(type) {
-	case iceberg.StringType:
-	case iceberg.BinaryType:
+	case iceberg.StringType, iceberg.BinaryType, iceberg.FixedType:
 	default:
 		if metMode.Typ == tblutils.MetricModeTruncate {
 			metMode = tblutils.MetricsMode{Typ: tblutils.MetricModeFull, Len: 0}
