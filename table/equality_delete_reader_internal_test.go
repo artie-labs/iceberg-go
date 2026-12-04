@@ -699,11 +699,11 @@ func TestArrowScanReleasesEqualityDeleteSetsAfterLastTask(t *testing.T) {
 		var tasks []FileScanTask
 		var deletePaths []string
 		for i := range 4 {
-			base := int64(i * 10)
+			start := int64(i * 10)
 			deletePath := fmt.Sprintf("mem://release/delete-%d.parquet", i)
-			writeInt64ParquetToMemFS(t, fs, deletePath, base, 1)
+			writeInt64ParquetToMemFS(t, fs, deletePath, start, 1)
 			tasks = append(tasks, newEqualityDeleteReleaseTask(t, fs,
-				fmt.Sprintf("mem://release/data-%d.parquet", i), base, 3, deletePath))
+				fmt.Sprintf("mem://release/data-%d.parquet", i), start, 3, deletePath))
 			deletePaths = append(deletePaths, deletePath)
 		}
 		scan.fs = fs
@@ -712,8 +712,8 @@ func TestArrowScanReleasesEqualityDeleteSetsAfterLastTask(t *testing.T) {
 		loader := reads.equalityDeletes
 
 		for i := range tasks {
-			base := int64(i * 10)
-			assert.Equal(t, []int64{base + 1, base + 2}, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, i))
+			start := int64(i * 10)
+			assert.Equal(t, []int64{start + 1, start + 2}, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, i))
 			assert.Nil(t, loader.files[deletePaths[i]].set, "task %d", i)
 			for _, path := range deletePaths[i+1:] {
 				assert.False(t, loader.files[path].loaded.Load(), path)
@@ -775,6 +775,60 @@ func TestArrowScanReleasesEqualityDeleteSetsAfterLastTask(t *testing.T) {
 		assert.Equal(t, []int64{0, 2}, drainEqualityDeleteReleaseTask(t, scan, reads, tasks, 1))
 		assert.Nil(t, loader.files[deleteBPath].set)
 	})
+
+	t.Run("many workers share delete files", func(t *testing.T) {
+		t.Parallel()
+
+		fs := iceio.NewMemFS()
+		scan := newEqualityDeleteReleaseScan(t)
+		scan.concurrency = 8
+		var deletePaths []string
+		for j := range 8 {
+			deletePath := fmt.Sprintf("mem://release/many-delete-%d.parquet", j)
+			writeInt64ParquetToMemFS(t, fs, deletePath, int64(j), 1)
+			deletePaths = append(deletePaths, deletePath)
+		}
+		var tasks []FileScanTask
+		var want []int64
+		for i := range 40 {
+			var paths []string
+			deleted := map[int64]bool{}
+			for k := range i % 5 {
+				j := (i + k) % 8
+				paths = append(paths, deletePaths[j])
+				deleted[int64(j)] = true
+			}
+			tasks = append(tasks, newEqualityDeleteReleaseTask(t, fs,
+				fmt.Sprintf("mem://release/many-%d.parquet", i), 0, 8, paths...))
+			for id := range int64(8) {
+				if !deleted[id] {
+					want = append(want, id)
+				}
+			}
+		}
+		scan.fs = fs
+		_, reads, err := scan.prepareTaskReads(t.Context(), tasks)
+		require.NoError(t, err)
+		loader := reads.equalityDeletes
+
+		var got []int64
+		for record, err := range scan.recordBatchesWithCleanup(reads.ctx, tasks, 0,
+			reads.positionDeletes, reads.deletionVectors, loader, reads.invariants, nil, false) {
+			require.NoError(t, err)
+			got = append(got, record.Column(0).(*array.Int64).Int64Values()...)
+			record.Release()
+		}
+
+		assert.Equal(t, want, got)
+		for _, path := range deletePaths {
+			assert.Nil(t, loader.files[path].set, path)
+		}
+		loader.combinations.Range(func(key, _ any) bool {
+			t.Errorf("combination %v kept", key)
+
+			return true
+		})
+	})
 }
 
 func TestLazyEqualityDeleteLoaderDone(t *testing.T) {
@@ -803,6 +857,36 @@ func TestLazyEqualityDeleteLoaderDone(t *testing.T) {
 		_, err = loader.load(t.Context(), task)
 		require.ErrorIs(t, err, errEqualityDeleteLoaderReleased)
 		assert.Equal(t, 2, sets[0].size(), "done must not change sets a task already holds")
+	})
+
+	t.Run("concurrent load after release returns sets or an error", func(t *testing.T) {
+		t.Parallel()
+
+		tableSchema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		fs := iceio.NewMemFS()
+		deletePath := "mem://release/race.parquet"
+		writeInt64ParquetToMemFS(t, fs, deletePath, 0, 2)
+		task := FileScanTask{EqualityDeleteFiles: []iceberg.DataFile{
+			newEqualityDeleteSetAssemblyTestFile(t, deletePath, []int{1}),
+		}}
+		loader, err := newLazyEqualityDeleteLoader(fs, tableSchema, nil, nil, []FileScanTask{task})
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				sets, err := loader.load(t.Context(), task)
+				if err != nil {
+					assert.ErrorIs(t, err, errEqualityDeleteLoaderReleased)
+				} else {
+					assert.Equal(t, 2, sets[0].size())
+				}
+				loader.done(task)
+			})
+		}
+		wg.Wait()
 	})
 
 	t.Run("nil loader", func(t *testing.T) {
