@@ -553,6 +553,9 @@ type manifestMergeManager struct {
 	mergeConcurrency int
 	clusterBy        func(iceberg.DataFile) any
 	snap             *snapshotProducer
+	// prefetchTokens limits manifests read or buffered across the bins of one
+	// merge group.
+	prefetchTokens chan struct{}
 }
 
 func (m *manifestMergeManager) operationContext() context.Context {
@@ -617,7 +620,7 @@ func (m *manifestMergeManager) createManifest(specID int, bin []iceberg.Manifest
 
 	ctx := m.operationContext()
 	i := 0
-	for content, fetchErr := range prefetchManifests(ctx, m.snap.io, bin) {
+	for content, fetchErr := range prefetchManifests(ctx, m.snap.io, bin, m.prefetchTokens) {
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
@@ -704,9 +707,11 @@ func (m *manifestMergeManager) mergeGroup(firstManifest iceberg.ManifestFile, sp
 		return output, nil
 	}
 
+	concurrency := manifestMergeConcurrencyLimit(m.mergeConcurrency)
+	m.prefetchTokens = make(chan struct{}, max(manifestMergePrefetchLimit, concurrency))
 	binResults := make([][]iceberg.ManifestFile, len(bins))
 	g := errgroup.Group{}
-	g.SetLimit(manifestMergeConcurrencyLimit(m.mergeConcurrency))
+	g.SetLimit(concurrency)
 	for i, bin := range bins {
 		g.Go(func() error {
 			var err error
