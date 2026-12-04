@@ -486,3 +486,31 @@ func BenchmarkManifestMergeManyBinRead(b *testing.B) {
 		b.StartTimer()
 	}
 }
+
+// BenchmarkManifestClusterRead clusters 32 manifests into 4 keys, whose opens
+// each take 1ms.
+func BenchmarkManifestClusterRead(b *testing.B) {
+	fs := &mergeReadIO{memIO: newMemIO(1<<30, nil), before: sleepBeforeOpen(time.Millisecond)}
+	mgr, manifests, _ := newMergeReadManager(b, fs, 32, 20)
+	mgr.clusterBy = func(df iceberg.DataFile) any {
+		_, entry := dataFileIndexes(df.FilePath())
+
+		return entry % 4
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		clustered, err := mgr.mergeManifests(manifests)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		for _, m := range clustered {
+			if err := fs.Remove(context.Background(), m.FilePath()); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StartTimer()
+	}
+}
