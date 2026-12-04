@@ -176,13 +176,13 @@ func le64(v int64) []byte {
 }
 
 // buildShreddedVariantMeta builds a 2-row-group FileMetaData with caller-set typed_value stats per row group.
-func buildShreddedVariantMeta(t *testing.T, tv0, tv1 metadata.EncodedStatistics) *metadata.FileMetaData {
+func buildShreddedVariantMeta(t *testing.T, typed schema.Node, tv0, tv1 metadata.EncodedStatistics) *metadata.FileMetaData {
 	t.Helper()
 
 	payload, err := schema.NewGroupNode("payload", parquet.Repetitions.Optional, schema.FieldList{
 		schema.NewByteArrayNode("metadata", parquet.Repetitions.Optional, -1),
 		schema.NewByteArrayNode("value", parquet.Repetitions.Optional, -1),
-		schema.NewInt64Node("typed_value", parquet.Repetitions.Optional, -1),
+		typed,
 	}, -1)
 	require.NoError(t, err)
 	root, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{payload}, -1)
@@ -258,7 +258,7 @@ func TestCollectVariantBoundsIncompleteRowGroup(t *testing.T) {
 		{"both row groups valued keeps bound", minmax(), minmax(), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			meta := buildShreddedVariantMeta(t, tt.tv0, tt.tv1)
+			meta := buildShreddedVariantMeta(t, schema.NewInt64Node("typed_value", parquet.Repetitions.Optional, -1), tt.tv0, tt.tv1)
 			lo, hi := parquetFormat{}.collectVariantBounds(meta, arrowSchema, colMapping, statsCols)
 			_, hasLo := lo[1]
 			_, hasHi := hi[1]
@@ -284,7 +284,7 @@ func TestCollectVariantBoundsMetricsMode(t *testing.T) {
 
 		return e
 	}
-	meta := buildShreddedVariantMeta(t, minmax(), minmax())
+	meta := buildShreddedVariantMeta(t, schema.NewInt64Node("typed_value", parquet.Repetitions.Optional, -1), minmax(), minmax())
 
 	for _, tt := range []struct {
 		name      string
@@ -312,6 +312,47 @@ func le64f(v float64) []byte {
 	binary.LittleEndian.PutUint64(b, math.Float64bits(v))
 
 	return b
+}
+
+func TestCollectVariantBoundsNaNRowGroup(t *testing.T) {
+	arrowSchema := arrow.NewSchema([]arrow.Field{{
+		Name:     "payload",
+		Type:     extensions.NewShreddedVariantType(arrow.PrimitiveTypes.Float64),
+		Nullable: true,
+	}}, nil)
+	colMapping := map[string]int{"payload": 1}
+	statsCols := map[int]StatisticsCollector{1: {Mode: MetricsMode{Typ: MetricModeFull}}}
+	typed := schema.NewFloat64Node("typed_value", parquet.Repetitions.Optional, -1)
+
+	minmax := func(lo, hi float64) metadata.EncodedStatistics {
+		var e metadata.EncodedStatistics
+		e.SetMin(le64f(lo))
+		e.SetMax(le64f(hi))
+		e.SetNullCount(0)
+
+		return e
+	}
+	nan := math.NaN()
+
+	for _, tt := range []struct {
+		name      string
+		tv0, tv1  metadata.EncodedStatistics
+		wantBound bool
+	}{
+		{"NaN min in first row group", minmax(nan, 5), minmax(3, 10), false},
+		{"NaN min in second row group", minmax(3, 10), minmax(nan, 5), false},
+		{"NaN max in a row group", minmax(1, nan), minmax(3, 10), false},
+		{"finite row groups keep bound", minmax(1, 5), minmax(3, 10), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := buildShreddedVariantMeta(t, typed, tt.tv0, tt.tv1)
+			lo, hi := parquetFormat{}.collectVariantBounds(meta, arrowSchema, colMapping, statsCols)
+			_, hasLo := lo[1]
+			_, hasHi := hi[1]
+			assert.Equal(t, tt.wantBound, hasLo, "lower bound presence")
+			assert.Equal(t, tt.wantBound, hasHi, "upper bound presence")
+		})
+	}
 }
 
 func TestCollectVariantBoundsNestedAncestorResidual(t *testing.T) {
