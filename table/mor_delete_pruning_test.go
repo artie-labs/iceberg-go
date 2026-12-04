@@ -375,6 +375,50 @@ func TestMergeOnReadDeleteSkipsRowsAlreadyDeleted(t *testing.T) {
 	})
 }
 
+// A merge-on-read delete must not write a position delete or DV bit for a row an equality delete already removed.
+func TestMergeOnReadDeleteSkipsEqualityDeletedRows(t *testing.T) {
+	run := func(t *testing.T, tbl *table.Table, preDelete bool, wantTotal string) {
+		tbl = setDeleteMode(t, tbl, table.WriteModeMergeOnRead)
+		tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}, {"id": 4, "data": "d"}, {"id": 5, "data": "e"}]`)
+		var err error
+		if preDelete {
+			tbl, err = tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(5)), nil)
+			require.NoError(t, err)
+		}
+
+		records, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), `[{"id": 2}]`)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, records, nil))
+		tbl, err = tx.Commit(t.Context())
+		release()
+		require.NoError(t, err)
+
+		tbl, err = tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(3)), nil)
+		require.NoError(t, err)
+
+		want := []int64{1, 4, 5}
+		if preDelete {
+			want = []int64{1, 4}
+		}
+		assert.Equal(t, want, sortedIDs(t, tbl))
+		summary := tbl.CurrentSnapshot().Summary.Properties
+		assert.Equal(t, wantTotal, summary["total-position-deletes"])
+		if !preDelete {
+			assert.Equal(t, "1", summary["added-position-deletes"], "id=2 was already deleted")
+		}
+	}
+
+	t.Run("v2", func(t *testing.T) {
+		run(t, newV2RowLineageTestTable(t), false, "1")
+	})
+	t.Run("v3", func(t *testing.T) {
+		run(t, newV3RowLineageTestTable(t), false, "1")
+	})
+	t.Run("v3 with existing DV", func(t *testing.T) {
+		run(t, newV3RowLineageTestTable(t), true, "2")
+	})
+}
+
 func TestMergeOnReadDeleteOnColumnAddedLater(t *testing.T) {
 	ctx := context.Background()
 	tbl := newMergeOnReadTestTable(t)

@@ -217,8 +217,9 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 	// merged into its replacement. A file's first vector also absorbs its v2 position deletes, which readers
 	// stop applying once the file has a vector. DVs only exist from v3, so v2 skips the read.
 	var (
-		dvs    liveDeletionVectors
-		folded foldedPositionDeletes
+		dvs       liveDeletionVectors
+		folded    foldedPositionDeletes
+		eqDeletes map[string][]iceberg.DataFile
 	)
 	if meta.formatVersion >= 3 && (len(filesToDelete) > 0 || len(withPartialDeletions) > 0) {
 		classified, err := t.classifyLiveDeletes(ctx, fs)
@@ -232,6 +233,9 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		if err != nil {
 			return nil, err
 		}
+		if eqDeletes, err = equalityDeletesForEntries(meta, classified.equalityDeleteEntries, withPartialDeletions); err != nil {
+			return nil, err
+		}
 	}
 
 	for _, df := range filesToDelete {
@@ -243,7 +247,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		for _, entry := range withPartialDeletions {
 			partialFiles = append(partialFiles, entry.DataFile())
 		}
-		referenced, err := t.writePositionDeletesForFiles(ctx, fs, updater, dvs, folded, partialFiles, filter, caseSensitive, concurrency, commitUUID, matcher)
+		referenced, err := t.writePositionDeletesForFiles(ctx, fs, updater, dvs, folded, eqDeletes, partialFiles, filter, caseSensitive, concurrency, commitUUID, matcher)
 		if err != nil {
 			return nil, err
 		}
@@ -638,6 +642,29 @@ func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classi
 	}
 
 	return classifyManifestEntries(liveDeletes)
+}
+
+// equalityDeletesForEntries maps each data file path in entries to the equality deletes that apply to it.
+func equalityDeletesForEntries(meta *MetadataBuilder, eqEntries, entries []iceberg.ManifestEntry) (map[string][]iceberg.DataFile, error) {
+	if len(eqEntries) == 0 {
+		return nil, nil
+	}
+	builtMeta, err := buildScanMetadata(meta)
+	if err != nil {
+		return nil, err
+	}
+	idx, err := buildEqualityDeleteIndex(eqEntries, builtMeta, meta.CurrentSchema())
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]iceberg.DataFile, len(entries))
+	for _, entry := range entries {
+		if out[entry.DataFile().FilePath()], err = idx.forDataFile(entry); err != nil {
+			return nil, err
+		}
+	}
+
+	return out, nil
 }
 
 // readPlanningDeletes reads and indexes every live delete file of the planning snapshot. Copy-on-write
@@ -1307,7 +1334,7 @@ func isNullPositionDeletePath(values arrow.TypedArray[string], column arrow.Arra
 // files that match filter, appends them to updater, and returns the distinct
 // data-file paths those deletes reference, including paths in v2 delete files
 // that cover more than one data file.
-func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO, updater *snapshotProducer, dvs liveDeletionVectors, folded foldedPositionDeletes, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, commitUUID uuid.UUID, matcher *deleteRowMatcher) ([]string, error) {
+func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO, updater *snapshotProducer, dvs liveDeletionVectors, folded foldedPositionDeletes, eqDeletes map[string][]iceberg.DataFile, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, commitUUID uuid.UUID, matcher *deleteRowMatcher) ([]string, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -1339,7 +1366,7 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	// live one, and a seed from a shared v2 delete file would bring back rows that DV deleted.
 	maps.Copy(existingDVBitmaps, folded.seeds)
 
-	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, existingDVBitmaps, filter, caseSensitive, concurrency, matcher)
+	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, existingDVBitmaps, eqDeletes, filter, caseSensitive, concurrency, matcher)
 	if err != nil {
 		return nil, err
 	}
@@ -1535,7 +1562,7 @@ func foldPositionDeletes(ctx context.Context, fs io.IO, partial []iceberg.Manife
 	return folded, nil
 }
 
-func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs io.IO, files []iceberg.DataFile, existingDVBitmaps map[string]*dv.RoaringPositionBitmap, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) (seq2 iter.Seq2[arrow.RecordBatch, error], err error) {
+func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs io.IO, files []iceberg.DataFile, existingDVBitmaps map[string]*dv.RoaringPositionBitmap, eqDeletes map[string][]iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) (seq2 iter.Seq2[arrow.RecordBatch, error], err error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -1546,12 +1573,11 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 	}
 	ctx = tblutils.WithTableProperties(ctx, meta.props)
 
-	// Rows that existing position deletes already removed must not be deleted
-	// again, so each task carries its file's position delete files from scan
-	// planning, which matches them by sequence number, partition and path.
+	// Rows that existing deletes already removed must not be deleted
+	// again, so each task carries its file's position and equality delete files
+	// from scan planning, which matches them by sequence number, partition and path.
 	// On v3 tables, existingDVBitmaps already holds every file's live DV and
-	// folded v2 position deletes, so we skip loading Parquet position deletes
-	// for files covered by a bitmap.
+	// folded v2 position deletes, and eqDeletes the equality deletes, so we skip planning.
 	var existingDeletes map[string][]iceberg.DataFile
 	if meta.formatVersion < 3 {
 		scanOpts := []ScanOption{WithRowFilter(filter), WithCaseSensitive(caseSensitive)}
@@ -1570,18 +1596,21 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 			return nil, err
 		}
 		existingDeletes = make(map[string][]iceberg.DataFile, len(planned))
+		eqDeletes = make(map[string][]iceberg.DataFile, len(planned))
 		for _, task := range planned {
 			existingDeletes[task.File.FilePath()] = task.DeleteFiles
+			eqDeletes[task.File.FilePath()] = task.EqualityDeleteFiles
 		}
 	}
 
 	tasks := make([]FileScanTask, 0, len(files))
 	for _, f := range files {
 		tasks = append(tasks, FileScanTask{
-			File:        f,
-			DeleteFiles: existingDeletes[f.FilePath()],
-			Start:       0,
-			Length:      f.FileSizeBytes(),
+			File:                f,
+			DeleteFiles:         existingDeletes[f.FilePath()],
+			EqualityDeleteFiles: eqDeletes[f.FilePath()],
+			Start:               0,
+			Length:              f.FileSizeBytes(),
 		})
 	}
 	if meta.formatVersion == 2 {
@@ -1637,6 +1666,13 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 	if err != nil {
 		return nil, err
 	}
+	eqLoader, err := newLazyEqualityDeleteLoader(fs, invariants.tableSchema, nil, invariants.nameMapping, tasks)
+	if err != nil {
+		return nil, err
+	}
+	if eqLoader.needsSchemaHistory() {
+		eqLoader.tableSchemas = builtMeta.Schemas()
+	}
 
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		deletesPerFile, err := readAllDeleteFiles(ctx, fs, tasks, concurrency)
@@ -1675,7 +1711,14 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 							return
 						}
 
-						if err := scanner.producePosDeletesFromTask(scanCtx, task, deletesPerFile[task.Value.File.FilePath()], sink, invariants); err != nil {
+						eqDeleteSets, err := eqLoader.load(scanCtx, task.Value)
+						if err != nil {
+							sink.fail(task, err)
+							cancel(err)
+
+							return
+						}
+						if err := scanner.producePosDeletesFromTask(scanCtx, task, deletesPerFile[task.Value.File.FilePath()], eqDeleteSets, sink, invariants); err != nil {
 							cancel(err)
 
 							return
