@@ -265,7 +265,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		// RowDelta: collect referenced data-file paths, leave out the ones
 		// staged earlier in the transaction, and run validateDataFilesExist
 		// unconditionally (no isolation gating).
-		referenced, err = t.headDataFiles(ctx, fs, referenced, nil)
+		referenced, err = t.headDataFiles(ctx, fs, referenced, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -280,7 +280,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 				}
 			}
 			t.addValidator(func(cc *conflictContext) error {
-				if err := validateDataFilesExist(cc, referenced); err != nil {
+				if err := validateDataFilesExist(cc, referenced, nil); err != nil {
 					return err
 				}
 

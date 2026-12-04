@@ -48,6 +48,8 @@ import (
 //   - Position deletes: referenced data files must still be reachable
 //     from the current branch head (validateDataFilesExist), unless
 //     this delta or an operation staged before it in the transaction adds them.
+//   - Deletion vectors: the referenced data file must have the DV's spec and
+//     partition values (ErrInvalidOperation).
 //   - Data additions: on retries, reject paths added by concurrent snapshots
 //     that are still live. A later concurrent deletion resolves the path.
 //   - Equality deletes under write.delete.isolation-level=serializable
@@ -162,7 +164,10 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // referenced data files, or one path used by both a deletion vector and a
 // regular delete file), if a position delete
 // references a data file that an earlier transaction operation removed
-// (ErrDataFilesMissing), or if the table format version does not support
+// (ErrDataFilesMissing), if a deletion vector's spec or partition values differ
+// from those of a data file this transaction adds (ErrInvalidOperation; a
+// target on the branch head fails Transaction.Commit instead, also with
+// ErrTransactionUnusable), or if the table format version does not support
 // delete files.
 // Deletes require v2 or later, DVs require v3 or later.
 //
@@ -286,7 +291,19 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		return err
 	}
 
-	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles)
+	dvs := make(map[string]dvStamp)
+	for _, f := range rd.delFiles {
+		if !IsDeletionVector(f) {
+			continue
+		}
+		key, err := dvPartitionKey(f)
+		if err != nil {
+			return err
+		}
+		dvs[explicitReferencedDataFile(f)] = dvStamp{path: f.FilePath(), key: key}
+	}
+
+	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles, dvs)
 	if err != nil {
 		return err
 	}
@@ -374,7 +391,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	// and a later call must not change what this validator checks.
 	staged := *rd
 	rd.txn.addValidator(func(cc *conflictContext) error {
-		return staged.validate(cc, referenced)
+		return staged.validate(cc, referenced, dvs)
 	})
 
 	return rd.txn.apply(updates, reqs)
@@ -748,7 +765,7 @@ func (rd *RowDelta) removedEarlierInTransaction(ctx context.Context, fs iceio.IO
 //
 // Data-only RowDelta commits skip the delete-related checks above. The
 // concurrent duplicate-path check still applies on retry.
-func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
+func (rd *RowDelta) validate(cc *conflictContext, referenced []string, dvs map[string]dvStamp) error {
 	meta, err := rd.txn.txnMeta()
 	if err != nil {
 		return err
@@ -784,7 +801,7 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 	}
 
 	if len(referenced) > 0 {
-		if err := validateDataFilesExist(cc, referenced); err != nil {
+		if err := validateDataFilesExist(cc, referenced, dvs); err != nil {
 			return err
 		}
 	}
