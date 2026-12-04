@@ -75,6 +75,9 @@ func loadExpirationHistory(ctx context.Context, base *Table, staged *MetadataBui
 
 func (r *stagedReplay) replan(b *MetadataBuilder, rec expirationRecord) ([]Update, []string, error) {
 	updates, walked, err := planExpiration(b, rec.cfg, rec.nowMs)
+	if errors.Is(err, errExpireReferencedSnapshot) {
+		return nil, nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, err)
+	}
 	if err != nil {
 		return nil, nil, err
 	}

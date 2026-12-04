@@ -1097,7 +1097,7 @@ func TestExpireSnapshotsWithSnapshotIDs(t *testing.T) {
 
 		err := txn.ExpireSnapshots(WithExpireSnapshotIDs(40))
 		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
-		require.ErrorContains(t, err, "cannot expire snapshot 40: still referenced by refs [main]")
+		require.ErrorContains(t, err, "cannot expire a snapshot that a retained ref points at: snapshot 40, refs [main]")
 		require.Empty(t, txn.meta.updates)
 		require.Equal(t, []int64{10, 20, 30, 40}, snapshotIDs(txn))
 	})
@@ -1110,7 +1110,7 @@ func TestExpireSnapshotsWithSnapshotIDs(t *testing.T) {
 
 		err := txn.ExpireSnapshots(WithExpireSnapshotIDs(10, 20))
 		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
-		require.ErrorContains(t, err, "cannot expire snapshot 20: still referenced by refs [audit release]")
+		require.ErrorContains(t, err, "cannot expire a snapshot that a retained ref points at: snapshot 20, refs [audit release]")
 		require.Empty(t, txn.meta.updates)
 		require.Equal(t, []int64{10, 20, 30, 40}, snapshotIDs(txn))
 	})
@@ -1118,9 +1118,8 @@ func TestExpireSnapshotsWithSnapshotIDs(t *testing.T) {
 	t.Run("ignores an unknown ID", func(t *testing.T) {
 		txn := newTxn(t)
 
-		require.NoError(t, txn.ExpireSnapshots(WithExpireSnapshotIDs(99)))
-		require.Empty(t, txn.meta.updates)
-		require.Equal(t, []int64{10, 20, 30, 40}, snapshotIDs(txn))
+		require.NoError(t, txn.ExpireSnapshots(WithExpireSnapshotIDs(99, 20)))
+		require.Equal(t, []int64{10, 30, 40}, snapshotIDs(txn))
 	})
 
 	t.Run("expires the head of a ref removed for age", func(t *testing.T) {

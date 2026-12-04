@@ -748,6 +748,8 @@ type expirationRecord struct {
 
 type ExpireSnapshotsOpt func(*expireSnapshotsCfg)
 
+var errExpireReferencedSnapshot = errors.New("cannot expire a snapshot that a retained ref points at")
+
 // WithRetainLast sets the minimum number of snapshots to keep per branch,
 // regardless of age. It overrides the MinSnapshotsToKeepKey table property for
 // this call. Snapshots beyond this count become eligible for expiry only once
@@ -787,8 +789,12 @@ func WithPostCommit(postCommit bool) ExpireSnapshotsOpt {
 }
 
 // WithExpireSnapshotIDs expires the given snapshots even when retention would
-// keep them. An ID that a retained branch or tag points at returns an error.
-// Unknown IDs are ignored.
+// keep them. Unknown IDs are ignored. An ID that a retained branch or tag
+// points at returns an error that matches iceberg.ErrInvalidArgument, or also
+// ErrTransactionUnusable when a commit retry finds the ref. The check runs only
+// when the expiry is planned or replanned: a ref that a concurrent commit
+// creates on the ID later, without a commit conflict, is removed with the
+// snapshot, and post-commit cleanup can delete that snapshot's files.
 func WithExpireSnapshotIDs(ids ...int64) ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.snapshotIDs = append(cfg.snapshotIDs, ids...)
@@ -1026,7 +1032,7 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 		if len(refs) > 0 {
 			slices.Sort(refs)
 
-			return nil, nil, fmt.Errorf("%w: cannot expire snapshot %d: still referenced by refs %v", iceberg.ErrInvalidArgument, id, refs)
+			return nil, nil, fmt.Errorf("%w: %w: snapshot %d, refs %v", iceberg.ErrInvalidArgument, errExpireReferencedSnapshot, id, refs)
 		}
 	}
 

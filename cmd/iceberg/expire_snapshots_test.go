@@ -44,10 +44,15 @@ func (c expirationPreviewCatalog) LoadTableWithFullSnapshotHistory(context.Conte
 type expirationPreviewOutput struct {
 	Output
 	result ExpireSnapshotsResult
+	err    error
 }
 
 func (o *expirationPreviewOutput) ExpireSnapshotsResult(result ExpireSnapshotsResult) {
 	o.result = result
+}
+
+func (o *expirationPreviewOutput) Error(err error) {
+	o.err = err
 }
 
 func TestExpireSnapshotsDryRunPreviewsFullHistory(t *testing.T) {
@@ -73,18 +78,27 @@ func TestExpireSnapshotsDryRunPreviewsFullHistory(t *testing.T) {
 	}
 
 	tests := []struct {
-		name string
-		cmd  ExpireSnapshotsCmd
+		name    string
+		cmd     ExpireSnapshotsCmd
+		wantErr string
 	}{
 		{name: "older than with retain last", cmd: ExpireSnapshotsCmd{OlderThan: "0s", RetainLast: new(1)}},
 		{name: "snapshot id", cmd: ExpireSnapshotsCmd{SnapshotIDs: []int64{1}}},
+		{name: "unknown snapshot id", cmd: ExpireSnapshotsCmd{SnapshotIDs: []int64{1, 99}}, wantErr: "snapshot 99 not found"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.cmd.TableID, tt.cmd.DryRun = "db.tbl", true
 			out := &expirationPreviewOutput{}
-			runExpireSnapshots(t.Context(), out, cat, &tt.cmd)
+			code := captureBranchTagExit(func() { runExpireSnapshots(t.Context(), out, cat, &tt.cmd) })
+			if tt.wantErr != "" {
+				require.Equal(t, 1, code)
+				require.ErrorContains(t, out.err, tt.wantErr)
+
+				return
+			}
+			require.NoError(t, out.err)
 			require.True(t, out.result.DryRun)
 			require.Equal(t, 1, out.result.ExpiredSnapshotCount)
 			require.Len(t, out.result.ExpiredSnapshots, 1)

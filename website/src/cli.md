@@ -206,7 +206,7 @@ Drop old snapshots so their unreferenced data files become eligible for cleanup.
 | ---- | ----------- |
 | `--older-than DURATION` | Expire snapshots older than the given duration (`7d`, `168h`) |
 | `--retain-last N` | Always keep at least N snapshots, regardless of age |
-| `--snapshot-id ID` | Also expire this snapshot, even if retention keeps it. Repeat for more IDs. Fails if a branch or tag points at it |
+| `--snapshot-id ID` | Also expire this snapshot, even if retention keeps it. Repeat for more IDs. Fails if the ID is not in the table or a branch or tag points at it. The ref check runs before the commit: a ref that a concurrent writer creates on the ID after that is removed with the snapshot |
 | `--dry-run` | List what would be expired without committing |
 | `--yes` | Skip the confirmation prompt |
 

@@ -55,7 +55,7 @@ type ExpireSnapshotsCmd struct {
 	TableID     string  `arg:"positional,required" help:"full path to a table"`
 	OlderThan   string  `arg:"--older-than" help:"expire snapshots older than duration (e.g. 7d, 168h)"`
 	RetainLast  *int    `arg:"--retain-last" help:"minimum number of snapshots to retain"`
-	SnapshotIDs []int64 `arg:"--snapshot-id,separate" help:"also expire this snapshot ID (repeatable)"`
+	SnapshotIDs []int64 `arg:"--snapshot-id,separate" help:"also expire this snapshot ID (repeatable); fails if the ID is unknown or a branch or tag points at it"`
 	DryRun      bool    `arg:"--dry-run" help:"show what would be expired without committing"`
 	Yes         bool    `arg:"--yes" help:"skip confirmation prompt"`
 }

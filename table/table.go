@@ -93,8 +93,9 @@ var ErrCommitRejected = errors.New("commit rejected")
 // concurrent commit, a diverged base snapshot, files to rewrite that a
 // concurrent commit removed, a commit branch that became a tag or was
 // deleted, a replaced table, or a staged update that cannot apply after
-// refresh. With snapshot expiry, they also include disabled GC and replanning
-// that changes whether a commit branch other than main is removed. Only the
+// refresh. With snapshot expiry, they also include disabled GC, a ref that now
+// points at a snapshot ID to expire, and replanning that changes whether a
+// commit branch other than main is removed. Only the
 // commit branch's head assertion is rebased. A staged update that cannot
 // apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
