@@ -2514,6 +2514,11 @@ func TestRowDeltaRejectsMisstampedDeletionVector(t *testing.T) {
 		_, err := tx.Commit(t.Context())
 		require.ErrorIs(t, err, table.ErrInvalidOperation)
 		require.ErrorContains(t, err, "do not match referenced data file")
+		require.NotErrorIs(t, err, table.ErrTransactionUnusable)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "do not match referenced data file")
 	})
 
 	t.Run("current spec after evolution", func(t *testing.T) {
