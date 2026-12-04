@@ -231,22 +231,21 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 				ct, f.FilePath())
 		}
 
-		// DVs may share one Puffin path; validateAddedDeletionVectors checks them.
-		if !IsDeletionVector(f) {
+		if IsDeletionVector(f) {
+			// DVs may share one Puffin path; validateAddedDeletionVectors checks them.
+			if err := validateDeletionVectorToAdd(f, meta.formatVersion, "row delta"); err != nil {
+				return err
+			}
+		} else {
 			path := f.FilePath()
 			if _, ok := seenDeletePaths[path]; ok {
 				return fmt.Errorf("%w: RowDelta adds %q more than once", ErrDuplicateDeleteFiles, path)
 			}
 			seenDeletePaths[path] = struct{}{}
-		}
-
-		if IsDeletionVector(f) {
-			if err := validateDeletionVectorToAdd(f, meta.formatVersion, "row delta"); err != nil {
-				return err
+			if ct == iceberg.EntryContentPosDeletes && meta.formatVersion >= 3 {
+				return fmt.Errorf("position delete file %s must be a deletion vector for v%d table for row delta",
+					f.FilePath(), meta.formatVersion)
 			}
-		} else if ct == iceberg.EntryContentPosDeletes && meta.formatVersion >= 3 {
-			return fmt.Errorf("position delete file %s must be a deletion vector for v%d table for row delta",
-				f.FilePath(), meta.formatVersion)
 		}
 
 		// Equality delete files must declare which columns form the delete key,
