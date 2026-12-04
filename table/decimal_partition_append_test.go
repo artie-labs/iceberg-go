@@ -92,11 +92,7 @@ func TestAppendTwoDecimalPartitionFields(t *testing.T) {
 			tbl, err = tbl.Append(t.Context(), rdr, nil)
 			require.NoError(t, err)
 
-			out, err := tbl.Scan().ToArrowTable(t.Context())
-			require.NoError(t, err)
-			defer out.Release()
-			require.EqualValues(t, 2, out.NumRows())
-
+			require.ElementsMatch(t, []int64{1, 2}, scanIDsWithCheckedAlloc(t, tbl, iceberg.AlwaysTrue{}))
 			filter := iceberg.EqualTo(iceberg.Reference("a"), iceberg.Decimal{Val: decimal128.FromI64(-525), Scale: 2})
 			require.Equal(t, []int64{2}, scanIDsWithCheckedAlloc(t, tbl, filter))
 		})
