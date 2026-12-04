@@ -68,12 +68,13 @@ func WithTargetFileSize(size int64) WriteRecordOption {
 // writers open (or one per write worker, if that is more) and closes the
 // least recently used one to open another.
 // Extra files appear only when more than n partitions are live at once.
-// A negative n removes the cap; 0 is ignored.
+// As with the property, n <= 0 removes the cap.
 func WithMaxLiveWriters(n int) WriteRecordOption {
 	return func(c *writeRecordConfig) {
-		if n != 0 {
-			c.maxLiveWriters = n
+		if n <= 0 {
+			n = -1
 		}
+		c.maxLiveWriters = n
 	}
 }
 

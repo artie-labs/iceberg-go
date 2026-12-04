@@ -523,6 +523,7 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 | `write.format.default` | `parquet` | File format used when writing data files. Read in `table/writer.go` and `table/rolling_data_writer.go`. |
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
+| `write.fanout.max-live-writers` | `64` | Most partition writers a fanout write keeps open at once, raised to the number of write workers if that is larger. The least recently used writer is closed to open another, so interleaved input over more partitions than the cap writes more, smaller files. A value `<= 0` means no cap. Read in `table/rolling_data_writer.go`. |
 
 ### Scan reads
 

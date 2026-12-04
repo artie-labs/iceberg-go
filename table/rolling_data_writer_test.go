@@ -305,44 +305,75 @@ func (s *RollingDataWriterTestSuite) TestCloseAllFinishesQueuedRecordsWithoutCan
 	s.Equal(expectedRows, actualRows, "all queued records should be flushed when closeAll is used")
 }
 
-func (s *RollingDataWriterTestSuite) TestAddWithRetryFollowsEvictedWriter() {
+func (s *RollingDataWriterTestSuite) TestLiveWriterCap() {
 	arrSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
 		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
 	}, nil)
-	factory, _ := s.createWriterFactory(filepath.ToSlash(s.T().TempDir()), arrSchema, 1024*1024)
-	factory.maxLive = 1
-	outputCh := make(chan iceberg.DataFile, 10)
-	writerFor := func(partition string) (*RollingDataWriter, error) {
-		return factory.getOrCreateRollingDataWriter(s.ctx, partition, nil, outputCh, factory.currentSpec)
-	}
-
-	stale, err := writerFor("a")
-	s.Require().NoError(err)
-	_, err = writerFor("b")
-	s.Require().NoError(err)
-	s.Require().True(stale.evicted.Load())
-
 	record := s.buildRecord(arrSchema, 3)
 	defer record.Release()
-	calls := 0
-	s.Require().NoError(addWithRetry(record, func() (*RollingDataWriter, error) {
-		calls++
-		if calls == 1 {
-			return stale, nil
-		}
+	type writerForFunc func(context.Context, string) (*RollingDataWriter, error)
+	newFactory := func() (*writerFactory, writerForFunc, chan iceberg.DataFile) {
+		factory, _ := s.createWriterFactory(filepath.ToSlash(s.T().TempDir()), arrSchema, 1024*1024)
+		factory.maxLive = 1
+		outputCh := make(chan iceberg.DataFile, 10)
 
-		return writerFor("a")
-	}))
-	s.Equal(2, calls)
-	s.Require().NoError(factory.closeAll())
-
-	close(outputCh)
-	var rows int64
-	for df := range outputCh {
-		rows += df.Count()
+		return factory, func(ctx context.Context, partition string) (*RollingDataWriter, error) {
+			return factory.getOrCreateRollingDataWriter(ctx, partition, nil, outputCh, factory.currentSpec)
+		}, outputCh
 	}
-	s.EqualValues(3, rows)
+
+	s.Run("add retries on the writer that replaced an evicted one", func() {
+		factory, writerFor, outputCh := newFactory()
+		stale, err := writerFor(s.ctx, "a")
+		s.Require().NoError(err)
+		_, err = writerFor(s.ctx, "b")
+		s.Require().NoError(err)
+		s.Require().True(stale.evicted.Load())
+
+		calls := 0
+		s.Require().NoError(addWithRetry(record, func() (*RollingDataWriter, error) {
+			calls++
+			if calls == 1 {
+				return stale, nil
+			}
+
+			return writerFor(s.ctx, "a")
+		}))
+		s.Equal(2, calls)
+		s.Require().NoError(factory.closeAll())
+		s.Require().Len(outputCh, 1)
+		s.EqualValues(3, (<-outputCh).Count())
+	})
+
+	s.Run("eviction returns the close error of the evicted writer", func() {
+		factory, writerFor, _ := newFactory()
+		factory.fs = &liveCountingFS{failClose: 1}
+		victim, err := writerFor(s.ctx, "a")
+		s.Require().NoError(err)
+		s.Require().NoError(victim.Add(record))
+
+		_, err = writerFor(s.ctx, "b")
+		s.Require().ErrorIs(err, errLiveCloseFailed)
+		factory.abortAll()
+	})
+
+	s.Run("waits for a closing writer when no writer can be evicted", func() {
+		factory, writerFor, _ := newFactory()
+		closing, err := writerFor(s.ctx, "a")
+		s.Require().NoError(err)
+		closing.evicted.Store(true)
+
+		ctx, cancel := context.WithCancel(s.ctx)
+		cancel()
+		_, err = writerFor(ctx, "b")
+		s.Require().ErrorIs(err, context.Canceled)
+
+		s.Require().NoError(closing.closeAndWait())
+		_, err = writerFor(s.ctx, "b")
+		s.Require().NoError(err)
+		s.Require().NoError(factory.closeAll())
+	})
 }
 
 func (s *RollingDataWriterTestSuite) TestConcurrentGetOrCreateCreatesOneWriter() {

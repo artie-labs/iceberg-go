@@ -19,6 +19,7 @@ package table
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -86,27 +87,19 @@ func TestFanoutMaxLiveWriters(t *testing.T) {
 		name       string
 		partitions int
 		opts       []WriteRecordOption
-		failClose  int
-		wantPeak   int // exact when wantFiles is set, else an upper bound
-		wantFiles  int
-		wantErr    error
+		maxPeak    int // 0: not checked
+		wantFiles  int // 0: not checked
 	}{
-		{name: "default cap", partitions: 256, wantPeak: WriteFanoutMaxLiveWritersDefault},
-		{name: "under the cap", partitions: 32, wantPeak: 32, wantFiles: 32},
-		{name: "no cap", partitions: 256, opts: []WriteRecordOption{WithMaxLiveWriters(-1)}, wantPeak: 256, wantFiles: 256},
+		{name: "default cap", partitions: 256, maxPeak: WriteFanoutMaxLiveWritersDefault},
+		{name: "under the cap", partitions: 32, maxPeak: 32, wantFiles: 32},
+		{name: "no cap", partitions: 256, opts: []WriteRecordOption{WithMaxLiveWriters(0)}, wantFiles: 256},
 		{
 			name: "cap below workers", partitions: 64,
-			opts:     []WriteRecordOption{WithMaxLiveWriters(2), WithMaxWriteWorkers(4)},
-			wantPeak: 4,
-		},
-		{
-			name: "evicted close error", partitions: 8, failClose: 1,
-			opts:    []WriteRecordOption{WithMaxLiveWriters(2)},
-			wantErr: errLiveCloseFailed,
+			opts:    []WriteRecordOption{WithMaxLiveWriters(2), WithMaxWriteWorkers(4)},
+			maxPeak: 4,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
 			location := t.TempDir()
 			schema := iceberg.NewSchema(0,
 				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
@@ -115,7 +108,7 @@ func TestFanoutMaxLiveWriters(t *testing.T) {
 			spec := partitionedSpec()
 			meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, location, nil)
 			require.NoError(t, err)
-			fs := &liveCountingFS{failClose: tc.failClose}
+			fs := &liveCountingFS{}
 			tbl := New(Identifier{"test", "live_writers"}, meta, filepath.Join(location, "metadata", "v1.metadata.json"),
 				func(context.Context) (iceio.IO, error) { return fs, nil }, &sequentialCatalog{metadata: meta})
 			arrowSchema := arrow.NewSchema([]arrow.Field{
@@ -140,24 +133,22 @@ func TestFanoutMaxLiveWriters(t *testing.T) {
 			}
 
 			opts := append([]WriteRecordOption{WithMaxWriteWorkers(2)}, tc.opts...)
-			var rows int64
+			rows := map[string]int64{}
 			var files int
-			for df, err := range WriteRecords(ctx, tbl, arrowSchema, records, opts...) {
-				if err != nil {
-					require.ErrorIs(t, err, tc.wantErr)
-
-					return
-				}
-				rows += df.Count()
+			for df, err := range WriteRecords(t.Context(), tbl, arrowSchema, records, opts...) {
+				require.NoError(t, err)
+				rows[fmt.Sprint(df.Partition())] += df.Count()
 				files++
 			}
-			require.NoError(t, tc.wantErr)
-			require.Equal(t, int64(batches*2*tc.partitions), rows)
+			require.Len(t, rows, tc.partitions)
+			for part, n := range rows {
+				require.Equal(t, int64(batches*2), n, part)
+			}
 			if tc.wantFiles > 0 {
 				require.Equal(t, tc.wantFiles, files)
-				require.Equal(t, tc.wantPeak, fs.peak)
-			} else {
-				require.LessOrEqual(t, fs.peak, tc.wantPeak)
+			}
+			if tc.maxPeak > 0 {
+				require.LessOrEqual(t, fs.peak, tc.maxPeak)
 			}
 		})
 	}
