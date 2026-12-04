@@ -20,6 +20,7 @@ package internal
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -58,13 +59,14 @@ type rowRangeReader struct {
 }
 
 // newRowRangeReader reads ranges[i] of rowGroups[i]. Each list of ranges is
-// sorted and its ranges do not overlap. Repeated columns are not supported.
+// sorted and its ranges do not overlap. A batch of 0 reads each range whole.
+// Repeated columns are not supported.
 func newRowRangeReader(ctx context.Context, fr *pqarrow.FileReader, cols, rowGroups []int, ranges [][]RowRange, batch int64) (array.RecordReader, error) {
 	if len(ranges) != len(rowGroups) {
 		return nil, fmt.Errorf("got %d range lists for %d row groups", len(ranges), len(rowGroups))
 	}
 	if batch <= 0 {
-		return nil, fmt.Errorf("invalid batch size %d", batch)
+		batch = math.MaxInt64
 	}
 	meta := fr.ParquetReader().MetaData()
 	for _, c := range orAll(cols, meta.Schema.NumColumns()) {

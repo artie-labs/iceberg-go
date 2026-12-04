@@ -167,7 +167,8 @@ func TestRowRangeReader(t *testing.T) {
 			cols      []int
 		}{
 			{"length mismatch", []int{0, 1}, [][]RowRange{{{0, 1}}}, cols},
-			{"unsorted or overlapping", []int{0}, [][]RowRange{{{1, 5}, {4, 6}}}, cols},
+			{"unsorted", []int{0}, [][]RowRange{{{5, 6}, {1, 2}}}, cols},
+			{"overlapping", []int{0}, [][]RowRange{{{1, 5}, {4, 6}}}, cols},
 			{"empty range", []int{0}, [][]RowRange{{{3, 3}}}, cols},
 			{"past group end", []int{0}, [][]RowRange{{{90, 101}}}, cols},
 			{"bad row group", []int{3}, [][]RowRange{{{0, 1}}}, cols},
