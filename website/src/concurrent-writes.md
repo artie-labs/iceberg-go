@@ -69,13 +69,21 @@ case errors.Is(err, table.ErrCommitFailed):
     // retriable: refresh and try again (the retry loop does this for you)
 case errors.Is(err, table.ErrCommitRejected):
     // the catalog wrote nothing: fix the cause, then call Commit again
+case errors.Is(err, table.ErrCommitThrottled):
+    // the commit may have landed: call Commit again to resume
 }
 ```
 
 A commit can also fail with `table.ErrCommitRejected`, which means the catalog
 rejected it before writing anything, for example an update the catalog can't
-apply or a REST 400, 401, 403, 404 or 429. The commit is not retried, and the
+apply or a REST 400, 401, 403 or 404. The commit is not retried, and the
 transaction can still be committed.
+
+A REST 429 fails with `table.ErrCommitThrottled`. The catalog may still have
+applied the commit. Calling `Commit` again resumes it, and fails with
+`table.ErrTransactionUnusable` if the commit already landed.
+`CleanupStagedFiles` keeps the staged files, so only orphan file removal
+deletes them.
 
 ## Isolation levels
 

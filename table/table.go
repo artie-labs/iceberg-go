@@ -83,6 +83,14 @@ var ErrCommitFailed = errors.New("commit failed, refresh and try again")
 // are treated as conflicts.
 var ErrCommitRejected = errors.New("commit rejected")
 
+// ErrCommitThrottled means the catalog throttled the commit, for example a
+// REST 429, and may still have applied it. A later Commit refreshes and
+// resumes, and returns ErrTransactionUnusable if the snapshot already landed.
+// Transaction.CleanupStagedFiles keeps the staged files, and a multi-table
+// commit marks its transactions committed. It does not match
+// ErrCommitRejected.
+var ErrCommitThrottled = errors.New("commit throttled")
+
 // ErrTransactionUnusable means this transaction can't be committed again,
 // because after a refresh the commit fails a check that every later attempt
 // would fail too. An error can match both ErrTransactionUnusable and
@@ -643,6 +651,11 @@ type commitOpts struct {
 	// before its first submission, as the next retry attempt would.
 	resumes int
 
+	// mayHaveLanded is set once an earlier Commit call of the same
+	// transaction was throttled. Its files may be referenced by a landed
+	// snapshot, so a failed call keeps them.
+	mayHaveLanded bool
+
 	replay *stagedReplay
 }
 
@@ -674,6 +687,10 @@ func withCommitPinnedRefs(refs map[string]struct{}) commitOption {
 
 func withCommitResume(resumes int) commitOption {
 	return func(o *commitOpts) { o.resumes = resumes }
+}
+
+func withCommitMayHaveLanded(mayHaveLanded bool) commitOption {
+	return func(o *commitOpts) { o.mayHaveLanded = mayHaveLanded }
 }
 
 func withCommitReplay(replay *stagedReplay) commitOption {
@@ -740,7 +757,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			landed = newMeta
 		}
 		primeCommittedManifestLists(t.manifestCache, landed, updates)
-		if !cleanupOrphans {
+		if !cleanupOrphans || (!committed && co.mayHaveLanded) {
 			return
 		}
 		remove := slices.Collect(maps.Keys(rebuiltLists))
@@ -989,6 +1006,13 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// Suppress orphan cleanup for the same reason: one of the orphaned
 		// manifest-list files may actually be the snapshot the catalog accepted.
 		// Rejected commits cannot reference these files, so cleanup is safe.
+		// A throttled commit may have landed, so it keeps them but stays
+		// resumable.
+		if errors.Is(err, ErrCommitThrottled) {
+			cleanupOrphans = false
+
+			return nil, err
+		}
 		if !errors.Is(err, ErrCommitFailed) {
 			if errors.Is(err, ErrCommitRejected) {
 				return nil, err

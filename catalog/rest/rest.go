@@ -124,7 +124,7 @@ var (
 	errCommitUnauthorized = fmt.Errorf("%w: %w", ErrUnauthorized, table.ErrCommitRejected)
 	errCommitForbidden    = fmt.Errorf("%w: %w", ErrForbidden, table.ErrCommitRejected)
 	errCommitNoSuchTable  = fmt.Errorf("%w: %w", catalog.ErrNoSuchTable, table.ErrCommitRejected)
-	errCommitThrottled    = fmt.Errorf("%w: too many requests: %w", ErrRESTError, table.ErrCommitRejected)
+	errCommitThrottled    = fmt.Errorf("%w: too many requests: %w", ErrRESTError, table.ErrCommitThrottled)
 
 	// errNotSupported is a 406 or 501. It keeps ErrRESTError, which a 406
 	// matched before it also became iceberg.ErrNotImplemented. A 501 gains

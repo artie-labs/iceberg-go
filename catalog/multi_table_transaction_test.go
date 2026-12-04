@@ -20,6 +20,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
 	"testing"
@@ -455,23 +456,34 @@ func TestMultiTableTransactionAbortedAndUncertainCommit(t *testing.T) {
 		assert.ErrorContains(t, mtx.Commit(t.Context()), "aborted")
 		assert.Empty(t, stub.commits)
 	})
-	t.Run("uncertain", func(t *testing.T) {
-		// Uncertain CommitTransaction error marks child transactions committed so cleanup is a no-op.
-		uncertainErr := errors.New("gateway timeout")
-		stub := &fullStubCatalog{commitErr: uncertainErr, tables: map[string]*table.Table{}}
-		mtx, err := NewMultiTableTransaction(stub)
-		require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"uncertain", errors.New("gateway timeout")},
+		{"throttled", fmt.Errorf("x: %w", table.ErrCommitThrottled)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// An uncertain or throttled commit may have landed, so child transactions
+			// are marked committed and cleanup is a no-op.
+			stub := &fullStubCatalog{commitErr: tc.err, tables: map[string]*table.Table{}}
+			mtx, err := NewMultiTableTransaction(stub)
+			require.NoError(t, err)
 
-		tx := mtxTestTable(t, "db", "t1").NewTransaction()
-		require.NoError(t, tx.SetProperties(map[string]string{"k": "v"}))
-		require.NoError(t, mtx.AddTransaction(tx))
+			tx := mtxTestTable(t, "db", "t1").NewTransaction()
+			require.NoError(t, tx.SetProperties(map[string]string{"k": "v"}))
+			require.NoError(t, mtx.AddTransaction(tx))
 
-		err = mtx.Commit(t.Context())
-		require.ErrorIs(t, err, uncertainErr)
-		_, tcErr := tx.TableCommit()
-		assert.ErrorContains(t, tcErr, "already been committed")
-		assert.ErrorContains(t, mtx.Commit(t.Context()), "already been committed")
-	})
+			err = mtx.Commit(t.Context())
+			require.ErrorIs(t, err, tc.err)
+			_, tcErr := tx.TableCommit()
+			assert.ErrorContains(t, tcErr, "already been committed")
+			require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+			_, tcErr = tx.TableCommit()
+			assert.ErrorContains(t, tcErr, "already been committed")
+			assert.ErrorContains(t, mtx.Commit(t.Context()), "already been committed")
+		})
+	}
 	for _, tc := range []struct {
 		name string
 		err  error

@@ -4683,7 +4683,7 @@ func (r *RestCatalogSuite) TestCommitTableClassifiesRejections() {
 		{http.StatusForbidden, "ForbiddenException", []error{rest.ErrForbidden, rest.ErrRESTError}, true},
 		{http.StatusNotFound, "NoSuchTableException", []error{catalog.ErrNoSuchTable}, true},
 		{http.StatusConflict, "CommitFailedException", []error{table.ErrCommitFailed, rest.ErrRESTError}, false},
-		{http.StatusTooManyRequests, "RateLimitedException", []error{rest.ErrRESTError}, true},
+		{http.StatusTooManyRequests, "RateLimitedException", []error{table.ErrCommitThrottled, rest.ErrRESTError}, false},
 		{http.StatusInternalServerError, "CommitStateUnknownException", []error{rest.ErrCommitStateUnknown}, false},
 	} {
 		jsonBody, err := json.Marshal(map[string]any{
@@ -4752,7 +4752,7 @@ func (r *RestCatalogSuite) TestTransactionCommitThrottledStaysCommittable() {
 
 	_, err = tx.Commit(ctx)
 	r.Require().Error(err)
-	r.ErrorIs(err, table.ErrCommitRejected)
+	r.ErrorIs(err, table.ErrCommitThrottled)
 	r.ErrorIs(err, rest.ErrRESTError)
 
 	_, err = tx.Commit(ctx)
@@ -4808,7 +4808,8 @@ func (r *RestCatalogSuite) TestUpdateTableErrCommitStateUnknown() {
 	r.Run("429", func() {
 		_, err := cat.UpdateTable(context.Background(), table.Identifier{"db", "tbl"}, []table.Requirement{}, []table.Update{})
 		r.Require().Error(err)
-		r.ErrorIs(err, table.ErrCommitRejected)
+		r.ErrorIs(err, table.ErrCommitThrottled)
+		r.NotErrorIs(err, table.ErrCommitRejected)
 		r.ErrorIs(err, rest.ErrRESTError)
 		r.NotErrorIs(err, rest.ErrCommitStateUnknown)
 	})
@@ -5005,7 +5006,8 @@ func (r *RestCatalogSuite) TestCommitTransactionErrCommitStateUnknown() {
 			{Identifier: table.Identifier{"db", "t1"}, Requirements: []table.Requirement{}, Updates: []table.Update{}},
 		})
 		r.Require().Error(err)
-		r.ErrorIs(err, table.ErrCommitRejected)
+		r.ErrorIs(err, table.ErrCommitThrottled)
+		r.NotErrorIs(err, table.ErrCommitRejected)
 		r.ErrorIs(err, rest.ErrRESTError)
 		r.NotErrorIs(err, rest.ErrCommitStateUnknown)
 	})

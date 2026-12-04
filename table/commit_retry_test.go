@@ -1600,10 +1600,12 @@ func TestTransactionCommit_TerminalOnUnknownState(t *testing.T) {
 
 // landedThenRejectedCatalog applies every commit but answers the first one
 // with rejectErr, like a catalog that commits and then throttles (429).
+// With conflictFirst, a peer property change wins the first call (409).
 type landedThenRejectedCatalog struct {
-	metadata  Metadata
-	rejectErr error
-	commits   int
+	metadata      Metadata
+	rejectErr     error
+	commits       int
+	conflictFirst bool
 }
 
 func (c *landedThenRejectedCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
@@ -1611,6 +1613,16 @@ func (c *landedThenRejectedCatalog) LoadTable(_ context.Context, ident Identifie
 }
 
 func (c *landedThenRejectedCatalog) CommitTable(_ context.Context, _ Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
+	if c.conflictFirst {
+		c.conflictFirst = false
+		meta, err := UpdateTableMetadata(c.metadata, []Update{NewSetPropertiesUpdate(iceberg.Properties{"peer": "1"})}, "")
+		if err != nil {
+			return nil, "", err
+		}
+		c.metadata = meta
+
+		return nil, "", ErrCommitFailed
+	}
 	for _, r := range reqs {
 		if err := r.Validate(c.metadata); err != nil {
 			return nil, "", fmt.Errorf("%w: %w", ErrCommitFailed, err)
@@ -1629,8 +1641,8 @@ func (c *landedThenRejectedCatalog) CommitTable(_ context.Context, _ Identifier,
 	return meta, "", nil
 }
 
-// A rejected commit is resumable, so a catalog that applied the commit and
-// still answered with a rejection must not get the append a second time.
+// A throttled commit is resumable, so a catalog that applied the commit and
+// still answered with a 429 must not get the append a second time.
 func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	wfs := newMemIO(1<<20, nil)
@@ -1639,7 +1651,7 @@ func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
 	require.NoError(t, err)
 	cat := &landedThenRejectedCatalog{
 		metadata:  meta,
-		rejectErr: fmt.Errorf("too many requests: %w", ErrCommitRejected),
+		rejectErr: fmt.Errorf("too many requests: %w", ErrCommitThrottled),
 	}
 	tbl := newOCCTable(t, meta, wfs, cat)
 
@@ -1648,7 +1660,7 @@ func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
 	require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, dataPath, nil)}, nil))
 
 	_, err = tx.Commit(t.Context())
-	require.ErrorIs(t, err, ErrCommitRejected)
+	require.ErrorIs(t, err, ErrCommitThrottled)
 	landed := cat.metadata.CurrentSnapshot()
 	require.NotNil(t, landed)
 
@@ -1669,4 +1681,74 @@ func TestTransactionCommit_ResumeAfterRejectedCommitThatLanded(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{dataPath}, live, "the appended file must be live exactly once")
+}
+
+func TestTransactionCommit_ThrottledCommitThatLandedKeepsFiles(t *testing.T) {
+	const dataPath = "mem://default/table-location/data/f.parquet"
+	throttled := fmt.Errorf("too many requests: %w", ErrCommitThrottled)
+	spec := iceberg.NewPartitionSpec()
+
+	setup := func(t *testing.T, conflictFirst bool) (*Transaction, *landedThenRejectedCatalog, *memIO) {
+		wfs := newMemIO(1<<20, nil)
+		meta, err := NewMetadata(simpleSchema(), &spec, UnsortedSortOrder, "mem://default/table-location",
+			iceberg.Properties{
+				PropertyFormatVersion: "2", CommitNumRetriesKey: "1",
+				CommitMinRetryWaitMsKey: "1", CommitMaxRetryWaitMsKey: "2",
+			})
+		require.NoError(t, err)
+		cat := &landedThenRejectedCatalog{metadata: meta, rejectErr: throttled, conflictFirst: conflictFirst}
+		tx := newOCCTable(t, meta, wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, dataPath, nil)}, nil))
+
+		return tx, cat, wfs
+	}
+	assertLandedReadable := func(t *testing.T, cat *landedThenRejectedCatalog, wfs *memIO) {
+		exists := func(path string) bool {
+			_, ok := wfs.files[path]
+
+			return ok
+		}
+		landed := cat.metadata.CurrentSnapshot()
+		require.NotNil(t, landed)
+		require.True(t, exists(landed.ManifestList), "landed manifest list %s was deleted", landed.ManifestList)
+		manifests, err := landed.Manifests(t.Context(), wfs)
+		require.NoError(t, err)
+		var live []string
+		for _, m := range manifests {
+			require.True(t, exists(m.FilePath()), "landed manifest %s was deleted", m.FilePath())
+			for entry, entryErr := range m.Entries(t.Context(), wfs, true) {
+				require.NoError(t, entryErr)
+				live = append(live, entry.DataFile().FilePath())
+			}
+		}
+		assert.Equal(t, []string{dataPath}, live)
+	}
+
+	t.Run("cleanup after throttle", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assertLandedReadable(t, cat, wfs)
+	})
+
+	t.Run("cleanup after failed resume", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assertLandedReadable(t, cat, wfs)
+	})
+
+	t.Run("rebuilt list after 409 then 429", func(t *testing.T) {
+		tx, cat, wfs := setup(t, true)
+		staged := stagedManifestLists(tx.meta.updates)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		require.NotNil(t, cat.metadata.CurrentSnapshot())
+		assert.NotContains(t, staged, cat.metadata.CurrentSnapshot().ManifestList, "the landed list must be a rebuilt one")
+		assertLandedReadable(t, cat, wfs)
+	})
 }
