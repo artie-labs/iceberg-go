@@ -1032,7 +1032,7 @@ func rewriteValidatorWithReferencedDataFiles(
 		if cc == nil {
 			return nil
 		}
-		if err := validateDataFilesExist(cc, referencedDataFilePaths); err != nil {
+		if err := validateDataFilesExist(cc, referencedDataFilePaths, nil); err != nil {
 			return err
 		}
 

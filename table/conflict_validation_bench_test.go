@@ -132,7 +132,7 @@ func BenchmarkConflictValidationMixedValidators(b *testing.B) {
 					fs:         baseContext.fs,
 					concurrent: baseContext.concurrent,
 				}
-				if err := validateDataFilesExist(ctx, []string{referencedPath}); err != nil {
+				if err := validateDataFilesExist(ctx, []string{referencedPath}, nil); err != nil {
 					b.Fatal(err)
 				}
 
@@ -193,7 +193,7 @@ func BenchmarkConflictValidationDataFilesExist(b *testing.B) {
 					branch:  baseContext.branch,
 					fs:      baseContext.fs,
 				}
-				if err := validateDataFilesExist(ctx, referenced); err != nil {
+				if err := validateDataFilesExist(ctx, referenced, nil); err != nil {
 					b.Fatal(err)
 				}
 			}

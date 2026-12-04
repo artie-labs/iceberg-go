@@ -602,7 +602,7 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 // Cost is O(all data manifests × all entries) regardless of
 // len(referencedPaths); callers MUST batch referenced paths into a
 // single call rather than calling once per path.
-func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error {
+func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs map[string]dvStamp) error {
 	if len(referencedPaths) == 0 {
 		return nil
 	}
@@ -630,6 +630,7 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 	var (
 		mu        sync.Mutex
 		remaining atomic.Int64
+		mismatch  error
 	)
 	remaining.Store(int64(len(needed)))
 	readIO := cc.manifestReadIO()
@@ -656,6 +657,9 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 			if _, ok := needed[path]; ok {
 				delete(needed, path)
 				foundLast = remaining.Add(-1) == 0
+				if mismatch == nil {
+					mismatch = checkDVTarget(dvs, entry.DataFile())
+				}
 			}
 			mu.Unlock()
 		}
@@ -678,12 +682,15 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 		}
 		err := g.Wait()
 		if remaining.Load() == 0 {
-			return nil
+			return mismatch
 		}
 		if err != nil {
 			return err
 		}
 		start = end
+	}
+	if mismatch != nil {
+		return mismatch
 	}
 
 	missing := make([]string, 0, len(needed))
@@ -732,7 +739,7 @@ func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, h
 //
 // A retry sees the same changes: it reuses the staged snapshots' added manifests and
 // fails if a file one of them removes is gone from the fresh parent (checkRemovedFiles).
-func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile) ([]string, error) {
+func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, dvs map[string]dvStamp) ([]string, error) {
 	if len(referenced) == 0 {
 		return nil, nil
 	}
@@ -761,7 +768,8 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 	slices.Reverse(chain)
 
-	live := make(map[string]struct{}, len(added))
+	// live maps each path to its partition key, set only for deletion vector targets.
+	live := make(map[string]string, len(added))
 	removed := make(map[string]struct{})
 	for _, su := range chain {
 		id := su.Snapshot.SnapshotID
@@ -795,20 +803,27 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 				if err != nil {
 					return nil, fmt.Errorf("iterating data files added by staged snapshot %d: %w", id, err)
 				}
-				path := entry.DataFile().FilePath()
-				live[path] = struct{}{}
+				if err := addLive(live, dvs, entry.DataFile()); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 	for _, df := range added {
-		live[df.FilePath()] = struct{}{}
+		if err := addLive(live, dvs, df); err != nil {
+			return nil, err
+		}
 	}
 
 	head := make([]string, 0, len(referenced))
 	var missing []string
 	for _, path := range referenced {
 		// Not committed yet, so no concurrent commit can remove it.
-		if _, ok := live[path]; ok {
+		if key, ok := live[path]; ok {
+			if dv, ok := dvs[path]; ok && dv.key != key {
+				return nil, dvTargetMismatchError(dv.path, path)
+			}
+
 			continue
 		}
 		if _, ok := removed[path]; ok {
@@ -823,6 +838,56 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 
 	return head, nil
+}
+
+// dvStamp is the path and partition key (canonicalPartitionKey) of a deletion
+// vector, which must equal the key of the data file it references.
+type dvStamp struct {
+	path, key string
+}
+
+func addLive(live map[string]string, dvs map[string]dvStamp, df iceberg.DataFile) error {
+	path := df.FilePath()
+	live[path] = ""
+	if _, ok := dvs[path]; !ok {
+		return nil
+	}
+	key, err := dvTargetKey(df)
+	live[path] = key
+
+	return err
+}
+
+func dvTargetKey(df iceberg.DataFile) (string, error) {
+	key, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
+	if err != nil {
+		return "", fmt.Errorf("building partition key for deletion vector target %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
+	}
+
+	return key, nil
+}
+
+// checkDVTarget returns an error if df is the target of a deletion vector in dvs
+// stamped with another spec or partition.
+func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
+	dv, ok := dvs[df.FilePath()]
+	if !ok {
+		return nil
+	}
+	key, err := dvTargetKey(df)
+	if err != nil {
+		return err
+	}
+	if key != dv.key {
+		return dvTargetMismatchError(dv.path, df.FilePath())
+	}
+
+	return nil
+}
+
+func dvTargetMismatchError(dvPath, dataPath string) error {
+	return fmt.Errorf("%w: deletion vector %s has partition spec or values that do not match referenced data file %s",
+		ErrInvalidOperation, dvPath, dataPath)
 }
 
 // dataFilesMissingError reports the referenced data files a delete cannot apply to,

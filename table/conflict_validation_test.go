@@ -390,8 +390,8 @@ func TestValidateDataFilesExist_EmptyInput(t *testing.T) {
 	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
-	require.NoError(t, validateDataFilesExist(ctx, nil))
-	require.NoError(t, validateDataFilesExist(ctx, []string{}))
+	require.NoError(t, validateDataFilesExist(ctx, nil, nil))
+	require.NoError(t, validateDataFilesExist(ctx, []string{}, nil))
 }
 
 func TestValidateDataFilesExist_ScansEveryHeadDataManifest(t *testing.T) {
@@ -425,7 +425,7 @@ func TestValidateDataFilesExist_ScansEveryHeadDataManifest(t *testing.T) {
 		current, err := builder.Build()
 		require.NoError(t, err)
 
-		return validateDataFilesExist(&conflictContext{ctx: t.Context(), current: current, branch: MainBranch, fs: tio}, paths)
+		return validateDataFilesExist(&conflictContext{ctx: t.Context(), current: current, branch: MainBranch, fs: tio}, paths, nil)
 	}
 
 	t.Run("found across manifests", func(t *testing.T) {
@@ -1099,7 +1099,7 @@ func TestConflictValidationSharesManifestAfterDataFileEarlyExit(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, validateDataFilesExist(ctx, []string{dataPath}))
+	require.NoError(t, validateDataFilesExist(ctx, []string{dataPath}, nil))
 	err = validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{}, ctx.caseSensitive)
 	require.ErrorIs(t, err, ErrConflictingDataFiles)
 
