@@ -577,6 +577,36 @@ func BenchmarkArrowScanAddTaskProjectedFieldIDs(b *testing.B) {
 			}
 			b.ReportMetric(float64(taskCount), "tasks/op")
 		})
+
+		b.Run(fmt.Sprintf("tasks=%d/residual=bound", taskCount), func(b *testing.B) {
+			tasks := make([]FileScanTask, taskCount)
+			for i := range tasks {
+				tasks[i].Residual = filter
+			}
+			scanner := &arrowScan{
+				scanSchema:         schema,
+				boundRowFilter:     filter,
+				taskResidualsBound: true,
+			}
+			invariants := &arrowScanInvariants{projectedIDs: make(set[int], len(baseIDs))}
+			for _, id := range baseIDs {
+				invariants.projectedIDs[id] = struct{}{}
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if err := scanner.addTaskProjectedFieldIDs(invariants, tasks); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			b.StopTimer()
+			if len(invariants.projectedIDs) != len(baseIDs) {
+				b.Fatalf("projected field IDs changed: got %d, want %d", len(invariants.projectedIDs), len(baseIDs))
+			}
+			b.ReportMetric(float64(taskCount), "tasks/op")
+		})
 	}
 }
 

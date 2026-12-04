@@ -1805,21 +1805,34 @@ func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	}
 }
 
+// fieldIDCollector adds the field IDs of a bound expression straight into a
+// set, so a residual per task does not build a map per leaf.
+type fieldIDCollector set[int]
+
+func (fieldIDCollector) VisitTrue() struct{}             { return struct{}{} }
+func (fieldIDCollector) VisitFalse() struct{}            { return struct{}{} }
+func (fieldIDCollector) VisitNot(struct{}) struct{}      { return struct{}{} }
+func (fieldIDCollector) VisitAnd(_, _ struct{}) struct{} { return struct{}{} }
+func (fieldIDCollector) VisitOr(_, _ struct{}) struct{}  { return struct{}{} }
+
+func (fieldIDCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} {
+	panic("expression field IDs only works for bound expressions")
+}
+
+func (c fieldIDCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
+	c[pred.Ref().Field().ID] = struct{}{}
+
+	return struct{}{}
+}
+
 func addFilterFieldIDs(idset set[int], rowFilter iceberg.BooleanExpression) error {
 	if rowFilter == nil {
 		return nil
 	}
 
-	extracted, err := iceberg.ExtractFieldIDs(rowFilter)
-	if err != nil {
-		return err
-	}
+	_, err := iceberg.VisitExpr(rowFilter, fieldIDCollector(idset))
 
-	for _, id := range extracted {
-		idset[id] = struct{}{}
-	}
-
-	return nil
+	return err
 }
 
 func (as *arrowScan) projectedFieldIDs(rowFilter iceberg.BooleanExpression, equalityDeletes []*equalityDeleteSet) (set[int], error) {
