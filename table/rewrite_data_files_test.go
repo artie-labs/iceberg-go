@@ -711,6 +711,12 @@ func TestRewriteDataFiles_PartialProgressStopsOnUnknownCommitState(t *testing.T)
 
 func TestRewriteDataFiles_PartialProgressRetainsSharedPositionDeleteAfterFailure(t *testing.T) {
 	tbl, cat := newPartialProgressTestTable(t)
+	// The second batch keeps the shared delete, so its commit is replayable.
+	// Keep the injected failure terminal: the stub catalog cannot reload.
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
 	arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
 	require.NoError(t, err)
 
@@ -735,7 +741,7 @@ func TestRewriteDataFiles_PartialProgressRetainsSharedPositionDeleteAfterFailure
 		*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
 		posDelPath, iceberg.ParquetFile, nil, nil, nil, 1, 128)
 	require.NoError(t, err)
-	tx := tbl.NewTransaction()
+	tx = tbl.NewTransaction()
 	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(posDelBuilder.Build()).Commit(t.Context()))
 	tbl, err = tx.Commit(t.Context())
 	require.NoError(t, err)
@@ -884,13 +890,14 @@ type absorbedDeleteKind int
 const (
 	absorbedPositionDelete absorbedDeleteKind = iota
 	absorbedDeletionVector
+	absorbedEqualityDelete
 )
 
 // newAbsorbedDeleteFixture writes n two-row data files, each committed on its
 // own, and returns one compaction group per file in path order. Before the
 // rewrite's first catalog commit, a peer commits one delete of row 0 for each
-// data file index in deleteTargets: a file-scoped position delete, or, on a v3
-// table, a deletion vector. Index 0's batch commits first, so targets must be
+// data file index in deleteTargets: a file-scoped position delete, an equality
+// delete on its id, or, on a v3 table, a deletion vector. Index 0's batch commits first, so targets must be
 // greater than 0 to be absorbed by an earlier batch. The returned paths are
 // the peer's delete files.
 func newAbsorbedDeleteFixture(t *testing.T, kind absorbedDeleteKind, n int, deleteTargets ...int) (*table.Table, *concurrentTestCatalog, []table.CompactionTaskGroup, []string) {
@@ -958,6 +965,22 @@ func newAbsorbedDeleteFixture(t *testing.T, kind absorbedDeleteKind, n int, dele
 				continue
 			}
 
+			if kind == absorbedEqualityDelete {
+				eqSchema := iceberg.NewSchema(0, iceberg.NestedField{
+					ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true,
+				})
+				eqArrowSc, err := table.SchemaToArrowSchema(eqSchema, nil, true, false)
+				require.NoError(t, err)
+				writeParquetFile(t, deletePaths[i], eqArrowSc, fmt.Sprintf(`[{"id": %d}]`, target*2+1))
+				builder, err := iceberg.NewDataFileBuilder(
+					*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+					deletePaths[i], iceberg.ParquetFile, nil, nil, nil, 1, 128)
+				require.NoError(t, err)
+				delta = delta.AddDeletes(builder.EqualityFieldIDs([]int{1}).Build())
+
+				continue
+			}
+
 			// Equal file_path bounds make the delete file-scoped, so the
 			// earlier batch's validator ignores it.
 			writeParquetFile(t, deletePaths[i], table.PositionalDeleteArrowSchema,
@@ -975,6 +998,67 @@ func newAbsorbedDeleteFixture(t *testing.T, kind absorbedDeleteKind, n int, dele
 	}
 
 	return tbl, cat, groups, deletePaths
+}
+
+// TestRewriteDataFiles_KeepsStartingSequenceNumber checks that compaction
+// output keeps the planning snapshot's data sequence number, so a concurrent
+// equality delete still applies to the rewritten rows.
+func TestRewriteDataFiles_KeepsStartingSequenceNumber(t *testing.T) {
+	t.Run("concurrent equality delete", func(t *testing.T) {
+		tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedEqualityDelete, 3, 1)
+		planningSeq := tbl.CurrentSnapshot().SequenceNumber
+
+		tx := tbl.NewTransaction()
+		_, err := tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+		final, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		require.Nil(t, cat.beforeCommit, "the peer commit must have landed during the rewrite")
+
+		assert.ElementsMatch(t, []int64{1, 2, 4, 5, 6}, scanIDs(t, final))
+		tasks, err := final.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.NotEmpty(t, tasks)
+		for _, task := range tasks {
+			assert.NotContains(t, task.File.FilePath(), "/data/absorbed-")
+			assert.Equal(t, planningSeq, currentManifestEntry(t, final, task.File.FilePath()).DataSequenceNumber())
+		}
+	})
+
+	t.Run("spec evolved before the rewrite", func(t *testing.T) {
+		tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedEqualityDelete, 3, 1)
+		peerCommit := cat.beforeCommit
+		cat.beforeCommit = nil
+		evolve := tbl.NewTransaction()
+		require.NoError(t, evolve.UpdateSpec(true).AddIdentity("data").Commit())
+		tbl, err := evolve.Commit(t.Context())
+		require.NoError(t, err)
+		cat.beforeCommit = peerCommit
+
+		tx := tbl.NewTransaction()
+		_, err = tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+	})
+
+	t.Run("partial progress", func(t *testing.T) {
+		tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedEqualityDelete, 2, 1)
+
+		tx := tbl.NewTransaction()
+		result, err := tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      2,
+		})
+		require.NoError(t, err)
+		require.Nil(t, cat.beforeCommit, "the peer commit must have landed during the rewrite")
+		assert.Len(t, result.CompletedGroups, 2)
+		assert.Empty(t, result.FailedGroups)
+
+		final, err := cat.LoadTable(t.Context(), tbl.Identifier())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 4}, scanIDs(t, final))
+	})
 }
 
 func TestRewriteDataFiles_PartialProgressCleansOutputsBeforeCommit(t *testing.T) {

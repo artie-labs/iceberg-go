@@ -1224,7 +1224,7 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 	if len(filesToAdd) > 0 {
 		// A replacement gets a newer data sequence number, so it would stop a
 		// concurrent equality delete from applying to the old file's rows.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion))
+		t.validators = append(t.validators, rewriteValidator(markedForDeletion, nil))
 	}
 
 	return nil
@@ -1984,7 +1984,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		// replacement was planned. This is independent of overwrite isolation:
 		// a newer replacement file would otherwise stop an older equality
 		// delete from applying.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion))
+		t.validators = append(t.validators, rewriteValidator(markedForDeletion, rewriteEqDeleteFloor(cfg, markedForDeletion, filesToAdd)))
 	}
 
 	return nil
@@ -1997,6 +1997,24 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 // removed with it, whether or not it is in deleteFilesToRemove.
 func (t *Transaction) ReplaceFiles(ctx context.Context, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
 	return t.replaceFiles(ctx, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove, nil, nil, snapshotProps, opts...)
+}
+
+// rewriteEqDeleteFloor returns the data sequence number above which a
+// concurrent equality delete applies to the added files as it did to the
+// removed ones: the rewrite's explicit data sequence number, when all files
+// share one spec. Otherwise it returns nil.
+func rewriteEqDeleteFloor(cfg dataFileCfg, removed, added []iceberg.DataFile) *int64 {
+	if !cfg.rewriteSemantics || cfg.dataSequenceNumber == nil || len(removed) == 0 {
+		return nil
+	}
+	specID := removed[0].SpecID()
+	for _, df := range slices.Concat(removed, added) {
+		if df.SpecID() != specID {
+			return nil
+		}
+	}
+
+	return cfg.dataSequenceNumber
 }
 
 func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove, autoDeleteFilesToRemove []iceberg.DataFile, deleteFilesToAdd []rewriteDeleteFileAddition, snapshotProps iceberg.Properties, opts ...WriteOption) error {
@@ -2401,9 +2419,9 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 
 	var validator conflictValidatorFunc
 	if len(rewriteValidationFiles) > 0 {
-		validator = rewriteValidatorWithReferencedDataFiles(rewriteValidationFiles, referencedDataFilePaths)
+		validator = rewriteValidatorWithReferencedDataFiles(rewriteValidationFiles, referencedDataFilePaths, nil)
 	} else if cfg.rewriteSemantics && len(markedDataForDeletion) > 0 {
-		validator = rewriteValidator(markedDataForDeletion)
+		validator = rewriteValidator(markedDataForDeletion, rewriteEqDeleteFloor(cfg, markedDataForDeletion, dataFilesToAdd))
 	}
 
 	// Keep validator registration atomic with staging so Commit cannot run
