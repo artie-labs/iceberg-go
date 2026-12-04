@@ -1815,6 +1815,18 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		assert.Positive(t, full.fullLoads)
 	})
 
+	t.Run("resume in refs mode with a staged expiry", func(t *testing.T) {
+		tx, cat, _ := setup(t, false)
+		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithPostCommit(false)))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		cat.refsOnly = true
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded, "the landed check must run before the refs-only expiry check")
+		assert.Equal(t, 1, cat.commits)
+	})
+
 	t.Run("rebuilt list after 409 then 429", func(t *testing.T) {
 		tx, cat, wfs := setup(t, true)
 		staged := stagedManifestLists(tx.meta.updates)

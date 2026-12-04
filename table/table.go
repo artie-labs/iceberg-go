@@ -902,9 +902,6 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 					return nil, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
 				}
 			}
-			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
-				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForExpiration)
-			}
 			if co.mayHaveLanded {
 				landed, known := throttledCommitLanded(fresh.metadata, fresh.snapshotHistoryRefsOnly, co.branch, updates)
 				if landed {
@@ -914,6 +911,9 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 					return nil, fmt.Errorf("%w: %w: %w", ErrTransactionUnusable, ErrCommitThrottled,
 						errSnapshotHistoryIncompleteForThrottle)
 				}
+			}
+			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
+				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForExpiration)
 			}
 			current, currentLoc = fresh.metadata, fresh.metadataLocation
 			currentRefsOnly = fresh.snapshotHistoryRefsOnly
