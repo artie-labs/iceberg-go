@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -274,33 +275,84 @@ func TestUpsertDeleteRoute(t *testing.T) {
 			defer release()
 			require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
 		}
+		tenIDs := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 		for _, tc := range []struct {
-			name   string
-			staged []int64
-			peer   bool
+			name     string
+			seed     []int64
+			key      int64
+			staged   []int64
+			peer     bool
+			wantKind string
+			wantIDs  []int64
 		}{
-			{name: "delete-only tx fails on a concurrent append of the key", peer: true},
-			{name: "staged append keeps the delete empty", staged: []int64{50}},
-			{name: "staged append fails on a concurrent append of the key", staged: []int64{50}, peer: true},
+			{name: "delete-only tx fails on a concurrent append of the key", seed: tenIDs, key: 100, peer: true},
+			{name: "staged append keeps the delete empty", seed: tenIDs, key: 100, staged: []int64{50}, wantIDs: append(slices.Clone(tenIDs), 50)},
+			{name: "staged append fails on a concurrent append of the key", seed: tenIDs, key: 100, staged: []int64{50}, peer: true},
+			{name: "bounds cover the key, delete-only tx fails on a concurrent append", seed: []int64{1, 3}, key: 2, peer: true},
+			{name: "bounds cover the key, delete-only tx writes equality deletes", seed: []int64{1, 3}, key: 2, wantKind: "added-equality-delete-files", wantIDs: []int64{1, 3}},
+			{name: "bounds cover the key, staged append keeps the delete empty", seed: []int64{1, 3}, key: 2, staged: []int64{50}, wantIDs: []int64{1, 3, 50}},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
-				tbl := seedUpsertFiles(t, newUpsertRouteTable(t, upsertRouteSchema, 2, nil), 1, 10)
-				leader := upsertBatch(t, tbl, nil, tc.staged, "new")
-				deleteKey(t, leader, 100)
-				if tc.peer {
-					commitUpsertBatch(t, tbl, nil, []int64{100}, "peer")
-				}
+			for _, version := range []int{2, 3} {
+				t.Run(tc.name+"/v"+strconv.Itoa(version), func(t *testing.T) {
+					tbl := commitUpsertBatch(t, newUpsertRouteTable(t, upsertRouteSchema, version, nil), nil, tc.seed, "seed")
+					leader := upsertBatch(t, tbl, nil, tc.staged, "new")
+					deleteKey(t, leader, tc.key)
+					if tc.peer {
+						commitUpsertBatch(t, tbl, nil, []int64{tc.key}, "peer")
+					}
 
-				tbl, err := leader.Commit(t.Context())
-				if tc.peer {
+					tbl, err := leader.Commit(t.Context())
+					if tc.peer {
+						require.ErrorIs(t, err, table.ErrConflictingDataFiles)
+
+						return
+					}
+					require.NoError(t, err)
+					assert.Equal(t, tc.wantKind, upsertDeleteKind(tbl, 1))
+					assert.Equal(t, tc.wantIDs, slices.Sorted(maps.Keys(upsertRowsByID(t, tbl))))
+				})
+			}
+		}
+
+		// Truncated string bounds cover a key that no row holds.
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: true},
+			iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String},
+		)
+		prefix := strings.Repeat("k", 40)
+		appendIDs := func(t *testing.T, tbl *table.Table, ids ...string) *table.Table {
+			js := make([]string, len(ids))
+			for i, id := range ids {
+				js[i] = fmt.Sprintf(`{"id": %q, "data": "x"}`, prefix+id)
+			}
+			arrowSc, err := table.SchemaToArrowSchema(schema, nil, false, false)
+			require.NoError(t, err)
+			tblData, err := array.TableFromJSON(memory.DefaultAllocator, arrowSc, []string{"[" + strings.Join(js, ",") + "]"})
+			require.NoError(t, err)
+			defer tblData.Release()
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.Append(t.Context(), array.NewTableReader(tblData, -1), nil))
+			tbl, err = tx.Commit(t.Context())
+			require.NoError(t, err)
+
+			return tbl
+		}
+		for _, version := range []int{2, 3} {
+			for _, large := range []bool{false, true} {
+				t.Run(fmt.Sprintf("long string key inside truncated bounds/v%d/large=%v", version, large), func(t *testing.T) {
+					tbl := appendIDs(t, newUpsertRouteTable(t, schema, version, nil), "a", "c")
+					keySc, err := table.SchemaToArrowSchema(iceberg.NewSchema(0, schema.Field(0)), nil, true, large)
+					require.NoError(t, err)
+					keys, release := makeEqDeleteRecords(t, keySc, fmt.Sprintf(`[{"id": %q}]`, prefix+"z"))
+					defer release()
+					leader := tbl.NewTransaction()
+					require.NoError(t, leader.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
+					appendIDs(t, tbl, "z")
+
+					_, err = leader.Commit(t.Context())
 					require.ErrorIs(t, err, table.ErrConflictingDataFiles)
-
-					return
-				}
-				require.NoError(t, err)
-				assert.Empty(t, upsertDeleteKind(tbl, 1))
-				assert.Len(t, upsertRowsByID(t, tbl), 11)
-			})
+				})
+			}
 		}
 	})
 
