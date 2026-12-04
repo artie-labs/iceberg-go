@@ -687,6 +687,69 @@ func TestDataFileStatsFromMetaWithMalformedUUIDStats(t *testing.T) {
 	assert.NotContains(t, dataFile.UpperBoundValues(), 11)
 }
 
+func TestDataFileStatsFromMetaWithNaNFloatStats(t *testing.T) {
+	nan32 := binary.LittleEndian.AppendUint32(nil, math.Float32bits(float32(math.NaN())))
+	nan64 := binary.LittleEndian.AppendUint64(nil, math.Float64bits(math.NaN()))
+
+	tests := []struct {
+		name    string
+		path    string
+		fieldID int
+		min     []byte
+		max     []byte
+	}{
+		{name: "float min and max NaN", path: "floats", fieldID: 4, min: nan32, max: nan32},
+		{name: "double max NaN only", path: "doubles", fieldID: 5, max: nan64},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			format := internal.GetFileFormat(iceberg.ParquetFile)
+			meta, tblMeta := constructTestTablePrimitiveTypes(t)
+
+			mapping, err := format.PathToIDMapping(tblMeta.CurrentSchema())
+			require.NoError(t, err)
+
+			found := false
+			for _, rg := range meta.RowGroups {
+				for _, col := range rg.Columns {
+					if col == nil || col.MetaData == nil || col.MetaData.Statistics == nil {
+						continue
+					}
+					path := col.MetaData.GetPathInSchema()
+					if len(path) != 1 || path[0] != tt.path {
+						continue
+					}
+					stats := col.MetaData.Statistics
+					if tt.min != nil {
+						stats.Min, stats.MinValue = tt.min, tt.min
+					}
+					stats.Max, stats.MaxValue = tt.max, tt.max
+					found = true
+				}
+			}
+			require.True(t, found, "failed to inject NaN stats")
+
+			collector := getCollector()
+			fileStats := format.DataFileStatsFromMeta(internal.Metadata(meta), collector, mapping, nil, nil)
+			require.NotContains(t, fileStats.ColAggs, tt.fieldID)
+
+			df := fileStats.ToDataFile(internal.DataFileOpts{
+				Schema:   tblMeta.CurrentSchema(),
+				Spec:     tblMeta.PartitionSpec(),
+				Path:     "fake-path.parquet",
+				Format:   iceberg.ParquetFile,
+				Content:  iceberg.EntryContentData,
+				FileSize: meta.GetSourceFileSize(),
+			})
+
+			assert.Len(t, df.LowerBoundValues(), len(collector)-1)
+			assert.NotContains(t, df.LowerBoundValues(), tt.fieldID)
+			assert.NotContains(t, df.UpperBoundValues(), tt.fieldID)
+		})
+	}
+}
+
 func TestDataFileStatsFromMetaWithMalformedFixedLenDecimalStats(t *testing.T) {
 	format := internal.GetFileFormat(iceberg.ParquetFile)
 

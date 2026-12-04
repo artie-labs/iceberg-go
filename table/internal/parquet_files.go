@@ -1981,7 +1981,7 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 			stats = wrapStatsForType(stats, statsCol.IcebergTyp)
 
-			if !stats.HasMinMax() {
+			if !stats.HasMinMax() || hasNaNBound(stats) {
 				invalidateCol[fieldID] = struct{}{}
 				delete(colAggs, fieldID)
 
@@ -2018,6 +2018,18 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		VariantLowerBounds: vlo,
 		VariantUpperBounds: vup,
 	}
+}
+
+// hasNaNBound reports whether float min or max is NaN, so the row group's range is unknown.
+func hasNaNBound(stats metadata.TypedStatistics) bool {
+	switch s := stats.(type) {
+	case *metadata.Float32Statistics:
+		return math.IsNaN(float64(s.Min())) || math.IsNaN(float64(s.Max()))
+	case *metadata.Float64Statistics:
+		return math.IsNaN(s.Min()) || math.IsNaN(s.Max())
+	}
+
+	return false
 }
 
 // wrapStatsForType adapts Parquet stats so a StatsAgg reads Iceberg-typed min/max.
