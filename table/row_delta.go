@@ -161,9 +161,10 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // snapshot adds it during retry (ErrDuplicateDataFiles), if a position delete
 // references a data file that an earlier transaction operation removed
 // (ErrDataFilesMissing), if a deletion vector's spec or partition values differ
-// from those of a data file this transaction adds (ErrInvalidOperation; a target
-// on the branch head fails Transaction.Commit instead), or if the table format
-// version does not support delete files.
+// from those of a data file this transaction adds (ErrInvalidOperation; a
+// target on the branch head fails Transaction.Commit instead, also with
+// ErrTransactionUnusable), or if the table format version does not support
+// delete files.
 // Deletes require v2 or later, DVs require v3 or later.
 //
 // The spec says writers need not check uniqueness at commit time, but duplicate

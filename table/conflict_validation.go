@@ -881,7 +881,8 @@ func dvTargetKey(df iceberg.DataFile) (string, error) {
 }
 
 // checkDVTarget returns an error if df is the target of a deletion vector in dvs
-// stamped with another spec or partition.
+// stamped with another spec or partition. The data file cannot change, so a
+// mismatch ends the transaction.
 func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
 	dv, ok := dvs[df.FilePath()]
 	if !ok {
@@ -892,7 +893,7 @@ func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
 		return err
 	}
 	if key != dv.key {
-		return dvTargetMismatchError(dv.path, df.FilePath())
+		return fmt.Errorf("%w: validation failed: %w", ErrTransactionUnusable, dvTargetMismatchError(dv.path, df.FilePath()))
 	}
 
 	return nil
