@@ -231,10 +231,12 @@ func headManifests(t *testing.T, tbl *Table, fs *memIO) (*Snapshot, []iceberg.Ma
 }
 
 var retryCleanupProducers = []struct {
-	name      string
-	props     iceberg.Properties
-	stage     func(*testing.T, *Transaction)
-	checkHead func(*testing.T, *Snapshot, []iceberg.ManifestFile)
+	name  string
+	props iceberg.Properties
+	// mergedOverwrite removes the manifests its merge consumed.
+	mergedOverwrite bool
+	stage           func(*testing.T, *Transaction)
+	checkHead       func(*testing.T, *Snapshot, []iceberg.ManifestFile)
 }{
 	{
 		name:  "merge append",
@@ -273,6 +275,37 @@ var retryCleanupProducers = []struct {
 			}
 			assert.Equal(t, 1, tombstones, "the removal of f1 must be written as a tombstone manifest")
 			assert.Equal(t, 1, rewritten, "the manifest holding f1 must be rewritten to keep f2")
+		},
+	},
+	{
+		name:            "merged overwrite with deletes",
+		mergedOverwrite: true,
+		props: iceberg.Properties{
+			ManifestMergeEnabledKey:      "true",
+			ManifestMinMergeCountKey:     "2",
+			WriteUpdateIsolationLevelKey: string(IsolationSnapshot),
+		},
+		stage: func(t *testing.T, tx *Transaction) {
+			require.NoError(t, tx.ReplaceDataFiles(t.Context(),
+				[]iceberg.DataFile{retryCleanupFile(t, "f1")}, []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+		},
+		checkHead: func(t *testing.T, head *Snapshot, manifests []iceberg.ManifestFile) {
+			require.Len(t, manifests, 1, "the tombstone, the rewritten and the inherited manifests must merge into one")
+			assert.Equal(t, head.SnapshotID, manifests[0].SnapshotID())
+			assert.EqualValues(t, 1, manifests[0].DeletedDataFiles())
+			assert.EqualValues(t, 1, manifests[0].AddedDataFiles())
+		},
+	},
+	{
+		name:  "merged row delta",
+		props: iceberg.Properties{ManifestMergeEnabledKey: "true", ManifestMinMergeCountKey: "2"},
+		stage: func(t *testing.T, tx *Transaction) {
+			require.NoError(t, tx.NewRowDelta(nil).AddRows(retryCleanupFile(t, "f4")).Commit(t.Context()))
+		},
+		checkHead: func(t *testing.T, head *Snapshot, manifests []iceberg.ManifestFile) {
+			require.Len(t, manifests, 1, "every manifest must merge into one")
+			assert.Equal(t, head.SnapshotID, manifests[0].SnapshotID())
+			assert.EqualValues(t, 1, manifests[0].AddedDataFiles())
 		},
 	},
 }
@@ -417,10 +450,29 @@ func TestCommitCleanupSkippedWhenCommittedListUnreadable(t *testing.T) {
 			require.Equal(t, 3, cat.attempts)
 			require.NotNil(t, committed.CurrentSnapshot())
 			require.NotEmpty(t, fs.unreadable)
-			assert.Empty(t, fs.removed, "nothing may be deleted without reading what the commit references")
 			after := f.newFiles()
 			for _, path := range staged {
 				assert.Contains(t, after, path, "superseded staged files must be kept too")
+			}
+			if !p.mergedOverwrite {
+				assert.Empty(t, fs.removed, "nothing may be deleted without reading what the commit references")
+
+				return
+			}
+			// No manifest list references the consumed manifests, so every
+			// list written must stay complete.
+			for _, path := range fs.removed {
+				assert.False(t, strings.HasPrefix(filepath.Base(path), "snap-"), "manifest list %s must be kept", path)
+			}
+			for _, path := range after {
+				if !strings.HasPrefix(filepath.Base(path), "snap-") {
+					continue
+				}
+				manifests, err := (&Snapshot{ManifestList: path}).Manifests(t.Context(), f.wfs)
+				require.NoError(t, err)
+				for _, m := range manifests {
+					assert.NotContains(t, fs.removed, m.FilePath(), "nothing may be deleted without reading what the commit references")
+				}
 			}
 		})
 	}
@@ -491,4 +543,171 @@ func TestChainedSnapshotsKeepEveryCommittedManifest(t *testing.T) {
 	}
 	require.Equal(t, 1, firstAdded, "the first snapshot must reference its own added manifest")
 	f.assertOnlyCommittedFilesAdded(t, committed)
+}
+
+func TestOverwriteMergeOffKeepsManifestOrder(t *testing.T) {
+	t.Run("data and delete manifests pass through", func(t *testing.T) {
+		mem := newMemIO(1<<20, nil)
+		txn := createTestTransaction(t, mem, *iceberg.UnpartitionedSpec)
+		sp := newOverwriteFilesProducer(OpOverwrite, txn, mem, nil, nil)
+		manifests := []iceberg.ManifestFile{
+			iceberg.NewManifestBuilder(2, "data-1.avro", 1, 0, 1).Build(),
+			iceberg.NewManifestBuilder(2, "deletes-1.avro", 1, 0, 1).Content(iceberg.ManifestContentDeletes).Build(),
+			iceberg.NewManifestBuilder(2, "data-2.avro", 1, 0, 1).Build(),
+		}
+
+		got, err := sp.processManifests(t.Context(), manifests)
+		require.NoError(t, err)
+		assert.Equal(t, manifests, got)
+	})
+}
+
+// failCreateIO fails every Create after the first ok ones.
+type failCreateIO struct {
+	*unreadableListIO
+	ok int
+}
+
+func (f *failCreateIO) Create(ctx context.Context, name string) (iceio.FileWriter, error) {
+	if f.ok == 0 {
+		return nil, errors.New("simulated create failure")
+	}
+	f.ok--
+
+	return f.memIO.Create(ctx, name)
+}
+
+func TestMergedOverwriteFailureRemovesConsumedManifests(t *testing.T) {
+	t.Run("replace data files with a failing merge", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "0", iceberg.Properties{
+			ManifestMergeEnabledKey:  "true",
+			ManifestMinMergeCountKey: "2",
+		})
+		// The rewritten, tombstone and added manifests are written; the merge fails.
+		fs := &failCreateIO{unreadableListIO: &unreadableListIO{memIO: f.wfs}, ok: 3}
+		tx := newOCCTable(t, f.h0, fs, &peerHeadsCatalog{current: f.h0, heads: []Metadata{f.h0}}).NewTransaction()
+
+		err := tx.ReplaceDataFiles(t.Context(),
+			[]iceberg.DataFile{retryCleanupFile(t, "f1")}, []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil)
+		require.ErrorContains(t, err, "simulated create failure")
+		require.Len(t, fs.removed, 2, "the tombstone and the rewritten manifest must be removed")
+		for _, path := range f.newFiles() {
+			for entry, err := range iceberg.NewManifestBuilder(2, path, 0, 0, 0).Build().Entries(t.Context(), f.wfs, false) {
+				require.NoError(t, err)
+				assert.Equal(t, iceberg.EntryStatusADDED, entry.Status(), "%s must hold only added entries", path)
+			}
+		}
+	})
+}
+
+// landedButConflictCatalog applies the first commit and still reports a
+// conflict, as a client retry after a lost response would see.
+type landedButConflictCatalog struct {
+	current Metadata
+	commits int
+}
+
+func (c *landedButConflictCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	return New(ident, c.current, "", nil, c), nil
+}
+
+func (c *landedButConflictCatalog) CommitTable(_ context.Context, _ Identifier, _ []Requirement, updates []Update) (Metadata, string, error) {
+	c.commits++
+	meta, err := UpdateTableMetadata(c.current, updates, "")
+	if err != nil {
+		return nil, "", err
+	}
+	c.current = meta
+	if c.commits == 1 {
+		return nil, "", ErrCommitFailed
+	}
+
+	return meta, "", nil
+}
+
+// A retry whose refreshed parent is its own landed snapshot must not delete
+// that snapshot's manifests.
+func TestLandedCommitRetryKeepsHeadManifests(t *testing.T) {
+	for _, tc := range []struct{ name, merge string }{{"merge on", "true"}, {"merge off", "false"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetryCleanupFixture(t, "2", iceberg.Properties{
+				ManifestMergeEnabledKey:      tc.merge,
+				ManifestMinMergeCountKey:     "2",
+				WriteUpdateIsolationLevelKey: string(IsolationSnapshot),
+			})
+			cat := &landedButConflictCatalog{current: f.h0}
+			tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+
+			producer := newOverwriteFilesProducer(OpOverwrite, tx, f.wfs, nil, nil)
+			producer.appendDataFile(retryCleanupFile(t, "f4"))
+			updates, reqs, err := producer.commit(t.Context())
+			require.NoError(t, err)
+			require.NoError(t, tx.apply(updates, reqs))
+
+			_, err = tx.Commit(t.Context())
+			require.Error(t, err)
+
+			head := cat.current.CurrentSnapshot()
+			require.NotNil(t, head)
+			manifests, err := head.Manifests(t.Context(), f.wfs)
+			require.NoError(t, err)
+			for _, m := range manifests {
+				_, ok := f.wfs.files[m.FilePath()]
+				assert.True(t, ok, "manifest %s of the landed snapshot must be kept", m.FilePath())
+			}
+		})
+	}
+}
+
+// A retried merged overwrite must keep every peer and existing entry with its
+// sequence numbers.
+func TestMergedOverwriteRetryKeepsEntries(t *testing.T) {
+	type entry struct {
+		status            iceberg.ManifestEntryStatus
+		dataSeq, fileSeq  int64
+		writtenBySnapshot bool
+	}
+	headEntries := func(t *testing.T, opts ...WriteOption) (map[string]entry, int) {
+		// Peers fast-append, so the retry inherits their manifests unmerged.
+		f := newRetryCleanupFixture(t, "2", nil)
+		tbl, cat := f.newTable(t, []Metadata{f.h1, f.h2}, ErrCommitFailed, ErrCommitFailed)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.SetProperties(iceberg.Properties{
+			ManifestMergeEnabledKey:      "true",
+			ManifestMinMergeCountKey:     "2",
+			WriteUpdateIsolationLevelKey: string(IsolationSnapshot),
+		}))
+		require.NoError(t, tx.ReplaceDataFiles(t.Context(),
+			[]iceberg.DataFile{retryCleanupFile(t, "f1")}, []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil, opts...))
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, 3, cat.attempts)
+		head, manifests := headManifests(t, committed, f.wfs)
+		got := make(map[string]entry)
+		for _, m := range manifests {
+			for e, err := range m.Entries(t.Context(), f.wfs, false) {
+				require.NoError(t, err)
+				got[filepath.Base(e.DataFile().FilePath())] = entry{e.Status(), e.DataSequenceNumber(), *e.FileSequenceNumber(), e.SnapshotID() == head.SnapshotID}
+			}
+		}
+
+		return got, len(manifests)
+	}
+	for _, tc := range []struct {
+		name  string
+		opts  []WriteOption
+		f4Seq int64
+	}{{"inherited data sequence number", nil, 4}, {"explicit data sequence number", []WriteOption{withDataSequenceNumber(1)}, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, manifests := headEntries(t, tc.opts...)
+			assert.Equal(t, 1, manifests)
+			assert.Equal(t, map[string]entry{
+				"f1.parquet": {iceberg.EntryStatusDELETED, 1, 1, true},
+				"f2.parquet": {iceberg.EntryStatusEXISTING, 1, 1, false},
+				"f3.parquet": {iceberg.EntryStatusEXISTING, 2, 2, false},
+				"f5.parquet": {iceberg.EntryStatusEXISTING, 3, 3, false},
+				"f4.parquet": {iceberg.EntryStatusADDED, tc.f4Seq, 4, true},
+			}, got)
+		})
+	}
 }

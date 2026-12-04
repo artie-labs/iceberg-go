@@ -165,6 +165,8 @@ const (
 	ParquetLateMaterializationKey     = internal.ParquetLateMaterializationKey
 	ParquetLateMaterializationDefault = internal.ParquetLateMaterializationDefault
 
+	// ManifestMergeEnabledKey merges data manifests on appends, overwrites,
+	// deletes, file replacements and row deltas. Delete manifests stay unmerged.
 	ManifestMergeEnabledKey     = "commit.manifest-merge.enabled"
 	ManifestMergeEnabledDefault = false
 
