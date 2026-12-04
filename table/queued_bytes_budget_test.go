@@ -58,6 +58,16 @@ var budgetTestSchema = arrow.NewSchema([]arrow.Field{
 	{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
 }, nil)
 
+func countWritten(outputCh chan iceberg.DataFile) int64 {
+	close(outputCh)
+	var n int64
+	for df := range outputCh {
+		n += df.Count()
+	}
+
+	return n
+}
+
 func (s *RollingDataWriterTestSuite) budgetFactory(budget string) *writerFactory {
 	factory, _ := newTestWriterFactory(s.T(), filepath.ToSlash(s.T().TempDir()), budgetTestSchema, 1<<20,
 		iceberg.Properties{"write.max-queued-bytes": budget})
@@ -113,12 +123,7 @@ func (s *RollingDataWriterTestSuite) TestQueuedBytesBudgetBlocksProducers() {
 	close(gate)
 	s.Require().NoError(<-fed)
 	s.Require().NoError(factory.closeAll())
-	close(outputCh)
-	var written int64
-	for df := range outputCh {
-		written += df.Count()
-	}
-	s.Equal(int64(rows*batches), written)
+	s.Equal(int64(rows*batches), countWritten(outputCh))
 	s.True(factory.queueBudget.TryAcquire(factory.queueBudgetBytes), "all budget returned")
 	s.Zero(s.mem.(*memory.CheckedAllocator).CurrentAlloc())
 }
@@ -134,12 +139,7 @@ func (s *RollingDataWriterTestSuite) TestQueuedBytesBudget() {
 			rec.Release()
 		}
 		s.Require().NoError(factory.closeAll())
-		close(outputCh)
-		var written int64
-		for df := range outputCh {
-			written += df.Count()
-		}
-		s.Equal(int64(rows*batches), written)
+		s.Equal(int64(rows*batches), countWritten(outputCh))
 		s.Zero(s.mem.(*memory.CheckedAllocator).CurrentAlloc())
 	}
 
