@@ -74,8 +74,8 @@ func unionRanges(a, b []rowRange) []rowRange {
 }
 
 // pageRowRanges returns the sorted rows of one row group that might match
-// expr, using the group's page index. expr must be bound and have NOT
-// rewritten. A nil idx keeps all rows; an empty result means no row matches.
+// expr, using the group's page index. expr must be bound, with NOT rewritten
+// away. A nil idx keeps all rows; an empty result means no row matches.
 func pageRowRanges(
 	expr iceberg.BooleanExpression,
 	sortedInSets map[iceberg.BoundPredicate][]iceberg.Literal,
@@ -151,7 +151,7 @@ func (p *pageIndexEval) VisitBound(pred iceberg.BoundPredicate) []rowRange {
 		return p.all
 	}
 	locs, nullPages := offIdx.GetPageLocations(), colIdx.GetNullPages()
-	if len(locs) != len(nullPages) {
+	if len(locs) == 0 || len(locs) != len(nullPages) || locs[0].FirstRowIndex != 0 {
 		return p.all
 	}
 	mins, maxs := colIdx.GetMinValues(), colIdx.GetMaxValues()

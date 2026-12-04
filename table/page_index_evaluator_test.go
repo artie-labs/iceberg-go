@@ -50,7 +50,7 @@ func fieldIDMeta(id int) arrow.Metadata {
 
 // writePageIndexFile writes one 1000-row group whose pages hold 100 rows each.
 // Row i has id i, name "k%04d", dec i/100 and s.inner i; opt is null on rows 900-999.
-func writePageIndexFile(t *testing.T, pageIndex bool) *file.Reader {
+func writePageIndexFile(t *testing.T, opts ...parquet.WriterProperty) *file.Reader {
 	t.Helper()
 
 	innerField := arrow.Field{Name: "inner", Type: arrow.PrimitiveTypes.Int64, Metadata: fieldIDMeta(6)}
@@ -80,13 +80,14 @@ func writePageIndexFile(t *testing.T, pageIndex bool) *file.Reader {
 	rec := bldr.NewRecordBatch()
 	defer rec.Release()
 
-	props := parquet.NewWriterProperties(
-		parquet.WithPageIndexEnabled(pageIndex),
+	props := parquet.NewWriterProperties(append([]parquet.WriterProperty{
+		parquet.WithPageIndexEnabled(true),
 		parquet.WithDataPageSize(1),
 		parquet.WithBatchSize(100),
 		parquet.WithDictionaryDefault(false),
 		parquet.WithStats(true),
-		parquet.WithStoreDecimalAsInteger(true))
+		parquet.WithStoreDecimalAsInteger(true),
+	}, opts...)...)
 	var buf bytes.Buffer
 	w, err := pqarrow.NewFileWriter(sc, &buf, props, pqarrow.DefaultWriterProps())
 	require.NoError(t, err)
@@ -128,7 +129,7 @@ func evalPageRowRanges(t *testing.T, rdr *file.Reader, fieldIDToCol map[int]int,
 }
 
 func TestPageRowRanges(t *testing.T) {
-	rdr := writePageIndexFile(t, true)
+	rdr := writePageIndexFile(t)
 	fieldIDToCol := pageIndexFieldIDs(rdr)
 	all := []rowRange{{0, 1000}}
 	id := iceberg.Reference("id")
@@ -177,9 +178,61 @@ func TestPageRowRanges(t *testing.T) {
 		require.Equal(t, all, got)
 	})
 
+	t.Run("bounds that do not decode", func(t *testing.T) {
+		got := evalPageRowRanges(t, rdr, map[int]int{3: fieldIDToCol[1]}, iceberg.EqualTo(iceberg.Reference("opt"), int32(5)))
+		require.Equal(t, all, got)
+	})
+
+	t.Run("decimal twice on one reader", func(t *testing.T) {
+		idx, err := rdr.GetPageIndexReader().RowGroup(0)
+		require.NoError(t, err)
+		bound, err := iceberg.BindExpr(pageIndexTestSchema, iceberg.EqualTo(iceberg.Reference("dec"), dec(730)), true)
+		require.NoError(t, err)
+		for range 2 {
+			got, err := pageRowRanges(bound, nil, rdr.MetaData().RowGroup(0), idx, fieldIDToCol)
+			require.NoError(t, err)
+			require.Equal(t, []rowRange{{700, 800}}, got)
+		}
+	})
+
 	t.Run("no page index", func(t *testing.T) {
-		noIdx := writePageIndexFile(t, false)
+		noIdx := writePageIndexFile(t, parquet.WithPageIndexEnabled(false))
 		got := evalPageRowRanges(t, noIdx, pageIndexFieldIDs(noIdx), iceberg.EqualTo(id, int64(250)))
 		require.Equal(t, all, got)
 	})
+
+	t.Run("no page index on one column", func(t *testing.T) {
+		noID := writePageIndexFile(t, parquet.WithPageIndexEnabledFor("id", false))
+		expr := iceberg.NewAnd(iceberg.EqualTo(id, int64(250)), iceberg.StartsWith(iceberg.Reference("name"), "k05"))
+		got := evalPageRowRanges(t, noID, pageIndexFieldIDs(noID), expr)
+		require.Equal(t, []rowRange{{500, 600}}, got)
+	})
+}
+
+func TestRowRangeOps(t *testing.T) {
+	cases := []struct {
+		name    string
+		a, b    []rowRange
+		and, or []rowRange
+	}{
+		{"one wide, many narrow", []rowRange{{1, 5}}, []rowRange{{1, 2}, {3, 6}}, []rowRange{{1, 2}, {3, 5}}, []rowRange{{1, 6}}},
+		{
+			"misaligned",
+			[]rowRange{{0, 10}, {20, 30}, {40, 50}},
+			[]rowRange{{5, 25}, {28, 45}},
+			[]rowRange{{5, 10}, {20, 25}, {28, 30}, {40, 45}},
+			[]rowRange{{0, 50}},
+		},
+		{"touching", []rowRange{{0, 10}}, []rowRange{{10, 20}}, nil, []rowRange{{0, 20}}},
+		{"disjoint", []rowRange{{0, 5}, {30, 40}}, []rowRange{{10, 20}}, nil, []rowRange{{0, 5}, {10, 20}, {30, 40}}},
+		{"one side empty", nil, []rowRange{{0, 5}}, nil, []rowRange{{0, 5}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.and, intersectRanges(tc.a, tc.b))
+			require.Equal(t, tc.and, intersectRanges(tc.b, tc.a))
+			require.Equal(t, tc.or, unionRanges(tc.a, tc.b))
+			require.Equal(t, tc.or, unionRanges(tc.b, tc.a))
+		})
+	}
 }
