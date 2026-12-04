@@ -897,6 +897,95 @@ func TestLazyEqualityDeleteLoaderDone(t *testing.T) {
 	})
 }
 
+type posDeleteContentTestFile struct{ iceberg.DataFile }
+
+func (posDeleteContentTestFile) ContentType() iceberg.ManifestEntryContent {
+	return iceberg.EntryContentPosDeletes
+}
+
+// TestLazyEqualityDeleteLoaderRefsReachZeroOnLastTask checks that the refs
+// counted at setup match the refs done drops, so a file is released on its
+// last task and not before.
+func TestLazyEqualityDeleteLoaderRefsReachZeroOnLastTask(t *testing.T) {
+	t.Parallel()
+
+	tableSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	file := func(path string) iceberg.DataFile {
+		return newEqualityDeleteSetAssemblyTestFile(t, path, []int{1})
+	}
+	task := func(files ...iceberg.DataFile) FileScanTask {
+		return FileScanTask{EqualityDeleteFiles: files}
+	}
+	check := func(t *testing.T, tasks []FileScanTask) {
+		t.Helper()
+
+		loader, err := newLazyEqualityDeleteLoader(nil, tableSchema, nil, nil, tasks)
+		require.NoError(t, err)
+		for i, finished := range tasks {
+			loader.done(finished)
+			for path, f := range loader.files {
+				usedLater := slices.ContainsFunc(tasks[i+1:], func(later FileScanTask) bool {
+					return slices.ContainsFunc(later.EqualityDeleteFiles, func(df iceberg.DataFile) bool {
+						return df.ContentType() == iceberg.EntryContentEqDeletes && df.FilePath() == path
+					})
+				})
+				if usedLater {
+					assert.Positive(t, f.refs, "task %d, %s", i, path)
+				} else {
+					assert.Zero(t, f.refs, "task %d, %s", i, path)
+				}
+			}
+		}
+	}
+
+	t.Run("shared pointer", func(t *testing.T) {
+		t.Parallel()
+
+		shared := file("mem://refs/a.parquet")
+		check(t, []FileScanTask{task(shared), task(shared), task(shared)})
+	})
+
+	t.Run("distinct objects with the same path", func(t *testing.T) {
+		t.Parallel()
+
+		check(t, []FileScanTask{
+			task(file("mem://refs/a.parquet")),
+			task(file("mem://refs/a.parquet")),
+		})
+	})
+
+	t.Run("wrapped files", func(t *testing.T) {
+		t.Parallel()
+
+		shared := equalityMetadataPublicBenchmarkFile{DataFile: file("mem://refs/a.parquet")}
+		check(t, []FileScanTask{task(shared), task(shared)})
+	})
+
+	t.Run("single file then many files", func(t *testing.T) {
+		t.Parallel()
+
+		a, b := file("mem://refs/a.parquet"), file("mem://refs/b.parquet")
+		check(t, []FileScanTask{task(a), task(a), task(a, b), task(b), task(a)})
+	})
+
+	t.Run("task lists the same file twice", func(t *testing.T) {
+		t.Parallel()
+
+		a, b := file("mem://refs/a.parquet"), file("mem://refs/b.parquet")
+		check(t, []FileScanTask{task(a, a), task(a, b), task(b, b)})
+	})
+
+	t.Run("non equality entry is ignored", func(t *testing.T) {
+		t.Parallel()
+
+		a := file("mem://refs/a.parquet")
+		pos := posDeleteContentTestFile{DataFile: file("mem://refs/a.parquet")}
+		check(t, []FileScanTask{task(a), task(pos), task(a, pos), task(pos)})
+	})
+}
+
 func newEqualityDeleteReleaseScan(t testing.TB) *arrowScan {
 	t.Helper()
 

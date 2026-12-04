@@ -1676,6 +1676,9 @@ type arrowScan struct {
 	useLargeTypes bool
 	concurrency   int
 	unordered     bool
+	// keepEqualityDeleteSets keeps equality delete sets until the scan ends.
+	// Only the memory benchmark sets it, as a baseline.
+	keepEqualityDeleteSets bool
 
 	// deleteMatcher, when set, narrows the rows a merge-on-read delete scan reports; see WithDeleteRowMatcher.
 	deleteMatcher *deleteRowMatcher
@@ -3867,7 +3870,9 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 
 							return
 						}
-						equalityDeleteLoader.done(task.Value)
+						if !as.keepEqualityDeleteSets {
+							equalityDeleteLoader.done(task.Value)
+						}
 					}
 				}
 			}()

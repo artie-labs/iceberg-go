@@ -27,9 +27,10 @@ import (
 )
 
 // BenchmarkScanEqualityDeleteMemory reports the peak live heap of a scan
-// where every data file has its own large equality delete file. Sets of
-// finished tasks should be freed, so the peak follows the tasks in flight
-// and not the number of delete files.
+// where every data file has its own large equality delete file. With release
+// on, sets of finished tasks are freed, so the peak follows the tasks in
+// flight and not the number of delete files. Release off keeps every set
+// until the scan ends, as before, and is the baseline.
 func BenchmarkScanEqualityDeleteMemory(b *testing.B) {
 	const (
 		numFiles      = 100
@@ -47,41 +48,50 @@ func BenchmarkScanEqualityDeleteMemory(b *testing.B) {
 			fmt.Sprintf("mem://bench/data-%d.parquet", i), start, rowsPerFile, deletePath)
 	}
 
-	for b.Loop() {
-		scan := newEqualityDeleteReleaseScan(b)
-		scan.fs = fs
-		// The ordered scan runs up to 2*concurrency-1 tasks ahead; a small
-		// fixed value keeps the gain visible on large machines.
-		scan.concurrency = 4
-
-		runtime.GC()
-		var baseline runtime.MemStats
-		runtime.ReadMemStats(&baseline)
-
-		_, records, err := scan.GetRecords(context.Background(), tasks)
-		if err != nil {
-			b.Fatal(err)
+	for _, release := range []bool{false, true} {
+		name := "release=off"
+		if release {
+			name = "release=on"
 		}
+		b.Run(name, func(b *testing.B) {
+			for b.Loop() {
+				scan := newEqualityDeleteReleaseScan(b)
+				scan.fs = fs
+				scan.keepEqualityDeleteSets = !release
+				// The ordered scan runs up to 2*concurrency-1 tasks ahead; a
+				// small fixed value keeps the gain visible on large machines.
+				scan.concurrency = 4
 
-		// Each data file is one batch, so every batch starts a new task.
-		var peak uint64
-		rows := 0
-		for record, err := range records {
-			if err != nil {
-				b.Fatal(err)
+				runtime.GC()
+				var baseline runtime.MemStats
+				runtime.ReadMemStats(&baseline)
+
+				_, records, err := scan.GetRecords(context.Background(), tasks)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				// Each data file is one batch, so every batch starts a new task.
+				var peak uint64
+				rows := 0
+				for record, err := range records {
+					if err != nil {
+						b.Fatal(err)
+					}
+					rows += int(record.NumRows())
+					record.Release()
+
+					runtime.GC()
+					var m runtime.MemStats
+					runtime.ReadMemStats(&m)
+					peak = max(peak, m.HeapInuse)
+				}
+				if want := numFiles * rowsPerFile / 2; rows != want {
+					b.Fatalf("got %d rows, want %d", rows, want)
+				}
+
+				b.ReportMetric(float64(peak)-float64(baseline.HeapInuse), "peak-heap-delta-B")
 			}
-			rows += int(record.NumRows())
-			record.Release()
-
-			runtime.GC()
-			var m runtime.MemStats
-			runtime.ReadMemStats(&m)
-			peak = max(peak, m.HeapInuse)
-		}
-		if want := numFiles * rowsPerFile / 2; rows != want {
-			b.Fatalf("got %d rows, want %d", rows, want)
-		}
-
-		b.ReportMetric((float64(peak)-float64(baseline.HeapInuse))/(1024*1024), "peak-heap-delta-MB")
+		})
 	}
 }
