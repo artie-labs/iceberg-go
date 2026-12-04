@@ -2675,11 +2675,11 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 func (w wrapPqArrowReader) pageRanges(
 	t *ParquetRowGroupTester, fieldIDToCol map[int]int, cols, rgList []int, proven []bool,
 ) ([]int, [][]RowRange) {
-	meta := w.ParquetReader().MetaData()
 	idxReader := w.ParquetReader().GetPageIndexReader()
 	if t.PageRanges == nil || idxReader == nil {
 		return rgList, nil
 	}
+	meta := w.ParquetReader().MetaData()
 	for _, c := range orAll(cols, meta.Schema.NumColumns()) {
 		if meta.Schema.Column(c).MaxRepetitionLevel() > 0 {
 			return rgList, nil
