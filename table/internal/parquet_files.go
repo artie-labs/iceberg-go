@@ -1657,30 +1657,18 @@ type decAsIntAgg[T int32 | int64] struct {
 	*statsAggregator[T]
 }
 
-func (s *decAsIntAgg[T]) MinAsBytes() ([]byte, error) {
-	if s.curMin == nil {
+func (s *decAsIntAgg[T]) MinAsBytes() ([]byte, error) { return s.decimalBytes(s.curMin) }
+func (s *decAsIntAgg[T]) MaxAsBytes() ([]byte, error) { return s.decimalBytes(s.curMax) }
+
+func (s *decAsIntAgg[T]) decimalBytes(v iceberg.TypedLiteral[T]) ([]byte, error) {
+	if v == nil {
 		return nil, nil
 	}
 
-	lit := iceberg.DecimalLiteral(iceberg.Decimal{
-		Val:   decimal128.FromI64(int64(s.curMin.Value())),
+	return s.toBytes(iceberg.DecimalLiteral(iceberg.Decimal{
+		Val:   decimal128.FromI64(int64(v.Value())),
 		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
-	})
-
-	return s.toBytes(lit)
-}
-
-func (s *decAsIntAgg[T]) MaxAsBytes() ([]byte, error) {
-	if s.curMax == nil {
-		return nil, nil
-	}
-
-	lit := iceberg.DecimalLiteral(iceberg.Decimal{
-		Val:   decimal128.FromI64(int64(s.curMax.Value())),
-		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
-	})
-
-	return s.toBytes(lit)
+	}))
 }
 
 type wrappedBinaryStats struct {
