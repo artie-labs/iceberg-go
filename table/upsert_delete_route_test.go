@@ -186,7 +186,7 @@ func TestUpsertDeleteRoute(t *testing.T) {
 			keys           []int64
 			want           string
 		}{
-			{name: "none when no file holds a key", version: 2, files: 1, perFile: 10, keys: []int64{100}, want: ""},
+			{name: "equality when no file holds a key", version: 2, files: 1, perFile: 10, keys: []int64{100}, want: "added-equality-delete-files"},
 			{name: "position deletes on v2", version: 2, files: 1, perFile: 10, keys: []int64{2}, want: "added-position-delete-files"},
 			{name: "deletion vectors on v3", version: 3, files: 1, perFile: 10, keys: []int64{2}, want: "added-dvs"},
 			{name: "equality past 32 files", version: 3, files: 33, perFile: 1, keys: many, want: "added-equality-delete-files"},
@@ -249,6 +249,42 @@ func TestUpsertDeleteRoute(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "added-equality-delete-files", upsertDeleteKind(tbl, 1))
 		assert.Empty(t, upsertRowsByID(t, tbl))
+	})
+
+	t.Run("no file holds a key", func(t *testing.T) {
+		deleteKey := func(t *testing.T, tx *table.Transaction, key int64) {
+			keys, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), fmt.Sprintf(`[{"id": %d}]`, key))
+			defer release()
+			require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
+		}
+		for _, tc := range []struct {
+			name   string
+			staged []int64
+			peer   bool
+		}{
+			{name: "delete-only tx fails on a concurrent append of the key", peer: true},
+			{name: "staged append keeps the delete empty", staged: []int64{50}},
+			{name: "staged append fails on a concurrent append of the key", staged: []int64{50}, peer: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tbl := seedUpsertFiles(t, newUpsertRouteTable(t, upsertRouteSchema, 2, nil), 1, 10)
+				leader := upsertBatch(t, tbl, nil, tc.staged, "new")
+				deleteKey(t, leader, 100)
+				if tc.peer {
+					commitUpsertBatch(t, tbl, nil, []int64{100}, "peer")
+				}
+
+				tbl, err := leader.Commit(t.Context())
+				if tc.peer {
+					require.ErrorIs(t, err, table.ErrConflictingDataFiles)
+
+					return
+				}
+				require.NoError(t, err)
+				assert.Empty(t, upsertDeleteKind(tbl, 1))
+				assert.Len(t, upsertRowsByID(t, tbl), 11)
+			})
+		}
 	})
 
 	t.Run("composite key deletes only exact key rows", func(t *testing.T) {

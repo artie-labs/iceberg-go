@@ -125,7 +125,9 @@ func (t *Transaction) commitRoutedUpsertDeletes(ctx context.Context, fieldIDs []
 		candidateFiles:  len(files),
 		candidateRows:   rows,
 	})
-	if kind == upsertDeleteEquality {
+	// Commit skips validators when nothing is staged, so an empty delete
+	// alone would not fail on a concurrent append of a key.
+	if kind == upsertDeleteEquality || kind == upsertDeleteNone && len(meta.updates) == 0 {
 		return t.commitEqualityDeleteFiles(ctx, fieldIDs, replay, snapshotProps)
 	}
 
