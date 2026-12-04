@@ -28,22 +28,21 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 )
 
-// latencyIO adds a fixed delay to every Open, and headDelay for headPath and
-// slowPaths. With readDelay set, the first read of a file's first half (its
+// latencyIO adds a fixed delay to every Open, and slowDelay for slowPaths.
+// With readDelay set, the first read of a file's first half (its
 // data, not the footer) also sleeps.
 type latencyIO struct {
 	iceio.LocalFS
 
-	headPath  string
 	slowPaths map[string]bool
-	headDelay time.Duration
+	slowDelay time.Duration
 	delay     time.Duration
 	readDelay time.Duration
 }
 
 func (l *latencyIO) Open(ctx context.Context, name string) (iceio.File, error) {
-	if name == l.headPath || l.slowPaths[name] {
-		time.Sleep(l.headDelay)
+	if l.slowPaths[name] {
+		time.Sleep(l.slowDelay)
 	} else {
 		time.Sleep(l.delay)
 	}
@@ -90,9 +89,9 @@ func BenchmarkArrowScanUnorderedSlowHeadTask(b *testing.B) {
 	for _, unordered := range []bool{false, true} {
 		b.Run(fmt.Sprintf("unordered_%t", unordered), func(b *testing.B) {
 			dir := filepath.ToSlash(b.TempDir())
-			fs := &latencyIO{delay: delay, headDelay: headDelay}
+			fs := &latencyIO{delay: delay, slowDelay: headDelay}
 			tbl, tasks := newReorderScanFixture(b, dir, files, rowsPerFile, fs)
-			fs.headPath = tasks[0].File.FilePath()
+			fs.slowPaths = map[string]bool{tasks[0].File.FilePath(): true}
 
 			opts := []ScanOption{WithMaxConcurrency(numWorkers)}
 			if unordered {
@@ -145,7 +144,7 @@ func BenchmarkArrowScanOrderedOpenLatency(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			dir := filepath.ToSlash(b.TempDir())
 			fs := &latencyIO{
-				delay: 2 * time.Millisecond, headDelay: 12 * time.Millisecond,
+				delay: 2 * time.Millisecond, slowDelay: 12 * time.Millisecond,
 				readDelay: tc.readDelay, slowPaths: map[string]bool{},
 			}
 			tbl, tasks := newReorderScanFixture(b, dir, files, rowsPerFile, fs)
