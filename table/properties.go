@@ -171,6 +171,12 @@ const (
 	WriteDeleteModeKey     = "write.delete.mode"
 	WriteDeleteModeDefault = WriteModeCopyOnWrite
 
+	// WriteEqualityDeleteAutoPositionKey lets Transaction.CommitEqualityDeletes
+	// write position deletes or deletion vectors instead of equality deletes
+	// when the keys hit few data files.
+	WriteEqualityDeleteAutoPositionKey     = "write.equality-delete.auto-position-deletes"
+	WriteEqualityDeleteAutoPositionDefault = false
+
 	MetadataDeleteAfterCommitEnabledKey     = "write.metadata.delete-after-commit.enabled"
 	MetadataDeleteAfterCommitEnabledDefault = false
 
