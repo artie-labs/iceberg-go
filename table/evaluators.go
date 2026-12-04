@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
@@ -1197,6 +1198,8 @@ func (m *metricsEvaluator) loadRowGroupStats(rgmeta *metadata.RowGroupMetaData, 
 	return nil
 }
 
+var inclusiveMetricsEvalPool = sync.Pool{New: func() any { return new(inclusiveMetricsEval) }}
+
 func (m *inclusiveMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
 	return m.eval(file, nil)
 }
@@ -1208,8 +1211,9 @@ func (m *inclusiveMetricsEval) eval(file iceberg.DataFile, fieldIDs []int) (bool
 		return rowsCannotMatch, nil
 	}
 
-	// avoid race condition while maintaining existing state
-	ev := inclusiveMetricsEval{
+	// Each call uses its own pooled evaluator.
+	ev := inclusiveMetricsEvalPool.Get().(*inclusiveMetricsEval)
+	*ev = inclusiveMetricsEval{
 		includeEmptyFiles: m.includeEmptyFiles,
 		expr:              m.expr,
 		sortedInSets:      m.sortedInSets,
@@ -1226,7 +1230,9 @@ func (m *inclusiveMetricsEval) eval(file iceberg.DataFile, fieldIDs []int) (bool
 		ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
 	}
 
-	result, err := iceberg.VisitExprEvaluator(m.expr, &ev)
+	result, err := iceberg.VisitExprEvaluator(m.expr, ev)
+	*ev = inclusiveMetricsEval{}
+	inclusiveMetricsEvalPool.Put(ev)
 	iceberginternal.ReleaseStatsScratch(scratch)
 	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
 		return rowsMightMatch, nil
