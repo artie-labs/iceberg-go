@@ -333,6 +333,8 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		for _, live := range resolvedRemovals {
 			producer.removeDeletionVector(live)
 		}
+	} else if rd.txn.meta.props.GetBool(ManifestMergeEnabledKey, ManifestMergeEnabledDefault) {
+		producer = newMergeAppendFilesProducer(op, rd.txn, wfs, nil, rd.props)
 	} else {
 		producer = newFastAppendFilesProducer(op, rd.txn, wfs, nil, rd.props)
 	}
