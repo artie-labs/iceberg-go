@@ -19,44 +19,11 @@
 
 package table
 
-import (
-	"testing"
+import "testing"
 
-	"github.com/artie-labs/iceberg-go"
-	iceberginternal "github.com/artie-labs/iceberg-go/internal"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-)
-
-// Race mode drops some sync.Pool puts, so this test only runs without -race.
-func TestInclusiveMetricsEvalNoAllocs(t *testing.T) {
-	eval, err := newInclusiveMetricsEvaluator(idSchema, iceberg.GreaterThan(iceberg.Reference("id"), int64(10)), true, false)
-	require.NoError(t, err)
-
-	for _, tc := range []struct {
-		name      string
-		fullStats bool
-	}{
-		{"scratch_path", false},
-		{"full_maps_path", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			file := idRangeFile(t, 100, 0, 100)
-			if tc.fullStats {
-				dataFileStats(file)
-				require.Nil(t, iceberginternal.BorrowedDataFileStatsForFields(file, []int{1}))
-			}
-
-			match, err := eval(file)
-			require.NoError(t, err)
-			require.True(t, match)
-
-			allocs := testing.AllocsPerRun(100, func() {
-				match, err = eval(file)
-			})
-			require.NoError(t, err)
-			assert.True(t, match)
-			assert.InDelta(t, 0.0, allocs, 0.5)
-		})
-	}
+// Only the scratch path allocates under -race, so this test runs without it.
+func TestInclusiveMetricsEvalScratchNoAllocs(t *testing.T) {
+	t.Run("scratch_path", func(t *testing.T) {
+		assertEvalNoAllocs(t, idRangeFile(t, 100, 0, 100))
+	})
 }

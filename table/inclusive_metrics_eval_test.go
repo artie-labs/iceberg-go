@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,6 +41,34 @@ func idRangeFile(t *testing.T, count, lower, upper int64) iceberg.DataFile {
 		LowerBoundValues(map[int][]byte{1: mustMarshal(t, iceberg.Int64Literal(lower))}).
 		UpperBoundValues(map[int][]byte{1: mustMarshal(t, iceberg.Int64Literal(upper))}).
 		Build()
+}
+
+func assertEvalNoAllocs(t *testing.T, file iceberg.DataFile) {
+	t.Helper()
+
+	eval, err := newInclusiveMetricsEvaluator(idSchema, iceberg.GreaterThan(iceberg.Reference("id"), int64(10)), true, false)
+	require.NoError(t, err)
+
+	match, err := eval(file)
+	require.NoError(t, err)
+	require.True(t, match)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		match, err = eval(file)
+	})
+	require.NoError(t, err)
+	assert.True(t, match)
+	assert.InDelta(t, 0.0, allocs, 0.5)
+}
+
+func TestInclusiveMetricsEvalNoAllocs(t *testing.T) {
+	t.Run("full_maps_path", func(t *testing.T) {
+		file := idRangeFile(t, 100, 0, 100)
+		dataFileStats(file)
+		require.Nil(t, iceberginternal.BorrowedDataFileStatsForFields(file, []int{1}))
+
+		assertEvalNoAllocs(t, file)
+	})
 }
 
 func TestInclusiveMetricsEvalConcurrent(t *testing.T) {
