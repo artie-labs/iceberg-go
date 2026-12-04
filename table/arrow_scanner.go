@@ -3433,7 +3433,7 @@ func (as *arrowScan) rowGroupRowFilter(ctx context.Context, rdr tblutils.FileRea
 	return &tblutils.RowGroupRowFilter{Cols: cols, Match: plan.rowMatcher(ctx)}
 }
 
-func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], positionalDeletes positionDeletes, sink *recordSink, invariants *arrowScanInvariants) (err error) {
+func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], positionalDeletes positionDeletes, eqDeleteSets []*equalityDeleteSet, sink *recordSink, invariants *arrowScanInvariants) (err error) {
 	defer func() {
 		if err != nil {
 			sink.fail(task, err)
@@ -3449,7 +3449,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		filterPlans *compiledFileFilterPlans
 	)
 
-	iceSchema, colIndices, rdr, err = as.prepareToRead(ctx, task.Value.File, invariants, nil)
+	iceSchema, colIndices, rdr, err = as.prepareToRead(ctx, task.Value.File, invariants, eqDeleteSets)
 	if err != nil {
 		return err
 	}
@@ -3516,6 +3516,30 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 
 	if filterFunc != nil {
 		pipeline = append(pipeline, filterFunc)
+	}
+	// Equality deletes drop rows, so they run after every step that reads a position cursor, and after the
+	// filter, so only matched rows are probed.
+	if len(eqDeleteSets) > 0 {
+		eqSchema, err := equalityDeleteReadSchema(enrichedIcebergSchema, invariants.tableSchema, as.metadata.Schemas(), eqDeleteSets)
+		if err != nil {
+			return err
+		}
+		eqFn, err := processEqualityDeletesColumnarForFile(ctx, eqDeleteSets, eqSchema, task.Value.File.FilePath())
+		if err != nil {
+			return err
+		}
+		if eqSchema == enrichedIcebergSchema {
+			pipeline = append(pipeline, eqFn)
+		} else {
+			convert := func(to, from *iceberg.Schema) recProcessFn {
+				return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+					defer r.Release()
+
+					return ToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties})
+				}
+			}
+			pipeline = append(pipeline, convert(eqSchema, enrichedIcebergSchema), eqFn, convert(enrichedIcebergSchema, eqSchema))
+		}
 	}
 	if as.deleteMatcher != nil {
 		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))
