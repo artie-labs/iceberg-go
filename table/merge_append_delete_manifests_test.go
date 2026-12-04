@@ -47,6 +47,13 @@ type liveDeleteEntry struct {
 
 func newMergeDeletesTable(tb testing.TB, formatVersion string, merge bool) *table.Table {
 	tb.Helper()
+	tbl, _ := newMergeDeletesTableCatalog(tb, formatVersion, merge)
+
+	return tbl
+}
+
+func newMergeDeletesTableCatalog(tb testing.TB, formatVersion string, merge bool) (*table.Table, *concurrentTestCatalog) {
+	tb.Helper()
 
 	location := filepath.ToSlash(tb.TempDir())
 	schema := iceberg.NewSchema(0,
@@ -66,7 +73,7 @@ func newMergeDeletesTable(tb testing.TB, formatVersion string, merge bool) *tabl
 	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
 	cat := &concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF}
 
-	return table.New(table.Identifier{"db", "merge_deletes_test"}, meta, metaLoc, fsF, cat)
+	return table.New(table.Identifier{"db", "merge_deletes_test"}, meta, metaLoc, fsF, cat), cat
 }
 
 // appendIDRange appends one file with ids from..to.
@@ -217,4 +224,55 @@ func TestMergeAppendDeleteManifests(t *testing.T) {
 		require.Len(t, before, 2)
 		require.Equal(t, before, after)
 	})
+}
+
+func TestMergeAppendDeleteManifestsRetry(t *testing.T) {
+	for _, formatVersion := range []string{"2", "3"} {
+		t.Run("v"+formatVersion+" merge append retries over a concurrent delete", func(t *testing.T) {
+			ctx := t.Context()
+			tbl, cat := newMergeDeletesTableCatalog(t, formatVersion, true)
+			tbl = appendIDRange(t, tbl, 1, 5)
+			tbl = appendIDRange(t, tbl, 6, 10)
+			for _, id := range []int64{2, 7} {
+				var err error
+				tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), id), nil)
+				require.NoError(t, err)
+			}
+			cat.beforeCommit = func() {
+				peer, err := cat.LoadTable(ctx, tbl.Identifier())
+				require.NoError(t, err)
+				_, err = peer.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(9)), nil)
+				require.NoError(t, err)
+			}
+			attempts := cat.attempts.Load()
+
+			tbl = appendIDRange(t, tbl, 11, 11)
+
+			require.Greater(t, cat.attempts.Load()-attempts, int32(2), "the append must retry")
+			paths, _ := deleteManifestState(t, tbl)
+			require.Len(t, paths, 1)
+			require.Equal(t, []int64{1, 3, 4, 5, 6, 8, 10, 11}, idsInTable(t, tbl))
+			report, err := tbl.ValidateSnapshot(ctx, tbl.CurrentSnapshot().SnapshotID)
+			require.NoError(t, err)
+			require.Truef(t, report.Valid(), "issues: %+v", report.Issues)
+
+			// The merged delete manifest of the first attempt must not be left behind.
+			fs, err := tbl.FS(ctx)
+			require.NoError(t, err)
+			referenced := map[string]bool{}
+			for _, snap := range tbl.Metadata().Snapshots() {
+				referenced[filepath.Base(snap.ManifestList)] = true
+				manifests, err := snap.Manifests(ctx, fs)
+				require.NoError(t, err)
+				for _, m := range manifests {
+					referenced[filepath.Base(m.FilePath())] = true
+				}
+			}
+			files, err := filepath.Glob(tbl.Location() + "/metadata/*.avro")
+			require.NoError(t, err)
+			for _, f := range files {
+				require.Truef(t, referenced[filepath.Base(f)], "orphan manifest %s", f)
+			}
+		})
+	}
 }
