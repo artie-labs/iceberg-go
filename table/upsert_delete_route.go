@@ -140,12 +140,17 @@ func (t *Transaction) commitRoutedUpsertDeletes(ctx context.Context, fieldIDs []
 // are too many keys.
 func upsertKeyFilter(schema *iceberg.Schema, names []string, recs []arrow.RecordBatch) (set[string], iceberg.BooleanExpression) {
 	types := make([]iceberg.Type, len(names))
+	small := make([]arrow.DataType, len(names))
+	large := make([]arrow.DataType, len(names))
 	for i, name := range names {
 		f, _ := schema.FindFieldByName(name)
 		types[i] = f.Type
 		if !upsertMatcherKeyType(f.Type) {
 			return nil, nil
 		}
+		// makeColEncoder encodes string and large_string alike.
+		small[i], _ = TypeToArrowType(f.Type, false, false)
+		large[i], _ = TypeToArrowType(f.Type, false, true)
 	}
 	lits := make([][]iceberg.Literal, len(names))
 	keys := set[string]{}
@@ -156,10 +161,7 @@ func upsertKeyFilter(schema *iceberg.Schema, names []string, recs []arrow.Record
 			return nil, nil
 		}
 		for i, col := range cols {
-			// makeColEncoder encodes string and large_string alike.
-			small, _ := TypeToArrowType(types[i], false, false)
-			large, _ := TypeToArrowType(types[i], false, true)
-			if col.NullN() > 0 || !arrow.TypeEqual(col.DataType(), small) && !arrow.TypeEqual(col.DataType(), large) {
+			if col.NullN() > 0 || !arrow.TypeEqual(col.DataType(), small[i]) && !arrow.TypeEqual(col.DataType(), large[i]) {
 				return nil, nil
 			}
 		}

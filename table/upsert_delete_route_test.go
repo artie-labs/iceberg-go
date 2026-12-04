@@ -60,7 +60,7 @@ func newUpsertRouteTable(t *testing.T, schema *iceberg.Schema, version int, prop
 		&concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF})
 }
 
-// upsertBatch deletes ids with CommitEqualityDeletes, unless ids is nil, and appends rows with them and data.
+// upsertBatch deletes keys with CommitEqualityDeletes, unless keys is nil, and appends rows with data.
 func upsertBatch(t *testing.T, tbl *table.Table, keys, rows []int64, data string) *table.Transaction {
 	t.Helper()
 	tx := tbl.NewTransaction()
