@@ -1896,54 +1896,77 @@ func (as *arrowScan) addTaskProjectedFieldIDs(invariants *arrowScanInvariants, t
 }
 
 // maxInFlightTasksPerWorker bounds how many tasks per worker may have records
-// in the reorder heap. A worker opens its next file before it holds a credit;
-// the credit gates decoding and sends.
+// in the reorder heap.
 const maxInFlightTasksPerWorker = 1
 
-type taskCredits chan struct{}
-
-func newTaskCredits() taskCredits {
-	return make(taskCredits, maxInFlightTasksPerWorker)
+// taskWindow gates decoding in an ordered scan: task i may send records once
+// i < consumed + size, where consumed counts tasks whose last record the
+// consumer has taken. Workers may open the next file before their turn, but
+// the task the consumer needs next never waits.
+type taskWindow struct {
+	mu       sync.Mutex
+	size     int
+	consumed int
+	moved    chan struct{}
 }
 
-func (c taskCredits) acquire(ctx context.Context) error {
-	select {
-	case c <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return context.Cause(ctx)
+func newTaskWindow(numWorkers int) *taskWindow {
+	return &taskWindow{size: numWorkers * maxInFlightTasksPerWorker, moved: make(chan struct{})}
+}
+
+func (w *taskWindow) acquire(ctx context.Context, index int) error {
+	for {
+		w.mu.Lock()
+		open, moved := index < w.consumed+w.size, w.moved
+		w.mu.Unlock()
+		if open {
+			return nil
+		}
+		select {
+		case <-moved:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
 	}
 }
 
-func (c taskCredits) release() {
-	if c != nil {
-		<-c
+func (w *taskWindow) release() {
+	if w == nil {
+		return
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.consumed++
+	close(w.moved)
+	w.moved = make(chan struct{})
 }
 
 type enumeratedRecord struct {
 	Record  tblutils.Enumerated[arrow.RecordBatch]
 	Task    tblutils.Enumerated[FileScanTask]
 	Err     error
-	credits taskCredits
+	credits *taskWindow
 }
 
 type recordSink struct {
 	out       chan<- enumeratedRecord
-	credits   taskCredits
+	window    *taskWindow
 	held      bool
+	done      int // tasks below this index have handed off their credit
 	readAhead bool
 }
 
-func newRecordSink(out chan<- enumeratedRecord) *recordSink {
-	return &recordSink{out: out, credits: newTaskCredits()}
+// newRecordSink returns a sink for one worker. A nil window sends without
+// waiting, for unordered scans.
+func newRecordSink(out chan<- enumeratedRecord, window *taskWindow) *recordSink {
+	return &recordSink{out: out, window: window}
 }
 
-func (s *recordSink) reserve(ctx context.Context) error {
-	if s.credits == nil || s.held {
+func (s *recordSink) reserve(ctx context.Context, index int) error {
+	if s.window == nil || s.held {
 		return nil
 	}
-	if err := s.credits.acquire(ctx); err != nil {
+	if err := s.window.acquire(ctx, index); err != nil {
 		return err
 	}
 	s.held = true
@@ -1953,22 +1976,28 @@ func (s *recordSink) reserve(ctx context.Context) error {
 
 func (s *recordSink) send(rec enumeratedRecord) {
 	if rec.Record.Last {
-		rec.credits = s.handOff()
+		rec.credits = s.handOff(rec.Task.Index)
 	}
 	s.out <- rec
 }
 
-func (s *recordSink) fail(task tblutils.Enumerated[FileScanTask], err error) {
-	s.out <- enumeratedRecord{Task: task, Err: err, credits: s.handOff()}
+// fail waits for the task's turn before it sends err, so an error from a
+// file opened early is not reported if the scan stops before that task.
+func (s *recordSink) fail(ctx context.Context, task tblutils.Enumerated[FileScanTask], err error) {
+	if task.Index >= s.done && s.reserve(ctx, task.Index) != nil {
+		return
+	}
+	s.out <- enumeratedRecord{Task: task, Err: err, credits: s.handOff(task.Index)}
 }
 
-func (s *recordSink) handOff() taskCredits {
+func (s *recordSink) handOff(index int) *taskWindow {
 	if !s.held {
 		return nil
 	}
 	s.held = false
+	s.done = index + 1
 
-	return s.credits
+	return s.window
 }
 
 func (as *arrowScan) prepareToRead(
@@ -2895,7 +2924,7 @@ func (as *arrowScan) processRecordsWithPlans(
 		testRowGroups = tester
 	}
 
-	if err := sink.reserve(ctx); err != nil {
+	if err := sink.reserve(ctx, task.Index); err != nil {
 		return err
 	}
 	recRdr, err = rdr.GetRecords(ctx, columns, testRowGroups)
@@ -3156,7 +3185,7 @@ func reusableNested(src, dst arrow.DataType) bool {
 func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], sink *recordSink, positionalDeleteBitmap *dv.RoaringPositionBitmap, dvBitmap *dv.RoaringPositionBitmap, eqDeleteSets []*equalityDeleteSet, invariants *arrowScanInvariants) (err error) {
 	defer func() {
 		if err != nil {
-			sink.fail(task, err)
+			sink.fail(ctx, task, err)
 		}
 	}()
 
@@ -3353,7 +3382,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		if err != nil {
 			return err
 		}
-		if err = sink.reserve(ctx); err != nil {
+		if err = sink.reserve(ctx, task.Index); err != nil {
 			return err
 		}
 		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
@@ -3445,7 +3474,7 @@ func (as *arrowScan) rowGroupRowFilter(ctx context.Context, rdr tblutils.FileRea
 func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], positionalDeletes positionDeletes, sink *recordSink, invariants *arrowScanInvariants) (err error) {
 	defer func() {
 		if err != nil {
-			sink.fail(task, err)
+			sink.fail(ctx, task, err)
 		}
 	}()
 
@@ -3516,7 +3545,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		if err != nil {
 			return err
 		}
-		if err = sink.reserve(ctx); err != nil {
+		if err = sink.reserve(ctx, task.Index); err != nil {
 			return err
 		}
 		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
@@ -3723,16 +3752,17 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 		numWorkers := min(as.concurrency, len(tasks))
 		taskChan := newScanTaskChannel(len(tasks), numWorkers)
 		records := make(chan enumeratedRecord, numWorkers)
+		var window *taskWindow
+		if !as.unordered {
+			window = newTaskWindow(numWorkers)
+		}
 
 		var wg sync.WaitGroup
 		wg.Add(numWorkers)
 		for range numWorkers {
 			go func() {
 				defer wg.Done()
-				sink := &recordSink{out: records}
-				if !as.unordered {
-					sink = newRecordSink(records)
-				}
+				sink := newRecordSink(records, window)
 				sink.readAhead = readAhead
 				for {
 					select {
@@ -3752,7 +3782,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 							var err error
 							positionalDeleteBitmap, err = positionDeleteLoader.load(scanCtx, loaderOffset+task.Index, filePath)
 							if err != nil {
-								sink.fail(task, err)
+								sink.fail(scanCtx, task, err)
 								cancel(err)
 
 								return
@@ -3761,14 +3791,14 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 
 						dvBitmap, err := dvLoader.load(scanCtx, filePath)
 						if err != nil {
-							sink.fail(task, err)
+							sink.fail(scanCtx, task, err)
 							cancel(err)
 
 							return
 						}
 						eqDeleteSets, err := equalityDeleteLoader.load(scanCtx, task.Value)
 						if err != nil {
-							sink.fail(task, err)
+							sink.fail(scanCtx, task, err)
 							cancel(err)
 
 							return
@@ -3822,6 +3852,11 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 // iteration reaches the task that encounters the error; a row limit or early
 // termination may finish the scan before the error is observed. Deletion-vector
 // errors are returned before the iterator is created.
+//
+// An ordered scan may open a data file and read its delete files while that
+// task waits for its turn, up to 2*concurrency-1 tasks ahead of the consumer.
+// Errors from that early work are held until the task is within concurrency
+// tasks of the consumer.
 func (as *arrowScan) GetRecords(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
 	resultSchema, reads, err := as.prepareTaskReads(ctx, tasks)
 	if err != nil {

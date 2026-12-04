@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -318,21 +319,7 @@ func TestArrowScanOrderedOpensNextFileWhileWaitingForCredit(t *testing.T) {
 		ctx := compute.WithAllocator(context.Background(), mem)
 		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(ctx, tasks)
 		require.NoError(t, err)
-
-		done := make(chan error, 1)
-		var rows int64
-		go func() {
-			for rec, err := range records {
-				if err != nil {
-					done <- err
-
-					return
-				}
-				rows += rec.NumRows()
-				rec.Release()
-			}
-			done <- nil
-		}()
+		done := countRows(records)
 
 		synctest.Wait()
 		if got, want := gateIO.gatedCloses(), numWorkers-1; got != want {
@@ -345,10 +332,84 @@ func TestArrowScanOrderedOpensNextFileWhileWaitingForCredit(t *testing.T) {
 		}
 
 		gateIO.release()
-		require.NoError(t, <-done)
-		require.Equal(t, int64(files*rowsPerFile), rows)
+		result := <-done
+		require.NoError(t, result.err)
+		require.Equal(t, int64(files*rowsPerFile), result.rows)
 		mem.AssertSize(t, 0)
 	})
+}
+
+func TestArrowScanRowLimitIgnoresErrorsAheadOfItsTurn(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 256
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		// Opened early by a worker that waits for its turn, past the limit.
+		require.NoError(t, os.Remove(tasks[numWorkers+1].File.FilePath()))
+
+		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers), WithLimit(10)).ReadTasks(context.Background(), tasks)
+		require.NoError(t, err)
+		done := countRows(records)
+
+		synctest.Wait()
+		gateIO.release()
+		result := <-done
+		require.NoError(t, result.err)
+		require.Equal(t, int64(10), result.rows)
+	})
+}
+
+func TestArrowScanOrderedDroppedFilesHandOffCredit(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 256
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, iceio.LocalFS{})
+		for i := 1; i < files; i += 2 {
+			tasks[i].Residual = iceberg.AlwaysFalse{}
+		}
+
+		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(context.Background(), tasks)
+		require.NoError(t, err)
+		result := <-countRows(records)
+		require.NoError(t, result.err)
+		require.Equal(t, int64(files/2*rowsPerFile), result.rows)
+	})
+}
+
+type rowCount struct {
+	rows int64
+	err  error
+}
+
+func countRows(records iter.Seq2[arrow.RecordBatch, error]) <-chan rowCount {
+	done := make(chan rowCount, 1)
+	go func() {
+		var rows int64
+		for rec, err := range records {
+			if err != nil {
+				done <- rowCount{rows: rows, err: err}
+
+				return
+			}
+			rows += rec.NumRows()
+			rec.Release()
+		}
+		done <- rowCount{rows: rows}
+	}()
+
+	return done
 }
 
 func TestArrowScanReorderCancelWhileWorkersWaitForTaskCredits(t *testing.T) {
@@ -359,8 +420,9 @@ func TestArrowScanReorderCancelWhileWorkersWaitForTaskCredits(t *testing.T) {
 	)
 
 	synctest.Test(t, func(t *testing.T) {
-		// With the first task gated, these tasks also fill and block the producer.
-		require.Greater(t, files, numWorkers+cap(newScanTaskChannel(files, numWorkers)))
+		// With the first task gated, each other worker reads one file and opens
+		// the next, so these tasks also fill and block the producer.
+		require.Greater(t, files, 2*numWorkers-1+cap(newScanTaskChannel(files, numWorkers)))
 
 		dir := filepath.ToSlash(t.TempDir())
 		gateIO := &reorderGateIO{}
@@ -400,36 +462,42 @@ func TestArrowScanReorderCancelWhileWorkersWaitForTaskCredits(t *testing.T) {
 
 func TestRecordSinkHandsOffCreditOnce(t *testing.T) {
 	ctx := context.Background()
-	task := tblutils.Enumerated[FileScanTask]{Index: 3}
-	out := make(chan enumeratedRecord, 4)
-	sink := newRecordSink(out)
-
-	require.NoError(t, sink.reserve(ctx))
-	sink.fail(task, errors.New("open failed"))
-	failed := <-out
-	require.Error(t, failed.Err)
-	require.NotNil(t, failed.credits)
-
-	blocked, cancel := context.WithCancel(ctx)
+	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.ErrorIs(t, sink.reserve(blocked), context.Canceled)
-	failed.credits.release()
-	require.NoError(t, sink.reserve(ctx))
+	head := tblutils.Enumerated[FileScanTask]{Index: 0}
+	next := tblutils.Enumerated[FileScanTask]{Index: 1}
 
-	sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 0}})
-	sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 1, Last: true}})
-	sink.fail(task, errors.New("close failed"))
-	first, last, afterLast := <-out, <-out, <-out
-	require.Nil(t, first.credits)
-	require.NotNil(t, last.credits)
-	require.Nil(t, afterLast.credits)
-	require.ErrorIs(t, sink.reserve(blocked), context.Canceled)
-	last.credits.release()
-	require.NoError(t, sink.reserve(ctx))
+	t.Run("last record carries the credit", func(t *testing.T) {
+		out := make(chan enumeratedRecord, 4)
+		sink := newRecordSink(out, newTaskWindow(1))
+		require.NoError(t, sink.reserve(ctx, head.Index))
+		require.NoError(t, sink.reserve(canceled, head.Index))
+		sink.send(enumeratedRecord{Task: head, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 0}})
+		sink.send(enumeratedRecord{Task: head, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 1, Last: true}})
+		sink.fail(ctx, head, errors.New("close failed"))
+		first, last, afterLast := <-out, <-out, <-out
+		require.Nil(t, first.credits)
+		require.NotNil(t, last.credits)
+		require.Nil(t, afterLast.credits)
 
-	t.Run("reserve while held", func(t *testing.T) {
-		require.NoError(t, sink.reserve(blocked))
-		require.NoError(t, sink.reserve(ctx))
+		require.ErrorIs(t, sink.reserve(canceled, next.Index), context.Canceled)
+		last.credits.release()
+		require.NoError(t, sink.reserve(ctx, next.Index))
+	})
+
+	t.Run("fail waits for the task's turn", func(t *testing.T) {
+		out := make(chan enumeratedRecord, 4)
+		window := newTaskWindow(1)
+		require.NoError(t, newRecordSink(out, window).reserve(ctx, head.Index))
+		sink := newRecordSink(out, window)
+		sink.fail(canceled, next, errors.New("open failed"))
+		require.Empty(t, out)
+
+		window.release()
+		sink.fail(ctx, next, errors.New("open failed"))
+		failed := <-out
+		require.Error(t, failed.Err)
+		require.NotNil(t, failed.credits)
 	})
 }
 
