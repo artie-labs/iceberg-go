@@ -56,24 +56,48 @@ func iceCatalogArgs() []string {
 
 type sparkDVState struct {
 	DVs           int              `json:"dvs"`
+	PosDeletes    int              `json:"pos_deletes"`
 	NullRegionDVs int              `json:"null_region_dvs"`
+	OrphanDVs     []string         `json:"orphan_dvs"`
 	BadDV         []string         `json:"bad_dv"`
 	Dup           []string         `json:"dup"`
+	DVPaths       []sparkDVPath    `json:"dv_paths"`
 	Rows          []map[string]any `json:"rows"`
 }
 
-// sparkDVs reads the rows and the deletion vectors of default.<name> in one Spark statement. bad_dv lists DVs whose
-// partition differs from their data file's partition; dup lists data files with more than one DV.
+type sparkDVPath struct {
+	Data string `json:"data"`
+	DV   string `json:"dv"`
+}
+
+// dvByDataFile maps each data file to the Puffin file that holds its DV.
+func (st sparkDVState) dvByDataFile() map[string]string {
+	out := make(map[string]string, len(st.DVPaths))
+	for _, p := range st.DVPaths {
+		out[p.Data] = p.DV
+	}
+
+	return out
+}
+
+// sparkDVs reads the rows and the deletion vectors of default.<name> in one Spark statement. orphan_dvs lists DVs
+// whose data file is gone; bad_dv lists DVs whose partition differs from their data file's partition; dup lists
+// data files with more than one DV.
 func (s *SparkIntegrationTestSuite) sparkDVs(name string) (sparkDVState, string) {
 	t := "ice.default." + name
 	sql := fmt.Sprintf(`SELECT to_json(named_struct(
   'dvs', (SELECT count(*) FROM %[1]s.delete_files WHERE content = 1 AND upper(file_format) = 'PUFFIN'),
+  'pos_deletes', (SELECT count(*) FROM %[1]s.delete_files WHERE content = 1 AND upper(file_format) <> 'PUFFIN'),
   'null_region_dvs', (SELECT count(*) FROM %[1]s.delete_files d JOIN %[1]s.data_files f
     ON d.referenced_data_file = f.file_path WHERE f.`+"`partition`"+`.region IS NULL),
+  'orphan_dvs', (SELECT collect_list(d.file_path) FROM %[1]s.delete_files d LEFT ANTI JOIN %[1]s.data_files f
+    ON d.referenced_data_file = f.file_path WHERE d.content = 1),
   'bad_dv', (SELECT collect_list(d.file_path) FROM %[1]s.delete_files d JOIN %[1]s.data_files f
     ON d.referenced_data_file = f.file_path WHERE NOT (to_json(d.`+"`partition`"+`) <=> to_json(f.`+"`partition`"+`))),
   'dup', (SELECT collect_list(referenced_data_file) FROM (SELECT referenced_data_file FROM %[1]s.delete_files
     WHERE referenced_data_file IS NOT NULL GROUP BY referenced_data_file HAVING count(*) > 1)),
+  'dv_paths', (SELECT collect_list(named_struct('data', referenced_data_file, 'dv', file_path))
+    FROM %[1]s.delete_files WHERE content = 1),
   'rows', (SELECT array_sort(collect_list(named_struct('id', id, 'region', region, 'name', name,
     'amount', CAST(amount AS STRING)))) FROM %[1]s))) AS j`, t)
 	out, err := recipe.ExecuteSpark(s.T(), "./validation.py", append([]string{"--sql", sql}, iceCatalogArgs()...)...)
@@ -168,6 +192,8 @@ func (s *SparkIntegrationTestSuite) TestSparkDeletionVectorsPartitionedV3() {
 	checkSpark := func(stage string) sparkDVState {
 		st, j := s.sparkDVs(name)
 		s.Require().Positive(st.DVs, "%s: no deletion vectors, so nothing is checked: %s", stage, j)
+		s.Require().Zero(st.PosDeletes, "%s: position delete files that are not DVs on a v3 table", stage)
+		s.Require().Empty(st.OrphanDVs, "%s: DVs whose data file is gone", stage)
 		s.Require().Empty(st.BadDV, "%s: DV partition differs from its data file's partition", stage)
 		s.Require().Empty(st.Dup, "%s: data files with more than one DV", stage)
 		s.Require().Equal(want(), dvRowKeys(st.Rows), "%s: spark rows", stage)
@@ -191,6 +217,8 @@ func (s *SparkIntegrationTestSuite) TestSparkDeletionVectorsPartitionedV3() {
 	s.Require().Positive(st.NullRegionDVs, "no DV on a data file with a null region partition")
 	s.Require().Equal(want(), goRows(), "go scan after spark delete")
 
+	sparkDV := st.dvByDataFile()
+
 	// A Go delete on files that already carry Spark DVs must merge them.
 	tbl, err = tbl.Delete(s.ctx, iceberg.NewOr(
 		iceberg.EqualTo(iceberg.Reference("name"), "abc"),
@@ -200,14 +228,32 @@ func (s *SparkIntegrationTestSuite) TestSparkDeletionVectorsPartitionedV3() {
 	tbl, err = goAppend(s.ctx, tbl, newRows(201, 210))
 	s.Require().NoError(err)
 	s.Require().Equal(want(), goRows(), "go scan after go delete")
-	checkSpark("go delete")
+	goDV := map[string]string{}
+	merged := 0
+	for data, dv := range checkSpark("go delete").dvByDataFile() {
+		old, ok := sparkDV[data]
+		if ok && old == dv {
+			continue
+		}
+		if ok {
+			merged++
+		}
+		goDV[data] = dv
+	}
+	s.Require().Positive(merged, "the go delete replaced no spark DV")
 
-	// Spark must merge the Go DVs.
+	// Spark must merge the Go DVs. id % 4 = 1 hits live rows in files whose DV Go wrote.
 	_, err = recipe.ExecuteSpark(s.T(), "./validation.py", "--sql",
-		fmt.Sprintf("DELETE FROM default.%s WHERE id %% 5 = 1", name))
+		fmt.Sprintf("DELETE FROM default.%s WHERE id %% 4 = 1", name))
 	s.Require().NoError(err)
-	deleteWhere(func(r map[string]any) bool { return r["id"].(int64)%5 == 1 })
+	deleteWhere(func(r map[string]any) bool { return r["id"].(int64)%4 == 1 })
 
-	checkSpark("second spark delete")
+	merged = 0
+	for data, dv := range checkSpark("second spark delete").dvByDataFile() {
+		if old, ok := goDV[data]; ok && old != dv {
+			merged++
+		}
+	}
+	s.Require().Positive(merged, "the second spark delete replaced no go DV")
 	s.Require().Equal(want(), goRows(), "final go scan")
 }
