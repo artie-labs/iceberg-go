@@ -2445,21 +2445,32 @@ func TestGlueCommitTableValidatesRequirementsForMissingTable(t *testing.T) {
 func TestGlueCommitTableRejectsOnlyFailuresBeforeMetadataWrite(t *testing.T) {
 	ctx := context.Background()
 	ident := TableIdentifier("test_database", "test_table")
-	newCatalog := func(t *testing.T) (*Catalog, *mockGlueClient) {
+	newGlueTable := func(t *testing.T) *types.Table {
 		tableLocation := filepath.Join(t.TempDir(), "test_table")
 		metadataLocation := filepath.Join(tableLocation, "metadata", "v1.metadata.json")
 		writeGluePurgeTableMetadata(t, iceio.LocalFS{}, tableLocation, metadataLocation, nil)
 		glueTable := gluePurgeTable(metadataLocation)
 		glueTable.VersionId = aws.String("v1")
 
-		mockGlueSvc := &mockGlueClient{}
-		mockGlueSvc.On("GetTable", mock.Anything, &glue.GetTableInput{
+		return &glueTable
+	}
+	expectGetTable := func(m *mockGlueClient, glueTable *types.Table, err error) {
+		out := &glue.GetTableOutput{Table: glueTable}
+		if err != nil {
+			out = nil
+		}
+		m.On("GetTable", mock.Anything, &glue.GetTableInput{
 			DatabaseName: aws.String("test_database"),
 			Name:         aws.String("test_table"),
-		}, mock.Anything).Return(&glue.GetTableOutput{Table: &glueTable}, nil).Once()
+		}, mock.Anything).Return(out, err).Once()
+	}
+	newCatalog := func(t *testing.T) (*Catalog, *mockGlueClient) {
+		mockGlueSvc := &mockGlueClient{}
+		expectGetTable(mockGlueSvc, newGlueTable(t), nil)
 
 		return &Catalog{glueSvc: mockGlueSvc}, mockGlueSvc
 	}
+	setProps := []table.Update{table.NewSetPropertiesUpdate(iceberg.Properties{"key": "value"})}
 
 	t.Run("staging failure", func(t *testing.T) {
 		glueCatalog, mockGlueSvc := newCatalog(t)
@@ -2476,12 +2487,75 @@ func TestGlueCommitTableRejectsOnlyFailuresBeforeMetadataWrite(t *testing.T) {
 		mockGlueSvc.On("UpdateTable", mock.Anything, mock.Anything, mock.Anything).
 			Return(&glue.UpdateTableOutput{}, errors.New("glue unavailable")).Once()
 
-		_, _, err := glueCatalog.CommitTable(ctx, ident, nil, []table.Update{
-			table.NewSetPropertiesUpdate(iceberg.Properties{"key": "value"}),
-		})
+		_, _, err := glueCatalog.CommitTable(ctx, ident, nil, setProps)
 		require.ErrorContains(t, err, "glue unavailable")
 		require.NotErrorIs(t, err, table.ErrCommitRejected)
 		require.NotErrorIs(t, err, table.ErrCommitFailed)
+		mockGlueSvc.AssertExpectations(t)
+	})
+
+	t.Run("glue get failure", func(t *testing.T) {
+		mockGlueSvc := &mockGlueClient{}
+		expectGetTable(mockGlueSvc, nil, errors.New("ThrottlingException: rate exceeded"))
+
+		_, _, err := (&Catalog{glueSvc: mockGlueSvc}).CommitTable(ctx, ident, nil, setProps)
+		require.ErrorIs(t, err, table.ErrCommitRejected)
+		require.NotErrorIs(t, err, table.ErrCommitFailed)
+		require.ErrorContains(t, err, "rate exceeded")
+		mockGlueSvc.AssertNotCalled(t, "UpdateTable", mock.Anything, mock.Anything, mock.Anything)
+		mockGlueSvc.AssertExpectations(t)
+	})
+
+	t.Run("current metadata read failure", func(t *testing.T) {
+		glueTable := gluePurgeTable(filepath.Join(t.TempDir(), "missing", "v1.metadata.json"))
+		glueTable.VersionId = aws.String("v1")
+		mockGlueSvc := &mockGlueClient{}
+		expectGetTable(mockGlueSvc, &glueTable, nil)
+
+		_, _, err := (&Catalog{glueSvc: mockGlueSvc}).CommitTable(ctx, ident, nil, setProps)
+		require.ErrorIs(t, err, table.ErrCommitRejected)
+		require.NotErrorIs(t, err, table.ErrCommitFailed)
+		mockGlueSvc.AssertNotCalled(t, "UpdateTable", mock.Anything, mock.Anything, mock.Anything)
+		mockGlueSvc.AssertExpectations(t)
+	})
+
+	t.Run("rename in progress stays retryable", func(t *testing.T) {
+		glueTable := newGlueTable(t)
+		glueTable.Parameters[tableParamTableType] = glueTypeIcebergRenaming
+		mockGlueSvc := &mockGlueClient{}
+		expectGetTable(mockGlueSvc, glueTable, nil)
+
+		_, _, err := (&Catalog{glueSvc: mockGlueSvc}).CommitTable(ctx, ident, nil, setProps)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.NotErrorIs(t, err, table.ErrCommitRejected)
+		mockGlueSvc.AssertNotCalled(t, "UpdateTable", mock.Anything, mock.Anything, mock.Anything)
+		mockGlueSvc.AssertExpectations(t)
+	})
+
+	t.Run("transaction can commit again", func(t *testing.T) {
+		glueTable := newGlueTable(t)
+		mockGlueSvc := &mockGlueClient{}
+		// LoadTable, the failed commit, then the refresh and commit of the retry.
+		expectGetTable(mockGlueSvc, glueTable, nil)
+		expectGetTable(mockGlueSvc, nil, errors.New("ThrottlingException: rate exceeded"))
+		expectGetTable(mockGlueSvc, glueTable, nil)
+		expectGetTable(mockGlueSvc, glueTable, nil)
+		mockGlueSvc.On("UpdateTable", mock.Anything, mock.Anything, mock.Anything).
+			Return(&glue.UpdateTableOutput{}, nil).Once()
+		glueCatalog := &Catalog{glueSvc: mockGlueSvc}
+
+		tbl, err := glueCatalog.LoadTable(ctx, ident)
+		require.NoError(t, err)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.SetProperties(iceberg.Properties{"key": "value"}))
+
+		_, err = tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrCommitRejected)
+		mockGlueSvc.AssertNotCalled(t, "UpdateTable", mock.Anything, mock.Anything, mock.Anything)
+
+		committed, err := tx.Commit(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "value", committed.Properties()["key"])
 		mockGlueSvc.AssertExpectations(t)
 	})
 }

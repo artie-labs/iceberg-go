@@ -558,14 +558,14 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 
 	currentGlueTable, err := c.getTable(ctx, database, tableName)
 	if err != nil && !errors.Is(err, catalog.ErrNoSuchTable) {
-		return nil, "", err
+		return nil, "", internal.RejectUnlessConflict(err)
 	}
 
 	var current *table.Table
 	if currentGlueTable != nil {
 		current, err = c.convertGlueToIceberg(ctx, currentGlueTable)
 		if err != nil {
-			return nil, "", err
+			return nil, "", internal.RejectUnlessConflict(err)
 		}
 	}
 
