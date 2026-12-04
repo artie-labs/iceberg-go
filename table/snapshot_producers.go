@@ -461,7 +461,10 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 		for index, manifest := range manifestList {
 			if manifest.ManifestContent() == content {
 				g.Go(func() error {
-					return of.filterManifest(gctx, manifest, minDataSeq, &scanResults[index], &manifestResults[index])
+					var err error
+					scanResults[index], manifestResults[index], err = of.filterManifest(gctx, manifest, minDataSeq)
+
+					return err
 				})
 			}
 		}
@@ -500,30 +503,24 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 // the removed entries, or drops it when nothing in it survives.
 func (of *overwriteFiles) filterManifest(
 	ctx context.Context, manifest iceberg.ManifestFile, minDataSeq int64,
-	scanOut *overwriteManifestScan, out *[]iceberg.ManifestFile,
-) error {
+) (overwriteManifestScan, []iceberg.ManifestFile, error) {
 	scan, err := of.scanManifest(ctx, manifest, minDataSeq)
 	if err != nil {
-		return err
+		return scan, nil, err
 	}
-	*scanOut = scan
-
 	if len(scan.notDeleted) == 0 {
-		return nil
+		return scan, nil, nil
 	}
 	if len(scan.deleted) == 0 {
-		*out = []iceberg.ManifestFile{manifest}
-
-		return nil
+		return scan, []iceberg.ManifestFile{manifest}, nil
 	}
 
 	filtered, err := of.rewriteManifest(ctx, manifest, scan.notDeleted)
 	if err != nil {
-		return err
+		return scan, nil, err
 	}
-	*out = []iceberg.ManifestFile{filtered}
 
-	return nil
+	return scan, []iceberg.ManifestFile{filtered}, nil
 }
 
 // minLiveDataSeq returns the smallest data sequence number of the data files

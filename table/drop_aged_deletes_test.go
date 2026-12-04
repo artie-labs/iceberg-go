@@ -29,7 +29,7 @@ import (
 type agedDeleteTable struct {
 	tbl           *table.Table
 	cat           *concurrentTestCatalog
-	dataA, dataB  string
+	dataA         string
 	posDel, eqDel iceberg.DataFile
 	seqA          int64
 }
@@ -49,7 +49,7 @@ func newAgedDeleteTable(t *testing.T) *agedDeleteTable {
 		return tx.NewRowDelta(nil).AddDeletes(a.posDel, a.eqDel).Commit(t.Context())
 	})
 
-	a.dataB = a.appendData(t, "b", `[{"id": 3, "data": "c"}, {"id": 4, "data": "d"}]`)
+	a.appendData(t, "b", `[{"id": 3, "data": "c"}, {"id": 4, "data": "d"}]`)
 
 	return a
 }
