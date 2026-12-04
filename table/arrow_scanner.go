@@ -3494,7 +3494,31 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 			pipeline = append(pipeline, filterByDeletionVector(ctx, existingDV, task.Value.File.Count(), posSource.cursor()))
 		}
 	}
-	// Equality deletes drop rows, so they run after every step that reads a position cursor.
+
+	filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
+	if err != nil {
+		return err
+	}
+
+	// Nothing to delete in a dropped file
+	if dropFile {
+		var emptySchema *arrow.Schema
+		emptySchema, err = SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, false, as.useLargeTypes)
+		if err != nil {
+			return err
+		}
+		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
+			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
+		}})
+
+		return err
+	}
+
+	if filterFunc != nil {
+		pipeline = append(pipeline, filterFunc)
+	}
+	// Equality deletes drop rows, so they run after every step that reads a position cursor, and after the
+	// filter, so only matched rows are probed.
 	if len(eqDeleteSets) > 0 {
 		eqSchema, err := equalityDeleteReadSchema(enrichedIcebergSchema, invariants.tableSchema, as.metadata.Schemas(), eqDeleteSets)
 		if err != nil {
@@ -3518,29 +3542,6 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		if eqSchema != enrichedIcebergSchema {
 			pipeline = append(pipeline, convert(enrichedIcebergSchema, eqSchema))
 		}
-	}
-
-	filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
-	if err != nil {
-		return err
-	}
-
-	// Nothing to delete in a dropped file
-	if dropFile {
-		var emptySchema *arrow.Schema
-		emptySchema, err = SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, false, as.useLargeTypes)
-		if err != nil {
-			return err
-		}
-		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
-			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
-		}})
-
-		return err
-	}
-
-	if filterFunc != nil {
-		pipeline = append(pipeline, filterFunc)
 	}
 	if as.deleteMatcher != nil {
 		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))

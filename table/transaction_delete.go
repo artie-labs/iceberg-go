@@ -646,7 +646,7 @@ func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classi
 
 // equalityDeletesForEntries maps each data file path in entries to the equality deletes that apply to it.
 func equalityDeletesForEntries(meta *MetadataBuilder, eqEntries, entries []iceberg.ManifestEntry) (map[string][]iceberg.DataFile, error) {
-	if len(eqEntries) == 0 {
+	if len(eqEntries) == 0 || len(entries) == 0 {
 		return nil, nil
 	}
 	builtMeta, err := buildScanMetadata(meta)
