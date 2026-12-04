@@ -55,6 +55,10 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 		opts = append(opts, table.WithRetainLast(*cmd.RetainLast))
 	}
 
+	if len(cmd.SnapshotIDs) > 0 {
+		opts = append(opts, table.WithExpireSnapshotIDs(cmd.SnapshotIDs...))
+	}
+
 	opts = append(opts, table.WithPostCommit(false))
 
 	tx := tbl.NewTransaction()

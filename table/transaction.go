@@ -729,6 +729,7 @@ type expireSnapshotsCfg struct {
 	minSnapshotsToKeep *int
 	maxSnapshotAgeMs   *int64
 	postCommit         bool
+	snapshotIDs        []int64
 	validationErr      error
 }
 
@@ -782,6 +783,15 @@ func WithOlderThan(t time.Duration) ExpireSnapshotsOpt {
 func WithPostCommit(postCommit bool) ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.postCommit = postCommit
+	}
+}
+
+// WithExpireSnapshotIDs expires the given snapshots even when retention would
+// keep them. An ID that a retained branch or tag points at returns an error.
+// Unknown IDs are ignored.
+func WithExpireSnapshotIDs(ids ...int64) ExpireSnapshotsOpt {
+	return func(cfg *expireSnapshotsCfg) {
+		cfg.snapshotIDs = append(cfg.snapshotIDs, ids...)
 	}
 }
 
@@ -1006,6 +1016,20 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 		}
 	}
 
+	for _, id := range cfg.snapshotIDs {
+		var refs []string
+		for name, ref := range retainedRefs {
+			if ref.SnapshotID == id {
+				refs = append(refs, name)
+			}
+		}
+		if len(refs) > 0 {
+			slices.Sort(refs)
+
+			return nil, nil, fmt.Errorf("%w: cannot expire snapshot %d: still referenced by refs %v", iceberg.ErrInvalidArgument, id, refs)
+		}
+	}
+
 	referencedSnapshots := make(map[int64]struct{})
 	for _, ref := range retainedRefs {
 		if ref.Type != BranchRef {
@@ -1028,6 +1052,10 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 		if snap.TimestampMs >= unreferencedSnapshotCutoff {
 			snapsToKeep[snap.SnapshotID] = struct{}{}
 		}
+	}
+
+	for _, id := range cfg.snapshotIDs {
+		delete(snapsToKeep, id)
 	}
 
 	var snapsToDelete []int64

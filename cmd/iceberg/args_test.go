@@ -73,6 +73,14 @@ func TestArgsParsing(t *testing.T) {
 			},
 		},
 		{
+			name: "expire-snapshots with repeated snapshot-id",
+			args: []string{"expire-snapshots", "db.tbl", "--snapshot-id", "1", "--snapshot-id", "2"},
+			check: func(t *testing.T, a Args) {
+				require.NotNil(t, a.ExpireSnaps)
+				assert.Equal(t, []int64{1, 2}, a.ExpireSnaps.SnapshotIDs)
+			},
+		},
+		{
 			name: "describe direct identifier",
 			args: []string{"describe", "prod.db.events"},
 			check: func(t *testing.T, a Args) {
