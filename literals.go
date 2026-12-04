@@ -236,7 +236,7 @@ func LiteralFromBytes(typ Type, data []byte) (Literal, error) {
 	case TimestampType, TimestampTzType:
 		// Old date bounds retain their 4-byte encoding after promotion to timestamp.
 		if _, ok := t.(TimestampType); ok && len(data) == 4 {
-			v, err := daysToUnits(t, data, 86_400_000_000)
+			v, err := daysToUnits(t, data, microsPerDay)
 
 			return TimestampLiteral(v), err
 		}
@@ -247,7 +247,7 @@ func LiteralFromBytes(typ Type, data []byte) (Literal, error) {
 		return v, err
 	case TimestampTzNsType, TimestampNsType:
 		if _, ok := t.(TimestampNsType); ok && len(data) == 4 {
-			v, err := daysToUnits(t, data, 86_400_000_000_000)
+			v, err := daysToUnits(t, data, nanosPerDay)
 
 			return TimestampNsLiteral(v), err
 		}

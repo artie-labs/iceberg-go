@@ -988,9 +988,9 @@ func timestampPredicateOnDate(pred BoundPredicate, ref Reference) BooleanExpress
 	var unitsPerDay int64
 	switch pred.Term().Type().(type) {
 	case TimestampType:
-		unitsPerDay = 86_400_000_000
+		unitsPerDay = microsPerDay
 	case TimestampNsType:
-		unitsPerDay = 86_400_000_000_000
+		unitsPerDay = nanosPerDay
 	default:
 		return nil
 	}
