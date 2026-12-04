@@ -902,6 +902,40 @@ func TestValidateAddedDataFilesMatchingFilterWithMissingBounds(t *testing.T) {
 		"missing bounds must not make a data file look non-conflicting")
 }
 
+// Files in one manifest share one evaluator, so stats from a file that cannot
+// match must not hide a later file with no bounds.
+func TestValidateAddedDataFilesMatchingFilterResetsMetricsPerFile(t *testing.T) {
+	dir := t.TempDir()
+	baseID := int64(1)
+	concID := int64(2)
+	base := newConflictTestMetadata(t, &baseID)
+
+	newFile := func(name string, lower, upper map[int][]byte) iceberg.DataFile {
+		builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			filepath.Join(dir, name), iceberg.ParquetFile, nil, nil, nil, 10, 1024)
+		require.NoError(t, err)
+
+		return builder.LowerBoundValues(lower).UpperBoundValues(upper).Build()
+	}
+	lower, err := iceberg.Int64Literal(100).MarshalBinary()
+	require.NoError(t, err)
+	upper, err := iceberg.Int64Literal(200).MarshalBinary()
+	require.NoError(t, err)
+	bounded := newFile("bounded.parquet", map[int][]byte{1: lower}, map[int][]byte{1: upper})
+	unbounded := newFile("unbounded.parquet", nil, nil)
+
+	mf := writeTestDataManifest(t, dir, base.CurrentSchema(), concID, bounded, unbounded)
+	listPath := writeTestManifestList(t, dir, concID, []iceberg.ManifestFile{mf})
+	ctx := buildPartitionedContext(t, base, listPath, baseID, concID)
+
+	for i := range 20 {
+		err := validateAddedDataFilesMatchingFilter(ctx,
+			iceberg.EqualTo(iceberg.Reference("id"), int64(5)), ctx.caseSensitive)
+		require.ErrorIs(t, err, ErrConflictingDataFiles, "run %d", i)
+		require.ErrorContains(t, err, unbounded.FilePath(), "run %d", i)
+	}
+}
+
 func writeTestMetricsManifest(t *testing.T, dir string, schema *iceberg.Schema, snapshotID, lower, upper int64) iceberg.ManifestFile {
 	t.Helper()
 	lowerBytes, err := iceberg.Int64Literal(lower).MarshalBinary()
@@ -927,10 +961,8 @@ func writeTestMetricsManifestWithValues(
 	lowerBounds, upperBounds map[int][]byte,
 ) iceberg.ManifestFile {
 	t.Helper()
-	spec := *iceberg.UnpartitionedSpec
-
 	builder, err := iceberg.NewDataFileBuilder(
-		spec, iceberg.EntryContentData, filepath.Join(dir, "data.parquet"), iceberg.ParquetFile,
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentData, filepath.Join(dir, "data.parquet"), iceberg.ParquetFile,
 		nil, nil, nil, 10, 1024,
 	)
 	require.NoError(t, err)
@@ -940,14 +972,22 @@ func writeTestMetricsManifestWithValues(
 	if upperBounds != nil {
 		builder = builder.UpperBoundValues(upperBounds)
 	}
-	df := builder.Build()
-	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df).
-		DataSequenceNumber(1).
-		Build()
+
+	return writeTestDataManifest(t, dir, schema, snapshotID, builder.Build())
+}
+
+func writeTestDataManifest(t *testing.T, dir string, schema *iceberg.Schema, snapshotID int64, files ...iceberg.DataFile) iceberg.ManifestFile {
+	t.Helper()
+	entries := make([]iceberg.ManifestEntry, 0, len(files))
+	for _, df := range files {
+		entries = append(entries, iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df).
+			DataSequenceNumber(1).
+			Build())
+	}
 
 	manifestPath := filepath.Join(dir, "metrics-manifest.avro")
 	var buf bytes.Buffer
-	mf, err := iceberg.WriteManifest(manifestPath, &buf, 2, spec, schema, snapshotID, []iceberg.ManifestEntry{entry})
+	mf, err := iceberg.WriteManifest(manifestPath, &buf, 2, *iceberg.UnpartitionedSpec, schema, snapshotID, entries)
 	require.NoError(t, err)
 	fs := iceio.LocalFS{}
 	out, err := fs.Create(context.Background(), manifestPath)
