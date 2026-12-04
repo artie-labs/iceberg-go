@@ -235,8 +235,8 @@ var retryCleanupProducers = []struct {
 	props iceberg.Properties
 	// mergedOverwrite removes the manifests its merge consumed.
 	mergedOverwrite bool
-	stage     func(*testing.T, *Transaction)
-	checkHead func(*testing.T, *Snapshot, []iceberg.ManifestFile)
+	stage           func(*testing.T, *Transaction)
+	checkHead       func(*testing.T, *Snapshot, []iceberg.ManifestFile)
 }{
 	{
 		name:  "merge append",
@@ -655,6 +655,59 @@ func TestLandedCommitRetryKeepsHeadManifests(t *testing.T) {
 				_, ok := f.wfs.files[m.FilePath()]
 				assert.True(t, ok, "manifest %s of the landed snapshot must be kept", m.FilePath())
 			}
+		})
+	}
+}
+
+// A retried merged overwrite must keep every peer and existing entry with its
+// sequence numbers.
+func TestMergedOverwriteRetryKeepsEntries(t *testing.T) {
+	type entry struct {
+		status            iceberg.ManifestEntryStatus
+		dataSeq, fileSeq  int64
+		writtenBySnapshot bool
+	}
+	headEntries := func(t *testing.T, opts ...WriteOption) (map[string]entry, int) {
+		// Peers fast-append, so the retry inherits their manifests unmerged.
+		f := newRetryCleanupFixture(t, "2", nil)
+		tbl, cat := f.newTable(t, []Metadata{f.h1, f.h2}, ErrCommitFailed, ErrCommitFailed)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.SetProperties(iceberg.Properties{
+			ManifestMergeEnabledKey:      "true",
+			ManifestMinMergeCountKey:     "2",
+			WriteUpdateIsolationLevelKey: string(IsolationSnapshot),
+		}))
+		require.NoError(t, tx.ReplaceDataFiles(t.Context(),
+			[]iceberg.DataFile{retryCleanupFile(t, "f1")}, []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil, opts...))
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, 3, cat.attempts)
+		head, manifests := headManifests(t, committed, f.wfs)
+		got := make(map[string]entry)
+		for _, m := range manifests {
+			for e, err := range m.Entries(t.Context(), f.wfs, false) {
+				require.NoError(t, err)
+				got[filepath.Base(e.DataFile().FilePath())] = entry{e.Status(), e.DataSequenceNumber(), *e.FileSequenceNumber(), e.SnapshotID() == head.SnapshotID}
+			}
+		}
+
+		return got, len(manifests)
+	}
+	for _, tc := range []struct {
+		name  string
+		opts  []WriteOption
+		f4Seq int64
+	}{{"inherited data sequence number", nil, 4}, {"explicit data sequence number", []WriteOption{withDataSequenceNumber(1)}, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, manifests := headEntries(t, tc.opts...)
+			assert.Equal(t, 1, manifests)
+			assert.Equal(t, map[string]entry{
+				"f1.parquet": {iceberg.EntryStatusDELETED, 1, 1, true},
+				"f2.parquet": {iceberg.EntryStatusEXISTING, 1, 1, false},
+				"f3.parquet": {iceberg.EntryStatusEXISTING, 2, 2, false},
+				"f5.parquet": {iceberg.EntryStatusEXISTING, 3, 3, false},
+				"f4.parquet": {iceberg.EntryStatusADDED, tc.f4Seq, 4, true},
+			}, got)
 		})
 	}
 }
