@@ -18,6 +18,8 @@
 package table
 
 import (
+	"encoding/binary"
+	"math"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -25,6 +27,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
+	"github.com/twmb/murmur3"
 )
 
 type partitionKeyKind uint8
@@ -52,24 +56,13 @@ type partitionKeyBinder struct {
 	box  func(int64) any
 }
 
-// bindPartitionKeys returns a binder for identity and year, month, day and
-// hour transforms on top-level int, long, date, timestamp(tz) and string
-// sources, or nil when the field must use valueAt.
+// bindPartitionKeys returns a binder for identity, year, month, day, hour,
+// bucket and truncate transforms on top-level int, long, date, timestamp(tz)
+// and string sources, or nil when the field must use valueAt.
 // Keys keep the per-row path's narrowing and box to the same Go types.
 func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arrowType arrow.DataType) *partitionKeyBinder {
-	_, identity := transform.(iceberg.IdentityTransform)
-	if identity && arrowType.ID() == arrow.STRING && sourceType.Equals(iceberg.PrimitiveTypes.String) {
-		return &partitionKeyBinder{bind: func(col arrow.Array) func(int) partitionKey {
-			strs := col.(*array.String)
-
-			return func(row int) partitionKey {
-				if strs.IsNull(row) {
-					return partitionKey{}
-				}
-
-				return partitionKey{kind: partitionKeyString, s: strs.Value(row)}
-			}
-		}}
+	if arrowType.ID() == arrow.STRING && sourceType.Equals(iceberg.PrimitiveTypes.String) {
+		return bindStringPartitionKeys(transform)
 	}
 
 	bind, box := intPartitionSource(sourceType, arrowType)
@@ -79,7 +72,6 @@ func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arr
 	keys := func(fn func(int64) int64, box func(int64) any) *partitionKeyBinder {
 		return &partitionKeyBinder{bind: bind(fn), box: box}
 	}
-	boxInt32 := func(v int64) any { return int32(v) }
 	_, isDate := sourceType.(iceberg.DateType)
 	isTimestamp := arrowType.ID() == arrow.TIMESTAMP
 	days := func(v int64) int64 {
@@ -90,7 +82,7 @@ func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arr
 		return v
 	}
 
-	switch transform.(type) {
+	switch transform := transform.(type) {
 	case iceberg.IdentityTransform:
 		return keys(nil, box)
 	case iceberg.YearTransform:
@@ -119,9 +111,89 @@ func bindPartitionKeys(transform iceberg.Transform, sourceType iceberg.Type, arr
 				return int64(int32(internal.FloorDiv(v, int64(time.Hour/time.Microsecond))))
 			}, boxInt32)
 		}
+	case iceberg.BucketTransform:
+		if n, ok := int32Param(transform.NumBuckets); ok {
+			return keys(func(v int64) int64 {
+				var b [8]byte
+				binary.LittleEndian.PutUint64(b[:], uint64(v))
+
+				return bucketKey(murmur3.Sum32(b[:]), n)
+			}, boxInt32)
+		}
+	case iceberg.TruncateTransform:
+		w, ok := int32Param(transform.Width)
+		if !ok {
+			return nil
+		}
+		switch sourceType.(type) {
+		case iceberg.Int32Type:
+			return keys(func(v int64) int64 {
+				v32 := int32(v)
+
+				return int64(v32 - floorMod(v32, w))
+			}, box)
+		case iceberg.Int64Type:
+			return keys(func(v int64) int64 { return v - floorMod(v, int64(w)) }, box)
+		}
 	}
 
 	return nil
+}
+
+func bindStringPartitionKeys(transform iceberg.Transform) *partitionKeyBinder {
+	switch transform := transform.(type) {
+	case iceberg.IdentityTransform:
+		return &partitionKeyBinder{bind: bindStringKeys(func(s string) partitionKey {
+			return partitionKey{kind: partitionKeyString, s: s}
+		})}
+	case iceberg.BucketTransform:
+		if n, ok := int32Param(transform.NumBuckets); ok {
+			return &partitionKeyBinder{bind: bindStringKeys(func(s string) partitionKey {
+				return partitionKey{kind: partitionKeyInt, i: bucketKey(murmur3.StringSum32(s), n)}
+			}), box: boxInt32}
+		}
+	case iceberg.TruncateTransform:
+		if w, ok := int32Param(transform.Width); ok {
+			return &partitionKeyBinder{bind: bindStringKeys(func(s string) partitionKey {
+				return partitionKey{kind: partitionKeyString, s: tblutils.TruncateString(s, int(w))}
+			})}
+		}
+	}
+
+	return nil
+}
+
+func bindStringKeys(fn func(string) partitionKey) func(arrow.Array) func(int) partitionKey {
+	return func(col arrow.Array) func(int) partitionKey {
+		strs := col.(*array.String)
+
+		return func(row int) partitionKey {
+			if strs.IsNull(row) {
+				return partitionKey{}
+			}
+
+			return fn(strs.Value(row))
+		}
+	}
+}
+
+func boxInt32(v int64) any { return int32(v) }
+
+func int32Param(v int) (int32, bool) {
+	return int32(v), v > 0 && v <= math.MaxInt32
+}
+
+func bucketKey(hash uint32, n int32) int64 {
+	return int64((int32(hash) & math.MaxInt32) % n)
+}
+
+func floorMod[T int32 | int64](v, w T) T {
+	r := v % w
+	if r < 0 {
+		r += w
+	}
+
+	return r
 }
 
 type intKeyBinder func(fn func(int64) int64) func(arrow.Array) func(int) partitionKey

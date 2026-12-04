@@ -576,6 +576,13 @@ func truncateString(s string, width int) (string, bool) {
 	return s, false
 }
 
+// TruncateString returns the prefix containing at most width UTF-8 code points.
+func TruncateString(s string, width int) string {
+	result, _ := truncateString(s, width)
+
+	return result
+}
+
 func TruncateUpperBoundText(s string, trunc int) string {
 	result, _ := truncateUpperBoundText(s, trunc)
 
