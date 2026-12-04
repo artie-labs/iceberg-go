@@ -20,7 +20,6 @@
 package table_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -105,7 +104,7 @@ func (s *SparkIntegrationTestSuite) sparkDVs(name string) (sparkDVState, string)
 	for line := range strings.SplitSeq(out, "\n") {
 		if strings.HasPrefix(line, "|{") {
 			j := strings.TrimRight(strings.TrimPrefix(line, "|"), " |")
-			dec := json.NewDecoder(bytes.NewReader([]byte(j)))
+			dec := json.NewDecoder(strings.NewReader(j))
 			dec.UseNumber()
 			var st sparkDVState
 			s.Require().NoError(dec.Decode(&st), j)
