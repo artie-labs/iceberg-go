@@ -55,11 +55,13 @@ func TestParquetReadPageLimitDefaultsAndValidation(t *testing.T) {
 			require.NoError(t, ValidateParquetReadProperties(iceberg.Properties{key: valid}))
 		}
 	}
-	t.Run(ParquetPreallocBinaryKey+"/maybe", func(t *testing.T) {
-		err := ValidateParquetReadProperties(iceberg.Properties{ParquetPreallocBinaryKey: "maybe"})
-		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
-		require.ErrorContains(t, err, ParquetPreallocBinaryKey)
-	})
+	for _, key := range []string{ParquetPreallocBinaryKey, ParquetLateMaterializationKey} {
+		t.Run(key+"/maybe", func(t *testing.T) {
+			err := ValidateParquetReadProperties(iceberg.Properties{key: "maybe"})
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			require.ErrorContains(t, err, key)
+		})
+	}
 }
 
 func TestParquetPreallocBinaryReaderProperty(t *testing.T) {

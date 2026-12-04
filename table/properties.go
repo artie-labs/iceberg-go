@@ -147,11 +147,23 @@ const (
 	ParquetPreallocBinaryKey     = internal.ParquetPreallocBinaryKey
 	ParquetPreallocBinaryDefault = internal.ParquetPreallocBinaryDefault
 
+	// ParquetPageIndexReadKey skips the pages of a scan that the Parquet page
+	// index proves hold no matching row. WithOptions overrides it per scan.
+	ParquetPageIndexReadKey     = internal.ParquetPageIndexReadKey
+	ParquetPageIndexReadDefault = internal.ParquetPageIndexReadDefault
+
 	// ParquetCoalesceReadsKey fetches the projected column chunks of each
 	// row group together from non-local files, and fetches the next row groups
 	// ahead of the reader. WithOptions overrides it per scan.
 	ParquetCoalesceReadsKey     = internal.ParquetCoalesceReadsKey
 	ParquetCoalesceReadsDefault = internal.ParquetCoalesceReadsDefault
+
+	// ParquetLateMaterializationKey reads, from each row group the row filter
+	// checks, only the batches where it matches. It applies when no projected
+	// column is repeated and all have a page index, also to the scans of
+	// copy-on-write deletes. WithOptions overrides it per scan.
+	ParquetLateMaterializationKey     = internal.ParquetLateMaterializationKey
+	ParquetLateMaterializationDefault = internal.ParquetLateMaterializationDefault
 
 	// ManifestMergeEnabledKey merges data manifests on appends, overwrites,
 	// deletes, file replacements and row deltas. Delete manifests stay unmerged.
@@ -172,6 +184,12 @@ const (
 
 	WriteDeleteModeKey     = "write.delete.mode"
 	WriteDeleteModeDefault = WriteModeCopyOnWrite
+
+	// WriteEqualityDeleteAutoPositionKey lets Transaction.CommitEqualityDeletes
+	// write position deletes or deletion vectors instead of equality deletes
+	// when the keys hit few data files.
+	WriteEqualityDeleteAutoPositionKey     = "write.equality-delete.auto-position-deletes"
+	WriteEqualityDeleteAutoPositionDefault = false
 
 	MetadataDeleteAfterCommitEnabledKey     = "write.metadata.delete-after-commit.enabled"
 	MetadataDeleteAfterCommitEnabledDefault = false

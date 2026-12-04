@@ -2229,12 +2229,13 @@ func bindReadTasksResiduals(
 ) ([]FileScanTask, error) {
 	readTasks := tasks
 	clonedTasks := false
+	validator := &boundFilterSchemaVisitor{schema: schema}
 	for i := range tasks {
 		if tasks[i].Residual == nil {
 			continue
 		}
 
-		boundResidual, changed, err := bindTaskFilter(schema, tasks[i].Residual, caseSensitive)
+		boundResidual, changed, err := bindTaskFilterWith(validator, tasks[i].Residual, caseSensitive)
 		if err != nil {
 			return nil, fmt.Errorf("bind residual for task %d: %w", i, err)
 		}

@@ -424,3 +424,62 @@ func TestReadTasksPassesBoundResidualsToGetRecords(t *testing.T) {
 		}
 	}
 }
+
+func TestBindReadTasksResidualsValidatesSharedLeavesOnce(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+	)
+	bindLeaf := func(expr iceberg.BooleanExpression) iceberg.BooleanExpression {
+		bound, err := iceberg.BindExpr(schema, expr, true)
+		require.NoError(t, err)
+
+		return bound
+	}
+	idLeaf := bindLeaf(iceberg.GreaterThan(iceberg.Reference("id"), int64(1)))
+	nameLeaf := bindLeaf(iceberg.EqualTo(iceberg.Reference("name"), "a"))
+
+	tests := []struct {
+		name     string
+		residual func() iceberg.BooleanExpression
+	}{
+		{name: "one leaf", residual: func() iceberg.BooleanExpression { return idLeaf }},
+		// Planning rebuilds And/Or trees per partition over the same bound leaves.
+		{name: "and over shared leaves", residual: func() iceberg.BooleanExpression {
+			return iceberg.NewAnd(idLeaf, nameLeaf)
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			allocs := func(n int) float64 {
+				tasks := make([]FileScanTask, n)
+				for i := range tasks {
+					tasks[i].Residual = tt.residual()
+				}
+
+				return testing.AllocsPerRun(10, func() {
+					_, err := bindReadTasksResiduals(schema, tasks, true)
+					require.NoError(t, err)
+				})
+			}
+
+			require.Equal(t, allocs(1), allocs(100))
+		})
+	}
+
+	t.Run("errors are not cached", func(t *testing.T) {
+		otherSchema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32},
+		)
+		_, err := bindReadTasksResiduals(otherSchema, []FileScanTask{{Residual: idLeaf}, {Residual: idLeaf}}, true)
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.ErrorContains(t, err, "bind residual for task 0")
+
+		validator := &boundFilterSchemaVisitor{schema: otherSchema}
+		for range 2 {
+			_, _, err := bindTaskFilterWith(validator, idLeaf, true)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		}
+	})
+}

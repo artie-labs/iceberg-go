@@ -34,20 +34,20 @@ import (
 const dayPartitionFieldID = 1000
 
 // writeDayPartitionManifest encodes a single-entry v2 manifest whose only
-// partition field ("ts_day", produced by a day transform) is serialized using
+// partition field ("ts_day", produced by transform) is serialized using
 // partFieldNode. By varying partFieldNode between a plain Avro int and an Avro
 // int with the "date" logical type, the same day value can be written in either
 // of the two encodings that Iceberg engines produce in the wild. The manifest's
 // partition spec is written to the Avro metadata exactly as a real writer would,
 // so the reader can recognize the day transform.
-func writeDayPartitionManifest(t *testing.T, partFieldNode avro.SchemaNode, dayValue int32) ([]byte, ManifestFile) {
+func writeDayPartitionManifest(t *testing.T, transform Transform, partFieldNode avro.SchemaNode, dayValue int32) ([]byte, ManifestFile) {
 	t.Helper()
 
 	field := PartitionField{
 		FieldID:   dayPartitionFieldID,
 		SourceIDs: []int{1},
 		Name:      "ts_day",
-		Transform: DayTransform{},
+		Transform: transform,
 	}
 	spec := NewPartitionSpecID(0, field)
 
@@ -141,7 +141,7 @@ func TestDayPartitionReadsAvroIntAndDate(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			data, file := writeDayPartitionManifest(t, tc.partNode, dayValue)
+			data, file := writeDayPartitionManifest(t, DayTransform{}, tc.partNode, dayValue)
 
 			entries, err := ReadManifest(file, bytes.NewReader(data), false)
 			require.NoError(t, err)
@@ -157,4 +157,46 @@ func TestDayPartitionReadsAvroIntAndDate(t *testing.T) {
 			assert.EqualValues(t, dayValue, got)
 		})
 	}
+}
+
+func TestManifestReaderFieldsCacheKeysOnPartitionSpec(t *testing.T) {
+	const value = int32(19000)
+
+	dayData, dayFile := writeDayPartitionManifest(t, DayTransform{}, internal.NullableNode(internal.IntNode), value)
+	identityData, identityFile := writeDayPartitionManifest(t, IdentityTransform{}, internal.NullableNode(internal.IntNode), value)
+
+	writerSchema := func(data []byte) string {
+		rd, err := ocf.NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		defer rd.Close()
+
+		return rd.Schema().String()
+	}
+	require.Equal(t, writerSchema(dayData), writerSchema(identityData))
+
+	readDay := func(t *testing.T) {
+		entries, err := ReadManifest(dayFile, bytes.NewReader(dayData), false)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		got := entries[0].DataFile().Partition()[dayPartitionFieldID]
+		assert.IsType(t, Date(0), got)
+		assert.EqualValues(t, value, got)
+	}
+	readIdentity := func(t *testing.T) {
+		entries, err := ReadManifest(identityFile, bytes.NewReader(identityData), false)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, value, entries[0].DataFile().Partition()[dayPartitionFieldID])
+	}
+
+	t.Run("day then identity", func(t *testing.T) {
+		manifestReaderFieldsCache.Purge()
+		readDay(t)
+		readIdentity(t)
+	})
+	t.Run("identity then day", func(t *testing.T) {
+		manifestReaderFieldsCache.Purge()
+		readIdentity(t)
+		readDay(t)
+	})
 }
