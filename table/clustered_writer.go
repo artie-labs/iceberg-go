@@ -79,11 +79,7 @@ func clusteredPartitionedWrite(
 			close(w.recordCh)
 			w.wg.Wait()
 
-			// stream's deferred close(errorCh) runs before its
-			// deferred wg.Done, so by the time Wait returns the
-			// channel is closed; this read never blocks and yields
-			// either the buffered error or nil.
-			return <-w.errorCh
+			return w.err()
 		}
 
 		sendErr := func(err error) {

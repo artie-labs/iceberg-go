@@ -523,6 +523,7 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 | `write.format.default` | `parquet` | File format used when writing data files. Read in `table/writer.go` and `table/rolling_data_writer.go`. |
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
+| `write.max-queued-bytes` | `268435456` (256 MiB) | Caps the record-batch bytes queued across the rolling writers of one writer factory; data, position-delete and equality-delete writes each get their own budget. A non-positive value turns it off. Fork-only, not an Iceberg Java property. Read in `table/rolling_data_writer.go`. |
 
 ### Scan reads
 

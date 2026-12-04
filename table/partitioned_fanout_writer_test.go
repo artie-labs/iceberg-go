@@ -1332,13 +1332,13 @@ func (s *FanoutWriterTestSuite) TestPartitionBatchByKeyBoundsQueuedWriterMemoryF
 	probe.Release()
 
 	writer := &RollingDataWriter{
-		recordCh: make(chan arrow.RecordBatch, rollingDataWriterQueueCapacity),
+		recordCh: make(chan queuedRecord, rollingDataWriterQueueCapacity),
 		errorCh:  make(chan error, 1),
 		ctx:      s.ctx,
 	}
 	defer func() {
 		for len(writer.recordCh) > 0 {
-			(<-writer.recordCh).Release()
+			(<-writer.recordCh).rec.Release()
 		}
 	}()
 
@@ -1923,13 +1923,13 @@ func (s *FanoutWriterTestSuite) TestPartitionBatchByKeyBoundsQueuedWriterMemory(
 	probe.Release()
 
 	writer := &RollingDataWriter{
-		recordCh: make(chan arrow.RecordBatch, rollingDataWriterQueueCapacity),
+		recordCh: make(chan queuedRecord, rollingDataWriterQueueCapacity),
 		errorCh:  make(chan error, 1),
 		ctx:      s.ctx,
 	}
 	defer func() {
 		for len(writer.recordCh) > 0 {
-			(<-writer.recordCh).Release()
+			(<-writer.recordCh).rec.Release()
 		}
 	}()
 
