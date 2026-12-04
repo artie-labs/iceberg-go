@@ -19,6 +19,8 @@ package internal
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"sync"
@@ -29,7 +31,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/artie-labs/iceberg-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -260,4 +264,81 @@ func TestCoalescingReaderOffsetIndexOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetRecordsPageRanges(t *testing.T) {
+	data := writeRangeFile(t, true, true)
+	on := WithTableProperties(t.Context(), iceberg.Properties{ParquetPageIndexReadKey: "true"})
+	cols := []int{0, 1, 2}
+	all, _ := rangeRows(t, must(openRangeFile(t, bytes.NewReader(data)).GetRecordReader(t.Context(), cols, nil)))
+	// Group 0 keeps two ranges, group 1 is whole, group 2 matches no page.
+	byGroup := [][]RowRange{{{16, 32}, {64, 80}}, {{0, 100}}, nil}
+	pages := func(rg *metadata.RowGroupMetaData, _ *metadata.RowGroupPageIndexReader, _ map[int]int) ([]RowRange, error) {
+		return byGroup[rg.Ordinal()], nil
+	}
+
+	read := func(t *testing.T, ctx context.Context, w wrapPqArrowReader, cols []int, tester *ParquetRowGroupTester) [][]string {
+		tester.Survivors = &[]RowGroupSpan{}
+		rows, _ := rangeRows(t, must(w.GetRecords(ctx, cols, tester)))
+
+		return rows
+	}
+	open := func() wrapPqArrowReader {
+		return wrapPqArrowReader{FileReader: openRangeFile(t, bytes.NewReader(data))}
+	}
+
+	t.Run("narrows", func(t *testing.T) {
+		for name, w := range map[string]wrapPqArrowReader{"plain": open(), "coalesced": plannedRangeFile(t, newCountingFile(data))} {
+			t.Run(name, func(t *testing.T) {
+				tester := &ParquetRowGroupTester{PageRanges: pages}
+				rows := read(t, on, w, cols, tester)
+				require.Equal(t, wantRows(all, []int{0, 1}, byGroup[:2]), rows)
+				require.Equal(t, []RowGroupSpan{{16, 16}, {64, 16}, {100, 100}}, *tester.Survivors)
+			})
+		}
+	})
+
+	t.Run("matched counts read rows", func(t *testing.T) {
+		tester := &ParquetRowGroupTester{
+			PageRanges: pages,
+			AllMatch:   func(rg *metadata.RowGroupMetaData, _ []int) bool { return rg.Ordinal() == 1 },
+			Matched:    &[]RowGroupSpan{},
+		}
+		read(t, on, open(), cols, tester)
+		require.Equal(t, []RowGroupSpan{{32, 100}}, *tester.Matched)
+	})
+
+	t.Run("option off", func(t *testing.T) {
+		tester := &ParquetRowGroupTester{PageRanges: pages}
+		require.Equal(t, all, read(t, t.Context(), open(), cols, tester))
+		require.Nil(t, *tester.Survivors)
+	})
+
+	t.Run("list column reads whole groups", func(t *testing.T) {
+		tester := &ParquetRowGroupTester{PageRanges: pages}
+		rows := read(t, on, open(), []int{0, 3}, tester)
+		require.Equal(t, 3*rangeGroupRows, len(rows))
+		require.Nil(t, *tester.Survivors)
+	})
+
+	t.Run("error keeps the group", func(t *testing.T) {
+		tester := &ParquetRowGroupTester{PageRanges: func(rg *metadata.RowGroupMetaData, idx *metadata.RowGroupPageIndexReader, m map[int]int) ([]RowRange, error) {
+			if rg.Ordinal() == 0 {
+				return nil, errors.New("bad index")
+			}
+
+			return pages(rg, idx, m)
+		}}
+		rows := read(t, on, open(), cols, tester)
+		require.Equal(t, all[:2*rangeGroupRows], rows)
+		require.Equal(t, []RowGroupSpan{{0, 100}, {100, 100}}, *tester.Survivors)
+	})
+
+	t.Run("no page matches", func(t *testing.T) {
+		tester := &ParquetRowGroupTester{PageRanges: func(*metadata.RowGroupMetaData, *metadata.RowGroupPageIndexReader, map[int]int) ([]RowRange, error) {
+			return nil, nil
+		}}
+		require.Empty(t, read(t, on, open(), cols, tester))
+		require.Empty(t, *tester.Survivors)
+	})
 }

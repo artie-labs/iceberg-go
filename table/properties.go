@@ -147,6 +147,11 @@ const (
 	ParquetPreallocBinaryKey     = internal.ParquetPreallocBinaryKey
 	ParquetPreallocBinaryDefault = internal.ParquetPreallocBinaryDefault
 
+	// ParquetPageIndexReadKey skips the pages of a scan that the Parquet page
+	// index proves hold no matching row. WithOptions overrides it per scan.
+	ParquetPageIndexReadKey     = internal.ParquetPageIndexReadKey
+	ParquetPageIndexReadDefault = internal.ParquetPageIndexReadDefault
+
 	// ParquetCoalesceReadsKey fetches the projected column chunks of each
 	// row group together from non-local files, and fetches the next row groups
 	// ahead of the reader. WithOptions overrides it per scan.

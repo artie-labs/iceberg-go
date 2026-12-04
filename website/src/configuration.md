@@ -689,6 +689,7 @@ settings, while position deletes always retain full `file_path` and `pos` bounds
 | Key | Description |
 |---|---|
 | `read.parquet.batch-size` | Arrow record-batch size used by the Parquet reader. |
+| `read.parquet.page-index.enabled` | Skip the pages of a scan that the page index proves hold no matching row. Columns in lists or maps turn it off for the file. Default: `false`. |
 | `read.parquet.max-compressed-page-size-bytes` | Maximum compressed page body. Default: 64 MiB. |
 | `read.parquet.max-uncompressed-page-size-bytes` | Maximum uncompressed page body. Default: 256 MiB. |
 
