@@ -902,11 +902,12 @@ func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema,
 // promoted from date to timestamp and whose transform value changes with that
 // promotion (identity, bucket). Their partition values mix days from older
 // files with timestamps from newer ones, so they cannot prune or simplify.
+// Hour cannot apply to a date, so its values all come after the promotion.
 func promotedDateSourceFields(meta Metadata, schema *iceberg.Schema, spec iceberg.PartitionSpec) map[int]struct{} {
 	var skip map[int]struct{}
 	for _, f := range spec.Fields() {
 		switch f.Transform.(type) {
-		case iceberg.YearTransform, iceberg.MonthTransform, iceberg.DayTransform, iceberg.VoidTransform:
+		case iceberg.YearTransform, iceberg.MonthTransform, iceberg.DayTransform, iceberg.HourTransform, iceberg.VoidTransform:
 			continue
 		}
 		typ, ok := schema.FindTypeByID(f.FirstSourceID())

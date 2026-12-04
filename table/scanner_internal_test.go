@@ -2531,3 +2531,48 @@ func TestPlanDataManifestTasksHandlesInaccurateCounts(t *testing.T) {
 		}
 	}
 }
+
+func TestPromotedDateSourceFields(t *testing.T) {
+	newSchema := func(id int, typ iceberg.Type) *iceberg.Schema {
+		return iceberg.NewSchema(id, iceberg.NestedField{ID: 1, Name: "d", Type: typ})
+	}
+	newMeta := func(t *testing.T, schemas ...*iceberg.Schema) Metadata {
+		meta, err := NewMetadata(schemas[0], iceberg.UnpartitionedSpec, UnsortedSortOrder, "s3://bucket/t",
+			iceberg.Properties{PropertyFormatVersion: "3"})
+		require.NoError(t, err)
+		b, err := MetadataBuilderFromBase(meta, "")
+		require.NoError(t, err)
+		for _, s := range schemas[1:] {
+			require.NoError(t, b.AddSchema(s))
+			require.NoError(t, b.SetCurrentSchemaID(s.ID))
+		}
+		meta, err = b.Build()
+		require.NoError(t, err)
+
+		return meta
+	}
+	promoted := newMeta(t, newSchema(0, iceberg.PrimitiveTypes.Date), newSchema(1, iceberg.PrimitiveTypes.Timestamp))
+	neverPromoted := newMeta(t, newSchema(0, iceberg.PrimitiveTypes.Timestamp))
+
+	cases := []struct {
+		name      string
+		meta      Metadata
+		transform iceberg.Transform
+		want      map[int]struct{}
+	}{
+		{"promoted identity", promoted, iceberg.IdentityTransform{}, map[int]struct{}{1000: {}}},
+		{"promoted bucket", promoted, iceberg.BucketTransform{NumBuckets: 4}, map[int]struct{}{1000: {}}},
+		{"promoted day", promoted, iceberg.DayTransform{}, nil},
+		{"promoted hour", promoted, iceberg.HourTransform{}, nil},
+		{"never promoted identity", neverPromoted, iceberg.IdentityTransform{}, nil},
+		{"never promoted bucket", neverPromoted, iceberg.BucketTransform{NumBuckets: 4}, nil},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+				SourceIDs: []int{1}, FieldID: 1000, Name: "p", Transform: tt.transform,
+			})
+			assert.Equal(t, tt.want, promotedDateSourceFields(tt.meta, tt.meta.CurrentSchema(), spec))
+		})
+	}
+}
