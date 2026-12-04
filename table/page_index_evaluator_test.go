@@ -162,6 +162,7 @@ func TestPageRowRanges(t *testing.T) {
 		{"not", iceberg.NewNot(iceberg.GreaterThanEqual(id, int64(100))), []rowRange{{0, 100}}},
 		{"is null", iceberg.IsNull(iceberg.Reference("opt")), []rowRange{{900, 1000}}},
 		{"not null", iceberg.NotNull(iceberg.Reference("opt")), []rowRange{{0, 900}}},
+		{"gte skips null page", iceberg.GreaterThanEqual(iceberg.Reference("opt"), int32(850)), []rowRange{{800, 900}}},
 		{"starts with", iceberg.StartsWith(iceberg.Reference("name"), "k05"), []rowRange{{500, 600}}},
 		{"decimal eq", iceberg.EqualTo(iceberg.Reference("dec"), dec(730)), []rowRange{{700, 800}}},
 		{"struct leaf", iceberg.EqualTo(iceberg.Reference("s.inner"), int64(410)), []rowRange{{400, 500}}},

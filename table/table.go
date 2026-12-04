@@ -162,6 +162,14 @@ type FullSnapshotHistoryLoader interface {
 	LoadTableWithFullSnapshotHistory(context.Context, Identifier) (*Table, error)
 }
 
+// BaseMetadataCommitter is an optional catalog capability for commits that
+// already hold the table's current metadata. base must be the complete
+// metadata stored at baseLocation. The catalog may use base instead of reading
+// baseLocation again when the catalog still points at baseLocation.
+type BaseMetadataCommitter interface {
+	CommitTableFromBase(ctx context.Context, ident Identifier, base Metadata, baseLocation string, reqs []Requirement, updates []Update) (Metadata, string, error)
+}
+
 type Table struct {
 	identifier           Identifier
 	metadata             Metadata
@@ -809,6 +817,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	// walk is empty and validators short-circuit). On subsequent
 	// attempts it is the freshly-loaded post-conflict state.
 	current, currentLoc := t.metadata, t.metadataLocation
+	currentRefsOnly := t.snapshotHistoryRefsOnly
 
 	// numRetries counts retries; total attempts = 1 initial + numRetries.
 	totalAttempts := cfg.numRetries + 1
@@ -885,6 +894,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForThrottle)
 			}
 			current, currentLoc = fresh.metadata, fresh.metadataLocation
+			currentRefsOnly = fresh.snapshotHistoryRefsOnly
 			reqs = rewriteRefSnapshotRequirements(reqs, co.branch, current, pinned)
 
 			if err := validateNonRebasedRequirements(reqs, co.branch, pinned, current); err != nil {
@@ -1002,7 +1012,11 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// fixed staged requirements.
 		submitReqs := append(slices.Clone(reqs), co.replay.requirements(current, reqs)...)
 
-		newMeta, newLoc, err = t.cat.CommitTable(retryCtx, slices.Clone(t.identifier), submitReqs, updates)
+		if bc, ok := t.cat.(BaseMetadataCommitter); ok && current != nil && currentLoc != "" && !currentRefsOnly {
+			newMeta, newLoc, err = bc.CommitTableFromBase(retryCtx, slices.Clone(t.identifier), current, currentLoc, submitReqs, updates)
+		} else {
+			newMeta, newLoc, err = t.cat.CommitTable(retryCtx, slices.Clone(t.identifier), submitReqs, updates)
+		}
 		if err == nil {
 			committed = true
 			attemptsUsed = int64(attempt) + 1

@@ -692,5 +692,6 @@ settings, while position deletes always retain full `file_path` and `pos` bounds
 | `read.parquet.max-compressed-page-size-bytes` | Maximum compressed page body. Default: 64 MiB. |
 | `read.parquet.max-uncompressed-page-size-bytes` | Maximum uncompressed page body. Default: 256 MiB. |
 | `read.parquet.late-materialization.enabled` | Read only the filter batches of a row group where the row filter matches. Needs a page index and no repeated (list or map) projected column. Also applies to copy-on-write delete scans. Default: `false`. |
+| `read.parquet.page-index.enabled` | Skip the pages of a scan that the page index proves hold no matching row. Columns in lists or maps turn it off for the file. Default: `false`. |
 
 The page limits are Go-specific reader settings; Iceberg Java ignores them. Explicit values must be integers from `1` to `2147483647`, the largest size representable in a Parquet page header. Table properties apply to scans, deletes, delete-file inspection and maintenance. A scan can override them through `table.WithOptions` without changing saved metadata. Compressed and uncompressed limits are independent; raising one does not raise the other.
