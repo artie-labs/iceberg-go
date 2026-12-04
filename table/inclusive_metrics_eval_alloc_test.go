@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +44,7 @@ func TestInclusiveMetricsEvalNoAllocs(t *testing.T) {
 			file := idRangeFile(t, 100, 0, 100)
 			if tc.fullStats {
 				dataFileStats(file)
+				require.Nil(t, iceberginternal.BorrowedDataFileStatsForFields(file, []int{1}))
 			}
 
 			match, err := eval(file)
