@@ -1639,9 +1639,12 @@ func (c *landedThenThrottledCatalog) LoadTable(_ context.Context, ident Identifi
 
 type landedThenThrottledFullHistoryCatalog struct {
 	*landedThenThrottledCatalog
+	fullLoads int
 }
 
-func (c landedThenThrottledFullHistoryCatalog) LoadTableWithFullSnapshotHistory(_ context.Context, ident Identifier) (*Table, error) {
+func (c *landedThenThrottledFullHistoryCatalog) LoadTableWithFullSnapshotHistory(_ context.Context, ident Identifier) (*Table, error) {
+	c.fullLoads++
+
 	return New(ident, c.metadata, "", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
 }
 
@@ -1740,7 +1743,7 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		assertLandedReadable(t, cat.metadata, wfs, dataPath)
 	})
 
-	resumeAfterPeerInRefsMode := func(t *testing.T, cat CatalogIO, ltc *landedThenThrottledCatalog, tx *Transaction, wfs *memIO) {
+	resumeAfterPeerInRefsMode := func(t *testing.T, cat CatalogIO, ltc *landedThenThrottledCatalog, tx *Transaction, wfs *memIO) error {
 		t.Helper()
 		_, err := tx.Commit(t.Context())
 		require.ErrorIs(t, err, throttled)
@@ -1755,24 +1758,29 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 		peerHead := ltc.metadata.CurrentSnapshot().SnapshotID
 		ltc.refsOnly = true
 
-		_, err = tx.Commit(t.Context())
-		require.ErrorIs(t, err, ErrTransactionUnusable)
+		_, resumeErr := tx.Commit(t.Context())
+		require.ErrorIs(t, resumeErr, ErrTransactionUnusable)
 		assert.Equal(t, 2, ltc.commits, "the resume must not resubmit a commit that already landed")
 		assert.Equal(t, peerHead, ltc.metadata.CurrentSnapshot().SnapshotID)
 		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
 		assertLandedReadable(t, ltc.metadata, wfs, dataPath, peerPath)
+
+		return resumeErr
 	}
 
 	t.Run("resume in refs mode after a peer commit", func(t *testing.T) {
 		tx, cat, wfs := setup(t, false)
-		resumeAfterPeerInRefsMode(t, cat, cat, tx, wfs)
+		err := resumeAfterPeerInRefsMode(t, cat, cat, tx, wfs)
+		assert.ErrorIs(t, err, errSnapshotHistoryIncompleteForThrottle)
 	})
 
 	t.Run("resume in refs mode with full history loader after a peer commit", func(t *testing.T) {
 		tx, cat, wfs := setup(t, false)
-		full := landedThenThrottledFullHistoryCatalog{cat}
+		full := &landedThenThrottledFullHistoryCatalog{landedThenThrottledCatalog: cat}
 		tx.tbl.cat = full
-		resumeAfterPeerInRefsMode(t, full, cat, tx, wfs)
+		err := resumeAfterPeerInRefsMode(t, full, cat, tx, wfs)
+		assert.NotErrorIs(t, err, errSnapshotHistoryIncompleteForThrottle)
+		assert.Positive(t, full.fullLoads)
 	})
 
 	t.Run("rebuilt list after 409 then 429", func(t *testing.T) {
