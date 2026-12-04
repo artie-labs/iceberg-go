@@ -179,6 +179,138 @@ func TestRowDeltaRejectsDuplicateDataFilePaths(t *testing.T) {
 	}
 }
 
+func TestRowDeltaRejectsDuplicateDeleteFilePaths(t *testing.T) {
+	const path = "s3://bucket/test/data/duplicate-delete.parquet"
+	pos := func(t *testing.T) iceberg.DataFile { return buildPosDeleteFile(t, path) }
+	eq := func(t *testing.T) iceberg.DataFile { return buildEqDeleteFile(t, path, []int{1}) }
+
+	for _, tt := range []struct {
+		name     string
+		first    func(*testing.T) iceberg.DataFile
+		second   func(*testing.T) iceberg.DataFile
+		separate bool
+	}{
+		{name: "position delete same AddDeletes call", first: pos, second: pos},
+		{name: "position delete separate AddDeletes calls", first: pos, second: pos, separate: true},
+		{name: "equality delete same call", first: eq, second: eq},
+		{name: "equality delete separate calls", first: eq, second: eq, separate: true},
+		{name: "position and equality delete share a path", first: pos, second: eq},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := newRowDeltaCommitTestTable(t).NewTransaction().NewRowDelta(nil)
+			if tt.separate {
+				rd.AddDeletes(tt.first(t))
+				rd.AddDeletes(tt.second(t))
+			} else {
+				rd.AddDeletes(tt.first(t), tt.second(t))
+			}
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+			require.ErrorContains(t, err, path)
+		})
+	}
+
+	t.Run("deletion vector added twice", func(t *testing.T) {
+		const dataPath = "s3://bucket/test/data/data.parquet"
+		dvFile := buildDVFile(t, "s3://bucket/test/data/dv.puffin", dataPath)
+		rd := newRowDeltaCommitTestTableVersion(t, 3).NewTransaction().NewRowDelta(nil).AddDeletes(dvFile, dvFile)
+
+		err := rd.Commit(t.Context())
+		require.ErrorContains(t, err, "multiple added deletion vectors reference data file "+dataPath)
+	})
+
+	dv := func(ref string) func(*testing.T) iceberg.DataFile {
+		return func(t *testing.T) iceberg.DataFile { return buildDVFile(t, path, ref) }
+	}
+	for _, tt := range []struct {
+		name          string
+		first, second func(*testing.T) iceberg.DataFile
+	}{
+		{name: "deletion vector blob added for two data files", first: dv("s3://bucket/a.parquet"), second: dv("s3://bucket/b.parquet")},
+		{name: "deletion vector then equality delete share a path", first: dv("s3://bucket/a.parquet"), second: eq},
+		{name: "equality delete then deletion vector share a path", first: eq, second: dv("s3://bucket/a.parquet")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := newRowDeltaCommitTestTableVersion(t, 3).NewTransaction().NewRowDelta(nil).
+				AddDeletes(tt.first(t), tt.second(t))
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+			require.ErrorContains(t, err, path)
+		})
+	}
+}
+
+// A rejected duplicate stages nothing: the same transaction then commits the
+// delete once, and the table holds exactly one delete entry and the right rows.
+func TestRowDeltaDuplicateDeleteFileRoundTrip(t *testing.T) {
+	fs := iceio.LocalFS{}
+
+	t.Run("position delete added twice", func(t *testing.T) {
+		tbl := newRowDeltaCommitTestTable(t)
+		dataPath := tbl.Location() + "/data/data.parquet"
+		tbl = seedRowDeltaDataFile(t, tbl, dataPath, 1, 2, 3)
+		posDel := writeRowDeltaPositionDelete(t, tbl.Location(), "pos-del.parquet", dataPath, []int64{1})
+
+		tx := tbl.NewTransaction()
+		err := tx.NewRowDelta(nil).AddDeletes(posDel, posDel).Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(posDel).Commit(t.Context()))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		summary := tbl.CurrentSnapshot().Summary.Properties
+		assert.Equal(t, "1", summary["added-delete-files"])
+		assert.Equal(t, "1", summary["total-delete-files"])
+		live, _ := snapshotDeleteEntryFiles(t, tbl.CurrentSnapshot(), fs)
+		assert.Len(t, live, 1)
+		assert.Equal(t, []int64{1, 3}, scanIDs(t, tbl))
+	})
+
+	t.Run("deletion vector blob reused for a second data file", func(t *testing.T) {
+		tbl := newRowDeltaCommitTestTableVersion(t, 3)
+		pathA := tbl.Location() + "/data/data-a.parquet"
+		pathB := tbl.Location() + "/data/data-b.parquet"
+		writeRowDeltaDataFile(t, tbl, pathA, 1, 2)
+		writeRowDeltaDataFile(t, tbl, pathB, 3, 4)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{pathA, pathB}, nil, false))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		dvA := writeDV(t, tbl.Location(), "dv-a.puffin", pathA, []int64{0})
+		b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+			dvA.FilePath(), iceberg.PuffinFile, nil, nil, nil, dvA.Count(), dvA.FileSizeBytes())
+		require.NoError(t, err)
+		dvAForB := b.ReferencedDataFile(pathB).
+			ContentOffset(*dvA.ContentOffset()).
+			ContentSizeInBytes(*dvA.ContentSizeInBytes()).
+			Build()
+
+		tx = tbl.NewTransaction()
+		err = tx.NewRowDelta(nil).AddDeletes(dvA, dvAForB).Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvA).Commit(t.Context()))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		live, _ := snapshotDeleteEntryFiles(t, tbl.CurrentSnapshot(), fs)
+		assert.Equal(t, [][2]string{{dvA.FilePath(), pathA}}, pathRefPairs(live))
+		assert.ElementsMatch(t, []int64{2, 3, 4}, scanIDs(t, tbl))
+	})
+
+	t.Run("distinct blobs in one puffin file still commit", func(t *testing.T) {
+		tbl, _, pathA, pathB, dvA, dvB := newTableWithSharedPuffinDVs(t)
+
+		live, _ := snapshotDeleteEntryFiles(t, tbl.CurrentSnapshot(), fs)
+		assert.ElementsMatch(t, [][2]string{{dvA.FilePath(), pathA}, {dvB.FilePath(), pathB}}, pathRefPairs(live))
+		assert.ElementsMatch(t, []int64{2, 4}, scanIDs(t, tbl))
+	})
+}
+
 func TestRowDeltaRejectsDataFileInDeletes(t *testing.T) {
 	tbl := newRowDeltaTestTable(t, 2)
 	rd := tbl.NewTransaction().NewRowDelta(nil)

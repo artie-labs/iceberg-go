@@ -156,6 +156,13 @@ var ErrConflictingDataFiles = fmt.Errorf("%w: concurrent data files added", ErrC
 // resolve a collision. The caller must use a different data file path.
 var ErrDuplicateDataFiles = errors.New("duplicate data file path")
 
+// ErrDuplicateDeleteFiles is returned when a RowDelta adds the same delete
+// file twice: a regular delete file path, a deletion vector's path, content
+// offset and size for different referenced data files, or one path as both a
+// deletion vector and a regular delete file. Two deletion vectors for the same
+// referenced data file get the one-DV-per-data-file error instead.
+var ErrDuplicateDeleteFiles = errors.New("duplicate delete file path")
+
 // ErrConflictingDeleteFiles is returned when a concurrent commit added
 // delete files that could mask rows the committer is writing or replacing.
 // It wraps ErrCommitFailed: a new transaction built from a reloaded table
