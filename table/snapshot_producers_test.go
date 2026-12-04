@@ -1356,7 +1356,7 @@ func TestManifestMergeMaxConcurrencyProperty(t *testing.T) {
 
 	sp := newMergeAppendFilesProducer(OpAppend, txn, io, nil, nil)
 	merge := sp.producerImpl.(*mergeAppendFiles)
-	require.Equal(t, 3, merge.mergeConcurrency)
+	require.Equal(t, 3, merge.merge.concurrency)
 }
 
 func TestManifestMergeMaxConcurrencyDefaultsForNonPositiveValues(t *testing.T) {
@@ -1367,7 +1367,7 @@ func TestManifestMergeMaxConcurrencyDefaultsForNonPositiveValues(t *testing.T) {
 
 	sp := newMergeAppendFilesProducer(OpAppend, txn, io, nil, nil)
 	merge := sp.producerImpl.(*mergeAppendFiles)
-	require.Equal(t, runtime.GOMAXPROCS(0), merge.mergeConcurrency)
+	require.Equal(t, runtime.GOMAXPROCS(0), merge.merge.concurrency)
 }
 
 func TestManifestMergeGroupLimitsConcurrentBins(t *testing.T) {

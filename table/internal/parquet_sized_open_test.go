@@ -57,11 +57,13 @@ func (w countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// newFakeS3 serves data at sizedOpenLocation over plain S3 GETs, with Range support.
-func newFakeS3(tb testing.TB, data []byte) (iceio.IO, *fakeS3Stats) {
+// newFakeS3 serves data at sizedOpenLocation over plain S3 GETs, with Range
+// support, waiting latency before each response.
+func newFakeS3(tb testing.TB, data []byte, latency time.Duration) (iceio.IO, *fakeS3Stats) {
 	tb.Helper()
 	stats := &fakeS3Stats{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(latency)
 		if r.Header.Get("Range") == "" {
 			stats.fullGets.Add(1)
 		} else {
@@ -124,16 +126,18 @@ func TestParquetGetReaderSizedOpen(t *testing.T) {
 	size := int64(len(data))
 
 	for _, tc := range []struct {
-		name     string
-		size     int64
-		fullGets int64
+		name      string
+		size      int64
+		fullGets  int64
+		rangeGets int64
 	}{
-		{name: "exact size", size: size},
-		{name: "stale larger size falls back", size: size + 100, fullGets: 1},
-		{name: "stale smaller size falls back", size: size - 100, fullGets: 1},
+		// One tail read serves the footer and the column chunk.
+		{name: "exact size", size: size, rangeGets: 2},
+		{name: "stale larger size falls back", size: size + 100, fullGets: 1, rangeGets: 4},
+		{name: "stale smaller size falls back", size: size - 100, fullGets: 1, rangeGets: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fs, stats := newFakeS3(t, data)
+			fs, stats := newFakeS3(t, data, 0)
 			src := sizedOpenSource(t, fs, tc.size)
 			// The second read takes the cached footer and parses nothing.
 			ctx := internal.WithParquetMetadataCache(context.Background())
@@ -147,25 +151,48 @@ func TestParquetGetReaderSizedOpen(t *testing.T) {
 				require.NoError(t, rdr.Close())
 			}
 			assert.Equal(t, tc.fullGets, stats.fullGets.Load())
+			assert.Equal(t, tc.rangeGets, stats.rangeGets.Load())
 		})
 	}
+
+	t.Run("large file cold open", func(t *testing.T) {
+		data := int64Parquet(t, 100_000)
+		require.Greater(t, len(data), 512<<10)
+		fs, stats := newFakeS3(t, data, 0)
+		src := sizedOpenSource(t, fs, int64(len(data)))
+		rdr, err := src.GetReader(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, rdr.Close())
+		assert.Zero(t, stats.fullGets.Load())
+		assert.Equal(t, int64(1), stats.rangeGets.Load())
+	})
 }
 
 func BenchmarkParquetGetReaderS3(b *testing.B) {
-	data := int64Parquet(b, 1<<20)
-	fs, stats := newFakeS3(b, data)
-	src := sizedOpenSource(b, fs, int64(len(data)))
-	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		rows int
+	}{
+		{name: "size=small", rows: 1000},
+		{name: "size=large", rows: 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := int64Parquet(b, tc.rows)
+			fs, stats := newFakeS3(b, data, 5*time.Millisecond)
+			src := sizedOpenSource(b, fs, int64(len(data)))
+			ctx := context.Background()
 
-	for b.Loop() {
-		rdr, err := src.GetReader(ctx)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if err := rdr.Close(); err != nil {
-			b.Fatal(err)
-		}
+			for b.Loop() {
+				rdr, err := src.GetReader(ctx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := rdr.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(stats.fullGets.Load()+stats.rangeGets.Load())/float64(b.N), "gets/op")
+			b.ReportMetric(float64(stats.bytesSent.Load())/float64(b.N), "sent-B/op")
+		})
 	}
-	b.ReportMetric(float64(stats.fullGets.Load()+stats.rangeGets.Load())/float64(b.N), "gets/op")
-	b.ReportMetric(float64(stats.bytesSent.Load())/float64(b.N), "sent-B/op")
 }

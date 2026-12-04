@@ -2031,6 +2031,61 @@ func (t *TableWritingTestSuite) TestExpireSnapshots() {
 	t.Require().Equal(2, len(slices.Collect(tbl.Metadata().SnapshotLogs())))
 }
 
+// Expiring a middle snapshot by ID deletes only the files that no retained
+// snapshot reads, including files an older retained snapshot still reads.
+func (t *TableWritingTestSuite) TestExpireSnapshotsWithSnapshotIDsKeepsOlderSnapshotFiles() {
+	fs := iceio.LocalFS{}
+	files := make([]string, 0)
+	for i := range 4 {
+		filePath := fmt.Sprintf("%s/expire_ids_v%d/data-%d.parquet", t.location, t.formatVersion, i)
+		t.writeParquet(fs, filePath, t.arrTablePromotedTypes)
+		files = append(files, filePath)
+	}
+
+	ident := table.Identifier{"default", "expire_ids_v" + strconv.Itoa(t.formatVersion)}
+	meta, err := table.NewMetadata(t.tableSchemaPromotedTypes, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, t.location, iceberg.Properties{table.PropertyFormatVersion: strconv.Itoa(t.formatVersion)})
+	t.Require().NoError(err)
+	ctx := context.Background()
+	tbl := table.New(ident, meta, t.getMetadataLoc(),
+		func(ctx context.Context) (iceio.IO, error) { return fs, nil }, &mockedCatalog{meta})
+
+	commit := func(fn func(tx *table.Transaction) error) int64 {
+		tx := tbl.NewTransaction()
+		t.Require().NoError(fn(tx))
+		tbl, err = tx.Commit(ctx)
+		t.Require().NoError(err)
+
+		return tbl.CurrentSnapshot().SnapshotID
+	}
+	first := commit(func(tx *table.Transaction) error { return tx.AddDataFilesByPath(ctx, files[0:2], nil, false) })
+	middle := commit(func(tx *table.Transaction) error { return tx.ReplaceDataFilesByPath(ctx, files[0:1], files[2:3], nil) })
+	last := commit(func(tx *table.Transaction) error { return tx.ReplaceDataFilesByPath(ctx, files[2:3], files[3:4], nil) })
+
+	commit(func(tx *table.Transaction) error { return tx.ExpireSnapshots(table.WithExpireSnapshotIDs(middle)) })
+
+	var ids []int64
+	for _, s := range tbl.Metadata().Snapshots() {
+		ids = append(ids, s.SnapshotID)
+	}
+	t.Equal([]int64{first, last}, ids)
+
+	exists := func(p string) bool {
+		_, err := os.Stat(p)
+
+		return err == nil
+	}
+	t.True(exists(files[0]), "read by the first snapshot")
+	t.True(exists(files[1]), "read by every snapshot")
+	t.False(exists(files[2]), "read only by the expired snapshot")
+	t.True(exists(files[3]), "read by the last snapshot")
+
+	arr, err := tbl.Scan(table.WithSnapshotID(first)).ToArrowTable(ctx)
+	t.Require().NoError(err)
+	defer arr.Release()
+	t.Equal(2*t.arrTablePromotedTypes.NumRows(), arr.NumRows())
+}
+
 // TestExpireSnapshotsNoOpWhenNothingToExpire verifies that when there are no
 // snapshots to expire, no new metadata file is created. This prevents unnecessary
 // metadata file proliferation when the maintenance job runs but finds nothing to do.
@@ -2690,6 +2745,90 @@ func (t *TableWritingTestSuite) TestMergeManifests() {
 	t.True(array.TableEqual(resultA, resultC), "expected:\n %s\ngot:\n %s", resultA, resultC)
 	// tblB and tblC should contain the same data
 	t.True(array.TableEqual(resultB, resultC), "expected:\n %s\ngot:\n %s", resultB, resultC)
+}
+
+func (t *TableWritingTestSuite) TestMergeManifestsOnOverwriteAndDelete() {
+	run := func(merge string) *table.Table {
+		tbl := t.createTableWithProps(
+			table.Identifier{"default", "merge_overwrite_" + merge + "_v" + strconv.Itoa(t.formatVersion)},
+			iceberg.Properties{
+				table.ManifestMergeEnabledKey:  merge,
+				table.ManifestMinMergeCountKey: "2",
+				table.PropertyFormatVersion:    strconv.Itoa(t.formatVersion),
+			}, t.tableSchema)
+
+		for i := range 3 {
+			arrTbl, err := array.TableFromJSON(memory.DefaultAllocator, t.arrSchema, []string{fmt.Sprintf(
+				`[{"foo": true, "bar": "a", "baz": %d, "qux": "2024-01-01"},
+				  {"foo": false, "bar": "b", "baz": %d, "qux": "2024-01-02"}]`, 10*i+1, 10*i+2)})
+			t.Require().NoError(err)
+			tbl, err = tbl.AppendTable(t.ctx, arrTbl, 2, nil)
+			arrTbl.Release()
+			t.Require().NoError(err)
+		}
+
+		tbl, err := tbl.Delete(t.ctx, iceberg.EqualTo(iceberg.Reference("baz"), int32(1)), nil)
+		t.Require().NoError(err)
+
+		newRows, err := array.TableFromJSON(memory.DefaultAllocator, t.arrSchema, []string{
+			`[{"foo": true, "bar": "c", "baz": 99, "qux": "2024-01-03"}]`,
+		})
+		t.Require().NoError(err)
+		defer newRows.Release()
+		tx := tbl.NewTransaction()
+		t.Require().NoError(tx.Overwrite(t.ctx, array.NewTableReader(newRows, -1), nil,
+			table.WithOverwriteFilter(iceberg.EqualTo(iceberg.Reference("baz"), int32(11)))))
+		tbl, err = tx.Commit(t.ctx)
+		t.Require().NoError(err)
+
+		return tbl
+	}
+
+	type liveEntry struct{ records, dataSeq, fileSeq int64 }
+	liveEntries := func(tbl *table.Table) (map[liveEntry]int, int) {
+		manifests, err := tbl.CurrentSnapshot().Manifests(t.ctx, mustFS(t.T(), tbl))
+		t.Require().NoError(err)
+		entries := make(map[liveEntry]int)
+		for _, m := range manifests {
+			for entry, err := range m.Entries(t.ctx, mustFS(t.T(), tbl), true) {
+				t.Require().NoError(err)
+				var fileSeq int64
+				if seq := entry.FileSequenceNumber(); seq != nil {
+					fileSeq = *seq
+				}
+				entries[liveEntry{entry.DataFile().Count(), entry.DataSequenceNumber(), fileSeq}]++
+			}
+		}
+
+		return entries, len(manifests)
+	}
+
+	off, on := run("false"), run("true")
+
+	t.Run("same rows", func() {
+		offRows, err := off.Scan().ToArrowTable(t.ctx)
+		t.Require().NoError(err)
+		defer offRows.Release()
+		onRows, err := on.Scan().ToArrowTable(t.ctx)
+		t.Require().NoError(err)
+		defer onRows.Release()
+		t.EqualValues(5, onRows.NumRows())
+		t.True(array.TableEqual(offRows, onRows), "merge off:\n%s\nmerge on:\n%s", offRows, onRows)
+	})
+
+	t.Run("same summary totals", func() {
+		for _, key := range []string{"total-records", "total-data-files", "deleted-records"} {
+			t.Equal(off.CurrentSnapshot().Summary.Properties[key], on.CurrentSnapshot().Summary.Properties[key], key)
+		}
+	})
+
+	t.Run("same live entries", func() {
+		offEntries, offManifests := liveEntries(off)
+		onEntries, onManifests := liveEntries(on)
+		t.Equal(offEntries, onEntries)
+		t.Equal(1, onManifests, "merge on must leave one data manifest")
+		t.Equal(4, offManifests)
+	})
 }
 
 // TestOverwriteTable verifies that Table.OverwriteTable properly delegates to Transaction.OverwriteTable

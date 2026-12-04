@@ -550,7 +550,12 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 }
 
 func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
-	// Load current table
+	return c.CommitTableFromBase(ctx, identifier, nil, "", requirements, updates)
+}
+
+// CommitTableFromBase commits like CommitTable, but uses base instead of
+// reading baseLocation when Glue still points at baseLocation.
+func (c *Catalog) CommitTableFromBase(ctx context.Context, identifier table.Identifier, base table.Metadata, baseLocation string, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
 	database, tableName, err := identifierToGlueTable(identifier)
 	if err != nil {
 		return nil, "", err
@@ -558,14 +563,18 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 
 	currentGlueTable, err := c.getTable(ctx, database, tableName)
 	if err != nil && !errors.Is(err, catalog.ErrNoSuchTable) {
-		return nil, "", err
+		return nil, "", internal.RejectUnlessConflict(err)
 	}
 
 	var current *table.Table
 	if currentGlueTable != nil {
-		current, err = c.convertGlueToIceberg(ctx, currentGlueTable)
+		if base != nil && baseLocation != "" && currentGlueTable.Parameters[tableParamMetadataLocation] == baseLocation {
+			current, err = c.newTable(TableIdentifier(database, tableName), base, baseLocation)
+		} else {
+			current, err = c.convertGlueToIceberg(ctx, currentGlueTable)
+		}
 		if err != nil {
-			return nil, "", err
+			return nil, "", internal.RejectUnlessConflict(err)
 		}
 	}
 
@@ -1118,9 +1127,9 @@ func (c *Catalog) convertGlueToIceberg(ctx context.Context, glueTable *types.Tab
 		return nil, fmt.Errorf("missing metadata location for table %s", tableName)
 	}
 
-	reporter, err := c.reporter.Get(c.props)
+	opts, err := c.tableOptions()
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize metrics reporter: %w", err)
+		return nil, err
 	}
 
 	icebergTable, err := table.NewFromLocation(
@@ -1129,14 +1138,32 @@ func (c *Catalog) convertGlueToIceberg(ctx context.Context, glueTable *types.Tab
 		metadataLocation,
 		internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, metadataLocation),
 		c,
-		table.WithMetricsReporter(reporter),
-		table.WithScanPlanningIOProperties(c.props),
+		opts...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create iceberg table from location %s: %w", metadataLocation, err)
 	}
 
 	return icebergTable, nil
+}
+
+// newTable builds a table from metadata the caller already holds.
+func (c *Catalog) newTable(ident table.Identifier, meta table.Metadata, metadataLocation string) (*table.Table, error) {
+	opts, err := c.tableOptions()
+	if err != nil {
+		return nil, err
+	}
+
+	return table.New(ident, meta, metadataLocation, internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, metadataLocation), c, opts...), nil
+}
+
+func (c *Catalog) tableOptions() ([]table.Option, error) {
+	reporter, err := c.reporter.Get(c.props)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize metrics reporter: %w", err)
+	}
+
+	return []table.Option{table.WithMetricsReporter(reporter), table.WithScanPlanningIOProperties(c.props)}, nil
 }
 
 // GetDatabase loads a database from the Glue Catalog using the given database name.

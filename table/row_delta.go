@@ -48,6 +48,8 @@ import (
 //   - Position deletes: referenced data files must still be reachable
 //     from the current branch head (validateDataFilesExist), unless
 //     this delta or an operation staged before it in the transaction adds them.
+//   - Deletion vectors: the referenced data file must have the DV's spec and
+//     partition values (ErrInvalidOperation).
 //   - Data additions: on retries, reject paths added by concurrent snapshots
 //     that are still live. A later concurrent deletion resolves the path.
 //   - Equality deletes under write.delete.isolation-level=serializable
@@ -156,16 +158,24 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // on one data file (a replacement added while the superseded live DV is not
 // removed, or two added replacements for one data file), if an added data
 // file path is repeated in this delta or remains live after a concurrent
-// snapshot adds it during retry (ErrDuplicateDataFiles), if a position delete
+// snapshot adds it during retry (ErrDuplicateDataFiles), if an added delete
+// file is repeated in this delta (ErrDuplicateDeleteFiles: a regular delete
+// file path, a deletion vector's path, content offset and size for different
+// referenced data files, or one path used by both a deletion vector and a
+// regular delete file), if a position delete
 // references a data file that an earlier transaction operation removed
-// (ErrDataFilesMissing), or if the table format version does not support
+// (ErrDataFilesMissing), if a deletion vector's spec or partition values differ
+// from those of a data file this transaction adds (ErrInvalidOperation; a
+// target on the branch head fails Transaction.Commit instead, also with
+// ErrTransactionUnusable), or if the table format version does not support
 // delete files.
 // Deletes require v2 or later, DVs require v3 or later.
 //
 // The spec says writers need not check uniqueness at commit time, but duplicate
 // live entries leave snapshot behavior undefined. Java's BaseRowDelta keeps the
-// first file with the same spec ID and path; this implementation returns an
-// error.
+// first data file with the same spec ID and path, and the first delete file
+// with the same spec ID, path, content offset and size; this implementation
+// returns an error.
 //
 // With removals present the staged commit is non-replayable: an
 // optimistic-concurrency conflict fails the transaction's Commit with
@@ -221,6 +231,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	}
 
 	schema := meta.CurrentSchema()
+	seenDeletePaths := make(map[string]bool, len(rd.delFiles))
 	for _, f := range rd.delFiles {
 		ct := f.ContentType()
 		if ct != iceberg.EntryContentPosDeletes && ct != iceberg.EntryContentEqDeletes {
@@ -228,7 +239,15 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 				ct, f.FilePath())
 		}
 
-		if IsDeletionVector(f) {
+		// Only DVs may share a path: several DV blobs can live in one Puffin
+		// file. validateAddedDeletionVectors checks DV blob identity.
+		path, isDV := f.FilePath(), IsDeletionVector(f)
+		if wasDV, ok := seenDeletePaths[path]; ok && (!isDV || !wasDV) {
+			return fmt.Errorf("%w: RowDelta adds %q more than once", ErrDuplicateDeleteFiles, path)
+		}
+		seenDeletePaths[path] = isDV
+
+		if isDV {
 			if err := validateDeletionVectorToAdd(f, meta.formatVersion, "row delta"); err != nil {
 				return err
 			}
@@ -272,7 +291,19 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		return err
 	}
 
-	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles)
+	dvs := make(map[string]dvStamp)
+	for _, f := range rd.delFiles {
+		if !IsDeletionVector(f) {
+			continue
+		}
+		key, err := dvPartitionKey(f)
+		if err != nil {
+			return err
+		}
+		dvs[explicitReferencedDataFile(f)] = dvStamp{path: f.FilePath(), key: key}
+	}
+
+	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles, dvs)
 	if err != nil {
 		return err
 	}
@@ -333,6 +364,8 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		for _, live := range resolvedRemovals {
 			producer.removeDeletionVector(live)
 		}
+	} else if rd.txn.meta.props.GetBool(ManifestMergeEnabledKey, ManifestMergeEnabledDefault) {
+		producer = newMergeAppendFilesProducer(op, rd.txn, wfs, nil, rd.props)
 	} else {
 		producer = newFastAppendFilesProducer(op, rd.txn, wfs, nil, rd.props)
 	}
@@ -360,7 +393,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	// and a later call must not change what this validator checks.
 	staged := *rd
 	rd.txn.addValidator(func(cc *conflictContext) error {
-		return staged.validate(cc, referenced)
+		return staged.validate(cc, referenced, dvs)
 	})
 
 	return rd.txn.apply(updates, reqs)
@@ -479,8 +512,11 @@ func (rd *RowDelta) validateRemovedDeletes(resolved, replacedLive []iceberg.Data
 // file violate the v3 spec and make scan planning reject the table. It runs on
 // every commit path; validateRemovedDeletes enforces the same rule but only
 // runs when removals are present, so the fast-append path relies on this.
+// It also rejects two added DVs with the same path, content offset and size
+// (ErrDuplicateDeleteFiles). Commit has already validated each DV's fields.
 func (rd *RowDelta) validateAddedDeletionVectors() error {
 	addedDVs := make(map[string]struct{}, len(rd.delFiles))
+	addedBlobs := make(map[deletionVectorBlobKey]struct{}, len(rd.delFiles))
 	for _, f := range rd.delFiles {
 		if ref := explicitReferencedDataFile(f); IsDeletionVector(f) && ref != "" {
 			if _, ok := addedDVs[ref]; ok {
@@ -488,6 +524,13 @@ func (rd *RowDelta) validateAddedDeletionVectors() error {
 					ref)
 			}
 			addedDVs[ref] = struct{}{}
+
+			blob := deletionVectorBlobKey{path: f.FilePath(), offset: *f.ContentOffset(), length: *f.ContentSizeInBytes()}
+			if _, ok := addedBlobs[blob]; ok {
+				return fmt.Errorf("%w: RowDelta adds deletion vector %q at offset %d with length %d more than once",
+					ErrDuplicateDeleteFiles, blob.path, blob.offset, blob.length)
+			}
+			addedBlobs[blob] = struct{}{}
 		}
 	}
 
@@ -724,7 +767,7 @@ func (rd *RowDelta) removedEarlierInTransaction(ctx context.Context, fs iceio.IO
 //
 // Data-only RowDelta commits skip the delete-related checks above. The
 // concurrent duplicate-path check still applies on retry.
-func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
+func (rd *RowDelta) validate(cc *conflictContext, referenced []string, dvs map[string]dvStamp) error {
 	meta, err := rd.txn.txnMeta()
 	if err != nil {
 		return err
@@ -760,7 +803,7 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 	}
 
 	if len(referenced) > 0 {
-		if err := validateDataFilesExist(cc, referenced); err != nil {
+		if err := validateDataFilesExist(cc, referenced, dvs); err != nil {
 			return err
 		}
 	}

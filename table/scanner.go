@@ -1031,29 +1031,21 @@ func buildDVIndex(dvEntries []iceberg.ManifestEntry) (map[string]iceberg.Manifes
 }
 
 // matchDVToData returns the deletion vector that applies to the given data
-// entry, if any. A DV applies when the data file's sequence number is less
-// than or equal to the DV's sequence number.
-//
-// SequenceNum reports the -1 sentinel when an entry's sequence number is
-// unset (see manifest.go). Entries arrive here already inherited, so a
-// committed ADDED entry always carries a real (>= 0) sequence number; an
-// unset value comes from an EXISTING/DELETED entry missing its required
-// explicit sequence number, or a not-yet-committed manifest. Such an
-// indeterminate sequence number — on either side — is treated as "applies":
-// comparing a real data sequence number against an unset DV sequence (-1)
-// would never satisfy dataSeq <= -1 and would silently drop the DV,
-// resurfacing deleted rows; an unset data sequence likewise satisfies
-// -1 <= dvSeq for any known DV sequence.
-func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) []iceberg.DataFile {
+// entry, if any. A DV whose sequence number is lower than its data file's is
+// invalid metadata and returns an error. An unset sequence number (-1) on
+// either side is indeterminate, so the DV applies.
+func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) ([]iceberg.DataFile, error) {
 	dvEntry, ok := dvIndex[dataEntry.DataFile().FilePath()]
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	if dvSeq := dvEntry.DataSequenceNumber(); dvSeq < 0 || dataEntry.DataSequenceNumber() <= dvSeq {
-		return []iceberg.DataFile{dvEntry.DataFile()}
+	dvSeq, dataSeq := dvEntry.DataSequenceNumber(), dataEntry.DataSequenceNumber()
+	if dvSeq < 0 || dataSeq < 0 || dataSeq <= dvSeq {
+		return []iceberg.DataFile{dvEntry.DataFile()}, nil
 	}
 
-	return nil
+	return nil, fmt.Errorf("%w: deletion vector %s data sequence number (%d) must be greater than or equal to data file %s sequence number (%d)",
+		ErrInvalidMetadata, dvEntry.DataFile().FilePath(), dvSeq, dataEntry.DataFile().FilePath(), dataSeq)
 }
 
 // fetchPartitionSpecFilteredManifests retrieves the table's current snapshot,
@@ -1666,10 +1658,12 @@ func fileScanTaskForDataEntry(
 	// would be wasteful I/O, and on a buggy writer whose DV omits prior
 	// positions, applying both would over-delete. Mirrors Java's
 	// DeleteFileIndex.forDataFile.
-	dvFiles := matchDVToData(entry, dvIndex)
+	dvFiles, err := matchDVToData(entry, dvIndex)
+	if err != nil {
+		return FileScanTask{}, err
+	}
 	var deleteFiles []iceberg.DataFile
 	if len(dvFiles) == 0 {
-		var err error
 		deleteFiles, err = posDeleteIndex.forDataFile(entry)
 		if err != nil {
 			return FileScanTask{}, err
@@ -2235,12 +2229,13 @@ func bindReadTasksResiduals(
 ) ([]FileScanTask, error) {
 	readTasks := tasks
 	clonedTasks := false
+	validator := &boundFilterSchemaVisitor{schema: schema}
 	for i := range tasks {
 		if tasks[i].Residual == nil {
 			continue
 		}
 
-		boundResidual, changed, err := bindTaskFilter(schema, tasks[i].Residual, caseSensitive)
+		boundResidual, changed, err := bindTaskFilterWith(validator, tasks[i].Residual, caseSensitive)
 		if err != nil {
 			return nil, fmt.Errorf("bind residual for task %d: %w", i, err)
 		}

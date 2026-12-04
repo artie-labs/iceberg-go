@@ -27,6 +27,11 @@ name: artie-upstream-automerge
 # merged. A PR labeled conflict is left alone. A PR with a failed run gets the
 # needs-human label; re-running the failed job to green merges it.
 #
+# The version branches need an approving review, and the bot can't approve its
+# own PR. A passing PR without one gets the needs-review label. Approve it, then
+# re-run this job: it rebase-merges (keeping the Upstream-Commit trailer the
+# sync reads), deletes the branch and starts the next sync.
+#
 # A PR whose head lacks the current base tip is rebased instead of merged, so
 # only what CI tested against the current base lands. A conflicting rebase
 # gets needs-human.
@@ -120,6 +125,14 @@ jobs:
         fi
 
         gh pr ready "$pr" --repo "$REPO"
+        # The version branches need an approving review. The bot opened this
+        # PR, so it can't approve it: wait for a human, then re-run this job.
+        if [ "$(gh pr view "$pr" --repo "$REPO" --json reviewDecision --jq .reviewDecision)" != APPROVED ]; then
+          echo "PR $pr needs an approving review"
+          gh label create needs-review --repo "$REPO" --color fbca04 --force
+          gh api -X POST "repos/$REPO/issues/$pr/labels" -f 'labels[]=needs-review' >/dev/null
+          exit 0
+        fi
         # Rebase keeps the upstream author and the Upstream-Commit trailer; an
         # empty commit may only merge another way.
         for how in --rebase --squash --merge; do

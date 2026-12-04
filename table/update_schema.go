@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
+	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
 )
 
@@ -1173,6 +1174,7 @@ func (u *UpdateSchema) BuildUpdates() ([]Update, []Requirement, error) {
 			ParquetColumnStatsEnabledKeyPrefix,
 			ParquetCompressionColumnCodecKeyPrefix,
 			ParquetCompressionColumnLevelKeyPrefix,
+			tblutils.ParquetDictEncodingColumnEnabledKeyPrefix,
 		})...)
 	}
 

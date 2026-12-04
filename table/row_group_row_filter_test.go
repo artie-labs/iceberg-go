@@ -18,12 +18,14 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,6 +40,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,13 +55,21 @@ var rowFilterTestSchema = iceberg.NewSchema(0,
 // prune a group; every other key equals the id. Dictionaries are off so they
 // do not prune either.
 func writeRowFilterParquet(tb testing.TB, path string, groups, rowsPerGroup int) iceberg.DataFile {
+	return writeRowFilterParquetWith(tb, path, rowFilterTestSchema, groups, rowsPerGroup, 120)
+}
+
+// writeRowFilterParquetWith is writeRowFilterParquet with a payload padding of
+// width bytes. A fourth field of sc, a list, holds the id.
+func writeRowFilterParquetWith(
+	tb testing.TB, path string, sc *iceberg.Schema, groups, rowsPerGroup, width int, opts ...parquet.WriterProperty,
+) iceberg.DataFile {
 	tb.Helper()
 
-	arrSchema, err := SchemaToArrowSchema(rowFilterTestSchema, nil, true, false)
+	arrSchema, err := SchemaToArrowSchema(sc, nil, true, false)
 	require.NoError(tb, err)
 	bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrSchema)
 	defer bldr.Release()
-	padding := strings.Repeat("x", 120)
+	padding := strings.Repeat("x", width)
 	n := groups * rowsPerGroup
 	for i := range n {
 		key := int64(i)
@@ -71,6 +82,11 @@ func writeRowFilterParquet(tb testing.TB, path string, groups, rowsPerGroup int)
 		bldr.Field(0).(*array.Int64Builder).Append(int64(i))
 		bldr.Field(1).(*array.Int64Builder).Append(key)
 		bldr.Field(2).(*array.StringBuilder).Append(fmt.Sprintf("%d-%s", i, padding))
+		if len(sc.Fields()) > 3 {
+			lb := bldr.Field(3).(*array.ListBuilder)
+			lb.Append(true)
+			lb.ValueBuilder().(*array.Int64Builder).Append(int64(i))
+		}
 	}
 	rec := bldr.NewRecordBatch()
 	defer rec.Release()
@@ -79,30 +95,34 @@ func writeRowFilterParquet(tb testing.TB, path string, groups, rowsPerGroup int)
 
 	fo, err := iceio.LocalFS{}.Create(context.Background(), path)
 	require.NoError(tb, err)
-	props := parquet.NewWriterProperties(
+	props := parquet.NewWriterProperties(append([]parquet.WriterProperty{
 		parquet.WithMaxRowGroupLength(int64(rowsPerGroup)),
 		parquet.WithDictionaryDefault(false),
 		parquet.WithStats(true),
-	)
+	}, opts...)...)
 	require.NoError(tb, pqarrow.WriteTable(tbl, fo, int64(rowsPerGroup), props, pqarrow.DefaultWriterProps()))
 
 	return &mockDataFile{path: path, contentType: iceberg.EntryContentData, format: iceberg.ParquetFile, count: int64(n)}
 }
 
 func newRowFilterScan(tb testing.TB, filter iceberg.BooleanExpression) *arrowScan {
+	return newRowFilterScanOf(tb, rowFilterTestSchema, filter)
+}
+
+func newRowFilterScanOf(tb testing.TB, sc *iceberg.Schema, filter iceberg.BooleanExpression) *arrowScan {
 	tb.Helper()
 
-	meta, err := NewMetadata(rowFilterTestSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, tb.TempDir(),
+	meta, err := NewMetadata(sc, iceberg.UnpartitionedSpec, UnsortedSortOrder, tb.TempDir(),
 		iceberg.Properties{PropertyFormatVersion: "3"})
 	require.NoError(tb, err)
-	bound, err := iceberg.BindExpr(rowFilterTestSchema, filter, true)
+	bound, err := iceberg.BindExpr(sc, filter, true)
 	require.NoError(tb, err)
 
 	return &arrowScan{
 		fs:              iceio.LocalFS{},
 		metadata:        meta,
-		scanSchema:      rowFilterTestSchema,
-		projectedSchema: rowFilterTestSchema,
+		scanSchema:      sc,
+		projectedSchema: sc,
 		boundRowFilter:  bound,
 		rowLimit:        -1,
 		concurrency:     1,
@@ -227,26 +247,199 @@ func BenchmarkArrowScanSelectiveRowFilter(b *testing.B) {
 		{name: "first_group_misses", filter: iceberg.IsIn(iceberg.Reference("key"), lateKeys...), wantRows: groups - 1},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			scan := newRowFilterScan(b, tc.filter)
-			b.ReportAllocs()
-			for b.Loop() {
-				_, records, err := scan.GetRecords(context.Background(), []FileScanTask{{File: data}})
-				if err != nil {
-					b.Fatal(err)
-				}
-				var rows int64
-				for rec, err := range records {
-					if err != nil {
-						b.Fatal(err)
+			benchScanRows(b, newRowFilterScan(b, tc.filter), data, tc.wantRows)
+		})
+	}
+}
+
+func benchScanRows(b *testing.B, scan *arrowScan, data iceberg.DataFile, wantRows int64) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_, records, err := scan.GetRecords(context.Background(), []FileScanTask{{File: data}})
+		if err != nil {
+			b.Fatal(err)
+		}
+		var rows int64
+		for rec, err := range records {
+			if err != nil {
+				b.Fatal(err)
+			}
+			rows += rec.NumRows()
+			rec.Release()
+		}
+		if rows != wantRows {
+			b.Fatalf("got %d rows, want %d", rows, wantRows)
+		}
+	}
+}
+
+var rowFilterListSchema = iceberg.NewSchema(0, append(rowFilterTestSchema.Fields(), iceberg.NestedField{
+	ID: 4, Name: "tags", Type: &iceberg.ListType{ElementID: 5, Element: iceberg.PrimitiveTypes.Int64, ElementRequired: true}, Required: true,
+})...)
+
+// filterBatchRows is the batch size of the scan's row filter checks.
+const filterBatchRows = 8192
+
+func TestScanFilterBatchRanges(t *testing.T) {
+	const g = 30000 // three full filter batches and a short one
+	key := func(ks ...int64) iceberg.BooleanExpression { return iceberg.IsIn(iceberg.Reference("key"), ks...) }
+	edges := []int64{8191, g + 8192, g + 16383, 2*g + 24576, 2*g + 29998}
+	// Batches 0, 3, ..., 24 of one group: nine ranges, two batches apart.
+	var scattered []int64
+	for b := int64(0); b < 25; b += 3 {
+		scattered = append(scattered, b*filterBatchRows+5)
+	}
+	idIn := func(from, to int64) iceberg.BooleanExpression {
+		return iceberg.NewAnd(iceberg.GreaterThanEqual(iceberg.Reference("id"), from), iceberg.LessThan(iceberg.Reference("id"), to))
+	}
+
+	for _, tc := range []struct {
+		name         string
+		groups, rows int
+		sc           *iceberg.Schema
+		noPageIndex  bool
+		filter       iceberg.BooleanExpression
+		dv, pos      []int64
+		want         []int64
+	}{
+		{name: "matches at batch edges", filter: key(edges...), want: edges},
+		{name: "first row of each group", filter: key(0), want: []int64{0, g, 2 * g}},
+		{name: "sparse matches in every group", filter: key(100, 25000, g+9000, 2*g+17000), want: []int64{100, 25000, g + 9000, 2*g + 17000}},
+		{name: "more ranges than the cap", groups: 1, rows: 25 * filterBatchRows, filter: key(scattered...), want: scattered},
+		// Row g+3616 is where row g+20000 lands if its range start is lost.
+		{name: "deletion vector", filter: key(g+20000, g+20001, 2*g+5), dv: []int64{g + 20001, g + 3616}, want: []int64{g + 20000, 2*g + 5}},
+		{name: "position deletes", filter: key(g+20000, g+20001, 2*g+5), pos: []int64{g + 20001, g + 3616}, want: []int64{g + 20000, 2*g + 5}},
+		// Every group is kept and narrowed; row 8192+3616 is where row g+20000 lands if the spans are dropped.
+		{name: "deletion vector, every group narrowed", filter: key(5, g+20000, g+20001, 2*g+5), dv: []int64{g + 20001, 8192 + 3616}, want: []int64{5, g + 20000, 2*g + 5}},
+		{
+			name:   "group proven by statistics after a narrowed group",
+			filter: iceberg.NewOr(key(100, 2*g+100), idIn(g, 2*g)),
+			want:   append(append([]int64{100}, positionRange(g, 2*g)...), 2*g+100),
+		},
+		{name: "file without a page index", noPageIndex: true, filter: key(edges...), want: edges},
+		{name: "list column", sc: rowFilterListSchema, filter: key(edges...), want: edges},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := cmp.Or(tc.sc, rowFilterTestSchema)
+			path := filepath.Join(t.TempDir(), "data.parquet")
+			data := writeRowFilterParquetWith(t, path, sc, cmp.Or(tc.groups, 3), cmp.Or(tc.rows, g), 40,
+				parquet.WithPageIndexEnabled(!tc.noPageIndex))
+			task := FileScanTask{File: data}
+			if tc.dv != nil {
+				task.DeletionVectorFiles = []iceberg.DataFile{writeDeletionVector(t, path, tc.dv)}
+			}
+			if tc.pos != nil {
+				task.DeleteFiles = []iceberg.DataFile{writePositionDeletes(t, path, tc.pos)}
+			}
+			want := make([]string, len(tc.want))
+			for i, id := range tc.want {
+				want[i] = strconv.FormatInt(id, 10)
+			}
+			read := func(t *testing.T, on bool) [][]string {
+				scan := newRowFilterScanOf(t, sc, tc.filter)
+				// Small read batches let a misplaced proven span pass rows unfiltered.
+				scan.options = iceberg.Properties{ParquetLateMaterializationKey: strconv.FormatBool(on), ParquetBatchSizeKey: "1000"}
+
+				return scanRows(t, scan, task)
+			}
+			for _, on := range []bool{false, true} {
+				t.Run(fmt.Sprintf("late materialization %t", on), func(t *testing.T) {
+					rows := read(t, on)
+					ids := make([]string, len(rows))
+					for i, row := range rows {
+						ids[i] = row[0]
 					}
-					rows += rec.NumRows()
-					rec.Release()
-				}
-				if rows != tc.wantRows {
-					b.Fatalf("got %d rows, want %d", rows, tc.wantRows)
-				}
+					require.Equal(t, want, ids)
+					if on {
+						require.Equal(t, read(t, false), rows, "every column matches a read without late materialization")
+					}
+				})
 			}
 		})
+	}
+
+	// The cases above pass without narrowing too: check that this file shape is narrowed.
+	t.Run("reader narrows this file shape", func(t *testing.T) {
+		data := writeRowFilterParquetWith(t, filepath.Join(t.TempDir(), "data.parquet"), rowFilterTestSchema, 3, g, 40,
+			parquet.WithPageIndexEnabled(true))
+		ctx := internal.WithTableProperties(t.Context(), iceberg.Properties{ParquetLateMaterializationKey: "true"})
+		src, err := internal.GetFile(ctx, iceio.LocalFS{}, data, false)
+		require.NoError(t, err)
+		rdr, err := src.GetReader(ctx)
+		require.NoError(t, err)
+		defer rdr.Close()
+		rf := &internal.RowGroupRowFilter{Cols: []int{1}, Match: func(rec arrow.RecordBatch) (int64, error) {
+			if slices.Contains(rec.Column(0).(*array.Int64).Int64Values(), 100) {
+				return 1, nil
+			}
+
+			return 0, nil
+		}}
+		var spans []internal.RowGroupSpan
+		rr, err := rdr.GetRecords(ctx, nil, &internal.ParquetRowGroupTester{
+			RowFilter: func() *internal.RowGroupRowFilter { return rf },
+			Survivors: &spans,
+		})
+		require.NoError(t, err)
+		rr.Release()
+		require.Equal(t, []internal.RowGroupSpan{{FirstRowPos: 0, NumRows: filterBatchRows}}, spans)
+	})
+
+	t.Run("scan option reaches the reader", func(t *testing.T) {
+		scan := newRowFilterScan(t, key(0))
+		scan.options = iceberg.Properties{ParquetLateMaterializationKey: "maybe"}
+		_, _, err := scan.GetRecords(t.Context(), []FileScanTask{{File: &mockDataFile{format: iceberg.ParquetFile}}})
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	})
+}
+
+// scanRows returns every column of the rows scan reads.
+func scanRows(tb testing.TB, scan *arrowScan, task FileScanTask) [][]string {
+	tb.Helper()
+
+	_, records, err := scan.GetRecords(tb.Context(), []FileScanTask{task})
+	require.NoError(tb, err)
+	var rows [][]string
+	for rec, err := range records {
+		require.NoError(tb, err)
+		for j := range int(rec.NumRows()) {
+			row := make([]string, rec.NumCols())
+			for i := range row {
+				row[i] = rec.Column(i).ValueStr(j)
+			}
+			rows = append(rows, row)
+		}
+		rec.Release()
+	}
+
+	return rows
+}
+
+func BenchmarkArrowScanFilterBatchRanges(b *testing.B) {
+	const groups, rows = 8, 65536
+	path := filepath.Join(b.TempDir(), "data.parquet")
+	data := writeRowFilterParquetWith(b, path, rowFilterTestSchema, groups, rows, 120, parquet.WithPageIndexEnabled(true))
+	// One key per group, in the fourth of its eight filter batches.
+	var keys []int64
+	for g := range groups {
+		keys = append(keys, int64(g*rows+3*filterBatchRows+7))
+	}
+	key := iceberg.Reference("key")
+	for _, tc := range []struct {
+		name     string
+		filter   iceberg.BooleanExpression
+		wantRows int64
+	}{
+		{name: "one_batch_per_group", filter: iceberg.IsIn(key, keys...), wantRows: groups},
+		{name: "dense", filter: iceberg.NewAnd(iceberg.GreaterThan(key, int64(0)), iceberg.LessThan(key, int64(1<<40))), wantRows: groups * (rows - 2)},
+	} {
+		for _, on := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%s/late_materialization=%t", tc.name, on), func(b *testing.B) {
+				scan := newRowFilterScan(b, tc.filter)
+				scan.options = iceberg.Properties{ParquetLateMaterializationKey: strconv.FormatBool(on)}
+				benchScanRows(b, scan, data, tc.wantRows)
+			})
+		}
 	}
 }
 

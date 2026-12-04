@@ -643,6 +643,24 @@ func goScan(ctx context.Context, tbl *table.Table, opts ...table.ScanOption) ([]
 	return rows, rdr.Err()
 }
 
+// filteredDiff scans tbl with late materialization on and a random filter,
+// drawn from its own seed so the ops stay the same, and diffs the rows with the
+// model filtered the same way.
+func (o *oracle) filteredDiff(ctx context.Context, tbl *table.Table, seed int64) (desc, diff string, err error) {
+	f := *o
+	f.rng = rand.New(rand.NewSource(seed))
+	filter, match, desc := f.randomFilter()
+	f.rows = maps.Clone(o.rows)
+	maps.DeleteFunc(f.rows, func(_ int64, r map[string]any) bool { return !match(r) })
+	got, err := goScan(ctx, tbl, table.WithRowFilter(filter),
+		table.WithOptions(iceberg.Properties{table.ParquetLateMaterializationKey: "true"}))
+	if err != nil {
+		return desc, "", err
+	}
+
+	return desc, f.diff(got), nil
+}
+
 // oracleEnv is where the oracle runs. spark is the Spark namespace that holds the table ("" when Spark cannot reach
 // the catalog); glue is set only on a Glue catalog and enables the Glue ops.
 type oracleEnv struct {
@@ -926,6 +944,13 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 		}
 		if d := o.diff(got); d != "" {
 			return fail("go scan differs from model:\n%s", d)
+		}
+		desc, d, err := o.filteredDiff(e.ctx, tbl, seed+int64(step))
+		if err != nil {
+			return fail("filtered go scan: %v", err)
+		}
+		if d != "" {
+			return fail("go scan with %s and late materialization differs from model:\n%s", desc, d)
 		}
 		// A repeated position delete leaves reads unchanged but inflates the total that production derives row counts
 		// from. Dropping a file can lower the total, so this is a bound: an op adds at most one delete per row it removed.

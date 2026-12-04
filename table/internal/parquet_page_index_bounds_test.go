@@ -377,7 +377,10 @@ func TestParquetPageIndexBoundsHoldPerPage(t *testing.T) {
 		nans := b.NewRecordBatch()
 		defer nans.Release()
 		rdr := writeBoundsFile(t, sc, iceberg.EntryContentData,
-			iceberg.Properties{internal.ParquetPageSizeBytesKey: "64", internal.ParquetDictEnabledKey: "false"}, nans)
+			iceberg.Properties{
+				internal.ParquetPageSizeBytesKey: "64", internal.ParquetPageRowLimitKey: "100",
+				internal.ParquetDictEnabledKey: "false",
+			}, nans)
 		rgIdx, err := rdr.GetPageIndexReader().RowGroup(0)
 		require.NoError(t, err)
 		cidx, err := rgIdx.GetColumnIndex(0)
