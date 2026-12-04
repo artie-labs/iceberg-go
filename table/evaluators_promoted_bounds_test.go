@@ -46,6 +46,27 @@ func TestPromotedNumericBoundsInManifestAndFileMetrics(t *testing.T) {
 			matching: iceberg.EqualTo(iceberg.Reference("value"), float64(-1.25)),
 			outside:  iceberg.EqualTo(iceberg.Reference("value"), float64(99)),
 		},
+		{
+			name:     "date to timestamp",
+			typ:      iceberg.PrimitiveTypes.Timestamp,
+			oldBound: iceberg.DateLiteral(19723),
+			matching: iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(19723*86_400_000_000)),
+			outside:  iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(19728*86_400_000_000)),
+		},
+		{
+			name:     "date before epoch to timestamp",
+			typ:      iceberg.PrimitiveTypes.Timestamp,
+			oldBound: iceberg.DateLiteral(-3),
+			matching: iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(-3*86_400_000_000)),
+			outside:  iceberg.EqualTo(iceberg.Reference("value"), iceberg.Timestamp(2*86_400_000_000)),
+		},
+		{
+			name:     "date to timestamp_ns",
+			typ:      iceberg.PrimitiveTypes.TimestampNs,
+			oldBound: iceberg.DateLiteral(19723),
+			matching: iceberg.EqualTo(iceberg.Reference("value"), iceberg.TimestampNano(19723*86_400_000_000_000)),
+			outside:  iceberg.EqualTo(iceberg.Reference("value"), iceberg.TimestampNano(19728*86_400_000_000_000)),
+		},
 	}
 
 	for _, tt := range tests {

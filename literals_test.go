@@ -1987,3 +1987,48 @@ func TestDecimalMarshalBinaryIssue731(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteralFromBytesPromotedDate(t *testing.T) {
+	dateBytes := func(t *testing.T, days int32) []byte {
+		raw, err := iceberg.DateLiteral(days).MarshalBinary()
+		require.NoError(t, err)
+
+		return raw
+	}
+
+	t.Run("timestamp", func(t *testing.T) {
+		lit, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.Timestamp, dateBytes(t, 19723))
+		require.NoError(t, err)
+		assert.Equal(t, iceberg.TimestampLiteral(19723*86_400_000_000), lit)
+	})
+
+	t.Run("timestamp before epoch", func(t *testing.T) {
+		lit, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.Timestamp, dateBytes(t, -3))
+		require.NoError(t, err)
+		assert.Equal(t, iceberg.TimestampLiteral(-3*86_400_000_000), lit)
+	})
+
+	t.Run("timestamp_ns", func(t *testing.T) {
+		lit, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampNs, dateBytes(t, 19723))
+		require.NoError(t, err)
+		assert.Equal(t, iceberg.TimestampNsLiteral(19723*86_400_000_000_000), lit)
+	})
+
+	t.Run("timestamp_ns saturates past 2262", func(t *testing.T) {
+		lit, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampNs, dateBytes(t, 2932896))
+		require.NoError(t, err)
+		assert.Equal(t, iceberg.TimestampNsLiteral(math.MaxInt64), lit)
+
+		lit, err = iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampNs, dateBytes(t, -2932896))
+		require.NoError(t, err)
+		assert.Equal(t, iceberg.TimestampNsLiteral(math.MinInt64), lit)
+	})
+
+	t.Run("tz types still need 8 bytes", func(t *testing.T) {
+		_, err := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampTz, dateBytes(t, 19723))
+		require.Error(t, err)
+
+		_, err = iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.TimestampTzNs, dateBytes(t, 19723))
+		require.Error(t, err)
+	})
+}
