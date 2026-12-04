@@ -441,6 +441,34 @@ func TestMergeOnReadDeleteSkipsEqualityDeletedRows(t *testing.T) {
 			assert.Equal(t, "2", added, "the re-inserted id=2 is live and needs its own delete")
 		})
 
+		t.Run("equality delete scoped to another partition v"+v, func(t *testing.T) {
+			location := filepath.ToSlash(t.TempDir())
+			schema := iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+				iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
+			)
+			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "data", Transform: iceberg.IdentityTransform{}})
+			meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location, iceberg.Properties{
+				table.PropertyFormatVersion: v,
+				table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+			})
+			require.NoError(t, err)
+			metaLoc := location + "/metadata/v1.metadata.json"
+			fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+			tbl := table.New(table.Identifier{"db", "mor_delete_partitioned"}, meta, metaLoc, fsF,
+				&concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF})
+
+			tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "b"}, {"id": 4, "data": "b"}]`)
+			key, err := table.SchemaToArrowSchema(schema, nil, true, false)
+			require.NoError(t, err)
+			tbl = eqDelete(t, tbl, []int{1}, key, `[{"id": 2, "data": "a"}]`)
+			require.Equal(t, []int64{1, 2, 3, 4}, sortedIDs(t, tbl), "the equality delete covers partition a only")
+
+			tbl, added := deleteIDs(t, tbl, 2, 3)
+			assert.Equal(t, []int64{1, 4}, sortedIDs(t, tbl), "id=2 in partition b is live and must be deleted")
+			assert.Equal(t, "2", added)
+		})
+
 		t.Run("equality field dropped from the schema v"+v, func(t *testing.T) {
 			tbl := newMergeOnReadTestTableVersion(t, v)
 			tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}]`)
