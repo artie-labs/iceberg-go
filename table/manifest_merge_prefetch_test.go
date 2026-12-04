@@ -206,8 +206,7 @@ func TestManifestMergePrefetch(t *testing.T) {
 		release := make(chan struct{})
 		fs := &mergeReadIO{memIO: newMemIO(1<<30, nil)}
 		mgr, manifests, want := newMergeReadManager(t, fs, 64, 1)
-		mgr.mergeConcurrency = 8
-		mgr.targetSizeBytes = 8*maxManifestLength(manifests) + maxManifestLength(manifests)/2
+		mergeInBinsOf8(&mgr, manifests)
 		fs.before = func(context.Context, string) error {
 			opens.Add(1)
 			// No open returns until release, so this counts reads in flight.
@@ -241,8 +240,7 @@ func TestManifestMergePrefetch(t *testing.T) {
 		var inFlight atomic.Int64
 		fs := &mergeReadIO{memIO: newMemIO(1<<30, nil)}
 		mgr, manifests, _ := newMergeReadManager(t, fs, 64, 1)
-		mgr.mergeConcurrency = 8
-		mgr.targetSizeBytes = 8*maxManifestLength(manifests) + maxManifestLength(manifests)/2
+		mergeInBinsOf8(&mgr, manifests)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		mgr.ctx = ctx
@@ -280,7 +278,7 @@ func TestManifestMergePrefetch(t *testing.T) {
 
 				return errMergeReadOpen
 			}
-			if slices.ContainsFunc(failing, func(m iceberg.ManifestFile) bool { return m.FilePath() == name }) {
+			if hasManifestPath(failing, name) {
 				<-ctx.Done()
 
 				return ctx.Err()
@@ -383,7 +381,7 @@ func TestManifestMergePrefetch(t *testing.T) {
 		hold := make(chan struct{})
 		fs.before = func(_ context.Context, name string) error {
 			// These opens ignore ctx, so the first bin keeps every token.
-			if slices.ContainsFunc(holding, func(m iceberg.ManifestFile) bool { return m.FilePath() == name }) {
+			if hasManifestPath(holding, name) {
 				<-hold
 			}
 
@@ -428,13 +426,18 @@ func TestManifestMergePrefetch(t *testing.T) {
 	})
 }
 
-func maxManifestLength(manifests []iceberg.ManifestFile) int64 {
+// mergeInBinsOf8 makes mgr merge manifests in bins of 8, 8 bins at a time.
+func mergeInBinsOf8(mgr *manifestMergeManager, manifests []iceberg.ManifestFile) {
 	var n int64
 	for _, m := range manifests {
 		n = max(n, m.Length())
 	}
+	mgr.mergeConcurrency = 8
+	mgr.targetSizeBytes = 8*n + n/2
+}
 
-	return n
+func hasManifestPath(manifests []iceberg.ManifestFile, name string) bool {
+	return slices.ContainsFunc(manifests, func(m iceberg.ManifestFile) bool { return m.FilePath() == name })
 }
 
 // BenchmarkManifestMergeBinRead merges one bin of 32 manifests whose opens
@@ -465,8 +468,7 @@ func BenchmarkManifestMergeBinRead(b *testing.B) {
 func BenchmarkManifestMergeManyBinRead(b *testing.B) {
 	fs := &mergeReadIO{memIO: newMemIO(1<<30, nil), before: sleepBeforeOpen(time.Millisecond)}
 	mgr, manifests, _ := newMergeReadManager(b, fs, 64, 20)
-	mgr.mergeConcurrency = 8
-	mgr.targetSizeBytes = 8*maxManifestLength(manifests) + maxManifestLength(manifests)/2
+	mergeInBinsOf8(&mgr, manifests)
 
 	b.ReportAllocs()
 	b.ResetTimer()
