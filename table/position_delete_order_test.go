@@ -268,3 +268,63 @@ func TestPositionDeleteRecordsOpenNextFileWhileWaitingForCredit(t *testing.T) {
 		})
 	}
 }
+
+func TestPositionDeleteRecordsTailFilesWithoutMatchesKeepExactPositions(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 4
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		dataFiles := make([]iceberg.DataFile, len(tasks))
+		var want []string
+		for i, task := range tasks {
+			dataFiles[i] = task.File
+			if i >= files-numWorkers && i < files-1 {
+				continue
+			}
+			for pos := range rowsPerFile {
+				want = append(want, task.File.FilePath()+":"+strconv.Itoa(pos))
+			}
+		}
+		// Files files-numWorkers..files-2 hold no matching ids.
+		filter := iceberg.NewOr(
+			iceberg.LessThan(iceberg.Reference("id"), int64((files-numWorkers)*rowsPerFile)),
+			iceberg.GreaterThanEqual(iceberg.Reference("id"), int64((files-1)*rowsPerFile)))
+
+		records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil,
+			filter, true, numWorkers, nil)
+		require.NoError(t, err)
+		type result struct {
+			deletes []string
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			var got result
+			for rec, err := range records {
+				if err != nil {
+					got.err = err
+
+					break
+				}
+				for i := range int(rec.NumRows()) {
+					got.deletes = append(got.deletes, rec.Column(0).ValueStr(i)+":"+rec.Column(1).ValueStr(i))
+				}
+				rec.Release()
+			}
+			done <- got
+		}()
+
+		synctest.Wait()
+		gateIO.release()
+		got := <-done
+		require.NoError(t, got.err)
+		require.Equal(t, want, got.deletes)
+	})
+}

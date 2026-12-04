@@ -388,6 +388,73 @@ func TestArrowScanOrderedDroppedFilesHandOffCredit(t *testing.T) {
 	})
 }
 
+// Tasks near the end of the scan that send no rows must still send their last
+// record. If one does not, the later tasks fit in the window, every worker
+// exits and the scan ends without an error but with their rows gone.
+func TestArrowScanOrderedTailTasksWithoutRowsKeepExactRows(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 4
+		numWorkers  = 4
+	)
+
+	for _, tc := range []struct {
+		name     string
+		residual iceberg.BooleanExpression
+	}{
+		{name: "dropped files", residual: iceberg.AlwaysFalse{}},
+		{name: "pruned row groups", residual: iceberg.LessThan(iceberg.Reference("id"), int64(-1))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := filepath.ToSlash(t.TempDir())
+				gateIO := &reorderGateIO{}
+				tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+				gateIO.arm(tasks[0].File.FilePath(), nil)
+
+				var want []int64
+				for i := range files {
+					if i >= files-numWorkers && i < files-1 {
+						tasks[i].Residual = tc.residual
+
+						continue
+					}
+					for r := range rowsPerFile {
+						want = append(want, int64(i*rowsPerFile+r))
+					}
+				}
+
+				_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(t.Context(), tasks)
+				require.NoError(t, err)
+				type result struct {
+					ids []int64
+					err error
+				}
+				done := make(chan result, 1)
+				go func() {
+					var got result
+					for rec, err := range records {
+						if err != nil {
+							got.err = err
+
+							break
+						}
+						got.ids = append(got.ids, rec.Column(0).(*array.Int64).Int64Values()...)
+						rec.Release()
+					}
+					done <- got
+				}()
+
+				synctest.Wait()
+				gateIO.release()
+				got := <-done
+				require.NoError(t, got.err)
+				require.Equal(t, want, got.ids)
+			})
+		})
+	}
+}
+
 type rowCount struct {
 	rows int64
 	err  error
