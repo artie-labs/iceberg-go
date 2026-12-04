@@ -557,18 +557,38 @@ func TestPartitionKeysMatchPerRowPath(t *testing.T) {
 		typ       iceberg.Type
 		transform []iceberg.Transform
 	}{
-		{"int32", arrow.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Int32, []iceberg.Transform{iceberg.IdentityTransform{}}},
-		{"int64", arrow.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Int64, []iceberg.Transform{iceberg.IdentityTransform{}}},
+		{"int32", arrow.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Int32, []iceberg.Transform{
+			iceberg.IdentityTransform{}, iceberg.BucketTransform{NumBuckets: 16}, iceberg.TruncateTransform{Width: 10},
+		}},
+		{"int64", arrow.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Int64, []iceberg.Transform{
+			iceberg.IdentityTransform{}, iceberg.BucketTransform{NumBuckets: 16}, iceberg.TruncateTransform{Width: 10},
+		}},
 		{"date", arrow.FixedWidthTypes.Date32, iceberg.PrimitiveTypes.Date, []iceberg.Transform{
-			iceberg.IdentityTransform{}, iceberg.YearTransform{}, iceberg.MonthTransform{}, iceberg.DayTransform{},
+			iceberg.IdentityTransform{},
+			iceberg.YearTransform{},
+			iceberg.MonthTransform{},
+			iceberg.DayTransform{},
+			iceberg.BucketTransform{NumBuckets: 16},
 		}},
 		{"timestamp", timestamp, iceberg.PrimitiveTypes.Timestamp, []iceberg.Transform{
-			iceberg.IdentityTransform{}, iceberg.YearTransform{}, iceberg.MonthTransform{}, iceberg.DayTransform{}, iceberg.HourTransform{},
+			iceberg.IdentityTransform{},
+			iceberg.YearTransform{},
+			iceberg.MonthTransform{},
+			iceberg.DayTransform{},
+			iceberg.HourTransform{},
+			iceberg.BucketTransform{NumBuckets: 16},
 		}},
 		{"timestamptz", timestampTz, iceberg.PrimitiveTypes.TimestampTz, []iceberg.Transform{
-			iceberg.IdentityTransform{}, iceberg.YearTransform{}, iceberg.MonthTransform{}, iceberg.DayTransform{}, iceberg.HourTransform{},
+			iceberg.IdentityTransform{},
+			iceberg.YearTransform{},
+			iceberg.MonthTransform{},
+			iceberg.DayTransform{},
+			iceberg.HourTransform{},
+			iceberg.BucketTransform{NumBuckets: 16},
 		}},
-		{"string", arrow.BinaryTypes.String, iceberg.PrimitiveTypes.String, []iceberg.Transform{iceberg.IdentityTransform{}}},
+		{"string", arrow.BinaryTypes.String, iceberg.PrimitiveTypes.String, []iceberg.Transform{
+			iceberg.IdentityTransform{}, iceberg.BucketTransform{NumBuckets: 16}, iceberg.TruncateTransform{Width: 2},
+		}},
 	}
 	fallback := arrow.Field{Name: "fallback", Type: arrow.PrimitiveTypes.Float64, Nullable: true}
 	fallbackField := iceberg.NestedField{ID: 2, Name: "fallback", Type: iceberg.PrimitiveTypes.Float64}
@@ -616,5 +636,27 @@ func TestPartitionKeysMatchPerRowPath(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPartitionKeysFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transform iceberg.Transform
+		typ       iceberg.Type
+		arrowType arrow.DataType
+	}{
+		{"bucket[0]/int64", iceberg.BucketTransform{}, iceberg.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int64},
+		{"bucket[0]/string", iceberg.BucketTransform{}, iceberg.PrimitiveTypes.String, arrow.BinaryTypes.String},
+		{"truncate[0]/int64", iceberg.TruncateTransform{}, iceberg.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int64},
+		{"truncate[0]/string", iceberg.TruncateTransform{}, iceberg.PrimitiveTypes.String, arrow.BinaryTypes.String},
+		{"truncate/date", iceberg.TruncateTransform{Width: 10}, iceberg.PrimitiveTypes.Date, arrow.FixedWidthTypes.Date32},
+		{"bucket/timestamp_ns", iceberg.BucketTransform{NumBuckets: 16}, iceberg.PrimitiveTypes.TimestampNs, arrow.FixedWidthTypes.Timestamp_ns},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if keys := bindPartitionKeys(tc.transform, tc.typ, tc.arrowType); keys != nil {
+				t.Fatalf("got a key binder, want the per-row path")
+			}
+		})
 	}
 }

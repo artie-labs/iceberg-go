@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -37,6 +38,10 @@ type positionDeletePartitionedFanoutWriter struct {
 	metadata                   Metadata
 	itr                        iter.Seq2[arrow.RecordBatch, error]
 	writerFactory              *writerFactory
+	// lastPath and lastWriter remember the writer of the previous batch's
+	// data file. Only the single fanout goroutine reads or writes them.
+	lastPath   string
+	lastWriter *RollingDataWriter
 }
 
 // newPositionDeletePartitionedFanoutWriter creates a new PartitionedFanoutWriter with the specified
@@ -107,17 +112,7 @@ func (p *positionDeletePartitionedFanoutWriter) processBatch(ctx context.Context
 
 	columns := batch.Columns()
 	filePathArray := columns[0].(*array.String)
-	filePath := filePathArray.ValueStr(0)
-	partitionContext, ok := p.partitionContextByFilePath[filePath]
-	if !ok {
-		return fmt.Errorf("unexpected missing partition context for path %s", filePath)
-	}
-
-	partitionPath, err := p.partitionPath(partitionContext)
-	if err != nil {
-		return err
-	}
-	rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, partitionContext.partitionData, dataFilesChannel, *p.metadata.PartitionSpecByID(int(partitionContext.specID)))
+	rollingDataWriter, err := p.writerFor(writerCtx, filePathArray.ValueStr(0), dataFilesChannel)
 	if err != nil {
 		return err
 	}
@@ -128,6 +123,32 @@ func (p *positionDeletePartitionedFanoutWriter) processBatch(ctx context.Context
 	}
 
 	return nil
+}
+
+// writerFor returns the writer for the partition of filePath. Batches of one
+// data file arrive together, so only the previous file's writer is kept.
+// filePath may point into a batch buffer, so it is copied before it is kept.
+func (p *positionDeletePartitionedFanoutWriter) writerFor(ctx context.Context, filePath string, dataFilesChannel chan<- iceberg.DataFile) (*RollingDataWriter, error) {
+	if p.lastWriter != nil && p.lastPath == filePath && !p.lastWriter.unregistered.Load() {
+		return p.lastWriter, nil
+	}
+
+	partitionContext, ok := p.partitionContextByFilePath[filePath]
+	if !ok {
+		return nil, fmt.Errorf("unexpected missing partition context for path %s", filePath)
+	}
+
+	partitionPath, err := p.partitionPath(partitionContext)
+	if err != nil {
+		return nil, err
+	}
+	w, err := p.writerFactory.getOrCreateRollingDataWriter(ctx, partitionPath, partitionContext.partitionData, dataFilesChannel, *p.metadata.PartitionSpecByID(int(partitionContext.specID)))
+	if err != nil {
+		return nil, err
+	}
+	p.lastPath, p.lastWriter = strings.Clone(filePath), w
+
+	return w, nil
 }
 
 func (p *positionDeletePartitionedFanoutWriter) partitionPath(partitionContext partitionContext) (string, error) {

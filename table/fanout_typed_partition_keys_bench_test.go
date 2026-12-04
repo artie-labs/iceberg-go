@@ -73,15 +73,20 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 		kind        string
 		cardinality int
 		clustered   bool
+		transform   iceberg.Transform
 	}{
-		{"Int64_64", "int64", 64, false},
-		{"Int64_16384", "int64", 16384, false},
-		{"Int32_64", "int32", 64, false},
-		{"String_1024", "string", 1024, false},
-		{"Int64_Clustered", "int64", 64, true},
-		{"Float64_Fallback", "float64", 64, false},
-		{"TimestampDay_64", "timestamp", 64, false},
-		{"TimestampDay_Clustered", "timestamp", 64, true},
+		{"Int64_64", "int64", 64, false, nil},
+		{"Int64_16384", "int64", 16384, false, nil},
+		{"Int32_64", "int32", 64, false, nil},
+		{"String_1024", "string", 1024, false, nil},
+		{"Int64_Clustered", "int64", 64, true, nil},
+		{"Float64_Fallback", "float64", 64, false, nil},
+		{"TimestampDay_64", "timestamp", 64, false, iceberg.DayTransform{}},
+		{"TimestampDay_Clustered", "timestamp", 64, true, iceberg.DayTransform{}},
+		{"BucketInt64_16", "int64", 16384, false, iceberg.BucketTransform{NumBuckets: 16}},
+		{"BucketString_16", "string", 1024, false, iceberg.BucketTransform{NumBuckets: 16}},
+		{"TruncateInt64_4", "int64", 16384, false, iceberg.TruncateTransform{Width: 4}},
+		{"TruncateString_7", "string", 1024, false, iceberg.TruncateTransform{Width: 7}},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
@@ -144,9 +149,9 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 				builder.Release()
 				typ = iceberg.PrimitiveTypes.Timestamp
 			}
-			var transform iceberg.Transform = iceberg.IdentityTransform{}
-			if tc.kind == "timestamp" {
-				transform = iceberg.DayTransform{}
+			transform := tc.transform
+			if transform == nil {
+				transform = iceberg.IdentityTransform{}
 			}
 			arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "part", Type: arrowType}}, nil)
 			record := array.NewRecordBatch(arrowSchema, []arrow.Array{column}, rows)
@@ -161,6 +166,10 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			want, err := partitionExtractionPerRowForTest(plan, record)
+			if err != nil {
+				b.Fatal(err)
+			}
 			b.ReportAllocs()
 			b.StartTimer()
 			for range b.N {
@@ -168,8 +177,8 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if len(parts) != tc.cardinality {
-					b.Fatalf("got %d partitions, want %d", len(parts), tc.cardinality)
+				if len(parts) != len(want) {
+					b.Fatalf("got %d partitions, want %d", len(parts), len(want))
 				}
 				typedPartitionKeyBenchmarkSink = len(parts)
 			}
