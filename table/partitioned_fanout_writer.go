@@ -582,8 +582,10 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 					continue
 				}
 				if batchKeys[i] != nil {
-					unchanged = false
-					keys[i] = batchKeys[i](int(row))
+					if key := batchKeys[i](int(row)); key != keys[i] {
+						unchanged = false
+						keys[i] = key
+					}
 
 					continue
 				}

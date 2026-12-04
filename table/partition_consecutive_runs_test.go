@@ -122,6 +122,16 @@ func TestPartitionExtractionConsecutiveRows(t *testing.T) {
 		{nil, str("beta"), nil},
 		{at(0), str("alpha"), at(1)},
 		{at(0), str("alpha"), at(1)},
+		{at(5), str("alpha"), at(1)},
+		{at(6), str("alpha"), at(1)},
+		{at(7), str("alpha"), at(1)},
+		{at(8), str("beta"), at(1)},
+		{at(9), str("beta"), at(2)},
+		{at(microsPerDay + 3), str("beta"), at(2)},
+		{at(10), str("beta"), at(2)},
+		{nil, str("beta"), at(2)},
+		{at(11), str("beta"), at(2)},
+		{at(12), str("beta"), at(2)},
 	}
 
 	tb := array.NewTimestampBuilder(memory.DefaultAllocator, tsType)
