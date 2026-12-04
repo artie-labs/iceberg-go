@@ -215,11 +215,16 @@ type overwriteFiles struct {
 	// reject a concurrent append into the same partition, which is
 	// semantically compatible with a rewrite.
 	skipDefaultValidator bool
+
+	// agedDeletes are parent delete files dropped because no live data file
+	// is old enough for them to apply. Recomputed on every attempt.
+	agedDeletes []iceberg.DataFile
 }
 
 type overwriteManifestScan struct {
 	notDeleted []iceberg.ManifestEntry
 	deleted    []iceberg.ManifestEntry
+	aged       []iceberg.DataFile
 }
 
 type overwriteParentManifests struct {
@@ -274,6 +279,7 @@ func (of *overwriteFiles) processManifests(ctx context.Context, manifests []iceb
 func (of *overwriteFiles) parentDependentManifests(
 	ctx context.Context, parent *Snapshot,
 ) ([]iceberg.ManifestFile, error) {
+	of.agedDeletes = nil
 	parentManifests, err := of.filterAndRewriteParentManifests(ctx, parent)
 	if err != nil {
 		return nil, err
@@ -302,7 +308,9 @@ func (of *overwriteFiles) manifestWorkerCount() int {
 	return manifestMergeConcurrencyLimit(concurrency)
 }
 
-func (of *overwriteFiles) scanManifest(ctx context.Context, m iceberg.ManifestFile) (overwriteManifestScan, error) {
+// scanManifest also drops live delete files with 0 < data sequence < minDataSeq
+// (0 disables), as Java's ManifestFilterManager.dropDeleteFilesOlderThan does.
+func (of *overwriteFiles) scanManifest(ctx context.Context, m iceberg.ManifestFile, minDataSeq int64) (overwriteManifestScan, error) {
 	if err := context.Cause(ctx); err != nil {
 		return overwriteManifestScan{}, err
 	}
@@ -327,8 +335,12 @@ func (of *overwriteFiles) scanManifest(ctx context.Context, m iceberg.ManifestFi
 
 		isData := content == iceberg.EntryContentData
 		matched := (isDeletedData && isData) || (isDeletedDelete && !isData)
-		if matched {
-			seqNum := entry.DataSequenceNumber()
+		seqNum := entry.DataSequenceNumber()
+		aged := !matched && !isData && seqNum > 0 && seqNum < minDataSeq
+		if aged {
+			scan.aged = append(scan.aged, entry.DataFile())
+		}
+		if matched || aged {
 			scan.deleted = append(scan.deleted,
 				iceberg.NewManifestEntry(iceberg.EntryStatusDELETED,
 					&of.base.snapshotID, &seqNum, entry.FileSequenceNumber(),
@@ -443,36 +455,26 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 
 	manifestResults := make([][]iceberg.ManifestFile, len(manifestList))
 	scanResults := make([]overwriteManifestScan, len(manifestList))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(min(of.manifestWorkerCount(), len(manifestList)))
-	for index, manifest := range manifestList {
-		g.Go(func() error {
-			scan, err := of.scanManifest(gctx, manifest)
-			if err != nil {
-				return err
+	scanPhase := func(content iceberg.ManifestContent, minDataSeq int64) error {
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(min(of.manifestWorkerCount(), len(manifestList)))
+		for index, manifest := range manifestList {
+			if manifest.ManifestContent() == content {
+				g.Go(func() error {
+					return of.filterManifest(gctx, manifest, minDataSeq, &scanResults[index], &manifestResults[index])
+				})
 			}
-			scanResults[index] = scan
+		}
 
-			if len(scan.notDeleted) == 0 {
-				return nil
-			}
-			if len(scan.deleted) == 0 {
-				manifestResults[index] = []iceberg.ManifestFile{manifest}
-
-				return nil
-			}
-
-			filtered, err := of.rewriteManifest(gctx, manifest, scan.notDeleted)
-			if err != nil {
-				return err
-			}
-			manifestResults[index] = []iceberg.ManifestFile{filtered}
-
-			return nil
-		})
+		return g.Wait()
 	}
 
-	if err := g.Wait(); err != nil {
+	// Data manifests go first: the surviving data decides which deletes still apply.
+	err = scanPhase(iceberg.ManifestContentData, 0)
+	if err == nil {
+		err = scanPhase(iceberg.ManifestContentDeletes, of.minLiveDataSeq(scanResults))
+	}
+	if err != nil {
 		if cleanupErr := of.cleanupFilteredManifests(context.WithoutCancel(ctx), manifestList, manifestResults); cleanupErr != nil {
 			return result, errors.Join(err, cleanupErr)
 		}
@@ -485,12 +487,67 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 	for index, manifests := range manifestResults {
 		result.existing = append(result.existing, manifests...)
 		result.deleted = append(result.deleted, scanResults[index].deleted...)
+		of.agedDeletes = append(of.agedDeletes, scanResults[index].aged...)
 		if len(scanResults[index].deleted) > 0 && len(scanResults[index].notDeleted) > 0 {
 			result.rewritten = append(result.rewritten, manifests...)
 		}
 	}
 
 	return result, nil
+}
+
+// filterManifest scans one parent manifest and keeps it, rewrites it without
+// the removed entries, or drops it when nothing in it survives.
+func (of *overwriteFiles) filterManifest(
+	ctx context.Context, manifest iceberg.ManifestFile, minDataSeq int64,
+	scanOut *overwriteManifestScan, out *[]iceberg.ManifestFile,
+) error {
+	scan, err := of.scanManifest(ctx, manifest, minDataSeq)
+	if err != nil {
+		return err
+	}
+	*scanOut = scan
+
+	if len(scan.notDeleted) == 0 {
+		return nil
+	}
+	if len(scan.deleted) == 0 {
+		*out = []iceberg.ManifestFile{manifest}
+
+		return nil
+	}
+
+	filtered, err := of.rewriteManifest(ctx, manifest, scan.notDeleted)
+	if err != nil {
+		return err
+	}
+	*out = []iceberg.ManifestFile{filtered}
+
+	return nil
+}
+
+// minLiveDataSeq returns the smallest data sequence number of the data files
+// that stay live, or 0 when no delete file may be dropped.
+func (of *overwriteFiles) minLiveDataSeq(scans []overwriteManifestScan) int64 {
+	meta := of.base.txn.meta
+	if meta.formatVersion < 2 || meta.lastSequenceNumber == nil {
+		return 0
+	}
+	minSeq := *meta.lastSequenceNumber
+	if seq := of.base.addedDataSequenceNumber; seq != nil {
+		minSeq = min(minSeq, *seq)
+	}
+	for _, scan := range scans {
+		for _, entry := range scan.notDeleted {
+			seq := entry.DataSequenceNumber()
+			if seq < 0 {
+				return 0
+			}
+			minSeq = min(minSeq, seq)
+		}
+	}
+
+	return minSeq
 }
 
 func (sp *snapshotProducer) cleanupGeneratedManifests(ctx context.Context, manifests []iceberg.ManifestFile) error {
@@ -1494,6 +1551,13 @@ func (sp *snapshotProducer) accumulateSummaryDelta(countDeleteRemoval func(icebe
 		}
 		if err = removeFile(df); err != nil {
 			return nil, err
+		}
+	}
+	if of, ok := sp.producerImpl.(*overwriteFiles); ok {
+		for _, df := range of.agedDeletes {
+			if err = removeFile(df); err != nil {
+				return nil, err
+			}
 		}
 	}
 
