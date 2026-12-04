@@ -157,7 +157,9 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // removed, or two added replacements for one data file), if an added data
 // file path is repeated in this delta or remains live after a concurrent
 // snapshot adds it during retry (ErrDuplicateDataFiles), if an added delete
-// file path is repeated (ErrDuplicateDeleteFiles), if a position delete
+// file is repeated in this delta (ErrDuplicateDeleteFiles: a regular delete
+// file path, a deletion vector's path, content offset and size, or one path
+// used by both a deletion vector and a regular delete file), if a position delete
 // references a data file that an earlier transaction operation removed
 // (ErrDataFilesMissing), or if the table format version does not support
 // delete files.
@@ -166,8 +168,8 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // The spec says writers need not check uniqueness at commit time, but duplicate
 // live entries leave snapshot behavior undefined. Java's BaseRowDelta keeps the
 // first data file with the same spec ID and path, and the first delete file
-// with the same path and content offset and size; this implementation returns
-// an error.
+// with the same spec ID, path, content offset and size; this implementation
+// returns an error.
 //
 // With removals present the staged commit is non-replayable: an
 // optimistic-concurrency conflict fails the transaction's Commit with
@@ -223,7 +225,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	}
 
 	schema := meta.CurrentSchema()
-	seenDeletePaths := make(map[string]struct{}, len(rd.delFiles))
+	seenDeletePaths := make(map[string]bool, len(rd.delFiles))
 	for _, f := range rd.delFiles {
 		ct := f.ContentType()
 		if ct != iceberg.EntryContentPosDeletes && ct != iceberg.EntryContentEqDeletes {
@@ -231,21 +233,21 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 				ct, f.FilePath())
 		}
 
-		if IsDeletionVector(f) {
-			// DVs may share one Puffin path; validateAddedDeletionVectors checks them.
+		// Only DVs may share a path: several DV blobs can live in one Puffin
+		// file. validateAddedDeletionVectors checks DV blob identity.
+		path, isDV := f.FilePath(), IsDeletionVector(f)
+		if wasDV, ok := seenDeletePaths[path]; ok && (!isDV || !wasDV) {
+			return fmt.Errorf("%w: RowDelta adds %q more than once", ErrDuplicateDeleteFiles, path)
+		}
+		seenDeletePaths[path] = isDV
+
+		if isDV {
 			if err := validateDeletionVectorToAdd(f, meta.formatVersion, "row delta"); err != nil {
 				return err
 			}
-		} else {
-			path := f.FilePath()
-			if _, ok := seenDeletePaths[path]; ok {
-				return fmt.Errorf("%w: RowDelta adds %q more than once", ErrDuplicateDeleteFiles, path)
-			}
-			seenDeletePaths[path] = struct{}{}
-			if ct == iceberg.EntryContentPosDeletes && meta.formatVersion >= 3 {
-				return fmt.Errorf("position delete file %s must be a deletion vector for v%d table for row delta",
-					f.FilePath(), meta.formatVersion)
-			}
+		} else if ct == iceberg.EntryContentPosDeletes && meta.formatVersion >= 3 {
+			return fmt.Errorf("position delete file %s must be a deletion vector for v%d table for row delta",
+				f.FilePath(), meta.formatVersion)
 		}
 
 		// Equality delete files must declare which columns form the delete key,
@@ -490,8 +492,11 @@ func (rd *RowDelta) validateRemovedDeletes(resolved, replacedLive []iceberg.Data
 // file violate the v3 spec and make scan planning reject the table. It runs on
 // every commit path; validateRemovedDeletes enforces the same rule but only
 // runs when removals are present, so the fast-append path relies on this.
+// It also rejects two added DVs with the same path, content offset and size
+// (ErrDuplicateDeleteFiles). Commit has already validated each DV's fields.
 func (rd *RowDelta) validateAddedDeletionVectors() error {
 	addedDVs := make(map[string]struct{}, len(rd.delFiles))
+	addedBlobs := make(map[deletionVectorBlobKey]struct{}, len(rd.delFiles))
 	for _, f := range rd.delFiles {
 		if ref := explicitReferencedDataFile(f); IsDeletionVector(f) && ref != "" {
 			if _, ok := addedDVs[ref]; ok {
@@ -499,6 +504,13 @@ func (rd *RowDelta) validateAddedDeletionVectors() error {
 					ref)
 			}
 			addedDVs[ref] = struct{}{}
+
+			blob := deletionVectorBlobKey{path: f.FilePath(), offset: *f.ContentOffset(), length: *f.ContentSizeInBytes()}
+			if _, ok := addedBlobs[blob]; ok {
+				return fmt.Errorf("%w: RowDelta adds deletion vector %q at offset %d with length %d more than once",
+					ErrDuplicateDeleteFiles, blob.path, blob.offset, blob.length)
+			}
+			addedBlobs[blob] = struct{}{}
 		}
 	}
 

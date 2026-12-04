@@ -219,6 +219,27 @@ func TestRowDeltaRejectsDuplicateDeleteFilePaths(t *testing.T) {
 		err := rd.Commit(t.Context())
 		require.ErrorContains(t, err, "multiple added deletion vectors reference data file "+dataPath)
 	})
+
+	dv := func(ref string) func(*testing.T) iceberg.DataFile {
+		return func(t *testing.T) iceberg.DataFile { return buildDVFile(t, path, ref) }
+	}
+	for _, tt := range []struct {
+		name          string
+		first, second func(*testing.T) iceberg.DataFile
+	}{
+		{name: "deletion vector blob added for two data files", first: dv("s3://bucket/a.parquet"), second: dv("s3://bucket/b.parquet")},
+		{name: "deletion vector then equality delete share a path", first: dv("s3://bucket/a.parquet"), second: eq},
+		{name: "equality delete then deletion vector share a path", first: eq, second: dv("s3://bucket/a.parquet")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := newRowDeltaCommitTestTableVersion(t, 3).NewTransaction().NewRowDelta(nil).
+				AddDeletes(tt.first(t), tt.second(t))
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+			require.ErrorContains(t, err, path)
+		})
+	}
 }
 
 func TestRowDeltaRejectsDataFileInDeletes(t *testing.T) {
