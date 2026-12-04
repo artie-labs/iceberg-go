@@ -2206,12 +2206,9 @@ func (p parquetFormat) collectVariantBoundsWithColumns(meta *metadata.FileMetaDa
 			switch {
 			case serr != nil || !set || terr != nil || st == nil:
 				e.invalid = true
+			case st.HasMinMax() && hasNaNBound(st):
+				e.invalid = true
 			case st.HasMinMax():
-				if hasNaNBound(st) {
-					e.invalid = true
-
-					break
-				}
 				if e.agg == nil {
 					agg, aerr := p.createStatsAgg(e.leaf.icebergType, st.Type().String(), 0)
 					if aerr != nil {

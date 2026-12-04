@@ -168,6 +168,10 @@ func TestIsNaNLiteral(t *testing.T) {
 	assert.False(t, isNaNLiteral(iceberg.NewLiteral(int64(3))))
 }
 
+func int64TypedValue() schema.Node {
+	return schema.NewInt64Node("typed_value", parquet.Repetitions.Optional, -1)
+}
+
 func le64(v int64) []byte {
 	b := make([]byte, 8)
 	binary.LittleEndian.PutUint64(b, uint64(v))
@@ -258,7 +262,7 @@ func TestCollectVariantBoundsIncompleteRowGroup(t *testing.T) {
 		{"both row groups valued keeps bound", minmax(), minmax(), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			meta := buildShreddedVariantMeta(t, schema.NewInt64Node("typed_value", parquet.Repetitions.Optional, -1), tt.tv0, tt.tv1)
+			meta := buildShreddedVariantMeta(t, int64TypedValue(), tt.tv0, tt.tv1)
 			lo, hi := parquetFormat{}.collectVariantBounds(meta, arrowSchema, colMapping, statsCols)
 			_, hasLo := lo[1]
 			_, hasHi := hi[1]
@@ -284,7 +288,7 @@ func TestCollectVariantBoundsMetricsMode(t *testing.T) {
 
 		return e
 	}
-	meta := buildShreddedVariantMeta(t, schema.NewInt64Node("typed_value", parquet.Repetitions.Optional, -1), minmax(), minmax())
+	meta := buildShreddedVariantMeta(t, int64TypedValue(), minmax(), minmax())
 
 	for _, tt := range []struct {
 		name      string
