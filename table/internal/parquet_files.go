@@ -99,6 +99,9 @@ const (
 	ParquetDictEnabledDefault                 = true
 	ParquetDictEncodingColumnEnabledKeyPrefix = "write.parquet.dict-encoding-enabled.column"
 
+	ParquetPageIndexEnabledKey     = "write.parquet.page-index.enabled"
+	ParquetPageIndexEnabledDefault = true
+
 	ParquetShredVariantsKey     = "write.parquet.shred-variants"
 	ParquetShredVariantsDefault = false
 	// Rows buffered per file to infer shredding (held per open partition writer).
@@ -401,6 +404,12 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		dictEnabled = javaBool(val)
 	}
 	writerProps = append(writerProps, parquet.WithDictionaryDefault(dictEnabled))
+
+	pageIndexEnabled := ParquetPageIndexEnabledDefault
+	if val, ok := props[ParquetPageIndexEnabledKey]; ok {
+		pageIndexEnabled = javaBool(val)
+	}
+	writerProps = append(writerProps, parquet.WithPageIndexEnabled(pageIndexEnabled))
 
 	// Dictionary overrides use physical Parquet paths. Table writers resolve
 	// Bloom filter and statistics settings from logical names before building these properties.

@@ -225,6 +225,7 @@ func TestDeleteParquetSettingsInheritance(t *testing.T) {
 			assert.EqualValues(t, 4096, size)
 			assert.False(t, wp.BloomFilterEnabledFor("value"))
 			assert.True(t, wp.DictionaryEnabledFor("value"), "data-column dictionary overrides do not apply to deletes")
+			assert.True(t, wp.PageIndexEnabled())
 		})
 	}
 	effective, err := parquetPropsFor(iceberg.EntryContentData, props)

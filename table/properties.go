@@ -182,6 +182,8 @@ const (
 	WriteDeleteTargetFileSizeBytesKey     = "write.delete.target-file-size-bytes"
 	WriteDeleteTargetFileSizeBytesDefault = 64 * 1024 * 1024 // 64 MB
 
+	ParquetPageIndexEnabledKey      = internal.ParquetPageIndexEnabledKey
+	ParquetPageIndexEnabledDefault  = internal.ParquetPageIndexEnabledDefault
 	ParquetShredVariantsKey         = internal.ParquetShredVariantsKey
 	ParquetShredVariantsDefault     = internal.ParquetShredVariantsDefault
 	ParquetVariantBufferSizeKey     = internal.ParquetVariantBufferSizeKey
