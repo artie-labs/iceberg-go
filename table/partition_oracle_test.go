@@ -31,7 +31,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
@@ -83,16 +82,21 @@ func partValue(rng *rand.Rand, t iceberg.PrimitiveType) any {
 	}
 }
 
+func partRow(o *oracle, id int64) map[string]any {
+	row := map[string]any{"id": id}
+	for _, c := range o.cols[1:] {
+		row[c.name] = partValue(o.rng, c.typ)
+	}
+	o.rows[id] = row
+
+	return row
+}
+
 func partNewRows(o *oracle, n int) []map[string]any {
 	out := make([]map[string]any, n)
 	for i := range out {
 		o.nextID++
-		row := map[string]any{"id": o.nextID}
-		for _, c := range o.cols[1:] {
-			row[c.name] = partValue(o.rng, c.typ)
-		}
-		out[i] = row
-		o.rows[o.nextID] = row
+		out[i] = partRow(o, o.nextID)
 	}
 
 	return out
@@ -274,12 +278,7 @@ func (e *oracleEnv) runPartitionOracle(seed int64) string {
 			ids = ids[:min(len(ids), 1+o.rng.Intn(5))]
 			rows := partNewRows(o, 1+o.rng.Intn(5))
 			for _, id := range ids {
-				row := map[string]any{"id": id}
-				for _, c := range o.cols[1:] {
-					row[c.name] = partValue(o.rng, c.typ)
-				}
-				o.rows[id] = row
-				rows = append(rows, row)
+				rows = append(rows, partRow(o, id))
 			}
 			o.ops = append(o.ops, fmt.Sprintf("go merge %d new rows, replace ids %v", len(rows)-len(ids), ids))
 			arrTbl, err := arrowRows(tbl, rows)
@@ -313,7 +312,7 @@ func (e *oracleEnv) runPartitionOracle(seed int64) string {
 	full := o.rows
 	o.rows = maps.Clone(full)
 	maps.DeleteFunc(o.rows, func(_ int64, r map[string]any) bool { return !match(r) })
-	got, err := partScan(e, tbl, filter)
+	got, err := goScan(e.ctx, tbl, table.WithRowFilter(filter))
 	if msg := check(got, err, "filtered go scan"); msg != "" {
 		return msg
 	}
@@ -365,28 +364,4 @@ func (e *oracleEnv) runPartitionOracle(seed int64) string {
 	_ = e.cat.DropTable(e.ctx, ident)
 
 	return ""
-}
-
-func partScan(e *oracleEnv, tbl *table.Table, filter iceberg.BooleanExpression) ([]map[string]any, error) {
-	arrTbl, err := tbl.Scan(table.WithRowFilter(filter)).ToArrowTable(e.ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer arrTbl.Release()
-	rdr := array.NewTableReader(arrTbl, -1)
-	defer rdr.Release()
-	var rows []map[string]any
-	for rdr.Next() {
-		b, err := rdr.RecordBatch().MarshalJSON()
-		if err != nil {
-			return nil, err
-		}
-		batch, err := decodeRows(b)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, batch...)
-	}
-
-	return rows, rdr.Err()
 }
