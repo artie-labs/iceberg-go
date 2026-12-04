@@ -19,12 +19,21 @@ package s3
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	stdio "io"
 	"maps"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -1185,4 +1194,128 @@ func countReadLoops() int {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
+}
+
+func TestLoadFSReusesConnectionsWithCABundle(t *testing.T) {
+	setup := func(t *testing.T, sharedConfig bool) (map[string]string, string) {
+		t.Helper()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "5")
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("hello"))
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		dir := t.TempDir()
+		ca := writePEM(t, dir, srv.Certificate().Raw)
+		cfgBody := "[default]\n"
+		if sharedConfig {
+			cfgBody += "ca_bundle = " + ca + "\n"
+			t.Setenv("AWS_CA_BUNDLE", "")
+		} else {
+			t.Setenv("AWS_CA_BUNDLE", ca)
+		}
+		cfgFile := filepath.Join(dir, "config")
+		require.NoError(t, os.WriteFile(cfgFile, []byte(cfgBody), 0o600))
+		t.Setenv("AWS_CONFIG_FILE", cfgFile)
+		t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+		t.Setenv("AWS_PROFILE", "")
+
+		return map[string]string{
+			io.S3EndpointURL:     srv.URL,
+			io.S3Region:          "us-east-1",
+			io.S3AccessKeyID:     "key",
+			io.S3SecretAccessKey: "secret",
+		}, dir
+	}
+
+	read := func(t *testing.T, props map[string]string) (string, error) {
+		t.Helper()
+		fs, err := io.LoadFS(t.Context(), props, "s3://bucket/key")
+		if err != nil {
+			return "", err
+		}
+		if c, ok := fs.(stdio.Closer); ok {
+			defer c.Close()
+		}
+		f, err := fs.Open(t.Context(), "s3://bucket/key")
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		data, err := stdio.ReadAll(f)
+
+		return string(data), err
+	}
+
+	tests := []struct {
+		name           string
+		defaultsMode   string
+		connectTimeout string
+		sharedConfig   bool
+	}{
+		{name: "env legacy defaults mode"},
+		{name: "env standard defaults mode", defaultsMode: "standard"},
+		{name: "env connect timeout", connectTimeout: "5"},
+		{name: "env connect timeout standard defaults mode", defaultsMode: "standard", connectTimeout: "5"},
+		{name: "shared config ca_bundle", sharedConfig: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AWS_DEFAULTS_MODE", tt.defaultsMode)
+			props, _ := setup(t, tt.sharedConfig)
+			if tt.connectTimeout != "" {
+				props[io.S3ConnectTimeout] = tt.connectTimeout
+			}
+
+			before := countReadLoops()
+			for range 10 {
+				data, err := read(t, props)
+				require.NoError(t, err)
+				require.Equal(t, "hello", data)
+			}
+
+			assert.LessOrEqual(t, countReadLoops()-before, 1)
+		})
+	}
+
+	t.Run("different bundle does not reuse client", func(t *testing.T) {
+		t.Setenv("AWS_DEFAULTS_MODE", "")
+		t.Setenv("AWS_MAX_ATTEMPTS", "1")
+		props, dir := setup(t, false)
+
+		data, err := read(t, props)
+		require.NoError(t, err)
+		require.Equal(t, "hello", data)
+
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "unrelated"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		require.NoError(t, err)
+		t.Setenv("AWS_CA_BUNDLE", writePEM(t, filepath.Join(dir, "other"), der))
+
+		_, err = read(t, props)
+		require.ErrorContains(t, err, "x509")
+	})
+}
+
+func writePEM(t *testing.T, dir string, der []byte) string {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	path := filepath.Join(dir, "ca.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+
+	return path
 }
