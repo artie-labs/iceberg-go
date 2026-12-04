@@ -31,6 +31,7 @@ import (
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
+	"golang.org/x/sync/errgroup"
 )
 
 // RewriteResult summarizes a completed compaction.
@@ -228,6 +229,13 @@ type RewriteDataFilesOptions struct {
 	// size, scan concurrency). See the With* helpers returning
 	// [CompactionGroupOption].
 	GroupOptions []CompactionGroupOption
+
+	// MaxConcurrentFileGroupRewrites is the number of groups rewritten at
+	// the same time; results are still committed in input order. Zero means
+	// 1 and negative values are rejected. Java defaults to 5; this stays at 1
+	// because n concurrent groups use about n times the memory of one. In
+	// partial-progress mode only the groups of one commit batch run together.
+	MaxConcurrentFileGroupRewrites int
 }
 
 // CompactionGroupOption configures a single [ExecuteCompactionGroup]
@@ -473,6 +481,9 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 	if _, err := t.txnMeta(); err != nil {
 		return nil, err
 	}
+	if opts.MaxConcurrentFileGroupRewrites < 0 {
+		return nil, fmt.Errorf("%w: MaxConcurrentFileGroupRewrites must be non-negative", ErrInvalidOperation)
+	}
 	if opts.PartialProgress {
 		return t.rewriteDataFilesPartial(ctx, groups, opts)
 	}
@@ -489,20 +500,27 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 	rewrite := t.NewRewrite(opts.SnapshotProps)
 	stagedDeleteFiles := make(map[string]struct{})
 
+	nonEmpty := make([]CompactionTaskGroup, 0, len(groups))
 	for _, group := range groups {
-		if err := ctx.Err(); err != nil {
-			return result, err
+		if len(group.Tasks) > 0 {
+			nonEmpty = append(nonEmpty, group)
+		}
+	}
+
+	results, err := executeCompactionGroups(ctx, staged.Table, nonEmpty, opts.MaxConcurrentFileGroupRewrites, opts.GroupOptions)
+	if err != nil {
+		fs, fsErr := staged.fsF(context.WithoutCancel(ctx))
+		if fsErr == nil {
+			fsErr = cleanupCompactionOutputs(fs, results)
+		}
+		if fsErr != nil {
+			return result, errors.Join(err, fmt.Errorf("clean up rewrite outputs: %w", fsErr))
 		}
 
-		if len(group.Tasks) == 0 {
-			continue
-		}
+		return result, err
+	}
 
-		gr, err := ExecuteCompactionGroup(ctx, staged.Table, group, opts.GroupOptions...)
-		if err != nil {
-			return result, err
-		}
-
+	for _, gr := range results {
 		if len(gr.OldDataFiles) == 0 && len(gr.NewDataFiles) == 0 {
 			continue
 		}
@@ -713,6 +731,32 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 	}, nil
 }
 
+// executeCompactionGroups runs ExecuteCompactionGroup for each group, at most
+// n at a time, and returns the results in input order. On error it still
+// returns every slot, so the caller can remove the files the groups wrote.
+func executeCompactionGroups(ctx context.Context, tbl *Table, groups []CompactionTaskGroup, n int, opts []CompactionGroupOption) ([]CompactionGroupResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	results := make([]CompactionGroupResult, len(groups))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(n, 1))
+	for i, group := range groups {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			var err error
+			results[i], err = ExecuteCompactionGroup(gctx, tbl, group, opts...)
+
+			return err
+		})
+	}
+
+	return results, g.Wait()
+}
+
 // allTasksHaveRowLineage returns true iff every task in the group has a
 // non-nil FirstRowID — i.e. every source file already carries v3 row lineage.
 // It returns false for an empty task slice.
@@ -842,16 +886,12 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			return cause
 		}
 
-		for _, group := range batchGroups {
-			if err := ctx.Err(); err != nil {
-				return result, cleanupBatch(err)
-			}
+		results, err := executeCompactionGroups(ctx, current, batchGroups, opts.MaxConcurrentFileGroupRewrites, opts.GroupOptions)
+		if err != nil {
+			return result, cleanupBatch(err, results...)
+		}
 
-			gr, err := ExecuteCompactionGroup(ctx, current, group, opts.GroupOptions...)
-			if err != nil {
-				return result, cleanupBatch(err, gr)
-			}
-
+		for _, gr := range results {
 			if len(gr.OldDataFiles) == 0 && len(gr.NewDataFiles) == 0 {
 				continue
 			}
