@@ -276,45 +276,61 @@ func TestUpsertDeleteRoute(t *testing.T) {
 	})
 
 	t.Run("no file holds a key", func(t *testing.T) {
-		deleteKey := func(t *testing.T, tx *table.Transaction, key int64) {
-			keys, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), fmt.Sprintf(`[{"id": %d}]`, key))
+		deleteKeys := func(t *testing.T, tx *table.Transaction, keys []int64) {
+			js := make([]string, len(keys))
+			for i, id := range keys {
+				js[i] = fmt.Sprintf(`{"id": %d}`, id)
+			}
+			recs, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), "["+strings.Join(js, ",")+"]")
 			defer release()
-			require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
+			require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, recs, nil))
 		}
 		tenIDs := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 		for _, tc := range []struct {
-			name     string
-			seed     []int64
-			key      int64
-			staged   []int64
-			peer     bool
-			wantKind string
-			wantIDs  []int64
+			name       string
+			seed       []int64
+			keys       []int64
+			staged     []int64
+			peer       []int64
+			wantKind   string
+			wantKindV3 string
+			wantIDs    []int64
 		}{
-			{name: "delete-only tx fails on a concurrent append of the key", seed: tenIDs, key: 100, peer: true},
-			{name: "staged append keeps the delete empty", seed: tenIDs, key: 100, staged: []int64{50}, wantIDs: append(slices.Clone(tenIDs), 50)},
-			{name: "staged append fails on a concurrent append of the key", seed: tenIDs, key: 100, staged: []int64{50}, peer: true},
-			{name: "bounds cover the key, delete-only tx fails on a concurrent append", seed: []int64{1, 3}, key: 2, peer: true},
-			{name: "bounds cover the key, delete-only tx writes equality deletes", seed: []int64{1, 3}, key: 2, wantKind: "added-equality-delete-files", wantIDs: []int64{1, 3}},
-			{name: "bounds cover the key, staged append keeps the delete empty", seed: []int64{1, 3}, key: 2, staged: []int64{50}, wantIDs: []int64{1, 3, 50}},
+			{name: "delete-only tx fails on a concurrent append of the key", seed: tenIDs, keys: []int64{100}, peer: []int64{100}},
+			{name: "staged append keeps the delete empty", seed: tenIDs, keys: []int64{100}, staged: []int64{50}, wantIDs: append(slices.Clone(tenIDs), 50)},
+			{name: "staged append fails on a concurrent append of the key", seed: tenIDs, keys: []int64{100}, staged: []int64{50}, peer: []int64{100}},
+			{name: "bounds cover the key, delete-only tx fails on a concurrent append", seed: []int64{1, 3}, keys: []int64{2}, peer: []int64{2}},
+			{name: "bounds cover the key, delete-only tx writes equality deletes", seed: []int64{1, 3}, keys: []int64{2}, wantKind: "added-equality-delete-files", wantIDs: []int64{1, 3}},
+			{name: "bounds cover the key, staged append keeps the delete empty", seed: []int64{1, 3}, keys: []int64{2}, staged: []int64{50}, wantIDs: []int64{1, 3, 50}},
+			{name: "bounds cover the key, staged append fails on a concurrent append of the key", seed: []int64{1, 3}, keys: []int64{2}, staged: []int64{50}, peer: []int64{2}},
+			{name: "bounds cover the key, staged append commits past an unrelated append", seed: []int64{1, 3}, keys: []int64{2}, staged: []int64{50}, peer: []int64{60}, wantIDs: []int64{1, 3, 50, 60}},
+			{name: "present and absent keys fail on a concurrent append of the absent key", seed: []int64{1, 3}, keys: []int64{1, 2}, peer: []int64{2}},
+			{
+				name: "present and absent keys delete only the present row", seed: []int64{1, 3}, keys: []int64{1, 2},
+				wantKind: "added-position-delete-files", wantKindV3: "added-dvs", wantIDs: []int64{3},
+			},
 		} {
 			for _, version := range []int{2, 3} {
 				t.Run(tc.name+"/v"+strconv.Itoa(version), func(t *testing.T) {
 					tbl := commitUpsertBatch(t, newUpsertRouteTable(t, upsertRouteSchema, version, nil), nil, tc.seed, "seed")
 					leader := upsertBatch(t, tbl, nil, tc.staged, "new")
-					deleteKey(t, leader, tc.key)
-					if tc.peer {
-						commitUpsertBatch(t, tbl, nil, []int64{tc.key}, "peer")
+					deleteKeys(t, leader, tc.keys)
+					if tc.peer != nil {
+						commitUpsertBatch(t, tbl, nil, tc.peer, "peer")
 					}
 
 					tbl, err := leader.Commit(t.Context())
-					if tc.peer {
+					if tc.peer != nil && tc.wantIDs == nil {
 						require.ErrorIs(t, err, table.ErrConflictingDataFiles)
 
 						return
 					}
 					require.NoError(t, err)
-					assert.Equal(t, tc.wantKind, upsertDeleteKind(tbl, 1))
+					wantKind := tc.wantKind
+					if version == 3 {
+						wantKind = cmp.Or(tc.wantKindV3, wantKind)
+					}
+					assert.Equal(t, wantKind, upsertDeleteKind(tbl, 1))
 					assert.Equal(t, tc.wantIDs, slices.Sorted(maps.Keys(upsertRowsByID(t, tbl))))
 				})
 			}
