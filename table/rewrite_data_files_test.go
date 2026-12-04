@@ -1029,7 +1029,7 @@ func parquetFiles(t *testing.T, location string) []string {
 	return paths
 }
 
-func newPartialProgressPartitionedTable(t *testing.T) *table.Table {
+func newPartialProgressPartitionedTable(t testing.TB) *table.Table {
 	t.Helper()
 
 	location := filepath.ToSlash(t.TempDir())
@@ -1054,7 +1054,7 @@ func newPartialProgressPartitionedTable(t *testing.T) *table.Table {
 	)
 }
 
-func addPartitionedRowsOnRef(t *testing.T, tbl *table.Table, ref, name, partition string, ids ...int64) *table.Table {
+func addPartitionedRowsOnRef(t testing.TB, tbl *table.Table, ref, name, partition string, ids ...int64) *table.Table {
 	t.Helper()
 
 	arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
