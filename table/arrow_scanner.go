@@ -726,6 +726,23 @@ func (c *posDeleteCursor) appendTo(builder *array.Int64Builder, n int) error {
 	return nil
 }
 
+// next returns the next position if it is valid and in the current chunk.
+// Otherwise it returns false and appendTo must handle the row. It is small
+// enough to inline in the per-row paths.
+func (c *posDeleteCursor) next() (int64, bool) {
+	if c.chunkIndex < len(c.chunks) {
+		if chunk := c.chunks[c.chunkIndex]; c.offset < chunk.Len() {
+			if pos := chunk.Value(c.offset); pos >= 0 {
+				c.offset++
+
+				return pos, true
+			}
+		}
+	}
+
+	return 0, false
+}
+
 type posDeleteAccumulator struct {
 	mem      memory.Allocator
 	targets  map[string]struct{}
@@ -886,6 +903,15 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 			builder = a.builderFor(runPath)
 		}
 
+		if end-start == 1 {
+			if pos, ok := posCursor.next(); ok {
+				if builder != nil {
+					builder.Append(pos)
+				}
+
+				continue
+			}
+		}
 		if err := posCursor.appendTo(builder, end-start); err != nil {
 			return err
 		}
