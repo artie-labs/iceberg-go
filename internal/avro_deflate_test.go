@@ -65,6 +65,9 @@ func BenchmarkDeflateCodec(b *testing.B) {
 			in := src[:size.n]
 			b.ReportAllocs()
 			b.SetBytes(int64(len(in)))
+			if _, err := codec.Compress(in); err != nil {
+				b.Fatal(err)
+			}
 			for b.Loop() {
 				if _, err := codec.Compress(in); err != nil {
 					b.Fatal(err)
