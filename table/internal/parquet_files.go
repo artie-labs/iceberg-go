@@ -107,6 +107,12 @@ const (
 
 	ParquetBatchSizeKey     = "read.parquet.batch-size"
 	ParquetBatchSizeDefault = 1 << 17 // 131072 rows
+
+	// Reserves each string/binary batch buffer up front from column chunk
+	// sizes. Off by default: buffers are not shrunk, so a short last batch
+	// keeps the full-batch reservation.
+	ParquetPreallocBinaryKey     = "read.parquet.prealloc-binary.enabled"
+	ParquetPreallocBinaryDefault = false
 )
 
 type parquetFormat struct{}
@@ -3295,8 +3301,9 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	coalescer, _ := src.(*coalescingReader)
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
-		Parallel:  true,
-		BatchSize: int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		Parallel:           true,
+		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		PreAllocBinaryData: props.GetBool(ParquetPreallocBinaryKey, ParquetPreallocBinaryDefault),
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {

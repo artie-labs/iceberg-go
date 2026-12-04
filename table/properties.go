@@ -141,6 +141,12 @@ const (
 	ParquetBatchSizeKey     = internal.ParquetBatchSizeKey
 	ParquetBatchSizeDefault = internal.ParquetBatchSizeDefault
 
+	// ParquetPreallocBinaryKey reserves string and binary read buffers from
+	// column chunk metadata instead of growing them. WithOptions overrides it
+	// per scan.
+	ParquetPreallocBinaryKey     = internal.ParquetPreallocBinaryKey
+	ParquetPreallocBinaryDefault = internal.ParquetPreallocBinaryDefault
+
 	// ParquetCoalesceReadsKey fetches the projected column chunks of each
 	// row group together from non-local files, and fetches the next row groups
 	// ahead of the reader. WithOptions overrides it per scan.
