@@ -28,10 +28,12 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/internal"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -159,53 +161,96 @@ func wideTableMeta(t *testing.T, spec iceberg.PartitionSpec, order SortOrder) (*
 }
 
 func TestMetricsColumnLimitKeepsPartitionAndSortColumns(t *testing.T) {
-	t.Run("add files infers a partition value past the limit", func(t *testing.T) {
-		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
-			SourceIDs: []int{121}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "p",
-		})
-		meta, sc := wideTableMeta(t, spec, UnsortedSortOrder)
-
-		batch := wideTableBatch(t, sc, 3)
-		defer batch.Release()
-		tbl := array.NewTableFromRecords(batch.Schema(), []arrow.RecordBatch{batch})
-		defer tbl.Release()
-		var buf bytes.Buffer
-		require.NoError(t, pqarrow.WriteTable(tbl, &buf, 3, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps()))
-		path := filepath.Join(t.TempDir(), "f.parquet")
-		require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o644))
-
-		files, err := filesToDataFiles(t.Context(), iceio.LocalFS{}, meta, []string{path}, 1, nil)
-		require.NoError(t, err)
-		require.Len(t, files, 1)
-		assert.Equal(t, "v120", files[0].Partition()[1000])
-		assert.NotContains(t, files[0].ValueCounts(), 141)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{121}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "p",
 	})
+	partitioned, sc := wideTableMeta(t, spec, UnsortedSortOrder)
+	batch := wideTableBatch(t, sc, 3)
+	defer batch.Release()
+	tbl := array.NewTableFromRecords(batch.Schema(), []arrow.RecordBatch{batch})
+	defer tbl.Release()
+	var buf bytes.Buffer
+	require.NoError(t, pqarrow.WriteTable(tbl, &buf, 3, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps()))
+	path := filepath.Join(t.TempDir(), "f.parquet")
+	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o644))
 
-	t.Run("writer keeps sort column bounds past the limit", func(t *testing.T) {
-		order, err := NewSortOrder(1, []SortField{{
-			SourceIDs: []int{131}, Transform: iceberg.IdentityTransform{}, Direction: SortASC, NullOrder: NullsFirst,
-		}})
-		require.NoError(t, err)
-		meta, sc := wideTableMeta(t, *iceberg.UnpartitionedSpec, order)
-
-		batch := wideTableBatch(t, sc, 3)
-		defer batch.Release()
-		var files []iceberg.DataFile
-		for df, err := range recordsToDataFiles(t.Context(), meta.loc, meta, recordWritingArgs{
-			sc: batch.Schema(),
-			itr: func(yield func(arrow.RecordBatch, error) bool) {
-				yield(batch, nil)
-			},
-			fs: iceio.LocalFS{},
-		}) {
+	for _, tt := range []struct {
+		name    string
+		convert func(t *testing.T) iceberg.DataFile
+	}{
+		{"add files", func(t *testing.T) iceberg.DataFile {
+			files, err := filesToDataFiles(t.Context(), iceio.LocalFS{}, partitioned, []string{path}, 1, nil, tableMetricsExemptIDs(partitioned))
 			require.NoError(t, err)
-			files = append(files, df)
-		}
-		require.Len(t, files, 1)
-		for _, id := range []int{1, 100, 131} {
-			assert.Contains(t, files[0].LowerBoundValues(), id)
-		}
-		assert.NotContains(t, files[0].LowerBoundValues(), 101)
-		assert.NotContains(t, files[0].ValueCounts(), 141)
-	})
+
+			return files[0]
+		}},
+		{"FileToDataFile", func(t *testing.T) iceberg.DataFile {
+			df, err := FileToDataFile(t.Context(), iceio.LocalFS{}, path, sc, spec, 0, nil)
+			require.NoError(t, err)
+
+			return df
+		}},
+		{"DataFileFromMetadata", func(t *testing.T) iceberg.DataFile {
+			rdr, err := file.OpenParquetFile(path, false)
+			require.NoError(t, err)
+			defer rdr.Close()
+			df, err := DataFileFromMetadata(DataFileArgs{
+				Schema: sc, Spec: spec, Format: iceberg.ParquetFile, Metadata: rdr.MetaData(), FilePath: path,
+				FileSize: int64(buf.Len()), Content: iceberg.EntryContentData, FormatVersion: 2,
+			})
+			require.NoError(t, err)
+
+			return df
+		}},
+	} {
+		t.Run(tt.name+" infers a partition value past the limit", func(t *testing.T) {
+			df := tt.convert(t)
+			assert.Equal(t, "v120", df.Partition()[1000])
+			assert.NotContains(t, df.ValueCounts(), 141)
+		})
+	}
+
+	order, err := NewSortOrder(1, []SortField{{
+		SourceIDs: []int{131}, Transform: iceberg.IdentityTransform{}, Direction: SortASC, NullOrder: NullsFirst,
+	}})
+	require.NoError(t, err)
+	sorted, _ := wideTableMeta(t, *iceberg.UnpartitionedSpec, order)
+	for _, tt := range []struct {
+		name  string
+		write func(t *testing.T) iceberg.DataFile
+	}{
+		{"rolling writer", func(t *testing.T) iceberg.DataFile {
+			var files []iceberg.DataFile
+			for df, err := range recordsToDataFiles(t.Context(), sorted.loc, sorted, recordWritingArgs{
+				sc:  batch.Schema(),
+				itr: func(yield func(arrow.RecordBatch, error) bool) { yield(batch, nil) },
+				fs:  iceio.LocalFS{},
+			}) {
+				require.NoError(t, err)
+				files = append(files, df)
+			}
+			require.Len(t, files, 1)
+
+			return files[0]
+		}},
+		{"data file writer", func(t *testing.T) iceberg.DataFile {
+			w, err := newDataFileWriter(sorted.loc, iceio.LocalFS{}, sorted, nil)
+			require.NoError(t, err)
+			df, err := w.writeFile(t.Context(), nil, WriteTask{
+				UUID: uuid.New(), FileCount: 1, Schema: sc, Batches: []arrow.RecordBatch{batch},
+			})
+			require.NoError(t, err)
+
+			return df
+		}},
+	} {
+		t.Run(tt.name+" keeps sort column bounds past the limit", func(t *testing.T) {
+			df := tt.write(t)
+			for _, id := range []int{1, 100, 131} {
+				assert.Contains(t, df.LowerBoundValues(), id)
+			}
+			assert.NotContains(t, df.LowerBoundValues(), 101)
+			assert.NotContains(t, df.ValueCounts(), 141)
+		})
+	}
 }

@@ -1933,7 +1933,7 @@ func computeStatsPlanFor(sc *iceberg.Schema, props iceberg.Properties, exempt ma
 	return result, nil
 }
 
-func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilder, filePaths []string, concurrency int, partitionValuesByPath map[string]map[int]any) (_ []iceberg.DataFile, err error) {
+func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilder, filePaths []string, concurrency int, partitionValuesByPath map[string]map[int]any, exempt map[int]struct{}) (_ []iceberg.DataFile, err error) {
 	partitionSpec, err := meta.CurrentSpec()
 	if err != nil || partitionSpec == nil {
 		return nil, fmt.Errorf("%w: cannot add files without a current spec", err)
@@ -1944,7 +1944,6 @@ func filesToDataFiles(ctx context.Context, fileIO iceio.IO, meta *MetadataBuilde
 	}
 
 	currentSchema, currentSpec := meta.CurrentSchema(), *partitionSpec
-	exempt := tableMetricsExemptIDs(meta)
 
 	dataFiles := make([]iceberg.DataFile, len(filePaths))
 	eg, ctx := errgroup.WithContext(ctx)

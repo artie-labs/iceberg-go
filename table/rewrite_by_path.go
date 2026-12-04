@@ -36,10 +36,12 @@ import (
 // unpartitioned specs, and only when no removed file has applicable deletes.
 // The replacement files must contain the same live rows and the same total
 // number of physical rows. Column counts are compared when complete on both
-// sides, and enabled value counts must not disappear. Missing optional null
-// and NaN statistics are unknown, not zero. Neither footer statistics nor
-// record counts can prove row-level equivalence. The caller is responsible
-// for preserving the rows. For delete-aware compaction and partitioned tables,
+// sides, and enabled value counts must not disappear. Columns past
+// write.metadata.metrics.max-inferred-column-defaults are compared only when
+// the source files have their counts. Missing optional null and NaN
+// statistics are unknown, not zero. Neither footer statistics nor record
+// counts can prove row-level equivalence. The caller is responsible for
+// preserving the rows. For delete-aware compaction and partitioned tables,
 // use RewriteDataFiles or NewRewrite with FileToDataFile instead.
 //
 // Both path lists must be non-empty, unique, and disjoint. Removed paths must
@@ -189,9 +191,18 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 		return fmt.Errorf("%w: removed data file paths are not live in target branch: %v", ErrInvalidOperation, missing)
 	}
 
+	// Columns past the inferred metrics limit keep their metrics when the
+	// source files have them, so the checks below still compare them.
+	exempt := tableMetricsExemptIDs(meta)
+	for _, df := range removed {
+		for id := range df.ValueCounts() {
+			exempt[id] = struct{}{}
+		}
+	}
+
 	// Reading footers does not require a name mapping. Do not modify the
 	// transaction until the replacement metadata and counts are validated.
-	added, err := filesToDataFiles(ctx, fs, meta, filesToAdd, runtime.GOMAXPROCS(0), nil)
+	added, err := filesToDataFiles(ctx, fs, meta, filesToAdd, runtime.GOMAXPROCS(0), nil, exempt)
 	if err != nil {
 		return err
 	}
@@ -207,7 +218,7 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 		return fmt.Errorf("%w: path-based rewrite record count changed from %d to %d",
 			ErrInvalidOperation, originalRecordCount, replacementRecordCount)
 	}
-	statsPlan, err := computeStatsPlanFor(meta.CurrentSchema(), meta.props, tableMetricsExemptIDs(meta))
+	statsPlan, err := computeStatsPlanFor(meta.CurrentSchema(), meta.props, exempt)
 	if err != nil {
 		return err
 	}

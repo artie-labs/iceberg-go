@@ -19,12 +19,16 @@ package table_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/parquet"
 
 	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -761,4 +765,76 @@ func TestStageRewrittenDataFilesByPathRejectsHistoricalPartitionedSource(t *test
 	result, err := tx.Commit(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, before.SnapshotID, result.CurrentSnapshot().SnapshotID)
+}
+
+func TestStageRewrittenDataFilesByPathWideTable(t *testing.T) {
+	fields := make([]iceberg.NestedField, 150)
+	for i := range fields {
+		fields[i] = iceberg.NestedField{ID: i + 1, Name: fmt.Sprintf("c%d", i), Type: iceberg.PrimitiveTypes.String}
+	}
+	// write writes two rows where c<i> is "v<i>", c<nullCol> is null and
+	// c<dropCol> is not in the file.
+	write := func(t *testing.T, path string, nullCol, dropCol int) {
+		fileFields := slices.Clone(fields)
+		row := make(map[string]any, len(fields))
+		for i := range fields {
+			row[fmt.Sprintf("c%d", i)] = fmt.Sprintf("v%d", i)
+		}
+		if nullCol >= 0 {
+			row[fmt.Sprintf("c%d", nullCol)] = nil
+		}
+		if dropCol >= 0 {
+			fileFields = slices.Delete(fileFields, dropCol, dropCol+1)
+			delete(row, fmt.Sprintf("c%d", dropCol))
+		}
+		sc, err := table.SchemaToArrowSchema(iceberg.NewSchema(0, fileFields...), nil, false, false)
+		require.NoError(t, err)
+		rows, err := json.Marshal([]any{row, row})
+		require.NoError(t, err)
+		writeParquetFile(t, path, sc, string(rows))
+	}
+	// stage adds a source file written with sourceDefault as the metrics
+	// default, drops that default, and stages a changed replacement.
+	stage := func(t *testing.T, sourceDefault string, nullCol, dropCol int) error {
+		location := filepath.ToSlash(t.TempDir())
+		meta, err := table.NewMetadata(iceberg.NewSchema(0, fields...), iceberg.UnpartitionedSpec,
+			table.UnsortedSortOrder, location, iceberg.Properties{table.PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+		metaLoc := location + "/metadata/v1.metadata.json"
+		fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+		tbl := table.New(table.Identifier{"db", "wide"}, meta, metaLoc, fsF,
+			&concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF})
+
+		sourcePath, replacementPath := location+"/data/source.parquet", location+"/data/replacement.parquet"
+		write(t, sourcePath, -1, -1)
+		write(t, replacementPath, nullCol, dropCol)
+		tx := tbl.NewTransaction()
+		if sourceDefault != "" {
+			require.NoError(t, tx.SetProperties(iceberg.Properties{table.DefaultWriteMetricsModeKey: sourceDefault}))
+		}
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{sourcePath}, nil, false))
+		require.NoError(t, tx.RemoveProperties([]string{table.DefaultWriteMetricsModeKey}))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		return tbl.NewTransaction().StageRewrittenDataFilesByPath(t.Context(),
+			[]string{sourcePath}, []string{replacementPath}, nil)
+	}
+
+	t.Run("unchanged replacement", func(t *testing.T) {
+		require.NoError(t, stage(t, "truncate(16)", -1, -1))
+	})
+	t.Run("rejects a nullified column past the limit", func(t *testing.T) {
+		require.ErrorContains(t, stage(t, "truncate(16)", 120, -1), "column 121 null count")
+	})
+	t.Run("rejects a dropped column past the limit", func(t *testing.T) {
+		require.ErrorContains(t, stage(t, "truncate(16)", -1, 120), "missing column 121 value count")
+	})
+	t.Run("rejects a nullified column before the limit", func(t *testing.T) {
+		require.ErrorContains(t, stage(t, "", 50, -1), "column 51 null count")
+	})
+	// A source file written under the limit has no counts past it to compare.
+	t.Run("source without counts past the limit", func(t *testing.T) {
+		require.NoError(t, stage(t, "", 120, -1))
+	})
 }

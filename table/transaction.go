@@ -1201,7 +1201,7 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 	if err != nil {
 		return err
 	}
-	dataFiles, err := filesToDataFiles(ctx, fs, meta, filesToAdd, 1, nil)
+	dataFiles, err := filesToDataFiles(ctx, fs, meta, filesToAdd, 1, nil, tableMetricsExemptIDs(meta))
 	if err != nil {
 		return err
 	}
@@ -2537,7 +2537,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 	}
 	updater := t.appendSnapshotProducer(meta, wfs, snapshotProps)
 
-	dataFiles, err := filesToDataFiles(ctx, fs, meta, filePaths, addFilesOp.concurrency, partitionValues)
+	dataFiles, err := filesToDataFiles(ctx, fs, meta, filePaths, addFilesOp.concurrency, partitionValues, tableMetricsExemptIDs(meta))
 	if err != nil {
 		return err
 	}
