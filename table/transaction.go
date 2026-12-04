@@ -1912,12 +1912,16 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	}
 
 	markedForDeletion := make([]iceberg.DataFile, 0, len(setToDelete))
-	for df, err := range s.dataFiles(ctx, fs, nil) {
+	for entry, err := range s.entries(ctx, fs, -1, true) {
 		if err != nil {
 			return err
 		}
 
+		df := entry.DataFile()
 		if _, ok := setToDelete[df.FilePath()]; ok {
+			if err := checkReplacedDataSequenceNumber(cfg, df.FilePath(), entry.DataSequenceNumber()); err != nil {
+				return err
+			}
 			markedForDeletion = append(markedForDeletion, df)
 		}
 
@@ -2015,6 +2019,18 @@ func rewriteEqDeleteFloor(cfg dataFileCfg, removed, added []iceberg.DataFile) *i
 	}
 
 	return cfg.dataSequenceNumber
+}
+
+// checkReplacedDataSequenceNumber rejects an explicit data sequence number
+// below a replaced file's: an equality delete between the two would then
+// delete rows from the new files that it did not delete from the old one.
+func checkReplacedDataSequenceNumber(cfg dataFileCfg, path string, seq int64) error {
+	if cfg.dataSequenceNumber == nil || (seq >= 0 && seq <= *cfg.dataSequenceNumber) {
+		return nil
+	}
+
+	return fmt.Errorf("%w: data sequence number %d is below the data sequence number %d of replaced file %s",
+		ErrInvalidOperation, *cfg.dataSequenceNumber, seq, path)
 }
 
 func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove, autoDeleteFilesToRemove []iceberg.DataFile, deleteFilesToAdd []rewriteDeleteFileAddition, snapshotProps iceberg.Properties, opts ...WriteOption) error {
@@ -2170,6 +2186,9 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 		if isData && isLive {
 			liveDataFiles[path] = rewriteFileState{file: df, dataSequenceNumber: entry.DataSequenceNumber()}
 			if _, ok := setToDelete[path]; ok {
+				if err := checkReplacedDataSequenceNumber(cfg, path, entry.DataSequenceNumber()); err != nil {
+					return err
+				}
 				markedDataForDeletion = append(markedDataForDeletion, df)
 			}
 		}

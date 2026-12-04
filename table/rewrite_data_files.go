@@ -189,7 +189,8 @@ type RewriteDataFilesOptions struct {
 	// Partial progress checks each batch against the delete files committed
 	// since the transaction's starting snapshot, so the groups must be planned
 	// from the transaction's table. Deletes committed between an older
-	// planning snapshot and that starting snapshot are not detected.
+	// planning snapshot and that starting snapshot are not detected. A batch
+	// with a file newer than that starting snapshot fails to stage.
 	PartialProgress bool
 
 	// MaxCommits bounds the number of catalog snapshots produced in

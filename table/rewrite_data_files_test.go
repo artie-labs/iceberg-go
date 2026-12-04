@@ -1059,6 +1059,105 @@ func TestRewriteDataFiles_KeepsStartingSequenceNumber(t *testing.T) {
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []int64{1, 2, 4}, scanIDs(t, final))
 	})
+
+	t.Run("upsert earlier in the transaction", func(t *testing.T) {
+		tbl, cat, _, _ := newAbsorbedDeleteFixture(t, absorbedEqualityDelete, 2)
+		cat.beforeCommit = nil
+
+		tx := tbl.NewTransaction()
+		stageUpsert(t, tx, tbl, 1)
+		staged, err := tx.StagedTable()
+		require.NoError(t, err)
+		tasks, err := staged.Table.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		_, err = tx.RewriteDataFiles(t.Context(), []table.CompactionTaskGroup{{PartitionKey: "all", Tasks: tasks}}, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+		final, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 3, 4}, scanIDs(t, final))
+	})
+
+	t.Run("partial progress planned after the transaction's table", func(t *testing.T) {
+		old, cat, _, _ := newAbsorbedDeleteFixture(t, absorbedEqualityDelete, 2)
+		cat.beforeCommit = nil
+		peer := old.NewTransaction()
+		stageUpsert(t, peer, old, 3)
+		newer, err := peer.Commit(t.Context())
+		require.NoError(t, err)
+
+		tasks, err := newer.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		groups := []table.CompactionTaskGroup{{PartitionKey: "first"}, {PartitionKey: "rest"}}
+		for _, task := range tasks {
+			if task.File.FilePath() == old.Location()+"/data/absorbed-0.parquet" {
+				groups[0].Tasks = append(groups[0].Tasks, task)
+			} else {
+				groups[1].Tasks = append(groups[1].Tasks, task)
+			}
+		}
+
+		_, err = old.NewTransaction().RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{PartialProgress: true, MaxCommits: 2})
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		final, err := cat.LoadTable(t.Context(), old.Identifier())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 3, 4}, scanIDs(t, final))
+	})
+
+	t.Run("partial progress batch in an older spec", func(t *testing.T) {
+		tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedEqualityDelete, 2, 1)
+		peerCommit := cat.beforeCommit
+		cat.beforeCommit = nil
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.UpdateSpec(true).AddIdentity("data").Commit())
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+		require.NoError(t, err)
+		newPath := tbl.Location() + "/data/new-spec.parquet"
+		writeParquetFile(t, newPath, arrowSc, `[{"id": 5, "data": "a"}, {"id": 6, "data": "a"}]`)
+		tx = tbl.NewTransaction()
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{newPath}, nil, false))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		tasks, err := tbl.Scan(table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("id"), int64(5)))).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		require.Equal(t, newPath, tasks[0].File.FilePath())
+
+		cat.beforeCommit = peerCommit
+		result, err := tbl.NewTransaction().RewriteDataFiles(t.Context(),
+			[]table.CompactionTaskGroup{{PartitionKey: "new-spec", Tasks: tasks}, groups[1]},
+			table.RewriteDataFilesOptions{PartialProgress: true, MaxCommits: 2})
+		require.NoError(t, err)
+		require.Nil(t, cat.beforeCommit, "the peer commit must have landed during the rewrite")
+		assert.Len(t, result.CompletedGroups, 1)
+		require.Len(t, result.FailedGroups, 1)
+		assert.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+		final, err := cat.LoadTable(t.Context(), tbl.Identifier())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 4, 5, 6}, scanIDs(t, final))
+	})
+}
+
+// stageUpsert stages an equality delete on id, then a new data file holding id.
+func stageUpsert(t *testing.T, tx *table.Transaction, tbl *table.Table, id int64) {
+	t.Helper()
+	eqSchema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+	eqArrowSc, err := table.SchemaToArrowSchema(eqSchema, nil, true, false)
+	require.NoError(t, err)
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, eqArrowSc, strings.NewReader(fmt.Sprintf(`[{"id": %d}]`, id)))
+	require.NoError(t, err)
+	defer rec.Release()
+	deletes, err := tx.WriteEqualityDeletes(t.Context(), []int{1}, func(yield func(arrow.RecordBatch, error) bool) { yield(rec, nil) })
+	require.NoError(t, err)
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(deletes...).Commit(t.Context()))
+
+	arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+	path := tbl.Location() + fmt.Sprintf("/data/upsert-%d.parquet", id)
+	writeParquetFile(t, path, arrowSc, fmt.Sprintf(`[{"id": %d, "data": "new"}]`, id))
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{path}, nil, false))
 }
 
 func TestRewriteDataFiles_PartialProgressCleansOutputsBeforeCommit(t *testing.T) {

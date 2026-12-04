@@ -178,6 +178,7 @@ func (r *RewriteFiles) AddDataFile(df iceberg.DataFile) *RewriteFiles {
 // file added by this rewrite. This is useful when replacement data files must
 // retain the applicability of delete files committed before the rewrite
 // snapshot.
+// Commit fails if seq is below the data sequence number of a rewritten file.
 func (r *RewriteFiles) DataSequenceNumber(seq int64) *RewriteFiles {
 	if r.err != nil {
 		return r
