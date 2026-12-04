@@ -1154,6 +1154,104 @@ func TestPosDeleteAccumulatorChecksCancellationBetweenRuns(t *testing.T) {
 	assert.Len(t, acc.builders, 4)
 }
 
+func TestPosDeleteAccumulatorShortRunFallback(t *testing.T) {
+	// Three paths, so a stale path after a window does not match by chance.
+	names := []string{"file-a.parquet", "file-b.parquet", "file-c.parquet"}
+	interleaved := func(n int) []string {
+		paths := make([]string, n)
+		for i := range paths {
+			paths[i] = names[i%len(names)]
+		}
+
+		return paths
+	}
+	window := shortRunFallbackRuns + shortRunFallbackRows
+
+	longRunInsideWindow := interleaved(1300)
+	for i := 1000; i < 1200; i++ {
+		longRunInsideWindow[i] = "file-d.parquet"
+	}
+
+	for _, tc := range []struct {
+		name          string
+		paths         []string
+		pathChunkLens []int
+		posChunkLens  []int
+		targets       map[string]struct{}
+		negativeRow   int
+	}{
+		{name: "long run starts inside window", paths: longRunInsideWindow},
+		{name: "window ends at chunk end", paths: interleaved(window + 40), pathChunkLens: []int{window, 40}},
+		{name: "chunk shorter than window", paths: interleaved(500)},
+		{name: "window crosses pos chunks", paths: interleaved(1300), posChunkLens: []int{10, 0, 1000, 0, 290}},
+		{
+			name:    "subset of targets",
+			paths:   interleaved(1300),
+			targets: map[string]struct{}{"file-a.parquet": {}, "file-c.parquet": {}},
+		},
+		{name: "negative pos inside window", paths: interleaved(1300), negativeRow: 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			ctx := compute.WithAllocator(t.Context(), mem)
+
+			positions := make([]int64, len(tc.paths))
+			want := make(map[string][]int64)
+			for i, path := range tc.paths {
+				positions[i] = int64(i)
+				if _, ok := tc.targets[path]; ok || len(tc.targets) == 0 {
+					want[path] = append(want[path], int64(i))
+				}
+			}
+			if tc.negativeRow > 0 {
+				positions[tc.negativeRow] = -1
+			}
+
+			chunked := func(dt arrow.DataType, lens []int, slice func(lo, hi int) arrow.Array) *arrow.Chunked {
+				if lens == nil {
+					lens = []int{len(tc.paths)}
+				}
+				chunks := make([]arrow.Array, len(lens))
+				lo := 0
+				for i, n := range lens {
+					chunks[i] = slice(lo, lo+n)
+					defer chunks[i].Release()
+					lo += n
+				}
+
+				return arrow.NewChunked(dt, chunks)
+			}
+			filePathCol := chunked(arrow.BinaryTypes.String, tc.pathChunkLens, func(lo, hi int) arrow.Array {
+				return stringArray(mem, tc.paths[lo:hi]...)
+			})
+			defer filePathCol.Release()
+			posCol := chunked(arrow.PrimitiveTypes.Int64, tc.posChunkLens, func(lo, hi int) arrow.Array {
+				return int64Array(mem, positions[lo:hi]...)
+			})
+			defer posCol.Release()
+
+			acc := newPosDeleteAccumulator(ctx, tc.targets)
+			defer acc.release()
+			err := acc.appendChunked(ctx, filePathCol, posCol)
+			if tc.negativeRow > 0 {
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				assert.Contains(t, err.Error(), "negative pos -1")
+
+				return
+			}
+			require.NoError(t, err)
+			got := acc.finish()
+			defer releasePosDeletes(got)
+
+			require.Len(t, got, len(want))
+			for path, positions := range want {
+				assert.Equal(t, positions, int64Values(got[path]), path)
+			}
+		})
+	}
+}
+
 func TestGroupPosDeletesByFilePathSkipsEmptyPositionChunks(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)

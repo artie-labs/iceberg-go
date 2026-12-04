@@ -54,6 +54,10 @@ const (
 	ScanOptionRowLineageEnabled  = "row_lineage.enabled"
 	// Rows between context cancellation checks in position delete loops.
 	positionalDeleteCancellationCheckInterval = 16 * 1024
+	// After this many one-row runs in a row, string file paths are grouped
+	// row by row for shortRunFallbackRows rows, then run grouping resumes.
+	shortRunFallbackRuns = 8
+	shortRunFallbackRows = 1024
 )
 
 var PositionalDeleteArrowSchema, _ = SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, true, false)
@@ -856,6 +860,7 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 	}
 
 	nextCancelCheck := 0
+	shortRuns := 0
 	for start, end := 0, 0; start < length; start = end {
 		if start >= nextCancelCheck {
 			if err := ctx.Err(); err != nil {
@@ -873,6 +878,29 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 
 				return err
 			}
+		}
+
+		if shortRuns >= shortRunFallbackRuns {
+			end = min(start+shortRunFallbackRows, length)
+			for i := start; i < end; i++ {
+				builder := a.builderFor(paths.Value(i))
+				if pos, ok := posCursor.next(); ok {
+					if builder != nil {
+						builder.Append(pos)
+					}
+
+					continue
+				}
+				if err := posCursor.appendTo(builder, 1); err != nil {
+					return err
+				}
+			}
+			shortRuns = 0
+			if end < length {
+				path = paths.Value(end)
+			}
+
+			continue
 		}
 
 		var builder *array.Int64Builder
@@ -901,6 +929,11 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 				}
 			}
 			builder = a.builderFor(runPath)
+			if end-start == 1 {
+				shortRuns++
+			} else {
+				shortRuns = 0
+			}
 		}
 
 		if end-start == 1 {
