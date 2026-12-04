@@ -33,6 +33,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/config"
 	icebergio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/require"
 )
@@ -127,11 +128,11 @@ func (f *deleteErrorFS) Remove(ctx context.Context, location string) error {
 	return errors.Join(ctx.Err(), f.LocalFS.Remove(ctx, location), f.removeErr)
 }
 
-func deleteWriterForTest(t *testing.T, kind string, location string, fs icebergio.WriteFileIO, records iter.Seq2[arrow.RecordBatch, error]) iter.Seq2[iceberg.DataFile, error] {
+func deleteWriterForTest(t *testing.T, kind string, location string, fs icebergio.WriteFileIO, records iter.Seq2[arrow.RecordBatch, error], targetSize int64) iter.Seq2[iceberg.DataFile, error] {
 	t.Helper()
 	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
 	metadata, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, location,
-		iceberg.Properties{PropertyFormatVersion: "2", WriteDeleteTargetFileSizeBytesKey: "1"})
+		iceberg.Properties{PropertyFormatVersion: "2", WriteDeleteTargetFileSizeBytesKey: strconv.FormatInt(targetSize, 10)})
 	require.NoError(t, err)
 	builder, err := MetadataBuilderFromBase(metadata, location+"/metadata/v1.metadata.json")
 	require.NoError(t, err)
@@ -153,7 +154,7 @@ func deleteWriterForTest(t *testing.T, kind string, location string, fs icebergi
 
 func TestDeleteWritersReturnSourceErrorsAndRemoveCompletedFiles(t *testing.T) {
 	for _, kind := range []string{"position", "equality"} {
-		for _, count := range []int{0, 1, defaultBinPackLookback + 5} {
+		for _, count := range []int{0, 1, deleteBinPackLookback + 5} {
 			t.Run(fmt.Sprintf("%s/%d", kind, count), func(t *testing.T) {
 				schema, data := PositionalDeleteArrowSchema, `[{"file_path":"data.parquet","pos":1}]`
 				if kind == "equality" {
@@ -173,13 +174,13 @@ func TestDeleteWritersReturnSourceErrorsAndRemoveCompletedFiles(t *testing.T) {
 				location := t.TempDir()
 				fs := &deleteErrorFS{}
 				failures := 0
-				for file, err := range deleteWriterForTest(t, kind, location, fs, input) {
+				for file, err := range deleteWriterForTest(t, kind, location, fs, input, 1) {
 					require.Nil(t, file, "a failed operation must not publish file descriptors")
 					require.ErrorIs(t, err, readErr)
 					failures++
 				}
 				require.Equal(t, 1, failures)
-				require.EqualValues(t, max(0, count-defaultBinPackLookback), fs.created.Load())
+				require.EqualValues(t, max(0, count-deleteBinPackLookback), fs.created.Load())
 				require.EqualValues(t, fs.created.Load(), fs.removed)
 				require.NoError(t, filepath.WalkDir(location, func(path string, entry iofs.DirEntry, err error) error {
 					require.NoError(t, err)
@@ -196,14 +197,14 @@ func TestDeleteWriterReturnsCleanupError(t *testing.T) {
 	record := deleteErrorRecord(t, PositionalDeleteArrowSchema, `[{"file_path":"data.parquet","pos":1}]`)
 	readErr, removeErr := errors.New("read failed"), errors.New("remove failed")
 	input := func(yield func(arrow.RecordBatch, error) bool) {
-		for range defaultBinPackLookback + 1 {
+		for range deleteBinPackLookback + 1 {
 			if !yield(record, nil) {
 				return
 			}
 		}
 		yield(nil, readErr)
 	}
-	for _, err := range deleteWriterForTest(t, "position", t.TempDir(), &deleteErrorFS{removeErr: removeErr}, input) {
+	for _, err := range deleteWriterForTest(t, "position", t.TempDir(), &deleteErrorFS{removeErr: removeErr}, input, 1) {
 		require.ErrorIs(t, err, readErr)
 		require.ErrorIs(t, err, removeErr)
 	}
@@ -220,7 +221,7 @@ func TestDeleteWriterFailureReleasesQueuedRecords(t *testing.T) {
 		}
 	}
 	failures := 0
-	for _, err := range deleteWriterForTest(t, "position", t.TempDir(), &deleteErrorFS{createErr: writeErr}, input) {
+	for _, err := range deleteWriterForTest(t, "position", t.TempDir(), &deleteErrorFS{createErr: writeErr}, input, 1) {
 		require.ErrorIs(t, err, writeErr)
 		failures++
 	}
@@ -233,7 +234,7 @@ func TestDeleteWriterReturnsSourceAndWriterFailures(t *testing.T) {
 	readFinished := make(chan struct{})
 	input := func(yield func(arrow.RecordBatch, error) bool) {
 		defer close(readFinished)
-		for range defaultBinPackLookback + 1 {
+		for range deleteBinPackLookback + 1 {
 			if !yield(record, nil) {
 				return
 			}
@@ -242,12 +243,67 @@ func TestDeleteWriterReturnsSourceAndWriterFailures(t *testing.T) {
 	}
 	fs := &deleteErrorFS{createGate: readFinished, createErr: writeErr}
 	failures := 0
-	for _, err := range deleteWriterForTest(t, "position", t.TempDir(), fs, input) {
+	for _, err := range deleteWriterForTest(t, "position", t.TempDir(), fs, input, 1) {
 		require.ErrorIs(t, err, readErr)
 		require.ErrorIs(t, err, writeErr)
 		failures++
 	}
 	require.Equal(t, 1, failures)
+}
+
+func TestDeleteWriterBoundsBufferedRecords(t *testing.T) {
+	const batches, rows = 400, 1024
+	for _, kind := range []string{"position", "equality"} {
+		t.Run(kind, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			newBatch := func(start int) arrow.RecordBatch {
+				if kind == "equality" {
+					b := array.NewRecordBuilder(mem, arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil))
+					defer b.Release()
+					for i := range rows {
+						b.Field(0).(*array.Int64Builder).Append(int64(start + i))
+					}
+
+					return b.NewRecordBatch()
+				}
+				b := array.NewRecordBuilder(mem, PositionalDeleteArrowSchema)
+				defer b.Release()
+				for i := range rows {
+					b.Field(0).(*array.StringBuilder).Append("data.parquet")
+					b.Field(1).(*array.Int64Builder).Append(int64(start + i))
+				}
+
+				return b.NewRecordBatch()
+			}
+			// Bins pack by recordNBytes, but the peak counts allocated bytes.
+			sample := newBatch(0)
+			target, binAlloc := 8*recordNBytes(sample), 8*int64(mem.CurrentAlloc())
+			sample.Release()
+
+			var peak int64
+			input := func(yield func(arrow.RecordBatch, error) bool) {
+				for i := range batches {
+					record := newBatch(i * rows)
+					peak = max(peak, int64(mem.CurrentAlloc()))
+					ok := yield(record, nil)
+					record.Release()
+					if !ok {
+						return
+					}
+				}
+			}
+			files, total := 0, int64(0)
+			for file, err := range deleteWriterForTest(t, kind, t.TempDir(), icebergio.LocalFS{}, input, target) {
+				require.NoError(t, err)
+				files++
+				total += file.Count()
+			}
+			require.Equal(t, batches/8, files)
+			require.EqualValues(t, batches*rows, total)
+			require.LessOrEqual(t, peak, int64(config.EnvConfig.MaxWorkers+3)*binAlloc)
+		})
+	}
 }
 
 func TestDeleteWriterCanceledBeforeInput(t *testing.T) {

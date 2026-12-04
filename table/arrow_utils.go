@@ -58,8 +58,6 @@ const (
 	// this key to identify the field id of the source Parquet field.
 	// We use this when converting to Iceberg to provide field IDs
 	ArrowParquetFieldIDKey = "PARQUET:field_id"
-
-	defaultBinPackLookback = 20
 )
 
 // ArrowSchemaVisitor is an interface that can be implemented and used to

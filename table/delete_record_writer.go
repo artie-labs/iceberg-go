@@ -27,6 +27,9 @@ import (
 	"github.com/artie-labs/iceberg-go/internal"
 )
 
+// Input is streamed, and every open bin holds up to one target file of Arrow memory.
+const deleteBinPackLookback = 1
+
 func releasePackedRecords(records []arrow.RecordBatch) {
 	for _, record := range records {
 		record.Release()
@@ -93,7 +96,7 @@ func (w *concurrentDataFileWriter) writeDeleteRecords(ctx context.Context, locat
 		var readErr error
 		tasks := func(yield func(WriteTask) bool) {
 			fileCount := 0
-			for batch, err := range binPackRecords(input, defaultBinPackLookback, targetSize) {
+			for batch, err := range binPackRecords(input, deleteBinPackLookback, targetSize) {
 				if err != nil {
 					readErr = err
 
