@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	iofs "io/fs"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -59,6 +60,12 @@ func newDVFakeS3(tb testing.TB, data []byte) (iceio.IO, *dvFakeS3Stats) {
 	tb.Helper()
 	stats := &dvFakeS3Stats{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if data == nil {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code></Error>`))
+
+			return
+		}
 		if r.Header.Get("Range") == "" {
 			stats.fullGets.Add(1)
 		} else {
@@ -172,6 +179,23 @@ func TestReadDVsSizedOpen(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidDeletionVector)
 		require.ErrorContains(t, err, "extends past end of file")
 		assert.Equal(t, int64(1), stats.fullGets.Load())
+	})
+
+	t.Run("missing object", func(t *testing.T) {
+		fs, _ := newDVFakeS3(t, nil)
+		_, err := ReadDVs(t.Context(), fs, withFileSize(files, size))
+		require.ErrorIs(t, err, iofs.ErrNotExist)
+		require.ErrorContains(t, err, "open DV file "+sizedOpenDVLocation)
+	})
+
+	t.Run("canceled context skips fallback", func(t *testing.T) {
+		fs, stats := newDVFakeS3(t, data)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := ReadDVs(ctx, fs, withFileSize(files, size+100))
+		require.Error(t, err)
+		assert.Positive(t, stats.rangeGets.Load())
+		assert.Equal(t, int64(0), stats.fullGets.Load())
 	})
 }
 
