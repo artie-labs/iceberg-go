@@ -831,6 +831,117 @@ func TestArrowScanReleasesEqualityDeleteSetsAfterLastTask(t *testing.T) {
 	})
 }
 
+func TestArrowScanReleasesEqualityDeleteSetsWhenScanStopsEarly(t *testing.T) {
+	t.Parallel()
+
+	// Every task shares one delete file and has one of its own, so a task
+	// that never finishes keeps both referenced.
+	setup := func(t *testing.T, missingData int) (*arrowScan, *taskReads, []FileScanTask) {
+		t.Helper()
+
+		fs := iceio.NewMemFS()
+		scan := newEqualityDeleteReleaseScan(t)
+		scan.concurrency = 2
+		sharedPath := "mem://stop/shared-delete.parquet"
+		writeInt64ParquetToMemFS(t, fs, sharedPath, 100, 1)
+		var tasks []FileScanTask
+		for i := range 6 {
+			ownPath := fmt.Sprintf("mem://stop/delete-%d.parquet", i)
+			writeInt64ParquetToMemFS(t, fs, ownPath, 0, 1)
+			tasks = append(tasks, newEqualityDeleteReleaseTask(t, fs,
+				fmt.Sprintf("mem://stop/data-%d.parquet", i), 0, 3, ownPath, sharedPath))
+		}
+		if missingData >= 0 {
+			require.NoError(t, fs.Remove(t.Context(), tasks[missingData].File.FilePath()))
+		}
+		scan.fs = fs
+		_, reads, err := scan.prepareTaskReads(t.Context(), tasks)
+		require.NoError(t, err)
+
+		return scan, reads, tasks
+	}
+	assertReleased := func(t *testing.T, loader *lazyEqualityDeleteLoader) {
+		t.Helper()
+
+		require.NotEmpty(t, loader.files)
+		for path, f := range loader.files {
+			assert.Zero(t, f.refs, path)
+			assert.Nil(t, f.set, path)
+		}
+		loader.combinations.Range(func(key, _ any) bool {
+			t.Errorf("combination %v kept", key)
+
+			return true
+		})
+	}
+
+	t.Run("row limit", func(t *testing.T) {
+		t.Parallel()
+
+		scan, reads, tasks := setup(t, -1)
+		scan.rowLimit = 1
+		rows := 0
+		for record, err := range scan.recordBatchesWithCleanup(reads.ctx, tasks, 0,
+			reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil, false) {
+			require.NoError(t, err)
+			rows += int(record.NumRows())
+			record.Release()
+		}
+		assert.Equal(t, 1, rows)
+		assertReleased(t, reads.equalityDeletes)
+	})
+
+	t.Run("consumer stops", func(t *testing.T) {
+		t.Parallel()
+
+		scan, reads, tasks := setup(t, -1)
+		for record, err := range scan.recordBatchesWithCleanup(reads.ctx, tasks, 0,
+			reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil, false) {
+			require.NoError(t, err)
+			record.Release()
+
+			break
+		}
+		assertReleased(t, reads.equalityDeletes)
+	})
+
+	t.Run("context canceled", func(t *testing.T) {
+		t.Parallel()
+
+		scan, reads, tasks := setup(t, -1)
+		ctx, cancel := context.WithCancel(reads.ctx)
+		cancel()
+		for record, err := range scan.recordBatchesWithCleanup(ctx, tasks, 0,
+			reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil, false) {
+			if record != nil {
+				record.Release()
+			}
+			if err != nil {
+				break
+			}
+		}
+		assertReleased(t, reads.equalityDeletes)
+	})
+
+	t.Run("task read error", func(t *testing.T) {
+		t.Parallel()
+
+		scan, reads, tasks := setup(t, 1)
+		var gotErr error
+		for record, err := range scan.recordBatchesWithCleanup(reads.ctx, tasks, 0,
+			reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil, false) {
+			if err != nil {
+				gotErr = err
+
+				break
+			}
+			record.Release()
+		}
+		require.Error(t, gotErr)
+		assertReleased(t, reads.equalityDeletes)
+	})
+}
+
 func TestLazyEqualityDeleteLoaderDone(t *testing.T) {
 	t.Parallel()
 

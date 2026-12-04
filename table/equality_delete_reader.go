@@ -776,6 +776,42 @@ func (l *lazyEqualityDeleteLoader) done(task FileScanTask) {
 	}
 }
 
+// equalityDeleteTaskRelease calls done once for each task of a scan: when the
+// task finishes, or in finishRest for tasks that a stopped scan did not finish.
+type equalityDeleteTaskRelease struct {
+	loader   *lazyEqualityDeleteLoader
+	tasks    []FileScanTask
+	finished []bool
+}
+
+// newEqualityDeleteTaskRelease returns nil, which does nothing, for a nil
+// loader. finish and finishRest must not run concurrently for the same index.
+func newEqualityDeleteTaskRelease(loader *lazyEqualityDeleteLoader, tasks []FileScanTask) *equalityDeleteTaskRelease {
+	if loader == nil {
+		return nil
+	}
+
+	return &equalityDeleteTaskRelease{loader: loader, tasks: tasks, finished: make([]bool, len(tasks))}
+}
+
+func (r *equalityDeleteTaskRelease) finish(i int) {
+	if r == nil || r.finished[i] {
+		return
+	}
+	r.finished[i] = true
+	r.loader.done(r.tasks[i])
+}
+
+// finishRest must run after every worker has stopped.
+func (r *equalityDeleteTaskRelease) finishRest() {
+	if r == nil {
+		return
+	}
+	for i := range r.tasks {
+		r.finish(i)
+	}
+}
+
 // dropRef must be called with l.mu held.
 func (l *lazyEqualityDeleteLoader) dropRef(file *lazyEqualityDeleteFile) {
 	file.refs--

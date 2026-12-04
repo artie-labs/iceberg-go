@@ -3813,6 +3813,10 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 		if !as.unordered {
 			window = newTaskWindow(numWorkers)
 		}
+		var eqRelease *equalityDeleteTaskRelease
+		if !as.keepEqualityDeleteSets {
+			eqRelease = newEqualityDeleteTaskRelease(equalityDeleteLoader, tasks)
+		}
 
 		var wg sync.WaitGroup
 		wg.Add(numWorkers)
@@ -3870,9 +3874,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 
 							return
 						}
-						if !as.keepEqualityDeleteSets {
-							equalityDeleteLoader.done(task.Value)
-						}
+						eqRelease.finish(task.Index)
 					}
 				}
 			}()
@@ -3882,6 +3884,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 			defer func() {
 				close(taskChan)
 				wg.Wait()
+				eqRelease.finishRest()
 				close(records)
 			}()
 
