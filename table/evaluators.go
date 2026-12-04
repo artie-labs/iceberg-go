@@ -805,6 +805,8 @@ type projectionEvaluator struct {
 	spec          iceberg.PartitionSpec
 	schema        *iceberg.Schema
 	caseSensitive bool
+	// skip holds partition field IDs that must not be projected.
+	skip map[int]struct{}
 }
 
 func (*projectionEvaluator) VisitTrue() iceberg.BooleanExpression  { return iceberg.AlwaysTrue{} }
@@ -851,6 +853,9 @@ func (p *inclusiveProjection) VisitBound(pred iceberg.BoundPredicate) iceberg.Bo
 			// Historical malformed fields remain readable, but their unary
 			// transform semantics are unknown. Do not let them prune manifests or
 			// files based on a projection that assumes only the first source.
+			continue
+		}
+		if _, ok := p.skip[part.FieldID]; ok {
 			continue
 		}
 

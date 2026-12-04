@@ -333,7 +333,7 @@ func serialFinalizationReference(
 			if !ok {
 				var err error
 				evaluator, err = newPartitionResidualEvaluator(
-					schema, scan.metadata.PartitionSpecByID(specID), filter, scan.caseSensitive)
+					schema, scan.metadata.PartitionSpecByID(specID), filter, scan.caseSensitive, nil)
 				if err != nil {
 					return nil, acc, fmt.Errorf("build partition residual evaluator for spec %d: %w", specID, err)
 				}

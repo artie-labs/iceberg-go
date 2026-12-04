@@ -76,7 +76,7 @@ func BenchmarkPartitionResidualPlanning(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
+			evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true, nil)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -127,7 +127,7 @@ func BenchmarkPartitionResidualUnchangedSubtrees(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
+		evaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true, nil)
 		if err != nil {
 			b.Fatal(err)
 		}
