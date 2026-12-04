@@ -206,6 +206,7 @@ Drop old snapshots so their unreferenced data files become eligible for cleanup.
 | ---- | ----------- |
 | `--older-than DURATION` | Expire snapshots older than the given duration (`7d`, `168h`) |
 | `--retain-last N` | Always keep at least N snapshots, regardless of age |
+| `--snapshot-id ID` | Also expire this snapshot, even if retention keeps it. Repeat for more IDs. Fails if a branch or tag points at it |
 | `--dry-run` | List what would be expired without committing |
 | `--yes` | Skip the confirmation prompt |
 
