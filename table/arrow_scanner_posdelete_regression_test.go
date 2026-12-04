@@ -1245,8 +1245,8 @@ func TestPosDeleteAccumulatorShortRunFallback(t *testing.T) {
 			defer releasePosDeletes(got)
 
 			require.Len(t, got, len(want))
-			for path, positions := range want {
-				assert.Equal(t, positions, int64Values(got[path]), path)
+			for path, wantPositions := range want {
+				assert.Equal(t, wantPositions, int64Values(got[path]), path)
 			}
 		})
 	}
