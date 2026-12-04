@@ -360,12 +360,15 @@ type rollingWriterKey struct {
 // RollingDataWriter writes Arrow records for a specific partition, rolling to
 // new data files when the actual compressed file size reaches the target.
 type RollingDataWriter struct {
-	key             rollingWriterKey
-	partitionKey    string
-	partitionID     int
-	fileCount       atomic.Int64
-	recordCh        chan queuedRecord
-	errorCh         chan error
+	key          rollingWriterKey
+	partitionKey string
+	partitionID  int
+	fileCount    atomic.Int64
+	recordCh     chan queuedRecord
+	errorCh      chan error
+	// streamErr keeps the first stream error. errorCh holds one value, so
+	// with many readers (parked producers, the close) only one would get it.
+	streamErr       atomic.Pointer[error]
 	factory         *writerFactory
 	partitionValues map[int]any
 	spec            iceberg.PartitionSpec
@@ -412,16 +415,27 @@ func (r *RollingDataWriter) releaseQueued(n int64) {
 	}
 }
 
-// stoppedErr returns the stream's error if one is pending, ErrWriterClosed
-// if the stream has exited, else fallback.
+func (r *RollingDataWriter) err() error {
+	if p := r.streamErr.Load(); p != nil {
+		return *p
+	}
+
+	return nil
+}
+
+// stoppedErr returns the stream's error if it failed, ErrWriterClosed if it
+// has exited, else fallback.
 func (r *RollingDataWriter) stoppedErr(fallback error) error {
+	if err := r.err(); err != nil {
+		return err
+	}
 	select {
-	case err, ok := <-r.errorCh:
-		if !ok || err == nil {
-			return ErrWriterClosed
+	case <-r.errorCh:
+		if err := r.err(); err != nil {
+			return err
 		}
 
-		return err
+		return ErrWriterClosed
 	default:
 		return fallback
 	}
@@ -510,7 +524,7 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	defer r.sendMu.RUnlock()
 
 	if r.noMoreSends {
-		return ErrWriterClosed
+		return r.stoppedErr(ErrWriterClosed)
 	}
 
 	record.Retain()
@@ -519,15 +533,15 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 		enqueued = true
 
 		return nil
-	case err, ok := <-r.errorCh:
+	case <-r.errorCh:
 		record.Release()
-		if !ok {
-			return ErrWriterClosed
-		}
 
-		return err
+		return r.stoppedErr(ErrWriterClosed)
 	case <-r.ctx.Done():
 		record.Release()
+		if err := r.err(); err != nil {
+			return err
+		}
 
 		return r.ctx.Err()
 	}
@@ -958,6 +972,7 @@ func rollingPanicError(rec any) error {
 }
 
 func (r *RollingDataWriter) sendError(err error) {
+	r.streamErr.CompareAndSwap(nil, &err)
 	select {
 	case r.errorCh <- err:
 	default:
@@ -988,7 +1003,7 @@ func (r *RollingDataWriter) closeAndWait() error {
 	r.unregister()
 	r.wg.Wait()
 
-	if err := <-r.errorCh; err != nil {
+	if err := r.err(); err != nil {
 		r.cancel()
 
 		return fmt.Errorf("error in rolling data writer: %w", err)

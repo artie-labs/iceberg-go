@@ -35,6 +35,7 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // gatedOpenFormat holds every file open until gate is closed.
@@ -176,6 +177,43 @@ func (s *RollingDataWriterTestSuite) TestQueuedBytesBudget() {
 		close(openGate)
 		s.ErrorContains(<-parked, "simulated open failure")
 		_ = factory.closeAll()
+		s.True(factory.queueBudget.TryAcquire(factory.queueBudgetBytes), "all budget returned")
+	})
+
+	s.Run("every parked producer and the close report the stream error", func() {
+		const producers = 8
+		rec := s.buildRecord(budgetTestSchema, 100)
+		defer rec.Release()
+		factory := s.budgetFactory(strconv.FormatInt(recordNBytes(rec), 10))
+		openGate := make(chan struct{})
+		var inOpen atomic.Bool
+		factory.format = gatedFailFormat{FileFormat: factory.format, openGate: openGate, inOpen: &inOpen}
+		w, err := factory.getOrCreateRollingDataWriter(s.ctx, "", nil, make(chan iceberg.DataFile, 1), factory.currentSpec)
+		s.Require().NoError(err)
+
+		s.Require().NoError(w.Add(rec))
+		s.Eventually(inOpen.Load, 5*time.Second, time.Millisecond)
+		s.Require().NoError(w.Add(rec)) // takes the whole budget
+
+		errs := make([]error, producers)
+		var returned atomic.Int64
+		var g errgroup.Group
+		for i := range producers {
+			g.Go(func() error {
+				errs[i] = w.Add(rec)
+				returned.Add(1)
+
+				return errs[i]
+			})
+		}
+		s.Never(func() bool { return returned.Load() > 0 }, 50*time.Millisecond, 5*time.Millisecond)
+
+		close(openGate)
+		s.ErrorContains(g.Wait(), "simulated open failure")
+		for i, err := range errs {
+			s.ErrorContains(err, "simulated open failure", "producer %d", i)
+		}
+		s.ErrorContains(factory.closeAll(), "simulated open failure")
 		s.True(factory.queueBudget.TryAcquire(factory.queueBudgetBytes), "all budget returned")
 	})
 }
