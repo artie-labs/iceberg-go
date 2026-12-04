@@ -230,19 +230,11 @@ type RewriteDataFilesOptions struct {
 	// [CompactionGroupOption].
 	GroupOptions []CompactionGroupOption
 
-	// MaxConcurrentFileGroupRewrites is the number of groups read and
-	// written at the same time. Results are staged and committed in input
-	// order whatever the order the groups finish in. Zero means 1, which
-	// rewrites groups one at a time; a negative value is rejected.
-	//
-	// Java's rewrite_data_files defaults to 5. This stays at 1 because each
-	// group scans with its own workers ([WithCompactionScanConcurrency]) and
-	// sort and hilbert rewrites hold a whole group decoded in memory, so n
-	// concurrent groups use about n times the memory of one.
-	//
-	// In partial-progress mode only the groups of one commit batch run
-	// together, so the effective concurrency is min(n, groups per batch) and
-	// there is no gain when the number of groups is at most MaxCommits.
+	// MaxConcurrentFileGroupRewrites is the number of groups rewritten at
+	// the same time; results are still committed in input order. Zero means
+	// 1 and negative values are rejected. Java defaults to 5; this stays at 1
+	// because n concurrent groups use about n times the memory of one. In
+	// partial-progress mode only the groups of one commit batch run together.
 	MaxConcurrentFileGroupRewrites int
 }
 

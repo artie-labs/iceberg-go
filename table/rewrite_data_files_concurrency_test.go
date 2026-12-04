@@ -36,7 +36,8 @@ import (
 
 // newGroupConcurrencyFixture builds a table with four partitions and eight
 // groups, two per partition. The first group is the largest, so with
-// concurrency it tends to finish last.
+// concurrency it tends to finish last. Both groups of p0 and p2 have a file
+// with a file-scoped position delete of row 0.
 func newGroupConcurrencyFixture(t *testing.T) (*table.Table, *partialProgressCatalog, []table.CompactionTaskGroup) {
 	t.Helper()
 
@@ -53,8 +54,28 @@ func newGroupConcurrencyFixture(t *testing.T) (*table.Table, *partialProgressCat
 		}
 	}
 
+	txn := tbl.NewTransaction()
+	delta := txn.NewRowDelta(nil)
+	deleted := []string{"p0-0", "p0-4", "p2-0", "p2-2"}
+	for _, name := range deleted {
+		target, path := tbl.Location()+"/data/"+name+".parquet", tbl.Location()+"/data/del-"+name+".parquet"
+		writeParquetFile(t, path, table.PositionalDeleteArrowSchema, fmt.Sprintf(`[{"file_path": %q, "pos": 0}]`, target))
+		builder, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes, path,
+			iceberg.ParquetFile, map[int]any{1000: name[:2]}, nil, nil, 1, 128)
+		require.NoError(t, err)
+		bound := map[int][]byte{iceberg.DeleteFilePathFieldID: []byte(target)}
+		delta.AddDeletes(builder.LowerBoundValues(bound).UpperBoundValues(bound).Build())
+	}
+	require.NoError(t, delta.Commit(t.Context()))
+	tbl, err := txn.Commit(t.Context())
+	require.NoError(t, err)
+
 	tasks, err := tbl.Scan().PlanFiles(t.Context())
 	require.NoError(t, err)
+	for _, task := range tasks {
+		name := strings.TrimSuffix(filepath.Base(task.File.FilePath()), ".parquet")
+		require.Equal(t, slices.Contains(deleted, name), len(task.DeleteFiles) == 1, name)
+	}
 	slices.SortFunc(tasks, func(a, b table.FileScanTask) int { return strings.Compare(a.File.FilePath(), b.File.FilePath()) })
 	var groups []table.CompactionTaskGroup
 	for p := range 4 {
@@ -77,10 +98,8 @@ type rewriteOutcome struct {
 	Snapshots     []string
 }
 
-// observeRewrite records what a rewrite committed on top of before: rows,
-// result counters, completed group order and, per snapshot, its summary
-// counts, the added files as partition:records in staged order and the
-// removed paths relative to the table location.
+// observeRewrite records the rows, counters, group order and per-snapshot
+// added and removed files that a rewrite committed on top of before.
 func observeRewrite(t *testing.T, before *table.Table, result *table.RewriteResult) rewriteOutcome {
 	t.Helper()
 
@@ -154,8 +173,9 @@ func TestRewriteDataFiles_GroupConcurrencyMatchesSerial(t *testing.T) {
 			}
 
 			serial := run(1)
-			require.Len(t, serial.Rows, 42)
+			require.Len(t, serial.Rows, 38)
 			require.Equal(t, 8, serial.Result.RewrittenGroups)
+			require.Equal(t, 4, serial.Result.RemovedPositionDeleteFiles)
 			if tc.opts.PartialProgress {
 				require.Len(t, serial.Snapshots, 2)
 				require.Equal(t, []string{"p0/a", "p0/b", "p1/a", "p1/b", "p2/a", "p2/b", "p3/a", "p3/b"}, serial.CompletedKeys)
