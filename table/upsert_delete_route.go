@@ -136,12 +136,16 @@ func (t *Transaction) commitRoutedUpsertDeletes(ctx context.Context, fieldIDs []
 
 // upsertKeyFilter returns the encoded distinct keys of recs and an AND of one
 // IN filter per key column. Nil keys mean equality deletes: a key column is
-// missing, null or not in the table's type, or there are too many keys.
+// missing, null, not in the table's type or not a matcher key type, or there
+// are too many keys.
 func upsertKeyFilter(schema *iceberg.Schema, names []string, recs []arrow.RecordBatch) (set[string], iceberg.BooleanExpression) {
 	types := make([]iceberg.Type, len(names))
 	for i, name := range names {
 		f, _ := schema.FindFieldByName(name)
 		types[i] = f.Type
+		if !upsertMatcherKeyType(f.Type) {
+			return nil, nil
+		}
 	}
 	lits := make([][]iceberg.Literal, len(names))
 	keys := set[string]{}
@@ -184,6 +188,19 @@ func upsertKeyFilter(schema *iceberg.Schema, names []string, recs []arrow.Record
 	}
 
 	return keys, filter
+}
+
+// upsertMatcherKeyType reports whether a scanned value and a batch value of
+// type typ always encode to the same matcher key. Floats (-0, NaN), decimals,
+// binary and other types take the equality path.
+func upsertMatcherKeyType(typ iceberg.Type) bool {
+	switch typ.(type) {
+	case iceberg.Int32Type, iceberg.Int64Type, iceberg.StringType, iceberg.DateType,
+		iceberg.TimestampType, iceberg.TimestampTzType:
+		return true
+	default:
+		return false
+	}
 }
 
 func upsertKeyEncoders(rec arrow.RecordBatch, names []string) ([]arrow.Array, []colEncoder) {

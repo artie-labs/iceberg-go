@@ -251,6 +251,23 @@ func TestUpsertDeleteRoute(t *testing.T) {
 		assert.Empty(t, upsertRowsByID(t, tbl))
 	})
 
+	t.Run("non-allowlisted key type writes equality deletes", func(t *testing.T) {
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.MustDecimalTypeOf(10, 0), Required: true},
+			iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String},
+		)
+		tbl := seedUpsertFiles(t, newUpsertRouteTable(t, schema, 2, nil), 1, 10)
+		keySc, err := table.SchemaToArrowSchema(iceberg.NewSchema(0, schema.Field(0)), nil, true, false)
+		require.NoError(t, err)
+		keys, release := makeEqDeleteRecords(t, keySc, `[{"id": 2}]`)
+		defer release()
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), []int{1}, keys, nil))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "added-equality-delete-files", upsertDeleteKind(tbl, 1))
+	})
+
 	t.Run("no file holds a key", func(t *testing.T) {
 		deleteKey := func(t *testing.T, tx *table.Transaction, key int64) {
 			keys, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), fmt.Sprintf(`[{"id": %d}]`, key))
