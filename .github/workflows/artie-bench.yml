@@ -38,6 +38,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The legacy "before" variants take seconds per op and only measure old code.
+  # stats_fields=1000 runs one slow op per run, too few for a time verdict.
+  SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$|^BenchmarkManifestEntryProjection$/^stats_fields=1000$'
+  PKGS: . ./table/ ./table/dv/ ./table/compaction/ ./internal/
+
 jobs:
   shard:
     name: bench (${{ matrix.shard }}/8)
@@ -52,10 +58,6 @@ jobs:
       GOCACHE: ${{ github.workspace }}/.gocache/build
       BASE_REF: ${{ github.base_ref || inputs.base }}
       BENCH: '^Benchmark(ArrowScan|LazyPositionDeleteLoading|ProcessPositionalDeletes|ReadDeletes|CollectPosDeletes|GroupPosDeletesByFilePath|ReadDVs|SerializeDV|ConflictValidation|DecideDeadEqualityDeletes|SlicePacker|AddSurvivorWithSpec|CanonicalPartitionKey|PhysicalSchemaKey|KeepMask|InclusiveMetrics(Unfiltered|EvalRawBounds|EvaluatorLargeIn)$|ManifestEntryProjection|DeflateCodec|DVWriterFlush|FanoutTypedPartitionKeys|WriterFactoryCloseAll)'
-      # The legacy "before" variants take seconds per op and only measure old code.
-      # stats_fields=1000 runs one slow op per run, too few for a time verdict.
-      SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$|^BenchmarkManifestEntryProjection$/^stats_fields=1000$'
-      PKGS: . ./table/ ./table/dv/ ./table/compaction/ ./internal/
       # SOLO takes up most of a shard's time, so it runs alone on shard 1. The
       # next slowest, HEAVY, are dealt first over the other shards.
       SOLO: BenchmarkGroupPosDeletesByFilePathSorted
@@ -134,8 +136,6 @@ jobs:
       GOMODCACHE: ${{ github.workspace }}/.gocache/mod
       GOCACHE: ${{ github.workspace }}/.gocache/build
       BASE_REF: ${{ github.base_ref || inputs.base }}
-      SKIP: '^BenchmarkGroupPosDeletesByFilePath$/.*/.*/.*/^before$|^BenchmarkManifestEntryProjection$/^stats_fields=1000$'
-      PKGS: . ./table/ ./table/dv/ ./table/compaction/ ./internal/
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
