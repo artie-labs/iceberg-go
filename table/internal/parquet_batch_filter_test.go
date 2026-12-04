@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -30,6 +31,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/artie-labs/iceberg-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -184,4 +186,70 @@ func openFilterFile(t *testing.T, data []byte, batch int64) *pqarrow.FileReader 
 
 func inRanges(ranges []RowRange, row int64) bool {
 	return slices.ContainsFunc(ranges, func(r RowRange) bool { return r.Start <= row && row < r.End })
+}
+
+func TestGetRecordsFilterRanges(t *testing.T) {
+	const rows = 30000 // three full filter batches and a short one
+	sc := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "s", Type: arrow.BinaryTypes.String},
+	}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, sc)
+	defer b.Release()
+	for i := range 2 * rows {
+		b.Field(0).(*array.Int64Builder).Append(int64(i))
+		b.Field(1).(*array.StringBuilder).Append(fmt.Sprintf("%064d", i))
+	}
+	rec := b.NewRecordBatch()
+	defer rec.Release()
+	var buf bytes.Buffer
+	props := parquet.NewWriterProperties(parquet.WithPageIndexEnabled(true), parquet.WithDictionaryDefault(false),
+		parquet.WithMaxRowGroupLength(rows))
+	w, err := pqarrow.NewFileWriter(sc, &buf, props, pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	require.NoError(t, w.Write(rec))
+	require.NoError(t, w.Close())
+
+	// Group 0 matches in its first and short last filter batch, group 1 in its third.
+	keys := map[int64]bool{100: true, 25000: true, rows + 17000: true}
+	rf := &RowGroupRowFilter{Cols: []int{0}, Match: func(rec arrow.RecordBatch) (int64, error) {
+		n := int64(0)
+		for _, v := range rec.Column(0).(*array.Int64).Int64Values() {
+			if keys[v] {
+				n++
+			}
+		}
+
+		return n, nil
+	}}
+	wantSpans := []RowGroupSpan{{0, 8192}, {24576, rows - 24576}, {rows + 16384, 8192}}
+	var wantIDs []string
+	for _, s := range wantSpans {
+		for id := s.FirstRowPos; id < s.FirstRowPos+s.NumRows; id++ {
+			wantIDs = append(wantIDs, strconv.FormatInt(id, 10))
+		}
+	}
+	ctx := WithTableProperties(t.Context(), iceberg.Properties{ParquetLateMaterializationKey: "true"})
+
+	for _, coalesce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("coalesce %t", coalesce), func(t *testing.T) {
+			r := wrapPqArrowReader{FileReader: openRangeFile(t, bytes.NewReader(buf.Bytes()))}
+			if coalesce {
+				r = plannedRangeFile(t, newCountingFile(buf.Bytes()))
+			}
+			var spans []RowGroupSpan
+			rr, err := r.GetRecords(ctx, nil, &ParquetRowGroupTester{
+				RowFilter: func() *RowGroupRowFilter { return rf },
+				Survivors: &spans,
+			})
+			require.NoError(t, err)
+			got, _ := rangeRows(t, rr)
+			require.Equal(t, wantSpans, spans)
+			ids := make([]string, len(got))
+			for i, row := range got {
+				ids[i] = row[0]
+			}
+			require.Equal(t, wantIDs, ids)
+		})
+	}
 }

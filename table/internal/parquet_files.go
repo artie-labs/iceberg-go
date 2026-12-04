@@ -116,6 +116,11 @@ const (
 	// keeps the full-batch reservation.
 	ParquetPreallocBinaryKey     = "read.parquet.prealloc-binary.enabled"
 	ParquetPreallocBinaryDefault = false
+
+	// Reads only the filter batches of a row group where the row filter
+	// matches, when the projected columns are flat and have a page index.
+	ParquetLateMaterializationKey     = "read.parquet.late-materialization.enabled"
+	ParquetLateMaterializationDefault = false
 )
 
 type parquetFormat struct{}
@@ -2537,7 +2542,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		}
 	}
 
-	var rgList []int
+	var (
+		rgList []int
+		ranges [][]RowRange
+	)
 	if rowGroupTester != nil && (rangeSet || rowGroupTester.prunes()) {
 		fileMeta := w.ParquetReader().MetaData()
 		numRg := w.ParquetReader().NumRowGroups()
@@ -2626,8 +2634,9 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 
 		if rowGroupTester.RowFilter != nil && rowFilterPays(fileMeta, cols, nil, rgList) {
 			if rf := rowGroupTester.RowFilter(); rf != nil && rowFilterPays(fileMeta, cols, rf.Cols, rgList) {
+				byRange := TablePropertiesFromContext(ctx).GetBool(ParquetLateMaterializationKey, ParquetLateMaterializationDefault)
 				var err error
-				rgList, err = w.prefilterRowGroups(ctx, rf, rgList, rowGroupTester.Survivors)
+				rgList, ranges, err = w.prefilterRowGroups(ctx, rf, rgList, cols, rowGroupTester.Survivors, byRange)
 				if err != nil {
 					return nil, err
 				}
@@ -2635,14 +2644,18 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		}
 
 		if proven != nil {
-			*rowGroupTester.Matched = matchedSpans((*rowGroupTester.Matched)[:0], fileMeta, rgList, proven)
+			*rowGroupTester.Matched = matchedSpans((*rowGroupTester.Matched)[:0], fileMeta, rgList, ranges, proven)
 		}
 
-		// No group was skipped: emitted rows are contiguous from zero, so drop
+		// No row was skipped: emitted rows are contiguous from zero, so drop
 		// the spans and let position cursors take their contiguous fast path.
-		if rowGroupTester.Survivors != nil && len(rgList) == numRg {
+		if rowGroupTester.Survivors != nil && len(rgList) == numRg && ranges == nil {
 			*rowGroupTester.Survivors = nil
 		}
+	}
+
+	if ranges != nil {
+		return w.readRowRanges(ctx, cols, rgList, ranges)
 	}
 
 	if w.coalescer != nil {
@@ -2653,11 +2666,17 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 }
 
 // matchedSpans appends to spans the proven groups of rgList, in emitted-row
-// positions, adjacent spans merged.
-func matchedSpans(spans []RowGroupSpan, meta *metadata.FileMetaData, rgList []int, proven []bool) []RowGroupSpan {
+// positions, adjacent spans merged. Non-nil ranges are the rows read of each group.
+func matchedSpans(spans []RowGroupSpan, meta *metadata.FileMetaData, rgList []int, ranges [][]RowRange, proven []bool) []RowGroupSpan {
 	var readRows int64
-	for _, rg := range rgList {
+	for i, rg := range rgList {
 		numRows := meta.RowGroups[rg].GetNumRows()
+		if ranges != nil {
+			numRows = 0
+			for _, r := range ranges[i] {
+				numRows += r.End - r.Start
+			}
+		}
 		if proven[rg] {
 			if n := len(spans); n > 0 && spans[n-1].FirstRowPos+spans[n-1].NumRows == readRows {
 				spans[n-1].NumRows += numRows
@@ -2710,11 +2729,14 @@ func rowFilterPays(meta *metadata.FileMetaData, cols, filterCols, rgList []int) 
 // prefilterRowGroups drops the groups of rgList where rf matches no row, and
 // their spans from survivors. It keeps the rest unchecked once a checked batch
 // matched in over half its rows, or at least two groups matched and fewer than
-// a third of the checked groups were skipped, since the filter is then
-// unlikely to skip enough to pay.
+// a third of the checked groups were skipped or narrowed, since the filter is
+// then unlikely to skip enough to pay. With byRange, a checked group whose cols
+// are rangeReadable is narrowed to its matchingRanges: ranges then holds the
+// rows to read of each kept group, and survivors one span per range. Ranges is
+// nil when no group was narrowed.
 func (w wrapPqArrowReader) prefilterRowGroups(
-	ctx context.Context, rf *RowGroupRowFilter, rgList []int, survivors *[]RowGroupSpan,
-) ([]int, error) {
+	ctx context.Context, rf *RowGroupRowFilter, rgList, cols []int, survivors *[]RowGroupSpan, byRange bool,
+) ([]int, [][]RowRange, error) {
 	mem := w.dictionaryMem
 	if mem == nil {
 		mem = memory.DefaultAllocator
@@ -2722,42 +2744,66 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 	// A small batch lets a group that matches stop after its first rows.
 	fr, err := pqarrow.NewFileReader(w.ParquetReader(), pqarrow.ArrowReadProperties{BatchSize: rowFilterBatchSize}, mem)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
+	meta := w.ParquetReader().MetaData()
+	var spans []RowGroupSpan
+	if survivors != nil {
+		spans = slices.Clone(*survivors)
+		*survivors = (*survivors)[:0]
+	}
 	kept := rgList[:0]
-	planned := 0
+	var ranges [][]RowRange
+	planned, narrowed := 0, 0
 	dense := false
 	for i, rg := range rgList {
 		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
+			return nil, nil, context.Cause(ctx)
 		}
-		skipped := i - len(kept)
+		numRows := meta.RowGroup(rg).NumRows()
+		if numRows == 0 {
+			continue
+		}
+		r := []RowRange{{0, numRows}}
+		skipped := i - len(kept) + narrowed
 		match := dense || (len(kept) >= 2 && len(kept) > 2*skipped)
 		if !match {
 			// Plan only the groups that are sure to be checked, so read-ahead
 			// does not fetch filter columns past the point the checks stop.
 			if w.coalescer != nil && i >= planned {
 				planned = min(len(rgList), i+max(2, 2*skipped+1)-len(kept))
-				w.coalescer.plan(w.ParquetReader().MetaData(), rf.Cols, rgList[i:planned])
+				w.coalescer.plan(meta, rf.Cols, rgList[i:planned])
 			}
-			if match, dense, err = rowGroupMatches(ctx, fr, rf, rg); err != nil {
-				return nil, err
+			if byRange && rangeReadable(meta, cols, rg) {
+				r, dense, err = matchingRanges(ctx, fr, rf, rg)
+				match = len(r) > 0
+			} else {
+				match, dense, err = rowGroupMatches(ctx, fr, rf, rg)
+			}
+			if err != nil {
+				return nil, nil, err
 			}
 		}
 		if !match {
 			continue
 		}
+		if len(r) > 1 || r[0].End-r[0].Start < numRows {
+			narrowed++
+		}
 		if survivors != nil {
-			(*survivors)[len(kept)] = (*survivors)[i]
+			for _, rr := range r {
+				*survivors = append(*survivors, RowGroupSpan{FirstRowPos: spans[i].FirstRowPos + rr.Start, NumRows: rr.End - rr.Start})
+			}
 		}
 		kept = append(kept, rg)
+		ranges = append(ranges, r)
 	}
-	if survivors != nil {
-		*survivors = (*survivors)[:len(kept)]
+	if narrowed == 0 {
+		ranges = nil
 	}
 
-	return kept, nil
+	return kept, ranges, nil
 }
 
 // rowGroupMatches reports whether any row of group rg matches rf, and whether

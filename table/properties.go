@@ -153,6 +153,12 @@ const (
 	ParquetCoalesceReadsKey     = internal.ParquetCoalesceReadsKey
 	ParquetCoalesceReadsDefault = internal.ParquetCoalesceReadsDefault
 
+	// ParquetLateMaterializationKey reads, from each row group the row filter
+	// checks, only the batches where it matches. It applies when the projected
+	// columns are flat and have a page index. WithOptions overrides it per scan.
+	ParquetLateMaterializationKey     = internal.ParquetLateMaterializationKey
+	ParquetLateMaterializationDefault = internal.ParquetLateMaterializationDefault
+
 	ManifestMergeEnabledKey     = "commit.manifest-merge.enabled"
 	ManifestMergeEnabledDefault = false
 
