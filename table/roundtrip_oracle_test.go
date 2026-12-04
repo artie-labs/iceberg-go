@@ -619,8 +619,8 @@ func decodeRows(b []byte) ([]map[string]any, error) {
 	return rows, err
 }
 
-func goScan(ctx context.Context, tbl *table.Table) ([]map[string]any, error) {
-	arrTbl, err := tbl.Scan().ToArrowTable(ctx)
+func goScan(ctx context.Context, tbl *table.Table, opts ...table.ScanOption) ([]map[string]any, error) {
+	arrTbl, err := tbl.Scan(opts...).ToArrowTable(ctx)
 	if err != nil {
 		return nil, err
 	}

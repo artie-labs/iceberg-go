@@ -519,6 +519,28 @@ func TestComputeStatsPlanMetricsModes(t *testing.T) {
 	}
 }
 
+func TestComputeStatsPlanTruncatesFixed(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "fixed", Type: iceberg.MustFixedTypeOf(8)},
+		iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.UUID},
+	)
+	for _, tt := range []struct {
+		name     string
+		props    iceberg.Properties
+		expected internal.MetricsMode
+	}{
+		{name: "default", expected: internal.MetricsMode{Typ: internal.MetricModeTruncate, Len: 16}},
+		{name: "truncate(2)", props: iceberg.Properties{DefaultWriteMetricsModeKey: "truncate(2)"}, expected: internal.MetricsMode{Typ: internal.MetricModeTruncate, Len: 2}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := computeStatsPlan(schema, tt.props)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, plan[1].Mode)
+			assert.Equal(t, internal.MetricsMode{Typ: internal.MetricModeFull}, plan[2].Mode)
+		})
+	}
+}
+
 func TestComputeStatsPlanInvalidModes(t *testing.T) {
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "text", Type: iceberg.PrimitiveTypes.String},

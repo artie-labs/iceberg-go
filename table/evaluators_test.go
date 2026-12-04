@@ -3655,3 +3655,42 @@ func TestCmpRawBoundMatchesLiteralPath(t *testing.T) {
 		assert.False(t, ok)
 	})
 }
+
+func TestMetricsEvaluatorsShortFixedBounds(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "f", Type: iceberg.MustFixedTypeOf(4), Required: true},
+	)
+	file := &mockDataFile{
+		count:       10,
+		valueCounts: map[int]int64{1: 10},
+		nullCounts:  map[int]int64{1: 0},
+		lowerBounds: map[int][]byte{1: {1, 2}},
+		upperBounds: map[int][]byte{1: {1, 3}},
+	}
+
+	for _, tt := range []struct {
+		name string
+		expr iceberg.BooleanExpression
+		keep bool
+	}{
+		{"equal within bounds", iceberg.EqualTo(iceberg.Reference("f"), []byte{1, 2, 9, 9}), true},
+		{"equal above upper", iceberg.EqualTo(iceberg.Reference("f"), []byte{1, 3, 0, 1}), false},
+		{"greater than upper", iceberg.GreaterThan(iceberg.Reference("f"), []byte{1, 3, 0, 0}), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eval, err := newInclusiveMetricsEvaluator(schema, tt.expr, true, true)
+			require.NoError(t, err)
+			keep, err := eval(file)
+			require.NoError(t, err)
+			assert.Equal(t, tt.keep, keep)
+		})
+	}
+
+	t.Run("strict equal", func(t *testing.T) {
+		eval, err := newStrictMetricsEvaluator(schema, iceberg.EqualTo(iceberg.Reference("f"), []byte{1, 2, 0, 0}), true, true)
+		require.NoError(t, err)
+		mustMatch, err := eval(file)
+		require.NoError(t, err)
+		assert.False(t, mustMatch)
+	})
+}
