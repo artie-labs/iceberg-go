@@ -453,10 +453,10 @@ func TestMatchDVToData_NilDVSequenceNumber(t *testing.T) {
 	snapshotID := int64(1)
 
 	tests := []struct {
-		name     string
-		dvSeq    *int64 // nil → unset, SequenceNum reports -1
-		dataSeq  *int64 // nil → unset
-		wantErr  bool
+		name    string
+		dvSeq   *int64 // nil → unset, SequenceNum reports -1
+		dataSeq *int64 // nil → unset
+		wantErr bool
 	}{
 		{"unset DV seq, real data seq applies", nil, new(int64(7)), false},
 		{"unset data seq, known DV seq applies", new(int64(4)), nil, false},
