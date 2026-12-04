@@ -455,11 +455,11 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 
 	manifestResults := make([][]iceberg.ManifestFile, len(manifestList))
 	scanResults := make([]overwriteManifestScan, len(manifestList))
-	scanPhase := func(content iceberg.ManifestContent, minDataSeq int64) error {
+	scanPhase := func(data bool, minDataSeq int64) error {
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(min(of.manifestWorkerCount(), len(manifestList)))
 		for index, manifest := range manifestList {
-			if manifest.ManifestContent() == content {
+			if (manifest.ManifestContent() == iceberg.ManifestContentData) == data {
 				g.Go(func() error {
 					var err error
 					scanResults[index], manifestResults[index], err = of.filterManifest(gctx, manifest, minDataSeq)
@@ -473,9 +473,9 @@ func (of *overwriteFiles) filterAndRewriteParentManifests(
 	}
 
 	// Data manifests go first: the surviving data decides which deletes still apply.
-	err = scanPhase(iceberg.ManifestContentData, 0)
+	err = scanPhase(true, 0)
 	if err == nil {
-		err = scanPhase(iceberg.ManifestContentDeletes, of.minLiveDataSeq(scanResults))
+		err = scanPhase(false, of.minLiveDataSeq(scanResults))
 	}
 	if err != nil {
 		if cleanupErr := of.cleanupFilteredManifests(context.WithoutCancel(ctx), manifestList, manifestResults); cleanupErr != nil {
