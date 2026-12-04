@@ -170,7 +170,11 @@ func (s *SparkIntegrationTestSuite) TestPartitionOracle() {
 		s.T().Skip("set PARTITION_ORACLE_SEEDS (e.g. 1,2,3,4) to run the partition oracle")
 	}
 	for str := range strings.SplitSeq(env, ",") {
-		seed, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
+		str = strings.TrimSpace(str)
+		if str == "" {
+			continue
+		}
+		seed, err := strconv.ParseInt(str, 10, 64)
 		s.Require().NoError(err)
 		s.Run(fmt.Sprintf("seed=%d", seed), func() {
 			e := &oracleEnv{t: s.T(), ctx: s.ctx, cat: s.cat, ns: "default"}
@@ -221,7 +225,7 @@ func (e *oracleEnv) runPartitionOracle(seed int64) string {
 		{SourceIDs: []int{2}, Transform: iceberg.BucketTransform{NumBuckets: 1 + o.rng.Intn(16)}},
 		{SourceIDs: []int{3}, Transform: iceberg.TruncateTransform{Width: width}},
 	}
-	if i := 1 + o.rng.Intn(len(o.cols)-1); o.cols[i].typ != iceberg.PrimitiveTypes.TimestampTz && o.rng.Intn(2) == 0 {
+	if i := 1 + o.rng.Intn(len(o.cols)-1); o.rng.Intn(2) == 0 {
 		parts = append(parts, iceberg.PartitionField{SourceIDs: []int{i + 1}, Transform: iceberg.IdentityTransform{}})
 	}
 	var conds []string
