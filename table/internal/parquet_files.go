@@ -1666,10 +1666,6 @@ func (s *decAsIntAgg[T]) MinAsBytes() ([]byte, error) {
 		Val:   decimal128.FromI64(int64(s.curMin.Value())),
 		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
 	})
-	if s.truncLen > 0 {
-		return s.toBytes((&iceberg.TruncateTransform{Width: s.truncLen}).
-			Apply(iceberg.Optional[iceberg.Literal]{Valid: true, Val: lit}).Val)
-	}
 
 	return s.toBytes(lit)
 }
@@ -1683,11 +1679,8 @@ func (s *decAsIntAgg[T]) MaxAsBytes() ([]byte, error) {
 		Val:   decimal128.FromI64(int64(s.curMax.Value())),
 		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
 	})
-	if s.truncLen <= 0 {
-		return s.toBytes(lit)
-	}
 
-	return nil, fmt.Errorf("%s cannot be truncated for upper bound", s.primitiveType)
+	return s.toBytes(lit)
 }
 
 type wrappedBinaryStats struct {
