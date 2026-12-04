@@ -65,8 +65,24 @@ func (t *Transaction) dynamicOverwriteSpec() (*iceberg.PartitionSpec, error) {
 	if err := checkNoUnknownTransform(spec); err != nil {
 		return nil, err
 	}
+	if err := checkNoPromotedDatePartition(meta.schemaList, meta.CurrentSchema(), *spec); err != nil {
+		return nil, err
+	}
 
 	return spec, nil
+}
+
+// checkNoPromotedDatePartition rejects identity and bucket partitions of a
+// date column promoted to timestamp. Old files store days and new files store
+// timestamps, so equal partitions get different keys and old files would
+// survive the overwrite.
+func checkNoPromotedDatePartition(schemas []*iceberg.Schema, schema *iceberg.Schema, spec iceberg.PartitionSpec) error {
+	for id := range promotedDateSourceFields(schemas, schema, spec) {
+		return fmt.Errorf("%w: dynamic partition overwrite on partition field %d, whose source was promoted from date to timestamp",
+			ErrInvalidOperation, id)
+	}
+
+	return nil
 }
 
 // dynamicOverwriteManifestCandidates uses partition summaries to select the
@@ -163,6 +179,13 @@ func validateDynamicOverwriteConflicts(
 ) error {
 	if cc == nil || len(cc.concurrent) == 0 {
 		return nil
+	}
+	if cc.current != nil {
+		if spec := cc.current.PartitionSpecByID(specID); spec != nil {
+			if err := checkNoPromotedDatePartition(cc.current.Schemas(), cc.current.CurrentSchema(), *spec); err != nil {
+				return err
+			}
+		}
 	}
 	for _, snapshot := range cc.concurrent {
 		manifests, err := cc.manifestsFor(snapshot)

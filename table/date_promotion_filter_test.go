@@ -272,6 +272,40 @@ func TestTimestampFilterOnPartitionedDatePromotedTable(t *testing.T) {
 					require.ErrorIs(t, err, table.ErrConflictingDataFiles)
 				})
 
+				// Identity and bucket values change with the promotion, so old
+				// date files can't be matched to the overwritten partitions.
+				keysChange := tr.name != "day"
+
+				t.Run("dynamic partition overwrite", func(t *testing.T) {
+					tbl := newDatePromotedTable(t, &spec, target.typ, files...)
+					rdr := rowsReader(t, tbl, `[{"id": 5, "d": "2024-01-01T00:00:00"}]`)
+					defer rdr.Release()
+					tbl, err := tbl.DynamicPartitionOverwrite(t.Context(), rdr, nil)
+					if keysChange {
+						require.ErrorIs(t, err, table.ErrInvalidOperation)
+
+						return
+					}
+					require.NoError(t, err)
+					assert.Equal(t, []int64{2, 3, 5}, filteredIDs(t, tbl, iceberg.AlwaysTrue{}))
+				})
+
+				t.Run("dynamic partition overwrite conflicts with a file written after a concurrent promotion", func(t *testing.T) {
+					tbl := newDateTable(t, &spec, nil, `[{"id": 1, "d": 19723}]`)
+					tx := tbl.NewTransaction()
+					rdr := rowsReader(t, tbl, `[{"id": 5, "d": 19723}]`)
+					defer rdr.Release()
+					require.NoError(t, tx.DynamicPartitionOverwrite(t.Context(), rdr, nil))
+					appendRows(t, promoteDate(t, tbl, target.typ), `[{"id": 2, "d": "2024-01-01T00:00:00"}]`)
+					_, err := tx.Commit(t.Context())
+					if keysChange {
+						require.ErrorIs(t, err, table.ErrInvalidOperation)
+
+						return
+					}
+					require.ErrorIs(t, err, table.ErrConflictingDataFiles)
+				})
+
 				t.Run("delete after the promotion conflicts with a date file from an append started before it", func(t *testing.T) {
 					tbl := newDateTable(t, &spec, nil, `[{"id": 1, "d": 19723}]`)
 					appendTx := tbl.NewTransaction()

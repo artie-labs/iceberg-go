@@ -877,7 +877,7 @@ func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema,
 		spec:          *spec,
 		schema:        schema,
 		caseSensitive: caseSensitive,
-		skip:          promotedDateSourceFields(meta, schema, *spec),
+		skip:          promotedDateSourceFields(meta.Schemas(), schema, *spec),
 	}}
 
 	return project.Project(rowFilter)
@@ -888,7 +888,7 @@ func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema,
 // promotion (identity, bucket). Their partition values mix days from older
 // files with timestamps from newer ones, so they cannot prune or simplify.
 // Hour cannot apply to a date, so its values all come after the promotion.
-func promotedDateSourceFields(meta Metadata, schema *iceberg.Schema, spec iceberg.PartitionSpec) map[int]struct{} {
+func promotedDateSourceFields(schemas []*iceberg.Schema, schema *iceberg.Schema, spec iceberg.PartitionSpec) map[int]struct{} {
 	var skip map[int]struct{}
 	for _, f := range spec.Fields() {
 		switch f.Transform.(type) {
@@ -904,7 +904,7 @@ func promotedDateSourceFields(meta Metadata, schema *iceberg.Schema, spec iceber
 		default:
 			continue
 		}
-		wasDate := slices.ContainsFunc(meta.Schemas(), func(s *iceberg.Schema) bool {
+		wasDate := slices.ContainsFunc(schemas, func(s *iceberg.Schema) bool {
 			old, ok := s.FindTypeByID(f.FirstSourceID())
 
 			return ok && old.Equals(iceberg.PrimitiveTypes.Date)

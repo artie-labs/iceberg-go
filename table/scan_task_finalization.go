@@ -64,7 +64,7 @@ func (scan *Scan) finalizePlannedTasks(
 			}
 
 			return newPartitionResidualEvaluator(schema, spec, boundRowFilter, scan.caseSensitive,
-				promotedDateSourceFields(scan.metadata, schema, *spec))
+				promotedDateSourceFields(scan.metadata.Schemas(), schema, *spec))
 		})
 	}
 

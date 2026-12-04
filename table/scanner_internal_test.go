@@ -2572,7 +2572,7 @@ func TestPromotedDateSourceFields(t *testing.T) {
 			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 				SourceIDs: []int{1}, FieldID: 1000, Name: "p", Transform: tt.transform,
 			})
-			assert.Equal(t, tt.want, promotedDateSourceFields(tt.meta, tt.meta.CurrentSchema(), spec))
+			assert.Equal(t, tt.want, promotedDateSourceFields(tt.meta.Schemas(), tt.meta.CurrentSchema(), spec))
 		})
 	}
 }
