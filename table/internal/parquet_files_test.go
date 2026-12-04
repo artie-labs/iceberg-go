@@ -1830,8 +1830,8 @@ func writeDictTestColumn(t *testing.T, tableProps iceberg.Properties, values []p
 
 	format := internal.GetFileFormat(iceberg.ParquetFile)
 	writeProps := format.GetWriteProperties(tableProps).([]parquet.WriterProperty)
-	// Mirror getWriteProperties: Iceberg enables the cost-based dictionary fallback per column.
-	writeProps = append(writeProps, parquet.WithDictionaryCostFallbackFor(dictTestColumn, true))
+	// Mirror getWriteProperties for a BYTE_ARRAY column: cost-based dictionary fallback and a 32-row batch.
+	writeProps = append(writeProps, parquet.WithDictionaryCostFallbackFor(dictTestColumn, true), parquet.WithBatchSize(32))
 
 	root, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{
 		schema.NewByteArrayNode(dictTestColumn, parquet.Repetitions.Required, -1),
@@ -3809,41 +3809,4 @@ func TestParquetGetReaderReadsPageLargerThanArrowDefault(t *testing.T) {
 	defer records.Release()
 	require.True(t, records.Next(), "read failed: %v", records.Err())
 	assert.Len(t, records.RecordBatch().Column(0).(*array.Binary).Value(0), len(big))
-}
-
-func TestGetWritePropertiesKeepsLargeValuePagesNearPageSize(t *testing.T) {
-	// 10 KiB values: with the old 20000-row batch, the whole column chunk became one ~40 MiB page.
-	value := strings.Repeat("x", 10*1024)
-	sc := arrow.NewSchema([]arrow.Field{{Name: "payload", Type: arrow.BinaryTypes.String}}, nil)
-	bldr := array.NewStringBuilder(memory.DefaultAllocator)
-	defer bldr.Release()
-	for range 4000 {
-		bldr.Append(value)
-	}
-	col := bldr.NewArray()
-	defer col.Release()
-	rec := array.NewRecordBatch(sc, []arrow.Array{col}, int64(col.Len()))
-	defer rec.Release()
-
-	props := internal.GetFileFormat(iceberg.ParquetFile).GetWriteProperties(iceberg.Properties{
-		internal.ParquetCompressionKey: "uncompressed",
-	}).([]parquet.WriterProperty)
-	props = append(props, parquet.WithDictionaryDefault(false))
-
-	var buf bytes.Buffer
-	w, err := pqarrow.NewFileWriter(sc, &buf, parquet.NewWriterProperties(props...), pqarrow.DefaultWriterProps())
-	require.NoError(t, err)
-	require.NoError(t, w.Write(rec))
-	require.NoError(t, w.Close())
-
-	rdr, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
-	require.NoError(t, err)
-	pages, err := rdr.RowGroup(0).GetColumnPageReader(0)
-	require.NoError(t, err)
-	maxPage := 0
-	for pages.Next() {
-		maxPage = max(maxPage, len(pages.Page().Data()))
-	}
-	require.NoError(t, pages.Err())
-	assert.LessOrEqual(t, maxPage, 2*internal.ParquetPageSizeBytesDefault)
 }

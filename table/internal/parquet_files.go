@@ -310,9 +310,13 @@ func ResolveParquetStatsColumnPaths(props iceberg.Properties, tableSchema, fileS
 	return mapped
 }
 
-// maxWriteBatchRows caps arrow-go's write batch. 32 rows costs about 4% write time on narrow tables, and keeps
-// pages at 1 MiB for values up to 32 KiB.
-const maxWriteBatchRows = 32
+// arrow-go checks the page size only between write batches, so a page can grow to batch size × value size.
+// Schemas with only small fixed-width columns use arrow-go's default batch; others use 32 rows, which keeps
+// pages at 1 MiB for values up to 32 KiB. write.parquet.page-row-limit caps both.
+const (
+	maxWriteBatchRows           = 32
+	maxFixedWidthWriteBatchRows = 1024
+)
 
 func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 	pageVersion := props.Get(ParquetPageVersionKey, ParquetPageVersionDefault)
@@ -334,10 +338,9 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		parquet.WithDataPageSize(int64(props.GetInt(ParquetPageSizeBytesKey,
 			ParquetPageSizeBytesDefault))),
 		parquet.WithDataPageVersion(dpVersion),
-		// arrow-go checks the page size only between write batches, so a page can grow to batch size × value size.
-		// A small batch keeps pages near write.parquet.page-size-bytes when values are large.
+		// NewFileWriter lowers this to maxWriteBatchRows unless every column is small and fixed-width.
 		parquet.WithBatchSize(int64(min(props.GetInt(ParquetPageRowLimitKey, ParquetPageRowLimitDefault),
-			maxWriteBatchRows))),
+			maxFixedWidthWriteBatchRows))),
 		parquet.WithDictionaryPageSizeLimit(int64(props.GetInt(ParquetDictSizeBytesKey,
 			ParquetDictSizeBytesDefault))),
 	}
@@ -865,7 +868,33 @@ func getWriteProperties(writeProps any, arrowSchema *arrow.Schema, arrProps pqar
 	}
 	wp = append(wp, costFallback...)
 
-	return parquet.NewWriterProperties(wp...), nil
+	props := parquet.NewWriterProperties(wp...)
+	if props.WriteBatchSize() > maxWriteBatchRows && !smallFixedWidthColumns(arrowSchema) {
+		props = parquet.NewWriterProperties(append(wp, parquet.WithBatchSize(maxWriteBatchRows))...)
+	}
+
+	return props, nil
+}
+
+// smallFixedWidthColumns reports whether every column is a flat fixed-width type of at most 32 bytes.
+func smallFixedWidthColumns(sc *arrow.Schema) bool {
+	for _, f := range sc.Fields() {
+		dt := f.Type
+		if ext, ok := dt.(arrow.ExtensionType); ok {
+			dt = ext.StorageType()
+		}
+		if d, ok := dt.(*arrow.DictionaryType); ok {
+			dt = d.ValueType
+		}
+		if r, ok := dt.(*arrow.RunEndEncodedType); ok {
+			dt = r.Encoded()
+		}
+		if fw, ok := dt.(arrow.FixedWidthDataType); !ok || fw.BitWidth() > 256 {
+			return false
+		}
+	}
+
+	return true
 }
 
 // dictCostFallbackProps returns a WithDictionaryCostFallbackFor(true) property per leaf, walking the arrow schema directly (extensions unwrapped) and falling back to pqarrow.ToParquet for list/map schemas.
