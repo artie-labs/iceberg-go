@@ -20,7 +20,10 @@ name: artie-release
 
 # Tags artie/v0.8.0 HEAD as the next v0.8.N patch release when it moved since
 # the last tag and the latest push run of every workflow in REQUIRED passed on
-# it. Runs before the nightly downstream upgrade.
+# it. If HEAD is already tagged but has no GitHub release, it creates the
+# release under the same CI check. A failed run exits non-zero; an unfinished
+# one exits zero and retries next night. Runs before the nightly downstream
+# upgrade.
 on:
   schedule:
     - cron: '30 4 * * *'
@@ -58,48 +61,66 @@ jobs:
     - name: Tag the next patch release
       run: |
         sha=$(git rev-parse HEAD)
-        prev=$(git tag --merged HEAD -l 'v0.8.*' | grep -E '^v0\.8\.[0-9]+$' | sort -V | tail -1 || true)
+        tags=$(git tag --merged HEAD -l 'v0.8.*' | grep -E '^v0\.8\.[0-9]+$' | sort -V || true)
+        prev=$(tail -1 <<<"$tags")
         if [ -z "$prev" ]; then
-          echo "No v0.8.N tag is reachable from $sha"
+          echo "::error::No v0.8.N tag is reachable from $sha"
           exit 1
         fi
         if [ "$(git rev-parse "$prev^{commit}")" = "$sha" ]; then
-          echo "HEAD $sha is already $prev"
           # A failed earlier run may have pushed the tag but not the release.
-          if ! gh release view "$prev" --repo "$REPO" > /dev/null 2>&1; then
-            git log --oneline -1 "$sha" > "$RUNNER_TEMP/notes.md"
-            gh release create "$prev" --repo "$REPO" --verify-tag --title "$prev" --notes-file "$RUNNER_TEMP/notes.md"
-            echo "Created the missing release for $prev"
+          if gh release view "$prev" --repo "$REPO" > /dev/null 2>&1; then
+            echo "HEAD $sha is already released as $prev"
+            exit 0
           fi
-          exit 0
+          tag=$prev
+          base=$(tail -2 <<<"$tags" | head -1)
+          [ "$base" = "$prev" ] && base=
+          echo "HEAD $sha is tagged $prev but has no release"
+        else
+          tag="v0.8.$(( ${prev##*.} + 1 ))"
+          base=$prev
         fi
 
-        # The latest push run of each workflow on HEAD. A missing or unfinished
-        # run means CI has not passed yet.
+        # The latest push run of each workflow on HEAD must have passed before
+        # anything is released, a missing release of an existing tag included.
         runs=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&event=push&per_page=100" \
           --jq '.workflow_runs | group_by(.name)[] | max_by(.run_number) | "\(.name) \(.status) \(.conclusion)"')
         echo "$runs"
-        missing=
+        failed=
+        pending=
         for wf in $REQUIRED; do
-          if [ "$(grep "^$wf " <<<"$runs" || true)" != "$wf completed success" ]; then
-            missing="$missing $wf"
+          read -r _ status conclusion <<<"$(grep "^$wf " <<<"$runs" || true)"
+          if [ "$status" != completed ]; then
+            pending="$pending $wf"
+          elif [ "$conclusion" != success ]; then
+            failed="$failed $wf"
           fi
         done
-        if [ -n "$missing" ]; then
-          echo "Not releasing $sha: no successful push run yet for:$missing"
+        if [ -n "$failed" ]; then
+          echo "::error::Not releasing $sha as $tag: the latest push run failed for:$failed"
+          exit 1
+        fi
+        if [ -n "$pending" ]; then
+          echo "::notice::Not releasing $sha as $tag yet: no finished push run for:$pending"
           exit 0
         fi
 
-        next="v0.8.$(( ${prev##*.} + 1 ))"
-        if gh api "repos/$REPO/git/matching-refs/tags/$next" --jq '.[].ref' | grep -qx "refs/tags/$next"; then
-          echo "Tag $next already exists but is not reachable from $sha: fix the tags by hand"
-          exit 1
-        fi
         notes=$RUNNER_TEMP/notes.md
-        git log --oneline "$prev..$sha" > "$notes"
+        if [ -n "$base" ]; then
+          git log --oneline "$base..$sha" > "$notes"
+        else
+          git log --oneline -1 "$sha" > "$notes"
+        fi
         cat "$notes"
-        tag_sha=$(gh api "repos/$REPO/git/tags" -f tag="$next" -f object="$sha" -f type=commit \
-          -F message=@"$notes" --jq .sha)
-        gh api "repos/$REPO/git/refs" -f ref="refs/tags/$next" -f sha="$tag_sha" > /dev/null
-        gh release create "$next" --repo "$REPO" --verify-tag --title "$next" --notes-file "$notes"
-        echo "Released $next at $sha"
+        if [ "$tag" != "$prev" ]; then
+          if gh api "repos/$REPO/git/matching-refs/tags/$tag" --jq '.[].ref' | grep -qx "refs/tags/$tag"; then
+            echo "::error::Tag $tag already exists but is not reachable from $sha: fix the tags by hand"
+            exit 1
+          fi
+          tag_sha=$(gh api "repos/$REPO/git/tags" -f tag="$tag" -f object="$sha" -f type=commit \
+            -F message=@"$notes" --jq .sha)
+          gh api "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$tag_sha" > /dev/null
+        fi
+        gh release create "$tag" --repo "$REPO" --verify-tag --title "$tag" --notes-file "$notes"
+        echo "Released $tag at $sha"
