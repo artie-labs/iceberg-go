@@ -3287,6 +3287,44 @@ func TestManifestRoundTripFixedPartitions(t *testing.T) {
 	}
 }
 
+func TestReadManifestLegacyDecimalFixedName(t *testing.T) {
+	schema := NewSchema(0, NestedField{ID: 1, Name: "price", Type: MustDecimalTypeOf(10, 2)})
+	spec := NewPartitionSpecID(1, PartitionField{FieldID: 1000, SourceIDs: []int{1}, Name: "price", Transform: IdentityTransform{}})
+	want := DecimalLiteral{Val: decimal128.FromI64(-1), Scale: 2}
+	dfb, err := NewDataFileBuilder(spec, EntryContentData, "s3://bucket/t/data/a.parquet", ParquetFile,
+		map[int]any{1000: Decimal(want)}, nil, nil, 1, 1024)
+	require.NoError(t, err)
+	snapshotID, seqNum := int64(1234), int64(1)
+	entry := NewManifestEntry(EntryStatusADDED, &snapshotID, &seqNum, &seqNum, dfb.Build())
+
+	var buf bytes.Buffer
+	file, err := WriteManifest("s3://bucket/t/metadata/m.avro", &buf, 2, spec, schema, snapshotID, []ManifestEntry{entry})
+	require.NoError(t, err)
+
+	// Older writers named every decimal fixed "fixed"; pad with JSON spaces to keep the header length.
+	legacy := bytes.Replace(buf.Bytes(), []byte(`"name":"decimal_10_2"`), []byte(`"name":"fixed"       `), 1)
+	require.NotEqual(t, buf.Bytes(), legacy)
+
+	t.Run("ReadManifest", func(t *testing.T) {
+		entries, err := ReadManifest(file, bytes.NewReader(legacy), false)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		got, ok := entries[0].DataFile().Partition()[1000].(DecimalLiteral)
+		require.True(t, ok)
+		require.True(t, got.Equals(want))
+	})
+
+	t.Run("projection reader", func(t *testing.T) {
+		rdr, err := NewManifestReaderWithProjection(file, bytes.NewReader(legacy), ManifestEntryProjection{IncludePruningStats: true})
+		require.NoError(t, err)
+		e, err := rdr.ReadEntry()
+		require.NoError(t, err)
+		got, ok := e.DataFile().Partition()[1000].(DecimalLiteral)
+		require.True(t, ok)
+		require.True(t, got.Equals(want))
+	})
+}
+
 func TestManifests(t *testing.T) {
 	suite.Run(t, new(ManifestTestSuite))
 }
