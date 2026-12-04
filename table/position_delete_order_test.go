@@ -222,3 +222,109 @@ func TestMergeOnReadDeleteWritesSortedPositionDeletes(t *testing.T) {
 	require.Equal(t, []string{tasks[0].File.FilePath(), tasks[1].File.FilePath(), tasks[2].File.FilePath()}, paths)
 	require.Equal(t, []string{"0", "0", "0"}, positions)
 }
+
+func TestPositionDeleteRecordsOpenNextFileWhileWaitingForCredit(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 4
+		numWorkers  = 4
+	)
+
+	for _, tc := range []struct {
+		name     string
+		filter   iceberg.BooleanExpression
+		wantRows int64
+	}{
+		{name: "matching rows", filter: iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(0)), wantRows: files * rowsPerFile},
+		{name: "dropped files", filter: iceberg.AlwaysFalse{}, wantRows: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := filepath.ToSlash(t.TempDir())
+				gateIO := &reorderGateIO{}
+				tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+				gateIO.arm(tasks[0].File.FilePath(), nil)
+				dataFiles := make([]iceberg.DataFile, len(tasks))
+				for i, task := range tasks {
+					dataFiles[i] = task.File
+				}
+
+				records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil,
+					tc.filter, true, numWorkers, nil)
+				require.NoError(t, err)
+				done := countRows(records)
+
+				synctest.Wait()
+				// Task 0, plus on each other worker the file it read and the
+				// next one it opened while it waits for its turn.
+				if got, want := gateIO.opens(), 2*numWorkers-1; got != want {
+					t.Errorf("%d files opened while task 0 was gated, want %d", got, want)
+				}
+				gateIO.release()
+				result := <-done
+				require.NoError(t, result.err)
+				require.Equal(t, tc.wantRows, result.rows)
+			})
+		})
+	}
+}
+
+func TestPositionDeleteRecordsTailFilesWithoutMatchesKeepExactPositions(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 4
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		dataFiles := make([]iceberg.DataFile, len(tasks))
+		var want []string
+		for i, task := range tasks {
+			dataFiles[i] = task.File
+			if i >= files-numWorkers && i < files-1 {
+				continue
+			}
+			for pos := range rowsPerFile {
+				want = append(want, task.File.FilePath()+":"+strconv.Itoa(pos))
+			}
+		}
+		// Files files-numWorkers..files-2 hold no matching ids.
+		filter := iceberg.NewOr(
+			iceberg.LessThan(iceberg.Reference("id"), int64((files-numWorkers)*rowsPerFile)),
+			iceberg.GreaterThanEqual(iceberg.Reference("id"), int64((files-1)*rowsPerFile)))
+
+		records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil,
+			filter, true, numWorkers, nil)
+		require.NoError(t, err)
+		type result struct {
+			deletes []string
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			var got result
+			for rec, err := range records {
+				if err != nil {
+					got.err = err
+
+					break
+				}
+				for i := range int(rec.NumRows()) {
+					got.deletes = append(got.deletes, rec.Column(0).ValueStr(i)+":"+rec.Column(1).ValueStr(i))
+				}
+				rec.Release()
+			}
+			done <- got
+		}()
+
+		synctest.Wait()
+		gateIO.release()
+		got := <-done
+		require.NoError(t, got.err)
+		require.Equal(t, want, got.deletes)
+	})
+}
