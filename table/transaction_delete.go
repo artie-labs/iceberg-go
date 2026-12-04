@@ -173,7 +173,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	removed := slices.Clip(filesToDelete)
 	removed = append(removed, rewrittenRemoved...)
 	if len(removed) > 0 {
-		t.addValidator(rewriteValidator(removed))
+		t.addValidator(rewriteValidator(removed, nil))
 	}
 
 	return updater, wfs, nil

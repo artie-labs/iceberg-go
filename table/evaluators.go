@@ -106,7 +106,7 @@ func (m *manifestEvalVisitor) Eval(manifest iceberg.ManifestFile) (bool, error) 
 	}
 
 	result, err := iceberg.VisitExprEvaluator(ev.partitionFilter, &ev)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightMatch, nil
 	}
 
@@ -806,6 +806,8 @@ type projectionEvaluator struct {
 	spec          iceberg.PartitionSpec
 	schema        *iceberg.Schema
 	caseSensitive bool
+	// skip holds partition field IDs that must not be projected.
+	skip map[int]struct{}
 }
 
 func (*projectionEvaluator) VisitTrue() iceberg.BooleanExpression  { return iceberg.AlwaysTrue{} }
@@ -852,6 +854,9 @@ func (p *inclusiveProjection) VisitBound(pred iceberg.BoundPredicate) iceberg.Bo
 			// Historical malformed fields remain readable, but their unary
 			// transform semantics are unknown. Do not let them prune manifests or
 			// files based on a projection that assumes only the first source.
+			continue
+		}
+		if _, ok := p.skip[part.FieldID]; ok {
 			continue
 		}
 
@@ -1130,7 +1135,7 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 	}
 
 	result, err := iceberg.VisitExprEvaluator(m.expr, m)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightMatch, nil
 	}
 
@@ -1234,7 +1239,7 @@ func (m *inclusiveMetricsEval) eval(file iceberg.DataFile, fieldIDs []int) (bool
 	*ev = inclusiveMetricsEval{}
 	inclusiveMetricsEvalPool.Put(ev)
 	iceberginternal.ReleaseStatsScratch(scratch)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightMatch, nil
 	}
 
@@ -1980,7 +1985,7 @@ func (m *strictMetricsEval) Eval(file iceberg.DataFile) (bool, error) {
 	ev.valueCounts, ev.nullCounts, ev.nanCounts, ev.lowerBounds, ev.upperBounds = dataFileStats(file)
 
 	result, err := iceberg.VisitExprEvaluator(m.expr, &ev)
-	if errors.Is(err, iceberg.ErrInvalidFixedLength) {
+	if errors.Is(err, iceberg.ErrInvalidFixedLength) || errors.Is(err, iceberg.ErrBoundOutOfRange) {
 		return rowsMightNotMatch, nil
 	}
 

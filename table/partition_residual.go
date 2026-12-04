@@ -72,18 +72,21 @@ type partitionResidualBuilder struct {
 	spec            iceberg.PartitionSpec
 	partitionSchema *iceberg.Schema
 	caseSensitive   bool
+	skip            map[int]struct{}
 	hasProjection   bool
 	err             error
 }
 
 // newPartitionResidualEvaluator creates a Java-style residual evaluator for
 // one partition spec. The filter must already be bound to the scan schema.
-// Unsupported transforms and predicates simply keep the original predicate.
+// Unsupported transforms and predicates simply keep the original predicate,
+// as do partition fields in skip.
 func newPartitionResidualEvaluator(
 	schema *iceberg.Schema,
 	spec *iceberg.PartitionSpec,
 	filter iceberg.BooleanExpression,
 	caseSensitive bool,
+	skip map[int]struct{},
 ) (*partitionResidualEvaluator, error) {
 	if schema == nil || spec == nil || filter == nil {
 		return nil, nil
@@ -94,6 +97,7 @@ func newPartitionResidualEvaluator(
 		spec:            *spec,
 		partitionSchema: iceberg.NewSchema(0, partitionType.Fields()...),
 		caseSensitive:   caseSensitive,
+		skip:            skip,
 	}
 	root, err := iceberg.VisitExpr(filter, builder)
 	if err != nil {
@@ -165,6 +169,9 @@ func (b *partitionResidualBuilder) VisitBound(pred iceberg.BoundPredicate) *part
 		if part.HasMultipleSourcesForBuiltInTransform() {
 			// Do not simplify a row predicate from a historical field whose
 			// built-in transform has an unsupported number of sources.
+			continue
+		}
+		if _, ok := b.skip[part.FieldID]; ok {
 			continue
 		}
 

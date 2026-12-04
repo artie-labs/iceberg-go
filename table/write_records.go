@@ -128,7 +128,9 @@ func WithClusteredWrite() WriteRecordOption {
 // each rolling data writer's input channel. Every buffered batch is
 // retained in memory until its writer consumes it, so this bound times
 // the batch row count caps the memory a stalled writer can hold. The
-// default is 64 batches. A non-positive value is ignored.
+// default is 64 batches. A non-positive value is ignored. Queued batches
+// are also bounded by the write.max-queued-bytes table property, which is
+// shared by all partition writers of the write.
 func WithRecordBatchBufferSize(n int) WriteRecordOption {
 	return func(c *writeRecordConfig) {
 		if n > 0 {

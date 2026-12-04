@@ -42,8 +42,11 @@ import (
 //     is matched to a rewritten file via its referenced_data_file
 //     column, via equal file_path lower/upper bounds when that column
 //     is unset, or — when neither resolves a single path — via
-//     partition overlap with a rewritten file. Any concurrent equality
-//     delete is treated as a conflict.
+//     partition overlap with a rewritten file. A concurrent equality
+//     delete is a conflict unless [RewriteFiles.DataSequenceNumber] is
+//     set, every rewritten and added data file shares one spec, and the
+//     delete's data sequence number is greater. Such a delete applies to
+//     the added files as it did to the rewritten ones.
 //
 // Distributed compaction coordinators construct one [RewriteFiles] on
 // the leader transaction, feed worker outputs in via [RewriteFiles.ApplyResult],
@@ -175,6 +178,7 @@ func (r *RewriteFiles) AddDataFile(df iceberg.DataFile) *RewriteFiles {
 // file added by this rewrite. This is useful when replacement data files must
 // retain the applicability of delete files committed before the rewrite
 // snapshot.
+// Commit fails if seq is below the data sequence number of a rewritten file.
 func (r *RewriteFiles) DataSequenceNumber(seq int64) *RewriteFiles {
 	if r.err != nil {
 		return r

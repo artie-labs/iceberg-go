@@ -418,6 +418,64 @@ func (b *RoaringPositionBitmap) ContainsAllInRange(start, end uint64) bool {
 	return true
 }
 
+// CardinalityInRange returns the number of set positions in [start, end).
+func (b *RoaringPositionBitmap) CardinalityInRange(start, end uint64) uint64 {
+	var n uint64
+	for start < end {
+		base := start >> 32 << 32
+		lo, hi := start-base, min(end-base, uint64(1)<<32)
+		if bm := b.bitmaps[uint32(start>>32)]; bm != nil {
+			n += bm.CardinalityInRange(lo, hi)
+		}
+		start = base + hi
+	}
+
+	return n
+}
+
+// ForEachUnsetInRange calls fn, in order, with the offset from start of each
+// position in [start, end) that is not set. It does not allocate a mask, and
+// skips fully set blocks, so it suits ranges that are mostly set.
+func (b *RoaringPositionBitmap) ForEachUnsetInRange(start, end uint64, fn func(offset uint64)) {
+	const block = 1024
+	for from := start; from < end; {
+		base := from >> 32 << 32
+		lo, hi := from-base, min(end-base, uint64(1)<<32)
+		bm := b.bitmaps[uint32(from>>32)]
+		// roaring's UnsetIterator skips unset bits in bitmap containers, so
+		// walk the set positions and report the gaps.
+		var it roaring.IntIterator
+		if bm != nil {
+			it.Initialize(bm)
+		}
+		for blockLo := lo; blockLo < hi; blockLo += block {
+			blockHi := min(blockLo+block, hi)
+			next := blockLo
+			if bm != nil {
+				if bm.CardinalityInRange(blockLo, blockHi) == blockHi-blockLo {
+					continue
+				}
+				it.AdvanceIfNeeded(uint32(blockLo))
+				for it.HasNext() {
+					pos := uint64(it.PeekNext())
+					if pos >= blockHi {
+						break
+					}
+					it.Next()
+					for ; next < pos; next++ {
+						fn(base + next - start)
+					}
+					next = pos + 1
+				}
+			}
+			for ; next < blockHi; next++ {
+				fn(base + next - start)
+			}
+		}
+		from = base + hi
+	}
+}
+
 // KeepMaskForRange returns a bit-packed Arrow Boolean keep-mask for [start, end).
 // A nil result means the range contains no deletes. Only an affected range
 // allocates a mask, so a scan does not need one bit for every row in the file.

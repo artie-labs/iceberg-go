@@ -1,0 +1,125 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+
+name: artie-release
+
+# Tags artie/v0.8.0 HEAD as the next v0.8.N patch release when it moved since
+# the last tag and the latest push run of every workflow in REQUIRED passed on
+# it. If HEAD is already tagged but has no GitHub release, it creates the
+# release under the same CI check. A failed run exits non-zero; an unfinished
+# one exits zero and retries next night. Runs before the nightly downstream
+# upgrade.
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: Tag the next patch release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the tag and create the release
+      actions: read # read workflow runs on HEAD
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      # The workflows that run on push to artie/v0.8.0 and test the code.
+      REQUIRED: artie-go artie-integration artie-oracle
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: artie/v0.8.0
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Tag the next patch release
+      run: |
+        sha=$(git rev-parse HEAD)
+        tags=$(git tag --merged HEAD -l 'v0.8.*' | grep -E '^v0\.8\.[0-9]+$' | sort -V || true)
+        prev=$(tail -1 <<<"$tags")
+        if [ -z "$prev" ]; then
+          echo "::error::No v0.8.N tag is reachable from $sha"
+          exit 1
+        fi
+        if [ "$(git rev-parse "$prev^{commit}")" = "$sha" ]; then
+          # A failed earlier run may have pushed the tag but not the release.
+          if gh release view "$prev" --repo "$REPO" > /dev/null 2>&1; then
+            echo "HEAD $sha is already released as $prev"
+            exit 0
+          fi
+          tag=$prev
+          base=$(grep -vx "$prev" <<<"$tags" | tail -1 || true)
+          echo "HEAD $sha is tagged $prev but has no release"
+        else
+          tag="v0.8.$(( ${prev##*.} + 1 ))"
+          base=$prev
+        fi
+
+        # The latest push run of each workflow on HEAD must have passed before
+        # anything is released, a missing release of an existing tag included.
+        runs=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&event=push&per_page=100" \
+          --jq '.workflow_runs | group_by(.name)[] | max_by(.run_number) | "\(.name) \(.status) \(.conclusion)"')
+        echo "$runs"
+        failed=
+        pending=
+        for wf in $REQUIRED; do
+          read -r _ status conclusion <<<"$(grep "^$wf " <<<"$runs" || true)"
+          if [ "$status" != completed ]; then
+            pending="$pending $wf"
+          elif [ "$conclusion" != success ]; then
+            failed="$failed $wf"
+          fi
+        done
+        if [ -n "$failed" ]; then
+          echo "::error::Not releasing $sha as $tag: the latest push run failed for:$failed"
+          exit 1
+        fi
+        if [ -n "$pending" ]; then
+          echo "::notice::Not releasing $sha as $tag yet: no finished push run for:$pending"
+          exit 0
+        fi
+
+        notes=$RUNNER_TEMP/notes.md
+        if [ -n "$base" ]; then
+          git log --oneline "$base..$sha" > "$notes"
+        else
+          git log --oneline -1 "$sha" > "$notes"
+        fi
+        cat "$notes"
+        if [ "$tag" != "$prev" ]; then
+          if gh api "repos/$REPO/git/matching-refs/tags/$tag" --jq '.[].ref' | grep -qx "refs/tags/$tag"; then
+            echo "::error::Tag $tag already exists but is not reachable from $sha: fix the tags by hand"
+            exit 1
+          fi
+          tag_sha=$(gh api "repos/$REPO/git/tags" -f tag="$tag" -f object="$sha" -f type=commit \
+            -F message=@"$notes" --jq .sha)
+          gh api "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$tag_sha" > /dev/null
+        fi
+        gh release create "$tag" --repo "$REPO" --verify-tag --title "$tag" --notes-file "$notes"
+        echo "Released $tag at $sha"

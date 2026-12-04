@@ -165,6 +165,8 @@ const (
 	ParquetLateMaterializationKey     = internal.ParquetLateMaterializationKey
 	ParquetLateMaterializationDefault = internal.ParquetLateMaterializationDefault
 
+	// ManifestMergeEnabledKey merges data manifests on appends, overwrites,
+	// deletes, file replacements and row deltas. Delete manifests stay unmerged.
 	ManifestMergeEnabledKey     = "commit.manifest-merge.enabled"
 	ManifestMergeEnabledDefault = false
 
@@ -212,6 +214,12 @@ const (
 	// <= 0 means no cap.
 	WriteFanoutMaxLiveWritersKey     = "write.fanout.max-live-writers"
 	WriteFanoutMaxLiveWritersDefault = 64
+
+	// WriteMaxQueuedBytesKey caps the record-batch bytes queued across all
+	// rolling writers of one write. A non-positive value turns the budget
+	// off, so only the per-writer batch count applies.
+	WriteMaxQueuedBytesKey     = "write.max-queued-bytes"
+	WriteMaxQueuedBytesDefault = 256 * 1024 * 1024 // 256 MiB
 
 	ParquetPageIndexEnabledKey      = internal.ParquetPageIndexEnabledKey
 	ParquetPageIndexEnabledDefault  = internal.ParquetPageIndexEnabledDefault

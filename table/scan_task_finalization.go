@@ -58,8 +58,13 @@ func (scan *Scan) finalizePlannedTasks(
 	var residualEvaluators *keyDefaultMapErr[int, *partitionResidualEvaluator]
 	if boundRowFilter != nil {
 		residualEvaluators = newKeyDefaultMapWrapErr(func(specID int) (*partitionResidualEvaluator, error) {
-			return newPartitionResidualEvaluator(
-				schema, scan.metadata.PartitionSpecByID(specID), boundRowFilter, scan.caseSensitive)
+			spec := scan.metadata.PartitionSpecByID(specID)
+			if spec == nil {
+				return nil, nil
+			}
+
+			return newPartitionResidualEvaluator(schema, spec, boundRowFilter, scan.caseSensitive,
+				promotedDateSourceFields(scan.metadata.Schemas(), schema, *spec))
 		})
 	}
 

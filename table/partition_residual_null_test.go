@@ -108,7 +108,7 @@ func checkPartitionResidualArrowFiltering(t *testing.T, typ iceberg.Type, value 
 					t.Run(filter.String(), func(t *testing.T) {
 						bound, err := iceberg.BindExpr(schema, filter, true)
 						require.NoError(t, err)
-						residualEvaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true)
+						residualEvaluator, err := newPartitionResidualEvaluator(schema, &spec, bound, true, nil)
 						require.NoError(t, err)
 						residual := bound
 						if residualEvaluator != nil {

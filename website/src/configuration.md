@@ -524,6 +524,7 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
 | `write.fanout.max-live-writers` | `64` | Most partition writers a fanout write keeps open at once, raised to the number of write workers if that is larger. The least recently used writer is closed to open another, so interleaved input over more partitions than the cap writes more, smaller files. A value `<= 0` means no cap. Read in `table/rolling_data_writer.go`. |
+| `write.max-queued-bytes` | `268435456` (256 MiB) | Caps the record-batch bytes queued across the rolling writers of one writer factory; data, position-delete and equality-delete writes each get their own budget. A non-positive value turns it off. Fork-only, not an Iceberg Java property. Read in `table/rolling_data_writer.go`. |
 
 ### Scan reads
 
