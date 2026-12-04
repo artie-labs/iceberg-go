@@ -25,7 +25,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
@@ -89,6 +91,39 @@ func newGroupConcurrencyFixture(t *testing.T) (*table.Table, *partialProgressCat
 	}
 
 	return tbl, cat, groups
+}
+
+// groupGateFS holds each data-file Create until n groups have reached it,
+// so a concurrent rewrite must overlap and peak shows the bound held.
+type groupGateFS struct {
+	iceio.LocalFS
+	mu                    sync.Mutex
+	n, active, peak, seen int
+}
+
+func (g *groupGateFS) Create(ctx context.Context, name string) (iceio.FileWriter, error) {
+	if strings.Contains(name, "/data/") {
+		g.mu.Lock()
+		g.active++
+		g.seen++
+		g.peak = max(g.peak, g.active)
+		g.mu.Unlock()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && ctx.Err() == nil; {
+			g.mu.Lock()
+			done := g.peak >= g.n
+			g.mu.Unlock()
+			if done {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond)
+		g.mu.Lock()
+		g.active--
+		g.mu.Unlock()
+	}
+
+	return g.LocalFS.Create(ctx, name)
 }
 
 type rewriteOutcome struct {
@@ -163,11 +198,16 @@ func TestRewriteDataFiles_GroupConcurrencyMatchesSerial(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(n int) rewriteOutcome {
-				tbl, _, groups := newGroupConcurrencyFixture(t)
+				tbl, cat, groups := newGroupConcurrencyFixture(t)
+				gate := &groupGateFS{n: n}
+				tbl = table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(),
+					func(context.Context) (iceio.IO, error) { return gate, nil }, cat)
 				opts := tc.opts
 				opts.MaxConcurrentFileGroupRewrites = n
 				result, err := tbl.RewriteDataFiles(t.Context(), groups, opts)
 				require.NoError(t, err)
+				assert.Equal(t, 8, gate.seen, "one output file per group")
+				assert.Equal(t, n, gate.peak, "groups in flight at once")
 
 				return observeRewrite(t, tbl, result)
 			}
