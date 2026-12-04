@@ -552,31 +552,39 @@ func BenchmarkArrowScanAddTaskProjectedFieldIDs(b *testing.B) {
 	}
 
 	for _, taskCount := range []int{1_000, 10_000, 100_000} {
-		b.Run(fmt.Sprintf("tasks=%d/residual=nil", taskCount), func(b *testing.B) {
-			tasks := make([]FileScanTask, taskCount)
-			scanner := &arrowScan{
-				scanSchema:     schema,
-				boundRowFilter: filter,
-			}
-			invariants := &arrowScanInvariants{projectedIDs: make(set[int], len(baseIDs))}
-			for _, id := range baseIDs {
-				invariants.projectedIDs[id] = struct{}{}
-			}
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				if err := scanner.addTaskProjectedFieldIDs(invariants, tasks); err != nil {
-					b.Fatal(err)
+		for _, residual := range []string{"nil", "bound"} {
+			b.Run(fmt.Sprintf("tasks=%d/residual=%s", taskCount, residual), func(b *testing.B) {
+				tasks := make([]FileScanTask, taskCount)
+				scanner := &arrowScan{
+					scanSchema:         schema,
+					boundRowFilter:     filter,
+					taskResidualsBound: residual == "bound",
 				}
-			}
+				if scanner.taskResidualsBound {
+					for i := range tasks {
+						tasks[i].Residual = filter
+					}
+				}
+				invariants := &arrowScanInvariants{projectedIDs: make(set[int], len(baseIDs))}
+				for _, id := range baseIDs {
+					invariants.projectedIDs[id] = struct{}{}
+				}
 
-			b.StopTimer()
-			if len(invariants.projectedIDs) != len(baseIDs) {
-				b.Fatalf("projected field IDs changed: got %d, want %d", len(invariants.projectedIDs), len(baseIDs))
-			}
-			b.ReportMetric(float64(taskCount), "tasks/op")
-		})
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					if err := scanner.addTaskProjectedFieldIDs(invariants, tasks); err != nil {
+						b.Fatal(err)
+					}
+				}
+
+				b.StopTimer()
+				if len(invariants.projectedIDs) != len(baseIDs) {
+					b.Fatalf("projected field IDs changed: got %d, want %d", len(invariants.projectedIDs), len(baseIDs))
+				}
+				b.ReportMetric(float64(taskCount), "tasks/op")
+			})
+		}
 	}
 }
 

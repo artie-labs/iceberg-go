@@ -174,6 +174,90 @@ func TestArrowScanAddTaskProjectedFieldIDsUsesTaskResiduals(t *testing.T) {
 	assert.Equal(t, set[int]{1: {}, 2: {}}, invariants.projectedIDs)
 }
 
+func TestAddFilterFieldIDs(t *testing.T) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "c", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 4, Name: "d", Type: iceberg.PrimitiveTypes.Int64},
+	)
+	bind := func(t *testing.T, expr iceberg.BooleanExpression) iceberg.BooleanExpression {
+		bound, err := iceberg.BindExpr(schema, expr, true)
+		require.NoError(t, err)
+
+		return bound
+	}
+
+	t.Run("bound and or not", func(t *testing.T) {
+		filter := iceberg.NewAnd(
+			bind(t, iceberg.EqualTo(iceberg.Reference("a"), int64(1))),
+			iceberg.NewOr(
+				bind(t, iceberg.EqualTo(iceberg.Reference("b"), "x")),
+				iceberg.NewNot(bind(t, iceberg.LessThan(iceberg.Reference("c"), int64(5)))),
+			),
+		)
+		idset := set[int]{4: {}}
+		require.NoError(t, addFilterFieldIDs(idset, filter))
+		assert.Equal(t, set[int]{1: {}, 2: {}, 3: {}, 4: {}}, idset)
+	})
+
+	t.Run("unbound", func(t *testing.T) {
+		idset := set[int]{}
+		err := addFilterFieldIDs(idset, iceberg.EqualTo(iceberg.Reference("a"), int64(1)))
+		require.Error(t, err)
+	})
+
+	t.Run("nil", func(t *testing.T) {
+		idset := set[int]{4: {}}
+		require.NoError(t, addFilterFieldIDs(idset, nil))
+		assert.Equal(t, set[int]{4: {}}, idset)
+	})
+
+	t.Run("variant extract", func(t *testing.T) {
+		variantSchema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "payload", Type: iceberg.VariantType{}},
+			iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+		)
+		pred := iceberg.LiteralPredicate(iceberg.OpEQ,
+			iceberg.Extract("payload", "$.a", iceberg.PrimitiveTypes.Int64), iceberg.NewLiteral(int64(5)))
+		bound, err := iceberg.BindExpr(variantSchema, pred, true)
+		require.NoError(t, err)
+
+		idset := set[int]{}
+		require.NoError(t, addFilterFieldIDs(idset, bound))
+		assert.Equal(t, set[int]{1: {}}, idset)
+	})
+}
+
+func TestArrowScanAddTaskProjectedFieldIDsNoAllocsForBoundResiduals(t *testing.T) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String},
+	)
+	residual, err := iceberg.BindExpr(schema, iceberg.NewAnd(
+		iceberg.EqualTo(iceberg.Reference("id"), int64(1)),
+		iceberg.EqualTo(iceberg.Reference("data"), "value"),
+	), true)
+	require.NoError(t, err)
+
+	scanner := &arrowScan{
+		scanSchema:         schema,
+		boundRowFilter:     residual,
+		taskResidualsBound: true,
+	}
+	invariants := &arrowScanInvariants{projectedIDs: set[int]{}}
+	tasks := []FileScanTask{{Residual: residual}, {Residual: residual}, {Residual: residual}}
+	require.NoError(t, scanner.addTaskProjectedFieldIDs(invariants, tasks))
+	assert.Equal(t, set[int]{1: {}, 2: {}}, invariants.projectedIDs)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := scanner.addTaskProjectedFieldIDs(invariants, tasks); err != nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Zero(t, allocs)
+}
+
 func TestArrowScanInvariantsStartWithRequestedFields(t *testing.T) {
 	schema := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},

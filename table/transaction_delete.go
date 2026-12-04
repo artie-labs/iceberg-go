@@ -1692,17 +1692,15 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 		numWorkers := min(concurrency, len(tasks))
 		records := make(chan enumeratedRecord, numWorkers)
+		window := newTaskWindow(numWorkers)
 
 		var wg sync.WaitGroup
 		wg.Add(numWorkers)
 		for range numWorkers {
 			go func() {
 				defer wg.Done()
-				sink := newRecordSink(records)
+				sink := newRecordSink(records, window)
 				for {
-					if err := sink.reserve(scanCtx); err != nil {
-						return
-					}
 					select {
 					case <-scanCtx.Done():
 						return
@@ -1713,7 +1711,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 						eqDeleteSets, err := eqLoader.load(scanCtx, task.Value)
 						if err != nil {
-							sink.fail(task, err)
+							sink.fail(scanCtx, task, err)
 							cancel(err)
 
 							return

@@ -104,6 +104,15 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: ORACLE_SEEDS=$(seq -s, "$SHARD" 8 30) make integration-oracle
 
+      - name: Run partition oracle
+        if: ${{ !cancelled() }}
+        env:
+          AWS_S3_ENDPOINT: "${{ env.AWS_S3_ENDPOINT }}"
+          AWS_REGION: "us-east-1"
+          SPARK_CONTAINER_ID: "${{ env.SPARK_CONTAINER_ID }}"
+          SHARD: ${{ matrix.shard }}
+        run: PARTITION_ORACLE_SEEDS=$(seq -s, "$SHARD" 8 16) make integration-oracle-partition
+
       - name: Show debug logs
         if: ${{ failure() }}
         run: |
