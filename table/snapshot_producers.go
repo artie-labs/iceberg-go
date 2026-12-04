@@ -613,7 +613,8 @@ func (m *manifestMergeManager) createManifest(specID int, bin []iceberg.Manifest
 		}
 
 		var writerErr error
-		wr, path, counter, fileCloser, writerErr = m.snap.newManifestWriter(m.operationContext(), spec)
+		wr, path, counter, fileCloser, writerErr = m.snap.newManifestWriter(m.operationContext(), spec,
+			iceberg.WithManifestWriterContent(bin[0].ManifestContent()))
 
 		return writerErr
 	}
@@ -809,7 +810,8 @@ func (m *mergeAppendFiles) processManifests(ctx context.Context, manifests []ice
 		}
 	}
 
-	dataManifestMergeMgr := manifestMergeManager{
+	// Java merges delete manifests with the same settings as data manifests.
+	mgr := manifestMergeManager{
 		ctx:              ctx,
 		targetSizeBytes:  m.targetSizeBytes,
 		minCountToMerge:  m.minCountToMerge,
@@ -818,12 +820,19 @@ func (m *mergeAppendFiles) processManifests(ctx context.Context, manifests []ice
 		snap:             m.base,
 	}
 
-	result, err := dataManifestMergeMgr.mergeManifests(unmergedDataManifests)
+	result, err := mgr.mergeManifests(unmergedDataManifests)
 	if err != nil {
 		return nil, err
 	}
 
-	return append(result, unmergedDeleteManifests...), nil
+	mergedDeletes, err := mgr.mergeManifests(unmergedDeleteManifests)
+	if err != nil {
+		mgr.removeOrphans(unmergedDataManifests, result)
+
+		return nil, err
+	}
+
+	return append(result, mergedDeletes...), nil
 }
 
 func (m *mergeAppendFiles) needsValidation() bool { return false }
