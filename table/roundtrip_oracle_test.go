@@ -73,9 +73,8 @@ type oracle struct {
 	cols    []oracleCol // cols[0] is the required int64 "id"
 	rows    map[int64]map[string]any
 	nextID  int64
-	written int              // rows ever written, old versions included
-	dead    []map[string]any // old row versions removed by equality deletes that a later delete may still match
-	eqKeys  int              // equality delete keys ever written
+	written int // rows ever written, old versions included
+	eqKeys  int // equality delete keys ever written
 	ops     []string
 }
 
@@ -160,25 +159,19 @@ func (o *oracle) randomFilter() (iceberg.BooleanExpression, func(map[string]any)
 // with the delete that removes the old ones. The filter is base's keyFilter (lookupFilter per column for a composite
 // key): each key column IN the batch's values and inside their min/max. A composite key is (id, c0); its filter also
 // names decoy rows, and a row matcher keeps only the batch's exact (id, c0) keys. The model is updated by key.
-// deletes is the delete's predicate on a model row, for charging position deletes to dead rows.
 func (o *oracle) upsert(composite bool) (
-	rows []map[string]any, filter iceberg.BooleanExpression, opts []table.DeleteOption, deletes func(map[string]any) bool, desc string,
+	rows []map[string]any, filter iceberg.BooleanExpression, opts []table.DeleteOption, desc string,
 ) {
 	rows, picked, existing := o.pickRows(composite)
 	desc = fmt.Sprintf("merge %d existing + %d new keys", len(picked), len(rows)-len(picked))
 
 	if !composite {
 		if len(picked) == 0 { // base skips the delete when no live row has a batch key
-			return rows, nil, nil, nil, desc
-		}
-		ids := map[string]bool{}
-		for _, r := range rows {
-			ids[canon(r["id"])] = true
+			return rows, nil, nil, desc
 		}
 		filter = o.lookupFilter(o.cols[0], rows)
-		deletes = func(r map[string]any) bool { return ids[canon(r["id"])] }
 
-		return rows, filter, nil, deletes, desc + " on id, filter " + filter.String()
+		return rows, filter, nil, desc + " on id, filter " + filter.String()
 	}
 
 	keys := map[string]bool{}
@@ -188,7 +181,7 @@ func (o *oracle) upsert(composite bool) (
 	decoys := existing[len(picked):]
 	decoys = decoys[:min(len(decoys), 2)]
 	if len(picked)+len(decoys) == 0 {
-		return rows, nil, nil, nil, desc
+		return rows, nil, nil, desc
 	}
 	filterRows := slices.Clone(rows)
 	for _, id := range decoys {
@@ -213,9 +206,8 @@ func (o *oracle) upsert(composite bool) (
 		return bldr.NewBooleanArray(), nil
 	}
 	opts = []table.DeleteOption{table.WithDeleteRowMatcher([]string{"id", "c0"}, match)}
-	deletes = func(r map[string]any) bool { return keys[canon(r["id"])+"|"+canon(r["c0"])] }
 
-	return rows, filter, opts, deletes, desc + fmt.Sprintf(" on (id, c0), decoys %v, filter %s", decoys, filter)
+	return rows, filter, opts, desc + fmt.Sprintf(" on (id, c0), decoys %v, filter %s", decoys, filter)
 }
 
 // pickRows returns new versions of up to 5 random existing keys followed by 1-5 new rows, and updates the model.
@@ -256,11 +248,7 @@ func (o *oracle) pickRows(composite bool) (rows []map[string]any, picked, existi
 // It returns every batch key, which an equality delete removes whether or not it is live, and the rows to write. A
 // composite key also gets decoys: a live, unpicked id with another c0, which must not delete that row.
 func (o *oracle) eqMerge(composite bool) (keys, rows []map[string]any, desc string) {
-	old := maps.Clone(o.rows)
 	batch, picked, existing := o.pickRows(composite)
-	for _, id := range picked {
-		o.dead = append(o.dead, old[id])
-	}
 	keyCols := o.cols[:1]
 	if composite {
 		keyCols = o.cols[:2]
@@ -631,8 +619,8 @@ func decodeRows(b []byte) ([]map[string]any, error) {
 	return rows, err
 }
 
-func goScan(ctx context.Context, tbl *table.Table) ([]map[string]any, error) {
-	arrTbl, err := tbl.Scan().ToArrowTable(ctx)
+func goScan(ctx context.Context, tbl *table.Table, opts ...table.ScanOption) ([]map[string]any, error) {
+	arrTbl, err := tbl.Scan(opts...).ToArrowTable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -653,6 +641,24 @@ func goScan(ctx context.Context, tbl *table.Table) ([]map[string]any, error) {
 	}
 
 	return rows, rdr.Err()
+}
+
+// filteredDiff scans tbl with late materialization on and a random filter,
+// drawn from its own seed so the ops stay the same, and diffs the rows with the
+// model filtered the same way.
+func (o *oracle) filteredDiff(ctx context.Context, tbl *table.Table, seed int64) (desc, diff string, err error) {
+	f := *o
+	f.rng = rand.New(rand.NewSource(seed))
+	filter, match, desc := f.randomFilter()
+	f.rows = maps.Clone(o.rows)
+	maps.DeleteFunc(f.rows, func(_ int64, r map[string]any) bool { return !match(r) })
+	got, err := goScan(ctx, tbl, table.WithRowFilter(filter),
+		table.WithOptions(iceberg.Properties{table.ParquetLateMaterializationKey: "true"}))
+	if err != nil {
+		return desc, "", err
+	}
+
+	return desc, f.diff(got), nil
 }
 
 // oracleEnv is where the oracle runs. spark is the Spark namespace that holds the table ("" when Spark cannot reach
@@ -792,7 +798,6 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 	prevDels := 0
 	for step := range steps {
 		written, live := o.written, len(o.rows)
-		var deletes func(map[string]any) bool // the op's delete predicate, nil for an op that writes no position deletes
 		eqOp := false
 		op := o.rng.Intn(100)
 		switch {
@@ -802,7 +807,7 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 				return fail("%v", err)
 			}
 			if recreated {
-				prevDels, o.dead, o.eqKeys = 0, nil, 0
+				prevDels, o.eqKeys = 0, 0
 			}
 		case step == 0 || op < 30 || (version == "3" && op < 45) || (e.spark == "" && op < 45): // Spark 1.8 in the stack cannot write v3 (first-row-id is null)
 			rows := o.newRows(1 + o.rng.Intn(20))
@@ -839,13 +844,12 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 				return fail("go delete: %v", err)
 			}
 			maps.DeleteFunc(o.rows, func(_ int64, r map[string]any) bool { return match(r) })
-			deletes = match
 		case op < 73:
 			var rows []map[string]any
 			var filter iceberg.BooleanExpression
 			var opts []table.DeleteOption
 			var desc string
-			rows, filter, opts, deletes, desc = o.upsert(o.rng.Intn(2) == 0)
+			rows, filter, opts, desc = o.upsert(o.rng.Intn(2) == 0)
 			o.ops = append(o.ops, "go "+desc)
 			arrTbl, err := arrowRows(tbl, rows)
 			if err != nil {
@@ -937,33 +941,25 @@ func (e *oracleEnv) runOracle(seed int64, steps int) string {
 		if d := o.diff(got); d != "" {
 			return fail("go scan differs from model:\n%s", d)
 		}
+		desc, d, err := o.filteredDiff(e.ctx, tbl, seed+int64(step))
+		if err != nil {
+			return fail("filtered go scan: %v", err)
+		}
+		if d != "" {
+			return fail("go scan with %s and late materialization differs from model:\n%s", desc, d)
+		}
 		// A repeated position delete leaves reads unchanged but inflates the total that production derives row counts
 		// from. Dropping a file can lower the total, so this is a bound: an op adds at most one delete per row it removed.
 		dels, err := summaryInt(tbl, "total-position-deletes")
 		if err != nil {
 			return fail("%v", err)
 		}
-		// Documented limitation (see positionDeletesForFilter): a delete's scan does not apply equality deletes, so a
-		// dead row the delete matches may get a position delete too. Allow one per such row, then forget the row.
 		removed := (o.written - written) - (len(o.rows) - live)
-		allowed := 0
-		if deletes != nil {
-			o.dead = slices.DeleteFunc(o.dead, func(r map[string]any) bool {
-				if deletes(r) {
-					allowed++
-
-					return true
-				}
-
-				return false
-			})
-		}
 		if eqOp && dels != prevDels {
 			return fail("total-position-deletes went %d -> %d on an equality merge", prevDels, dels)
 		}
-		if dels-prevDels > removed+allowed {
-			return fail("total-position-deletes went %d -> %d, but the op removed %d rows and matched %d equality-deleted rows",
-				prevDels, dels, removed, allowed)
+		if dels-prevDels > removed {
+			return fail("total-position-deletes went %d -> %d, but the op removed %d rows", prevDels, dels, removed)
 		}
 		eqDels, err := summaryInt(tbl, "total-equality-deletes")
 		if err != nil && o.eqKeys > 0 { // missing before the first equality delete

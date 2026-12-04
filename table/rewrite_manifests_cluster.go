@@ -171,9 +171,17 @@ func (m *manifestMergeManager) clusterManifests(manifests []iceberg.ManifestFile
 		return nil
 	}
 
-	for _, manifest := range manifests {
+	ctx := m.operationContext()
+	i := 0
+	for content, fetchErr := range prefetchManifests(ctx, m.snap.io, manifests, nil) {
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		manifest := manifests[i]
+		i++
 		specID := int(manifest.PartitionSpecID())
-		for entry, entryErr := range m.snap.iterManifestEntries(m.operationContext(), manifest, true) {
+		fs := &prefetchedManifestIO{IO: m.snap.io, path: manifest.FilePath(), content: content}
+		for entry, entryErr := range manifest.Entries(ctx, fs, true) {
 			if entryErr != nil {
 				return nil, entryErr
 			}

@@ -1048,6 +1048,100 @@ func TestExpireSnapshotsRetainsRefHeads(t *testing.T) {
 	}
 }
 
+func TestExpireSnapshotsWithSnapshotIDs(t *testing.T) {
+	old := time.Now().Add(-8 * 24 * time.Hour).UnixMilli()
+
+	// Chain 10 -> 20 -> 30 -> 40 with main on 40; every snapshot is young.
+	newTxn := func(t *testing.T) *Transaction {
+		t.Helper()
+
+		txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+		now := time.Now().UnixMilli()
+		for i, id := range []int64{10, 20, 30, 40} {
+			snap := &Snapshot{
+				SnapshotID:     id,
+				SequenceNumber: int64(i + 1),
+				ManifestList:   fmt.Sprintf("mem://default/table-location/metadata/manifest-%d.avro", id),
+				Summary:        &Summary{Operation: OpAppend},
+				TimestampMs:    now + int64(i),
+			}
+			if id > 10 {
+				snap.ParentSnapshotID = new(id - 10)
+			}
+			require.NoError(t, txn.meta.AddSnapshot(snap))
+		}
+		require.NoError(t, txn.meta.SetSnapshotRef(MainBranch, 40, BranchRef))
+		txn.meta.updates = nil
+
+		return txn
+	}
+
+	snapshotIDs := func(txn *Transaction) []int64 {
+		var ids []int64
+		for _, s := range txn.meta.snapshotList {
+			ids = append(ids, s.SnapshotID)
+		}
+
+		return ids
+	}
+
+	t.Run("expires a young ancestor that retention keeps", func(t *testing.T) {
+		txn := newTxn(t)
+
+		require.NoError(t, txn.ExpireSnapshots(WithExpireSnapshotIDs(20)))
+		require.Equal(t, []int64{10, 30, 40}, snapshotIDs(txn))
+	})
+
+	t.Run("rejects the main head", func(t *testing.T) {
+		txn := newTxn(t)
+
+		err := txn.ExpireSnapshots(WithExpireSnapshotIDs(40))
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.ErrorContains(t, err, "cannot expire a snapshot that a retained ref points at: snapshot 40, refs [main]")
+		require.Empty(t, txn.meta.updates)
+		require.Equal(t, []int64{10, 20, 30, 40}, snapshotIDs(txn))
+	})
+
+	t.Run("rejects a tag head", func(t *testing.T) {
+		txn := newTxn(t)
+		require.NoError(t, txn.meta.SetSnapshotRef("release", 20, TagRef))
+		require.NoError(t, txn.meta.SetSnapshotRef("audit", 20, TagRef))
+		txn.meta.updates = nil
+
+		err := txn.ExpireSnapshots(WithExpireSnapshotIDs(10, 20))
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.ErrorContains(t, err, "cannot expire a snapshot that a retained ref points at: snapshot 20, refs [audit release]")
+		require.Empty(t, txn.meta.updates)
+		require.Equal(t, []int64{10, 20, 30, 40}, snapshotIDs(txn))
+	})
+
+	t.Run("ignores an unknown ID", func(t *testing.T) {
+		txn := newTxn(t)
+
+		require.NoError(t, txn.ExpireSnapshots(WithExpireSnapshotIDs(99, 20)))
+		require.Equal(t, []int64{10, 30, 40}, snapshotIDs(txn))
+	})
+
+	t.Run("expires the head of a ref removed for age", func(t *testing.T) {
+		txn := newTxn(t)
+		require.NoError(t, txn.meta.SetSnapshotRef("stale", 10, TagRef, WithMaxRefAgeMs(time.Hour.Milliseconds())))
+		expireSnapshotsSnapshot(t, txn, 10).TimestampMs = old
+
+		require.NoError(t, txn.ExpireSnapshots(WithRetainLast(4), WithExpireSnapshotIDs(10)))
+		require.NotContains(t, txn.meta.refs, "stale")
+		require.Equal(t, []int64{20, 30, 40}, snapshotIDs(txn))
+	})
+
+	t.Run("adds to the retention result", func(t *testing.T) {
+		txn := newTxn(t)
+		expireSnapshotsSnapshot(t, txn, 10).TimestampMs = old
+		expireSnapshotsSnapshot(t, txn, 20).TimestampMs = old
+
+		require.NoError(t, txn.ExpireSnapshots(WithRetainLast(1), WithExpireSnapshotIDs(30)))
+		require.Equal(t, []int64{40}, snapshotIDs(txn))
+	})
+}
+
 // Protecting a ref's head must not spill over into retaining that branch's expired ancestors.
 func TestExpireSnapshotsRetainsOnlyRefHeadsWhenMinSnapshotsToKeepIsZero(t *testing.T) {
 	txn := newTransactionWithSnapshotRefs(t)

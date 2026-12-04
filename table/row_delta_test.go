@@ -179,6 +179,138 @@ func TestRowDeltaRejectsDuplicateDataFilePaths(t *testing.T) {
 	}
 }
 
+func TestRowDeltaRejectsDuplicateDeleteFilePaths(t *testing.T) {
+	const path = "s3://bucket/test/data/duplicate-delete.parquet"
+	pos := func(t *testing.T) iceberg.DataFile { return buildPosDeleteFile(t, path) }
+	eq := func(t *testing.T) iceberg.DataFile { return buildEqDeleteFile(t, path, []int{1}) }
+
+	for _, tt := range []struct {
+		name     string
+		first    func(*testing.T) iceberg.DataFile
+		second   func(*testing.T) iceberg.DataFile
+		separate bool
+	}{
+		{name: "position delete same AddDeletes call", first: pos, second: pos},
+		{name: "position delete separate AddDeletes calls", first: pos, second: pos, separate: true},
+		{name: "equality delete same call", first: eq, second: eq},
+		{name: "equality delete separate calls", first: eq, second: eq, separate: true},
+		{name: "position and equality delete share a path", first: pos, second: eq},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := newRowDeltaCommitTestTable(t).NewTransaction().NewRowDelta(nil)
+			if tt.separate {
+				rd.AddDeletes(tt.first(t))
+				rd.AddDeletes(tt.second(t))
+			} else {
+				rd.AddDeletes(tt.first(t), tt.second(t))
+			}
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+			require.ErrorContains(t, err, path)
+		})
+	}
+
+	t.Run("deletion vector added twice", func(t *testing.T) {
+		const dataPath = "s3://bucket/test/data/data.parquet"
+		dvFile := buildDVFile(t, "s3://bucket/test/data/dv.puffin", dataPath)
+		rd := newRowDeltaCommitTestTableVersion(t, 3).NewTransaction().NewRowDelta(nil).AddDeletes(dvFile, dvFile)
+
+		err := rd.Commit(t.Context())
+		require.ErrorContains(t, err, "multiple added deletion vectors reference data file "+dataPath)
+	})
+
+	dv := func(ref string) func(*testing.T) iceberg.DataFile {
+		return func(t *testing.T) iceberg.DataFile { return buildDVFile(t, path, ref) }
+	}
+	for _, tt := range []struct {
+		name          string
+		first, second func(*testing.T) iceberg.DataFile
+	}{
+		{name: "deletion vector blob added for two data files", first: dv("s3://bucket/a.parquet"), second: dv("s3://bucket/b.parquet")},
+		{name: "deletion vector then equality delete share a path", first: dv("s3://bucket/a.parquet"), second: eq},
+		{name: "equality delete then deletion vector share a path", first: eq, second: dv("s3://bucket/a.parquet")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := newRowDeltaCommitTestTableVersion(t, 3).NewTransaction().NewRowDelta(nil).
+				AddDeletes(tt.first(t), tt.second(t))
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+			require.ErrorContains(t, err, path)
+		})
+	}
+}
+
+// A rejected duplicate stages nothing: the same transaction then commits the
+// delete once, and the table holds exactly one delete entry and the right rows.
+func TestRowDeltaDuplicateDeleteFileRoundTrip(t *testing.T) {
+	fs := iceio.LocalFS{}
+
+	t.Run("position delete added twice", func(t *testing.T) {
+		tbl := newRowDeltaCommitTestTable(t)
+		dataPath := tbl.Location() + "/data/data.parquet"
+		tbl = seedRowDeltaDataFile(t, tbl, dataPath, 1, 2, 3)
+		posDel := writeRowDeltaPositionDelete(t, tbl.Location(), "pos-del.parquet", dataPath, []int64{1})
+
+		tx := tbl.NewTransaction()
+		err := tx.NewRowDelta(nil).AddDeletes(posDel, posDel).Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(posDel).Commit(t.Context()))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		summary := tbl.CurrentSnapshot().Summary.Properties
+		assert.Equal(t, "1", summary["added-delete-files"])
+		assert.Equal(t, "1", summary["total-delete-files"])
+		live, _ := snapshotDeleteEntryFiles(t, tbl.CurrentSnapshot(), fs)
+		assert.Len(t, live, 1)
+		assert.Equal(t, []int64{1, 3}, scanIDs(t, tbl))
+	})
+
+	t.Run("deletion vector blob reused for a second data file", func(t *testing.T) {
+		tbl := newRowDeltaCommitTestTableVersion(t, 3)
+		pathA := tbl.Location() + "/data/data-a.parquet"
+		pathB := tbl.Location() + "/data/data-b.parquet"
+		writeRowDeltaDataFile(t, tbl, pathA, 1, 2)
+		writeRowDeltaDataFile(t, tbl, pathB, 3, 4)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{pathA, pathB}, nil, false))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		dvA := writeDV(t, tbl.Location(), "dv-a.puffin", pathA, []int64{0})
+		b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+			dvA.FilePath(), iceberg.PuffinFile, nil, nil, nil, dvA.Count(), dvA.FileSizeBytes())
+		require.NoError(t, err)
+		dvAForB := b.ReferencedDataFile(pathB).
+			ContentOffset(*dvA.ContentOffset()).
+			ContentSizeInBytes(*dvA.ContentSizeInBytes()).
+			Build()
+
+		tx = tbl.NewTransaction()
+		err = tx.NewRowDelta(nil).AddDeletes(dvA, dvAForB).Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrDuplicateDeleteFiles)
+
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvA).Commit(t.Context()))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		live, _ := snapshotDeleteEntryFiles(t, tbl.CurrentSnapshot(), fs)
+		assert.Equal(t, [][2]string{{dvA.FilePath(), pathA}}, pathRefPairs(live))
+		assert.ElementsMatch(t, []int64{2, 3, 4}, scanIDs(t, tbl))
+	})
+
+	t.Run("distinct blobs in one puffin file still commit", func(t *testing.T) {
+		tbl, _, pathA, pathB, dvA, dvB := newTableWithSharedPuffinDVs(t)
+
+		live, _ := snapshotDeleteEntryFiles(t, tbl.CurrentSnapshot(), fs)
+		assert.ElementsMatch(t, [][2]string{{dvA.FilePath(), pathA}, {dvB.FilePath(), pathB}}, pathRefPairs(live))
+		assert.ElementsMatch(t, []int64{2, 4}, scanIDs(t, tbl))
+	})
+}
+
 func TestRowDeltaRejectsDataFileInDeletes(t *testing.T) {
 	tbl := newRowDeltaTestTable(t, 2)
 	rd := tbl.NewTransaction().NewRowDelta(nil)
@@ -2438,4 +2570,301 @@ func TestRowDeltaDeleteForDataFileRemovedInSameTransaction(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A deletion vector applies only to a data file with the same spec and
+// partition values, so RowDelta must reject one stamped otherwise. A target
+// on the branch head is checked when the transaction commits; a target added
+// in the transaction is checked by RowDelta.Commit.
+func TestRowDeltaRejectsMisstampedDeletionVector(t *testing.T) {
+	setup := func(t *testing.T) (*table.Table, iceberg.DataFile) {
+		t.Helper()
+		location := filepath.ToSlash(t.TempDir())
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String},
+		)
+		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+			SourceIDs: []int{2}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "category",
+		})
+		meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location,
+			iceberg.Properties{
+				table.PropertyFormatVersion: "3",
+				table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+			})
+		require.NoError(t, err)
+		metaLoc := location + "/metadata/v1.metadata.json"
+		fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+		tbl := table.New(table.Identifier{"db", "misstamped_dv"}, meta, metaLoc, fsF,
+			&concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF})
+
+		arrowSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
+		require.NoError(t, err)
+		data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+			`[{"id":1,"category":"x"},{"id":2,"category":"x"},{"id":3,"category":"x"},{"id":4,"category":"y"},{"id":5,"category":null}]`,
+		})
+		require.NoError(t, err)
+		defer data.Release()
+		tbl, err = tbl.Append(t.Context(), array.NewTableReader(data, -1), nil)
+		require.NoError(t, err)
+
+		tasks, err := tbl.Scan(table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("category"), "x"))).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+
+		return tbl, tasks[0].File
+	}
+	writeStampedDV := func(t *testing.T, tbl *table.Table, dataPath string, specID int32, partition map[int]any) iceberg.DataFile {
+		t.Helper()
+		meta := tbl.Metadata()
+		w := dv.NewDVWriter(iceio.LocalFS{}, func(id int32) *iceberg.PartitionSpec {
+			return meta.PartitionSpecByID(int(id))
+		})
+		require.NoError(t, w.Add(dataPath, []int64{0}, specID, partition))
+		files, err := w.Flush(t.Context(), tbl.Location()+"/data/stamped-dv.puffin")
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+
+		return files[0]
+	}
+	nullTarget := func(t *testing.T, tbl *table.Table) iceberg.DataFile {
+		t.Helper()
+		tasks, err := tbl.Scan(table.WithRowFilter(iceberg.IsNull(iceberg.Reference("category")))).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+
+		return tasks[0].File
+	}
+	buildXDataFile := func(t *testing.T, tbl *table.Table) iceberg.DataFile {
+		t.Helper()
+		b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentData,
+			tbl.Location()+"/data/added-x.parquet", iceberg.ParquetFile,
+			map[int]any{1000: "x"}, nil, nil, 3, 1024)
+		require.NoError(t, err)
+
+		return b.Build()
+	}
+
+	t.Run("other partition value", func(t *testing.T) {
+		tbl, target := setup(t)
+		dvFile := writeStampedDV(t, tbl, target.FilePath(), target.SpecID(), map[int]any{1000: "q"})
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "do not match referenced data file")
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+	})
+
+	t.Run("current spec after evolution", func(t *testing.T) {
+		tbl, target := setup(t)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.UpdateSpec(true).AddField("id", iceberg.BucketTransform{NumBuckets: 4}, "id_bucket").Commit())
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		cur := tbl.Spec()
+		require.NotEqual(t, int(target.SpecID()), cur.ID())
+		partition := map[int]any{}
+		for _, f := range cur.Fields() {
+			partition[f.FieldID] = nil
+			if f.Name == "category" {
+				partition[f.FieldID] = "x"
+			}
+		}
+		dvFile := writeStampedDV(t, tbl, target.FilePath(), int32(cur.ID()), partition)
+
+		tx = tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "do not match referenced data file")
+	})
+
+	t.Run("target added in same row delta", func(t *testing.T) {
+		tbl, _ := setup(t)
+		added := buildXDataFile(t, tbl)
+		dvFile := writeStampedDV(t, tbl, added.FilePath(), added.SpecID(), map[int]any{1000: "q"})
+
+		err := tbl.NewTransaction().NewRowDelta(nil).AddRows(added).AddDeletes(dvFile).Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "do not match referenced data file")
+	})
+
+	t.Run("target staged earlier in transaction", func(t *testing.T) {
+		tbl, _ := setup(t)
+		added := buildXDataFile(t, tbl)
+		dvFile := writeStampedDV(t, tbl, added.FilePath(), added.SpecID(), map[int]any{1000: "q"})
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddRows(added).Commit(t.Context()))
+		err := tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "do not match referenced data file")
+	})
+
+	t.Run("correct stamp with null partition value", func(t *testing.T) {
+		tbl, _ := setup(t)
+		target := nullTarget(t, tbl)
+		dvFile := writeStampedDV(t, tbl, target.FilePath(), target.SpecID(), target.Partition())
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, []int64{1, 2, 3, 4}, idsInTable(t, tbl))
+	})
+
+	t.Run("correct stamp that omits a null partition field", func(t *testing.T) {
+		tbl, _ := setup(t)
+		target := nullTarget(t, tbl)
+		dvFile := writeStampedDV(t, tbl, target.FilePath(), target.SpecID(), nil)
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, []int64{1, 2, 3, 4}, idsInTable(t, tbl))
+	})
+
+	t.Run("correct stamp for target staged earlier", func(t *testing.T) {
+		tbl, _ := setup(t)
+		added := buildXDataFile(t, tbl)
+		dvFile := writeStampedDV(t, tbl, added.FilePath(), added.SpecID(), map[int]any{1000: "x"})
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddRows(added).Commit(t.Context()))
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+	})
+
+	t.Run("correct stamp that omits a null field for target staged earlier", func(t *testing.T) {
+		tbl, _ := setup(t)
+		b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentData,
+			tbl.Location()+"/data/added-null.parquet", iceberg.ParquetFile, nil, nil, nil, 3, 1024)
+		require.NoError(t, err)
+		added := b.Build()
+		dvFile := writeStampedDV(t, tbl, added.FilePath(), added.SpecID(), added.Partition())
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddRows(added).Commit(t.Context()))
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvFile).Commit(t.Context()))
+	})
+}
+
+// Two writers each add the first deletion vector for one data file in a
+// partitioned table. The writer that retries must fail on the concurrent DV
+// even when the two DVs stamp the same partition differently (a null field
+// omitted or held as nil), so the table keeps exactly one live DV for the file.
+func TestRowDeltaRejectsConcurrentDVWithOtherPartitionStamp(t *testing.T) {
+	localFS := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	ident := table.Identifier{"db", "row_delta_concurrent_dv_partitioned"}
+
+	run := func(t *testing.T, category any, peerStamp, ownStamp func(iceberg.DataFile) map[int]any, want []int64) {
+		t.Helper()
+		location := filepath.ToSlash(t.TempDir())
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String},
+		)
+		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+			SourceIDs: []int{2}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "category",
+		})
+		meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location, iceberg.Properties{
+			table.PropertyFormatVersion:        "3",
+			table.CommitMinRetryWaitMsKey:      "0",
+			table.CommitMaxRetryWaitMsKey:      "0",
+			table.CommitTotalRetryTimeoutMsKey: "60000",
+			table.CommitNumRetriesKey:          "2",
+		})
+		require.NoError(t, err)
+
+		baseCat := &occScenarioCatalog{current: meta, location: location}
+		tbl := table.New(ident, meta, location+"/metadata/v1.metadata.json", localFS, baseCat)
+		arrowSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
+		require.NoError(t, err)
+		data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+			`[{"id":1,"category":"x"},{"id":2,"category":"x"},{"id":3,"category":null},{"id":4,"category":null}]`,
+		})
+		require.NoError(t, err)
+		defer data.Release()
+		tbl, err = tbl.Append(t.Context(), array.NewTableReader(data, -1), nil)
+		require.NoError(t, err)
+
+		filter := iceberg.BooleanExpression(iceberg.IsNull(iceberg.Reference("category")))
+		if category != nil {
+			filter = iceberg.EqualTo(iceberg.Reference("category"), category.(string))
+		}
+		tasks, err := tbl.Scan(table.WithRowFilter(filter)).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		target := tasks[0].File
+
+		writeDVFor := func(name string, pos int64, partition map[int]any) iceberg.DataFile {
+			w := dv.NewDVWriter(iceio.LocalFS{}, func(id int32) *iceberg.PartitionSpec {
+				return meta.PartitionSpecByID(int(id))
+			})
+			require.NoError(t, w.Add(target.FilePath(), []int64{pos}, target.SpecID(), partition))
+			files, err := w.Flush(t.Context(), location+"/data/"+name)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+
+			return files[0]
+		}
+
+		peerDV := writeDVFor("dv-peer.puffin", 0, peerStamp(target))
+		addPeerDV := func(current table.Metadata) table.Metadata {
+			peerCat := &occScenarioCatalog{current: current, location: location}
+			peerTbl := table.New(ident, current, location+"/metadata/peer.metadata.json", localFS, peerCat)
+			ptx := peerTbl.NewTransaction()
+			require.NoError(t, ptx.NewRowDelta(nil).AddDeletes(peerDV).Commit(t.Context()))
+			_, err := ptx.Commit(t.Context())
+			require.NoError(t, err)
+
+			return peerCat.current
+		}
+
+		catA := &occScenarioCatalog{
+			current:       baseCat.current,
+			conflictsLeft: 1,
+			location:      location,
+			onConflict:    addPeerDV,
+		}
+		writerA := table.New(ident, baseCat.current, location+"/metadata/base.metadata.json", localFS, catA)
+		txA := writerA.NewTransaction()
+		require.NoError(t, txA.NewRowDelta(nil).AddDeletes(writeDVFor("dv-writer-a.puffin", 1, ownStamp(target))).Commit(t.Context()))
+
+		_, err = txA.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		assert.Equal(t, int32(1), catA.commitTableCalls.Load())
+
+		final := table.New(ident, catA.current, location+"/metadata/final.metadata.json", localFS, catA)
+		live, _ := snapshotDeleteEntryFiles(t, final.CurrentSnapshot(), iceio.LocalFS{})
+		var dvPaths []string
+		for _, f := range live {
+			if ref := f.ReferencedDataFile(); ref != nil && *ref == target.FilePath() {
+				dvPaths = append(dvPaths, f.FilePath())
+			}
+		}
+		assert.Equal(t, []string{peerDV.FilePath()}, dvPaths)
+		assert.Equal(t, want, idsInTable(t, final))
+	}
+	withNil := func(df iceberg.DataFile) map[int]any { return df.Partition() }
+	omitted := func(iceberg.DataFile) map[int]any { return nil }
+
+	t.Run("same partition stamp", func(t *testing.T) {
+		run(t, "x", withNil, withNil, []int64{2, 3, 4})
+	})
+
+	t.Run("own stamp omits the null partition field", func(t *testing.T) {
+		run(t, nil, withNil, omitted, []int64{1, 2, 4})
+	})
+
+	t.Run("peer stamp omits the null partition field", func(t *testing.T) {
+		run(t, nil, omitted, withNil, []int64{1, 2, 4})
+	})
 }

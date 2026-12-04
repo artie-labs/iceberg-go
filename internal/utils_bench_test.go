@@ -25,7 +25,7 @@ import (
 )
 
 type packEndBenchmarkItem struct {
-	values [8]int64
+	_ [8]int64
 }
 
 var (

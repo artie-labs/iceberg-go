@@ -23,7 +23,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -260,7 +259,7 @@ func (e *oracleEnv) glueStep(o *oracle, tbl *table.Table, ident table.Identifier
 			return nil, false, fmt.Errorf("rename column commit: %w", err)
 		}
 		o.cols[i].name = to
-		for _, r := range slices.Concat(slices.Collect(maps.Values(o.rows)), o.dead) {
+		for _, r := range o.rows {
 			r[to] = r[from]
 			delete(r, from)
 		}
