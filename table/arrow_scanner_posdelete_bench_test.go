@@ -32,6 +32,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/artie-labs/iceberg-go/table/dv"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 )
 
@@ -552,17 +553,35 @@ func benchmarkChunkBoundaries(length, numChunks int) []int {
 
 func BenchmarkProcessPositionalDeletes(b *testing.B) {
 	const numRows = 64 * 1024
-	deleteHeavy := benchmarkPositionalDeleteSet(numRows, numRows-1)
-	allDeleted := benchmarkPositionalDeleteSet(numRows)
+	clean := dv.NewRoaringPositionBitmap()
+	clean.Set(numRows)
+	partial := dv.NewRoaringPositionBitmap()
+	partial.Set(numRows / 2)
+	deleteHeavy := dv.NewRoaringPositionBitmap()
+	deleteHeavy.SetRange(0, numRows-1)
+	allDeleted := dv.NewRoaringPositionBitmap()
+	allDeleted.SetRange(0, numRows)
+	// Built like the write path (SetInt64s, no run encoding): every 4096th row survives.
+	scattered := dv.NewRoaringPositionBitmap()
+	positions := make([]int64, 0, numRows)
+	for pos := range int64(numRows) {
+		if pos%4096 != 4095 {
+			positions = append(positions, pos)
+		}
+	}
+	if err := scattered.SetInt64s(positions); err != nil {
+		b.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name    string
-		deletes set[int64]
+		deletes *dv.RoaringPositionBitmap
 	}{
-		{name: "clean", deletes: set[int64]{numRows: {}}},
-		{name: "partial", deletes: set[int64]{numRows / 2: {}}},
+		{name: "clean", deletes: clean},
+		{name: "partial", deletes: partial},
 		{name: "delete-heavy", deletes: deleteHeavy},
 		{name: "all-deleted", deletes: allDeleted},
+		{name: "scattered-survivors", deletes: scattered},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			batch := benchmarkPositionalDeleteBatch(memory.DefaultAllocator, numRows)
@@ -573,7 +592,7 @@ func BenchmarkProcessPositionalDeletes(b *testing.B) {
 			b.ResetTimer()
 
 			for b.Loop() {
-				process := processPositionalDeletes(ctx, tc.deletes, (&rowPositionSource{}).cursor())
+				process := processPositionalDeleteBitmap(ctx, tc.deletes, (&rowPositionSource{}).cursor())
 				batch.Retain()
 				out, err := process(batch)
 				if err != nil {
@@ -612,14 +631,6 @@ func BenchmarkCollectPosDeletes(b *testing.B) {
 				}
 			}()
 
-			b.Run("positions", func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					if _, err := collectPosDeletePositions(positionDeletes{posCol}); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
 			b.Run("bitmap", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
@@ -630,18 +641,6 @@ func BenchmarkCollectPosDeletes(b *testing.B) {
 			})
 		})
 	}
-}
-
-func benchmarkPositionalDeleteSet(numRows int64, survivors ...int64) set[int64] {
-	deletes := make(set[int64], int(numRows))
-	for i := range numRows {
-		deletes[i] = struct{}{}
-	}
-	for _, pos := range survivors {
-		delete(deletes, pos)
-	}
-
-	return deletes
 }
 
 func benchmarkPositionalDeleteBatch(mem memory.Allocator, numRows int64) arrow.RecordBatch {

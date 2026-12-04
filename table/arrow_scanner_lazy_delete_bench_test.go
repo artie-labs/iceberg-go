@@ -328,7 +328,7 @@ func BenchmarkPositionDeleteBitmapReuseAcrossSplits(b *testing.B) {
 				}
 			}
 
-			b.Run("task_local_hash_sets", func(b *testing.B) {
+			b.Run("task_local_bitmaps", func(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
@@ -338,12 +338,12 @@ func BenchmarkPositionDeleteBitmapReuseAcrossSplits(b *testing.B) {
 					}
 					positions := positionDeletes{deletes[dataPath]}
 					for range splitCount {
-						set, err := collectPosDeletePositions(positions)
+						bitmap, err := collectPosDeleteBitmap(positions)
 						if err != nil {
 							releasePosDeletes(deletes)
 							b.Fatal(err)
 						}
-						positionDeleteSplitReuseBenchmarkSink = int64(len(set))
+						positionDeleteSplitReuseBenchmarkSink = bitmap.Cardinality()
 					}
 					releasePosDeletes(deletes)
 				}
