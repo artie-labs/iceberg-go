@@ -335,7 +335,7 @@ func TestScanFilterBatchRanges(t *testing.T) {
 			for i, id := range tc.want {
 				want[i] = strconv.FormatInt(id, 10)
 			}
-			read := func(on bool) [][]string {
+			read := func(t *testing.T, on bool) [][]string {
 				scan := newRowFilterScanOf(t, sc, tc.filter)
 				// Small read batches let a misplaced proven span pass rows unfiltered.
 				scan.options = iceberg.Properties{ParquetLateMaterializationKey: strconv.FormatBool(on), ParquetBatchSizeKey: "1000"}
@@ -344,14 +344,14 @@ func TestScanFilterBatchRanges(t *testing.T) {
 			}
 			for _, on := range []bool{false, true} {
 				t.Run(fmt.Sprintf("late materialization %t", on), func(t *testing.T) {
-					rows := read(on)
+					rows := read(t, on)
 					ids := make([]string, len(rows))
 					for i, row := range rows {
 						ids[i] = row[0]
 					}
 					require.Equal(t, want, ids)
 					if on {
-						require.Equal(t, read(false), rows, "every column matches a read without late materialization")
+						require.Equal(t, read(t, false), rows, "every column matches a read without late materialization")
 					}
 				})
 			}
