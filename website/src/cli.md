@@ -19,20 +19,16 @@
 
 # CLI
 
-<<<<<<< HEAD
-Run `go build ./cmd/iceberg` from the root of this repository to build the CLI executable, alternately you can run `go install github.com/artie-labs/iceberg-go/cmd/iceberg` to install it to the `bin` directory of your `GOPATH`.
-=======
 Install the latest released CLI:
->>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
 
 ```sh
-go install github.com/apache/iceberg-go/cmd/iceberg@latest
+go install github.com/artie-labs/iceberg-go/cmd/iceberg@latest
 ```
 
 This page follows `main`. To run the examples against that branch, use:
 
 ```sh
-go install github.com/apache/iceberg-go/cmd/iceberg@main
+go install github.com/artie-labs/iceberg-go/cmd/iceberg@main
 iceberg --version
 ```
 
