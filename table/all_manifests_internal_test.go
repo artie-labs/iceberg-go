@@ -30,6 +30,7 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 func TestYieldAllManifestsReturnsErrorAfterResultsClose(t *testing.T) {
@@ -105,6 +106,36 @@ func TestAllManifestsLimitsConcurrentReads(t *testing.T) {
 	maxOpen := trackingFS.maxOpen
 	trackingFS.mu.Unlock()
 	require.LessOrEqual(t, maxOpen, allManifestsMaxWorkers)
+}
+
+// doneOnlyCtx hides the cancelCtx from context.WithCancel, so a derived
+// context that is never canceled shows up as a goroutine waiting on Done.
+type doneOnlyCtx struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c doneOnlyCtx) Done() <-chan struct{} { return c.done }
+
+func (c doneOnlyCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func TestAllManifestsUnrangedHoldsNoContext(t *testing.T) {
+	tbl, _ := tableWithManifestLists(t, 4)
+	parent := doneOnlyCtx{Context: context.Background(), done: make(chan struct{})}
+	defer close(parent.done)
+
+	t.Run("never ranged", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		_ = tbl.AllManifests(parent)
+	})
 }
 
 func TestAllManifestsWorkerCount(t *testing.T) {

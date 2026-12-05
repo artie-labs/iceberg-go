@@ -25,6 +25,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/artie-labs/iceberg-go"
@@ -48,6 +51,10 @@ type compiledFileFilterPlan struct {
 	recordFilter      expr.Expression
 	extensionRegistry *expr.ExtensionRegistry
 	dropFile          bool
+	// strictFilter is the record filter with NOT rewritten, for proving from
+	// row-group statistics that every row matches. Nil with variant extracts.
+	strictFilter   iceberg.BooleanExpression
+	strictFieldIDs []int
 
 	// extracts are variant sub-path terms materialized as synthetic derived
 	// columns for the record filter; applied per-batch by extractResidualFilter.
@@ -64,6 +71,39 @@ func (p *compiledFileFilterPlan) recordProcessor(ctx context.Context) recProcess
 	return filterRecords(ctx, p.recordFilter)
 }
 
+// rowMatcher returns a function that counts the rows of a batch that match
+// the plan's record filter.
+func (p *compiledFileFilterPlan) rowMatcher(ctx context.Context) func(arrow.RecordBatch) (int64, error) {
+	ctx = exprs.WithExtensionIDSet(ctx, exprs.NewExtensionSetDefault(*p.extensionRegistry))
+
+	return func(rec arrow.RecordBatch) (int64, error) {
+		mask, err := exprs.ExecuteScalarExpression(ctx, rec.Schema(), p.recordFilter, compute.NewDatumWithoutOwning(rec))
+		if err != nil {
+			return 0, err
+		}
+		defer mask.Release()
+
+		arrDatum, ok := mask.(*compute.ArrayDatum)
+		if !ok {
+			return rec.NumRows(), nil
+		}
+		arr := arrDatum.MakeArray()
+		defer arr.Release()
+		bools, ok := arr.(*array.Boolean)
+		if !ok {
+			return rec.NumRows(), nil
+		}
+		var n int64
+		for i := range bools.Len() {
+			if bools.IsValid(i) && bools.Value(i) {
+				n++
+			}
+		}
+
+		return n, nil
+	}
+}
+
 // rowGroupTester returns the plan's row-group statistics, dictionary and bloom
 // filter checks.
 func (p *compiledFileFilterPlan) rowGroupTester() *tblutils.ParquetRowGroupTester {
@@ -72,6 +112,26 @@ func (p *compiledFileFilterPlan) rowGroupTester() *tblutils.ParquetRowGroupTeste
 		StatsFieldIDs:   p.statsFieldIDs,
 		BloomPreds:      p.bloomPreds,
 		DictionaryPreds: p.dictionaryPreds,
+		PageRanges:      p.pageRanges(),
+	}
+}
+
+func (p *compiledFileFilterPlan) pageRanges() func(*metadata.RowGroupMetaData, *metadata.RowGroupPageIndexReader, map[int]int) ([]tblutils.RowRange, error) {
+	if p == nil || p.statsFilter == nil || p.statsFilter.Equals(iceberg.AlwaysTrue{}) {
+		return nil
+	}
+
+	return func(rg *metadata.RowGroupMetaData, idx *metadata.RowGroupPageIndexReader, fieldIDToCol map[int]int) ([]tblutils.RowRange, error) {
+		ranges, err := pageRowRanges(p.statsFilter, p.statsSortedInSets, rg, idx, fieldIDToCol)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]tblutils.RowRange, len(ranges))
+		for i, r := range ranges {
+			out[i] = tblutils.RowRange{Start: r.start, End: r.end}
+		}
+
+		return out, nil
 	}
 }
 
@@ -213,7 +273,7 @@ func writePhysicalTypeKey(builder *strings.Builder, typ iceberg.Type) {
 		}
 		builder.WriteByte('s')
 		builder.WriteByte('{')
-		for _, field := range t.Fields() {
+		for _, field := range t.FieldList {
 			writePhysicalFieldKey(builder, field)
 		}
 		builder.WriteByte('}')
@@ -400,6 +460,14 @@ func compileFileFilterPlan(
 	}
 	plan.recordFilter = recordFilter
 	plan.extensionRegistry = extSet
+	if len(extracts) == 0 {
+		// The proof is optional: a filter it cannot handle is evaluated per row.
+		if strict, err := iceberg.RewriteNotExpr(boundFilter); err == nil {
+			if ids, err := iceberg.ExtractFieldIDs(strict); err == nil {
+				plan.strictFilter, plan.strictFieldIDs = strict, ids
+			}
+		}
+	}
 
 	return plan, nil
 }

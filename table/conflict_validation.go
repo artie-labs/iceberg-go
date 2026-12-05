@@ -58,6 +58,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/artie-labs/iceberg-go"
@@ -65,6 +67,7 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // IsolationLevel controls how strictly a commit rejects concurrent
@@ -153,6 +156,13 @@ var ErrConflictingDataFiles = fmt.Errorf("%w: concurrent data files added", ErrC
 // resolve a collision. The caller must use a different data file path.
 var ErrDuplicateDataFiles = errors.New("duplicate data file path")
 
+// ErrDuplicateDeleteFiles is returned when a RowDelta adds the same delete
+// file twice: a regular delete file path, a deletion vector's path, content
+// offset and size for different referenced data files, or one path as both a
+// deletion vector and a regular delete file. Two deletion vectors for the same
+// referenced data file get the one-DV-per-data-file error instead.
+var ErrDuplicateDeleteFiles = errors.New("duplicate delete file path")
+
 // ErrConflictingDeleteFiles is returned when a concurrent commit added
 // delete files that could mask rows the committer is writing or replacing.
 // It wraps ErrCommitFailed: a new transaction built from a reloaded table
@@ -205,6 +215,7 @@ type conflictContext struct {
 
 	// Parsed manifest-list descriptors are also shared across validators.
 	manifestLists map[int64]conflictManifestList
+	manifestCache *snapshotManifestCache
 }
 
 type conflictManifestList struct {
@@ -230,6 +241,7 @@ var errConflictManifestIOReadOnly = errors.New("conflict manifest IO is read-onl
 // inheritance metadata.
 type conflictManifestIO struct {
 	base        iceio.IO
+	mu          sync.Mutex
 	files       map[string][]byte
 	cachedBytes int64
 }
@@ -242,7 +254,11 @@ func newConflictManifestIO(base iceio.IO) *conflictManifestIO {
 }
 
 func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File, error) {
-	if data, ok := c.files[name]; ok {
+	c.mu.Lock()
+	data, ok := c.files[name]
+	cachedBytes := c.cachedBytes
+	c.mu.Unlock()
+	if ok {
 		return newConflictManifestFile(name, data), nil
 	}
 
@@ -250,7 +266,7 @@ func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File,
 	if err != nil {
 		return nil, err
 	}
-	if c.cachedBytes >= maxConflictManifestCacheBytes {
+	if cachedBytes >= maxConflictManifestCacheBytes {
 		return f, nil
 	}
 
@@ -269,7 +285,7 @@ func (c *conflictManifestIO) Open(ctx context.Context, name string) (iceio.File,
 		cache:        c,
 		name:         name,
 		expectedSize: info.Size(),
-		cacheLimit:   maxConflictManifestCacheBytes - c.cachedBytes,
+		cacheLimit:   maxConflictManifestCacheBytes - cachedBytes,
 		cacheable:    true,
 		complete:     info.Size() == 0,
 	}, nil
@@ -280,7 +296,10 @@ func (c *conflictManifestIO) Remove(context.Context, string) error {
 }
 
 func (c *conflictManifestIO) Stat(ctx context.Context, name string) (fs.FileInfo, error) {
-	if data, ok := c.files[name]; ok {
+	c.mu.Lock()
+	data, ok := c.files[name]
+	c.mu.Unlock()
+	if ok {
 		return conflictManifestFileInfo{name: name, size: int64(len(data))}, nil
 	}
 
@@ -362,8 +381,12 @@ func (f *conflictManifestRecordingFile) Stat() (fs.FileInfo, error) {
 func (f *conflictManifestRecordingFile) Close() error {
 	err := f.base.Close()
 	if err == nil && f.cacheable && f.complete && int64(len(f.data)) == f.expectedSize {
-		f.cache.files[f.name] = f.data
-		f.cache.cachedBytes += int64(len(f.data))
+		f.cache.mu.Lock()
+		if f.cache.cachedBytes+int64(len(f.data)) <= maxConflictManifestCacheBytes {
+			f.cache.files[f.name] = f.data
+			f.cache.cachedBytes += int64(len(f.data))
+		}
+		f.cache.mu.Unlock()
 	}
 
 	return err
@@ -409,7 +432,7 @@ func (c *conflictContext) manifestsFor(snap Snapshot) ([]iceberg.ManifestFile, e
 		return cached.manifests, cached.err
 	}
 
-	manifests, err := snap.Manifests(c.ctx, c.fs)
+	manifests, err := c.manifestCache.manifests(c.ctx, snap, c.fs)
 	c.manifestLists[snap.SnapshotID] = conflictManifestList{manifests: manifests, err: err}
 
 	return manifests, err
@@ -481,16 +504,16 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 	}, nil
 }
 
-// forEachEntryInSnapshot visits entries in the selected manifest content
-// whose status matches includeStatus and whose entry snapshot ID matches
-// snap. Entry snapshot IDs provide attribution across manifest rewrites,
-// which may carry entries from an earlier snapshot in a newer manifest.
+// forEachEntryInSnapshot visits the ADDED entries, plus the DELETED entries
+// when withDeleted is set, that snap wrote in the selected manifest content.
+// A manifest rewrite may carry entries from an earlier snapshot, so each
+// entry's snapshot ID is checked too.
 //
 // The visitor returns early if the callback returns a non-nil error.
 func (c *conflictContext) forEachEntryInSnapshot(
 	snap Snapshot,
 	content iceberg.ManifestContent,
-	includeStatus func(iceberg.ManifestEntryStatus) bool,
+	withDeleted bool,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
 	manifests, err := c.manifestsFor(snap)
@@ -501,12 +524,19 @@ func (c *conflictContext) forEachEntryInSnapshot(
 		if content >= 0 && mf.ManifestContent() != content {
 			continue
 		}
+		if !mayHoldChanges(mf, snap, withDeleted) {
+			continue
+		}
 
 		for entry, err := range mf.Entries(c.ctx, c.manifestReadIO(), false) {
 			if err != nil {
 				return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
 			}
-			if entry.SnapshotID() != snap.SnapshotID || !includeStatus(entry.Status()) {
+			if entry.SnapshotID() != snap.SnapshotID {
+				continue
+			}
+			status := entry.Status()
+			if status != iceberg.EntryStatusADDED && (!withDeleted || status != iceberg.EntryStatusDELETED) {
 				continue
 			}
 			if err := visit(snap, entry); err != nil {
@@ -518,13 +548,24 @@ func (c *conflictContext) forEachEntryInSnapshot(
 	return nil
 }
 
+// mayHoldChanges reports whether mf can hold ADDED entries, or DELETED
+// entries when withDeleted is set, that snap wrote. Writers stamp those
+// entries with the ID of the snapshot that writes the manifest, so manifests
+// snap inherited are skipped. A v1 manifest list may omit added_snapshot_id,
+// which reads as -1, so such manifests are kept.
+func mayHoldChanges(mf iceberg.ManifestFile, snap Snapshot, withDeleted bool) bool {
+	if id := mf.SnapshotID(); id != -1 && id != snap.SnapshotID {
+		return false
+	}
+
+	return mf.HasAddedFiles() || (withDeleted && mf.DeletedDataFiles() != 0)
+}
+
 // forEachAddedEntry visits every ADDED entry attributed to a concurrent
-// snapshot. A manifest rewrite may carry an entry from an earlier snapshot,
-// so attribution uses the entry snapshot ID instead of the manifest snapshot ID.
+// snapshot.
 func (c *conflictContext) forEachAddedEntry(content iceberg.ManifestContent, visit func(Snapshot, iceberg.ManifestEntry) error) error {
 	for _, snap := range c.concurrent {
-		if err := c.forEachEntryInSnapshot(snap, content,
-			func(status iceberg.ManifestEntryStatus) bool { return status == iceberg.EntryStatusADDED }, visit); err != nil {
+		if err := c.forEachEntryInSnapshot(snap, content, false, visit); err != nil {
 			return err
 		}
 	}
@@ -540,9 +581,7 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 	content iceberg.ManifestContent,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
-	return c.forEachEntryInSnapshot(snap, content, func(status iceberg.ManifestEntryStatus) bool {
-		return status == iceberg.EntryStatusADDED || status == iceberg.EntryStatusDELETED
-	}, visit)
+	return c.forEachEntryInSnapshot(snap, content, true, visit)
 }
 
 // validateDataFilesExist verifies that every file path in
@@ -570,7 +609,7 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 // Cost is O(all data manifests × all entries) regardless of
 // len(referencedPaths); callers MUST batch referenced paths into a
 // single call rather than calling once per path.
-func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error {
+func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs map[string]dvStamp) error {
 	if len(referencedPaths) == 0 {
 		return nil
 	}
@@ -588,13 +627,31 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 	if err != nil {
 		return fmt.Errorf("iterating data files for current head %d: %w", head.SnapshotID, err)
 	}
+	dataManifests := make([]iceberg.ManifestFile, 0, len(manifests))
 	for _, mf := range manifests {
-		if mf.ManifestContent() != iceberg.ManifestContentData {
-			continue
+		if mf.ManifestContent() == iceberg.ManifestContentData {
+			dataManifests = append(dataManifests, mf)
 		}
-		for entry, err := range mf.Entries(cc.ctx, cc.manifestReadIO(), false) {
+	}
+
+	var (
+		mu        sync.Mutex
+		remaining atomic.Int64
+		mismatch  error
+	)
+	remaining.Store(int64(len(needed)))
+	readIO := cc.manifestReadIO()
+	scan := func(mf iceberg.ManifestFile) error {
+		// The scan that finds the last path reads its manifest to the end, as
+		// the serial walk did, so the manifest cache can keep it. Other scans
+		// stop early.
+		foundLast := false
+		for entry, err := range mf.Entries(cc.ctx, readIO, false) {
 			if err != nil {
 				return fmt.Errorf("iterating data files for current head %d: %w", head.SnapshotID, err)
+			}
+			if !foundLast && remaining.Load() == 0 {
+				return nil
 			}
 			// A DELETED entry means the file was removed (e.g. rewritten by a
 			// concurrent compaction); it is no longer live data a pos-delete can
@@ -603,15 +660,45 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 				continue
 			}
 			path := entry.DataFile().FilePath()
-			delete(needed, path)
+			mu.Lock()
+			if _, ok := needed[path]; ok {
+				delete(needed, path)
+				foundLast = remaining.Add(-1) == 0
+				if err := checkDVTarget(dvs, entry.DataFile()); err != nil && mismatch == nil {
+					// The data file cannot change, so a mismatch ends the transaction.
+					mismatch = fmt.Errorf("%w: validation failed: %w", ErrTransactionUnusable, err)
+				}
+			}
+			mu.Unlock()
 		}
-		if len(needed) == 0 {
-			return nil
-		}
+
+		return nil
 	}
 
-	if len(needed) == 0 {
-		return nil
+	// Read the manifests in list order, in windows that double up to the
+	// concurrency limit: 1, 1, 2, 4, ... A window is as large as the number
+	// of manifests already read, so fewer than twice the manifests the
+	// serial walk needs are read. A failed read stops the walk after its
+	// window. Its error is dropped only if every path was found in that same
+	// window, because then the result does not depend on the failed manifest.
+	limit := manifestMergeConcurrencyLimit(0)
+	for start := 0; start < len(dataManifests); {
+		end := min(start+max(start, 1), start+limit, len(dataManifests))
+		var g errgroup.Group
+		for _, mf := range dataManifests[start:end] {
+			g.Go(func() error { return scan(mf) })
+		}
+		err := g.Wait()
+		if remaining.Load() == 0 {
+			return mismatch
+		}
+		if err != nil {
+			return err
+		}
+		start = end
+	}
+	if mismatch != nil {
+		return mismatch
 	}
 
 	missing := make([]string, 0, len(needed))
@@ -660,7 +747,7 @@ func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, h
 //
 // A retry sees the same changes: it reuses the staged snapshots' added manifests and
 // fails if a file one of them removes is gone from the fresh parent (checkRemovedFiles).
-func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile) ([]string, error) {
+func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, dvs map[string]dvStamp) ([]string, error) {
 	if len(referenced) == 0 {
 		return nil, nil
 	}
@@ -689,7 +776,7 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 	slices.Reverse(chain)
 
-	live := make(map[string]struct{}, len(added))
+	live := make(map[string]iceberg.DataFile, len(added))
 	removed := make(map[string]struct{})
 	for _, su := range chain {
 		id := su.Snapshot.SnapshotID
@@ -723,20 +810,24 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 				if err != nil {
 					return nil, fmt.Errorf("iterating data files added by staged snapshot %d: %w", id, err)
 				}
-				path := entry.DataFile().FilePath()
-				live[path] = struct{}{}
+				df := entry.DataFile()
+				live[df.FilePath()] = df
 			}
 		}
 	}
 	for _, df := range added {
-		live[df.FilePath()] = struct{}{}
+		live[df.FilePath()] = df
 	}
 
 	head := make([]string, 0, len(referenced))
 	var missing []string
 	for _, path := range referenced {
 		// Not committed yet, so no concurrent commit can remove it.
-		if _, ok := live[path]; ok {
+		if df, ok := live[path]; ok {
+			if err := checkDVTarget(dvs, df); err != nil {
+				return nil, err
+			}
+
 			continue
 		}
 		if _, ok := removed[path]; ok {
@@ -751,6 +842,49 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 
 	return head, nil
+}
+
+// dvStamp is the path and partition key (dvPartitionKey) of a deletion
+// vector, which must equal the key of the data file it references.
+type dvStamp struct {
+	path, key string
+}
+
+// dvPartitionKey is canonicalPartitionKey without null values, so a partition
+// map that omits a null field matches one that holds it as nil.
+func dvPartitionKey(df iceberg.DataFile) (string, error) {
+	partition := dataFilePartition(df)
+	nonNull := make(map[int]any, len(partition))
+	for id, v := range partition {
+		if v != nil {
+			nonNull[id] = v
+		}
+	}
+	key, err := canonicalPartitionKey(df.SpecID(), nonNull)
+	if err != nil {
+		return "", fmt.Errorf("building partition key for %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
+	}
+
+	return key, nil
+}
+
+// checkDVTarget returns ErrInvalidOperation if df is the target of a deletion
+// vector in dvs stamped with another spec or partition.
+func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
+	dv, ok := dvs[df.FilePath()]
+	if !ok {
+		return nil
+	}
+	key, err := dvPartitionKey(df)
+	if err != nil {
+		return err
+	}
+	if key != dv.key {
+		return fmt.Errorf("%w: deletion vector %s has partition spec or values that do not match referenced data file %s",
+			ErrInvalidOperation, dv.path, df.FilePath())
+	}
+
+	return nil
 }
 
 // dataFilesMissingError reports the referenced data files a delete cannot apply to,
@@ -822,7 +956,7 @@ func validateAddedDataFilesMatchingFilter(
 			return fmt.Errorf("loading manifests for concurrent snapshot %d: %w", snap.SnapshotID, err)
 		}
 		for _, mf := range manifests {
-			if mf.ManifestContent() != iceberg.ManifestContentData {
+			if mf.ManifestContent() != iceberg.ManifestContentData || !mayHoldChanges(mf, snap, false) {
 				continue
 			}
 
@@ -1199,11 +1333,14 @@ func eqDeletePartitionsToFilter(files []iceberg.DataFile, meta Metadata) (iceber
 //     falls back to indexing partition-scoped deletes by (specId,
 //     partition).
 //
-//   - An equality-delete added by a concurrent snapshot. A rewrite can move
-//     rows to another partition spec while preserving an older data sequence
-//     number, so a delete that did not apply to the original file may apply
-//     to its replacement. Reject concurrent equality deletes conservatively.
-func validateNoNewDeletesForRewrittenFiles(cc *conflictContext, rewrittenFiles []iceberg.DataFile) error {
+//   - An equality-delete added by a concurrent snapshot, unless
+//     eqDeleteFloor is set and the delete's data sequence number is greater.
+//     The caller sets eqDeleteFloor to the replacement files' data sequence
+//     number only when the rewritten and added files share one spec, so such
+//     a delete applies to the replacements as it did to the originals. A
+//     rewrite that moves rows to another spec while keeping an older data
+//     sequence number could change which rows a delete covers.
+func validateNoNewDeletesForRewrittenFiles(cc *conflictContext, rewrittenFiles []iceberg.DataFile, eqDeleteFloor *int64) error {
 	if len(rewrittenFiles) == 0 || len(cc.concurrent) == 0 {
 		return nil
 	}
@@ -1212,9 +1349,10 @@ func validateNoNewDeletesForRewrittenFiles(cc *conflictContext, rewrittenFiles [
 	if err != nil {
 		return err
 	}
+	rewritten.eqDeleteFloor = eqDeleteFloor
 
 	return cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, e iceberg.ManifestEntry) error {
-		added, err := newAddedDelete(snap, e.DataFile())
+		added, err := newAddedDelete(snap, e)
 		if err != nil {
 			return err
 		}
@@ -1230,6 +1368,7 @@ type addedDelete struct {
 	snapshotID int64
 	path       string
 	specID     int32
+	dataSeq    int64
 	content    iceberg.ManifestEntryContent
 	// refPath is the data file a position delete targets, or "" when the
 	// delete is partition-scoped.
@@ -1238,11 +1377,13 @@ type addedDelete struct {
 	partitionKey string
 }
 
-func newAddedDelete(snap Snapshot, df iceberg.DataFile) (addedDelete, error) {
+func newAddedDelete(snap Snapshot, e iceberg.ManifestEntry) (addedDelete, error) {
+	df := e.DataFile()
 	added := addedDelete{
 		snapshotID: snap.SnapshotID,
 		path:       df.FilePath(),
 		specID:     df.SpecID(),
+		dataSeq:    e.DataSequenceNumber(),
 		content:    df.ContentType(),
 	}
 	if added.content != iceberg.EntryContentPosDeletes {
@@ -1268,6 +1409,10 @@ func newAddedDelete(snap Snapshot, df iceberg.DataFile) (addedDelete, error) {
 type rewrittenFileSet struct {
 	paths      map[string]struct{}
 	partitions map[string]struct{}
+	// eqDeleteFloor, when set, is the data sequence number of the
+	// replacement files. Equality deletes above it apply to them as they
+	// did to the rewritten files.
+	eqDeleteFloor *int64
 }
 
 func newRewrittenFileSet(files []iceberg.DataFile) (rewrittenFileSet, error) {
@@ -1308,10 +1453,10 @@ func (s rewrittenFileSet) conflict(d addedDelete) error {
 		}
 
 	case iceberg.EntryContentEqDeletes:
-		// Conservative: any concurrent eq-delete is a conflict
-		// for a rewrite, because the predicate could cover a
-		// rewritten file. Follow-up: accept partition-overlap
-		// hints to narrow this.
+		if s.eqDeleteFloor != nil && d.dataSeq > *s.eqDeleteFloor {
+			return nil
+		}
+
 		return fmt.Errorf("%w: snapshot %d added equality delete %s during rewrite",
 			ErrConflictingDeleteFiles, d.snapshotID, d.path)
 	}

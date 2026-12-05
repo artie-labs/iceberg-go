@@ -46,6 +46,7 @@ import (
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 // markingSigner marks every request it signs with sentinel headers, so a test
@@ -1258,9 +1259,10 @@ func TestDefaultUserAgent(t *testing.T) {
 }
 
 func TestAuthHeader(t *testing.T) {
-	t.Parallel()
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
+	defer srv.Close()
 
 	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
@@ -1300,7 +1302,7 @@ func TestAuthHeader(t *testing.T) {
 	cat, err := NewCatalog(context.Background(), "rest", srv.URL,
 		WithCredential("client:secret"))
 	require.NoError(t, err)
-	assert.NotNil(t, cat)
+	defer cat.Close()
 
 	// Verify default headers (excluding Authorization, which is now set per-request).
 	require.IsType(t, (*sessionTransport)(nil), cat.cl.Transport)
@@ -1318,9 +1320,10 @@ func TestAuthHeader(t *testing.T) {
 }
 
 func TestAuthUriHeader(t *testing.T) {
-	t.Parallel()
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
+	defer srv.Close()
 
 	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
@@ -1362,7 +1365,7 @@ func TestAuthUriHeader(t *testing.T) {
 	cat, err := NewCatalog(context.Background(), "rest", srv.URL,
 		WithCredential("client:secret"), WithAuthURI(authUri.JoinPath("auth-token-url")))
 	require.NoError(t, err)
-	assert.NotNil(t, cat)
+	defer cat.Close()
 
 	require.IsType(t, (*sessionTransport)(nil), cat.cl.Transport)
 	assert.Equal(t, http.Header{

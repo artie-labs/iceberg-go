@@ -118,6 +118,14 @@ type Transaction struct {
 	// failedCommits counts Commit calls that failed without committing. The
 	// next Commit resumes from a refresh, as the next retry attempt would.
 	failedCommits int
+
+	// mayHaveLanded is set after a throttled commit, which the catalog may
+	// have applied. CleanupStagedFiles then keeps the staged files.
+	mayHaveLanded bool
+
+	// landingUnknown is set when a resume could not tell whether a throttled
+	// commit landed.
+	landingUnknown bool
 }
 
 func (t *Transaction) recordStagedFile(path string) {
@@ -148,13 +156,33 @@ func (t *Transaction) checkActive() error {
 	return t.checkUsable()
 }
 
+// checkUsable reports whether the transaction can stage more work. After a
+// throttled commit only Commit may resume it: a later change would be lost if
+// the resume finds the commit landed, or would stop the resume from finding it.
 // The caller must hold t.mx.
 func (t *Transaction) checkUsable() error {
+	if err := t.checkCommittable(); err != nil {
+		return err
+	}
+	if t.mayHaveLanded {
+		return fmt.Errorf("%w: a previous commit was throttled and may have landed: call Commit to resume it, or reload the table if it returns ErrCommitLanded",
+			ErrCommitThrottled)
+	}
+
+	return nil
+}
+
+// The caller must hold t.mx.
+func (t *Transaction) checkCommittable() error {
 	if t.committed {
 		return errors.New("transaction has already been committed")
 	}
 	if t.aborted {
 		return errors.New("transaction has been aborted")
+	}
+	if t.unusable && t.landingUnknown {
+		return fmt.Errorf("%w: %w: a previous throttled commit may have landed, check the table before building a new transaction",
+			ErrTransactionUnusable, ErrCommitThrottled)
 	}
 	if t.unusable {
 		return fmt.Errorf("%w: a previous commit failed, build a new transaction",
@@ -729,6 +757,7 @@ type expireSnapshotsCfg struct {
 	minSnapshotsToKeep *int
 	maxSnapshotAgeMs   *int64
 	postCommit         bool
+	snapshotIDs        []int64
 	validationErr      error
 }
 
@@ -746,6 +775,8 @@ type expirationRecord struct {
 }
 
 type ExpireSnapshotsOpt func(*expireSnapshotsCfg)
+
+var errExpireReferencedSnapshot = errors.New("cannot expire a snapshot that a retained ref points at")
 
 // WithRetainLast sets the minimum number of snapshots to keep per branch,
 // regardless of age. It overrides the MinSnapshotsToKeepKey table property for
@@ -782,6 +813,19 @@ func WithOlderThan(t time.Duration) ExpireSnapshotsOpt {
 func WithPostCommit(postCommit bool) ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.postCommit = postCommit
+	}
+}
+
+// WithExpireSnapshotIDs expires the given snapshots even when retention would
+// keep them. Unknown IDs are ignored. An ID that a retained branch or tag
+// points at returns an error that matches iceberg.ErrInvalidArgument, or also
+// ErrTransactionUnusable when a commit retry finds the ref. The check runs only
+// when the expiry is planned or replanned: a ref that a concurrent commit
+// creates on the ID later, without a commit conflict, is removed with the
+// snapshot, and post-commit cleanup can delete that snapshot's files.
+func WithExpireSnapshotIDs(ids ...int64) ExpireSnapshotsOpt {
+	return func(cfg *expireSnapshotsCfg) {
+		cfg.snapshotIDs = append(cfg.snapshotIDs, ids...)
 	}
 }
 
@@ -1006,6 +1050,20 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 		}
 	}
 
+	for _, id := range cfg.snapshotIDs {
+		var refs []string
+		for name, ref := range retainedRefs {
+			if ref.SnapshotID == id {
+				refs = append(refs, name)
+			}
+		}
+		if len(refs) > 0 {
+			slices.Sort(refs)
+
+			return nil, nil, fmt.Errorf("%w: %w: snapshot %d, refs %v", iceberg.ErrInvalidArgument, errExpireReferencedSnapshot, id, refs)
+		}
+	}
+
 	referencedSnapshots := make(map[int64]struct{})
 	for _, ref := range retainedRefs {
 		if ref.Type != BranchRef {
@@ -1028,6 +1086,10 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 		if snap.TimestampMs >= unreferencedSnapshotCutoff {
 			snapsToKeep[snap.SnapshotID] = struct{}{}
 		}
+	}
+
+	for _, id := range cfg.snapshotIDs {
+		delete(snapsToKeep, id)
 	}
 
 	var snapsToDelete []int64
@@ -1224,7 +1286,7 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 	if len(filesToAdd) > 0 {
 		// A replacement gets a newer data sequence number, so it would stop a
 		// concurrent equality delete from applying to the old file's rows.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion))
+		t.validators = append(t.validators, rewriteValidator(markedForDeletion, nil))
 	}
 
 	return nil
@@ -1912,12 +1974,16 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	}
 
 	markedForDeletion := make([]iceberg.DataFile, 0, len(setToDelete))
-	for df, err := range s.dataFiles(ctx, fs, nil) {
+	for entry, err := range s.entries(ctx, fs, -1, true) {
 		if err != nil {
 			return err
 		}
 
+		df := entry.DataFile()
 		if _, ok := setToDelete[df.FilePath()]; ok {
+			if err := checkReplacedDataSequenceNumber(cfg, df.FilePath(), entry.DataSequenceNumber()); err != nil {
+				return err
+			}
 			markedForDeletion = append(markedForDeletion, df)
 		}
 
@@ -1984,7 +2050,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		// replacement was planned. This is independent of overwrite isolation:
 		// a newer replacement file would otherwise stop an older equality
 		// delete from applying.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion))
+		t.validators = append(t.validators, rewriteValidator(markedForDeletion, rewriteEqDeleteFloor(cfg, markedForDeletion, filesToAdd)))
 	}
 
 	return nil
@@ -1997,6 +2063,36 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 // removed with it, whether or not it is in deleteFilesToRemove.
 func (t *Transaction) ReplaceFiles(ctx context.Context, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
 	return t.replaceFiles(ctx, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove, nil, nil, snapshotProps, opts...)
+}
+
+// rewriteEqDeleteFloor returns the data sequence number above which a
+// concurrent equality delete applies to the added files as it did to the
+// removed ones: the rewrite's explicit data sequence number, when all files
+// share one spec. Otherwise it returns nil.
+func rewriteEqDeleteFloor(cfg dataFileCfg, removed, added []iceberg.DataFile) *int64 {
+	if !cfg.rewriteSemantics || cfg.dataSequenceNumber == nil || len(removed) == 0 {
+		return nil
+	}
+	specID := removed[0].SpecID()
+	for _, df := range slices.Concat(removed, added) {
+		if df.SpecID() != specID {
+			return nil
+		}
+	}
+
+	return cfg.dataSequenceNumber
+}
+
+// checkReplacedDataSequenceNumber rejects an explicit data sequence number
+// below a replaced file's: an equality delete between the two would then
+// delete rows from the new files that it did not delete from the old one.
+func checkReplacedDataSequenceNumber(cfg dataFileCfg, path string, seq int64) error {
+	if cfg.dataSequenceNumber == nil || (seq >= 0 && seq <= *cfg.dataSequenceNumber) {
+		return nil
+	}
+
+	return fmt.Errorf("%w: data sequence number %d is below the data sequence number %d of replaced file %s",
+		ErrInvalidOperation, *cfg.dataSequenceNumber, seq, path)
 }
 
 func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove, autoDeleteFilesToRemove []iceberg.DataFile, deleteFilesToAdd []rewriteDeleteFileAddition, snapshotProps iceberg.Properties, opts ...WriteOption) error {
@@ -2152,6 +2248,9 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 		if isData && isLive {
 			liveDataFiles[path] = rewriteFileState{file: df, dataSequenceNumber: entry.DataSequenceNumber()}
 			if _, ok := setToDelete[path]; ok {
+				if err := checkReplacedDataSequenceNumber(cfg, path, entry.DataSequenceNumber()); err != nil {
+					return err
+				}
 				markedDataForDeletion = append(markedDataForDeletion, df)
 			}
 		}
@@ -2343,7 +2442,7 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 			referencedDataFilePaths = append(referencedDataFilePaths, ref)
 		}
 		slices.Sort(referencedDataFilePaths)
-		if referencedDataFilePaths, err = t.headDataFiles(ctx, fs, referencedDataFilePaths, nil); err != nil {
+		if referencedDataFilePaths, err = t.headDataFiles(ctx, fs, referencedDataFilePaths, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -2401,9 +2500,9 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 
 	var validator conflictValidatorFunc
 	if len(rewriteValidationFiles) > 0 {
-		validator = rewriteValidatorWithReferencedDataFiles(rewriteValidationFiles, referencedDataFilePaths)
+		validator = rewriteValidatorWithReferencedDataFiles(rewriteValidationFiles, referencedDataFilePaths, nil)
 	} else if cfg.rewriteSemantics && len(markedDataForDeletion) > 0 {
-		validator = rewriteValidator(markedDataForDeletion)
+		validator = rewriteValidator(markedDataForDeletion, rewriteEqDeleteFloor(cfg, markedDataForDeletion, dataFilesToAdd))
 	}
 
 	// Keep validator registration atomic with staging so Commit cannot run
@@ -2813,7 +2912,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 		return nil, err
 	}
 
-	if err := t.checkUsable(); err != nil {
+	if err := t.checkCommittable(); err != nil {
 		return nil, err
 	}
 
@@ -2826,6 +2925,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			withCommitNoReplay(t.noReplay),
 			withCommitPinnedRefs(t.pinnedRefs),
 			withCommitResume(t.failedCommits),
+			withCommitMayHaveLanded(t.mayHaveLanded),
 			withCommitReplay(replay),
 		)
 		if err != nil {
@@ -2835,10 +2935,16 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			// avoid a double-apply.
 			var unknown *commitStateUnknownError
 			switch {
+			case errors.Is(err, ErrCommitLanded):
+				t.committed = true
 			case errors.Is(err, ErrTransactionUnusable):
 				t.unusable = true
+				t.landingUnknown = errors.Is(err, ErrCommitThrottled)
 			case errors.As(err, &unknown):
 				t.committed = true
+			case errors.Is(err, ErrCommitThrottled):
+				t.failedCommits++
+				t.mayHaveLanded = true
 			default:
 				t.failedCommits++
 			}
@@ -2884,13 +2990,19 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 // unknown, t.committed is true and CleanupStagedFiles is a no-op so referenced files are never removed. Calling
 // CleanupStagedFiles marks the transaction aborted so it cannot be committed afterwards; if resolving FileIO or
 // removing a subset of files fails, the unremoved paths remain tracked so a retry with a fresh context can complete
-// cleanup.
+// cleanup. After a commit failed with ErrCommitThrottled, it deletes nothing and does not abort the transaction,
+// since that commit may have landed: a later Commit still resumes, or returns ErrCommitLanded.
 func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
 	}
 	t.mx.Lock()
 	if t.committed {
+		t.mx.Unlock()
+
+		return nil
+	}
+	if t.mayHaveLanded {
 		t.mx.Unlock()
 
 		return nil

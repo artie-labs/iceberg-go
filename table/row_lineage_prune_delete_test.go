@@ -37,7 +37,7 @@ import (
 
 // These tests guard the interaction between row-group pruning and the
 // position-keyed scan steps. Re-enabling pruning while _row_id is projected
-// (or for any scan with positional/DV deletes) means processPositionalDeletes
+// (or for any scan with positional/DV deletes) means processPositionalDeleteBitmap
 // and filterByDeletionVector see non-contiguous emitted rows; if they kept
 // counting positions densely they would target the wrong physical rows. Each
 // test prunes a leading row group and deletes a row that lives only in the

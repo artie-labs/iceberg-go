@@ -33,9 +33,12 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/config"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // ErrWriterClosed is returned when records are added to a writer after its
@@ -46,8 +49,14 @@ var ErrWriterClosed = errors.New("writer is closed")
 // writer's record channel. Each buffered record batch is retained until
 // the stream goroutine writes it, so this bound is what caps the memory
 // a stalled writer can hold. Override per write with
-// [WithRecordBatchBufferSize].
+// [WithRecordBatchBufferSize]. Queued batches are also bounded by
+// write.max-queued-bytes, which is shared by all partition writers of the
+// write.
 const rollingDataWriterQueueCapacity = 64
+
+// rollCloseSlots caps how many rolled files a factory finalizes in the
+// background at once. Each holds its last row group in memory until done.
+const rollCloseSlots = 2
 
 // writerFactory manages the creation and lifecycle of RollingDataWriter instances
 // for different partitions, providing shared configuration and coordination
@@ -88,6 +97,26 @@ type writerFactory struct {
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
 
+	// queueBudget bounds the bytes queued across all writers of this
+	// factory (write.max-queued-bytes). Nil turns the budget off.
+	queueBudget      *semaphore.Weighted
+	queueBudgetBytes int64
+
+	// rollCloses holds one token per rolled file being finalized in the
+	// background. Nil finalizes every file inline.
+	rollCloses chan struct{}
+
+	// writeWorkers is the fanout worker count of the write; closeAll sizes
+	// its limit from it. Non-positive uses config.EnvConfig.MaxWorkers.
+	writeWorkers int
+
+	// maxLive caps the writers getOrCreateRollingDataWriter keeps open; live
+	// holds one token per open or closing writer. Non-positive maxLive means
+	// no cap. useClock orders writer use for eviction.
+	maxLive  int
+	live     chan struct{}
+	useClock atomic.Int64
+
 	writers            sync.Map
 	nextCount          func() (int, bool)
 	stopCount          func()
@@ -95,9 +124,10 @@ type writerFactory struct {
 	partitionIDCounter atomic.Int64
 	mu                 sync.Mutex
 
-	// created holds every writer getOrCreateRollingDataWriter made, guarded by
-	// mu. A writer whose stream fails leaves writers, but closeAll and
-	// abortAll still join it and only closeAll reads its error.
+	// created holds every writer getOrCreateRollingDataWriter made and did
+	// not evict cleanly, guarded by mu. A writer whose stream fails leaves
+	// writers, but closeAll and abortAll still join it and only closeAll
+	// reads its error.
 	created []*RollingDataWriter
 }
 
@@ -212,6 +242,8 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
+		rollCloses:       make(chan struct{}, rollCloseSlots),
+		maxLive:          meta.props.GetInt(WriteFanoutMaxLiveWritersKey, WriteFanoutMaxLiveWritersDefault),
 	}
 	for _, apply := range opts {
 		if err := apply(f); err != nil {
@@ -273,6 +305,11 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		}
 	}
 
+	if n := meta.props.GetInt64(WriteMaxQueuedBytesKey, WriteMaxQueuedBytesDefault); n > 0 {
+		f.queueBudget = semaphore.NewWeighted(n)
+		f.queueBudgetBytes = n
+	}
+
 	// Shred top-level variant columns on data writes only.
 	f.shredBufferRows = max(meta.props.GetInt(ParquetVariantBufferSizeKey, ParquetVariantBufferSizeDefault), 1)
 	if f.content == iceberg.EntryContentData &&
@@ -332,12 +369,15 @@ type rollingWriterKey struct {
 // RollingDataWriter writes Arrow records for a specific partition, rolling to
 // new data files when the actual compressed file size reaches the target.
 type RollingDataWriter struct {
-	key             rollingWriterKey
-	partitionKey    string
-	partitionID     int
-	fileCount       atomic.Int64
-	recordCh        chan arrow.RecordBatch
-	errorCh         chan error
+	key          rollingWriterKey
+	partitionKey string
+	partitionID  int
+	fileCount    atomic.Int64
+	recordCh     chan queuedRecord
+	errorCh      chan error
+	// streamErr keeps the first stream error. errorCh holds one value, so
+	// with many readers (parked producers, the close) only one would get it.
+	streamErr       atomic.Pointer[error]
 	factory         *writerFactory
 	partitionValues map[int]any
 	spec            iceberg.PartitionSpec
@@ -354,6 +394,65 @@ type RollingDataWriter struct {
 	// that will ever reach recordCh.
 	sendMu      sync.RWMutex
 	noMoreSends bool
+
+	// unregistered is set once the writer leaves factory.writers, so cached
+	// references know to go back to the factory.
+	unregistered atomic.Bool
+
+	// token is the factory live slot this writer holds until its stream exits.
+	token    chan struct{}
+	lastUsed atomic.Int64
+	evicted  atomic.Bool
+}
+
+// queuedRecord carries the budget weight acquired for rec, so the release
+// frees exactly that.
+type queuedRecord struct {
+	rec arrow.RecordBatch
+	n   int64
+}
+
+// queueWeight is the budget weight of rec: its size clamped to the budget,
+// since a larger Acquire would block until ctx ends. Zero when the budget
+// is off.
+func (w *writerFactory) queueWeight(rec arrow.RecordBatch) int64 {
+	if w == nil || w.queueBudget == nil {
+		return 0
+	}
+
+	return max(min(recordNBytes(rec), w.queueBudgetBytes), 1)
+}
+
+func (r *RollingDataWriter) releaseQueued(n int64) {
+	if n > 0 {
+		r.factory.queueBudget.Release(n)
+	}
+}
+
+func (r *RollingDataWriter) err() error {
+	if p := r.streamErr.Load(); p != nil {
+		return *p
+	}
+
+	return nil
+}
+
+// stoppedErr returns the stream's error if it failed, ErrWriterClosed if it
+// has exited, else fallback.
+func (r *RollingDataWriter) stoppedErr(fallback error) error {
+	if err := r.err(); err != nil {
+		return err
+	}
+	select {
+	case <-r.errorCh:
+		if err := r.err(); err != nil {
+			return err
+		}
+
+		return ErrWriterClosed
+	default:
+		return fallback
+	}
 }
 
 func (w *writerFactory) recordQueueCapacity() int {
@@ -365,20 +464,26 @@ func (w *writerFactory) recordQueueCapacity() int {
 }
 
 func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) *RollingDataWriter {
+	return w.startRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec, nil)
+}
+
+func (w *writerFactory) startRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec, token chan struct{}) *RollingDataWriter {
 	ctx, cancel := context.WithCancel(ctx)
 	partitionID := int(w.partitionIDCounter.Add(1) - 1)
 	writer := &RollingDataWriter{
 		key:             rollingWriterKey{spec.ID(), partition},
 		partitionKey:    partition,
 		partitionID:     partitionID,
-		recordCh:        make(chan arrow.RecordBatch, w.recordQueueCapacity()),
+		recordCh:        make(chan queuedRecord, w.recordQueueCapacity()),
 		errorCh:         make(chan error, 1),
 		factory:         w,
 		partitionValues: partitionValues,
 		spec:            spec,
 		ctx:             ctx,
 		cancel:          cancel,
+		token:           token,
 	}
+	writer.lastUsed.Store(w.useClock.Add(1))
 
 	writer.wg.Add(1)
 	go writer.stream(outputDataFilesCh)
@@ -396,28 +501,113 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 		return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
 	}
 
+	var token chan struct{}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	for {
+		// Recheck after acquiring the lock in case another goroutine created
+		// the writer while this goroutine was waiting.
+		if existing, ok := w.writers.Load(key); ok {
+			if token != nil {
+				<-token
+			}
+			if writer, ok := existing.(*RollingDataWriter); ok {
+				return writer, nil
+			}
 
-	// Recheck after acquiring the lock in case another goroutine created the
-	// writer while this goroutine was waiting.
-	if existing, ok := w.writers.Load(key); ok {
-		if writer, ok := existing.(*RollingDataWriter); ok {
+			return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
+		}
+		if w.maxLive > 0 && w.live == nil {
+			// At least one slot per worker, so workers do not keep evicting
+			// each other's new writer.
+			w.live = make(chan struct{}, max(w.maxLive, w.writeWorkers))
+		}
+		if token == nil && w.live != nil {
+			select {
+			case w.live <- struct{}{}:
+				token = w.live
+			default:
+			}
+		}
+		if token != nil || w.live == nil {
+			writer := w.startRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec, token)
+			w.writers.Store(key, writer)
+			w.created = append(w.created, writer)
+
 			return writer, nil
 		}
 
-		return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
+		live := w.live
+		victim := w.leastRecentlyUsed()
+		w.mu.Unlock()
+		var err error
+		if victim != nil {
+			err = victim.evictAndWait()
+		} else {
+			// Every slot belongs to a closing writer: wait for one to exit.
+			select {
+			case live <- struct{}{}:
+				token = live
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		w.mu.Lock()
+		if err != nil {
+			return nil, err
+		}
+		if victim != nil {
+			w.created = slices.DeleteFunc(w.created, func(c *RollingDataWriter) bool { return c == victim })
+		}
 	}
-
-	writer := w.newRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec)
-	w.writers.Store(key, writer)
-	w.created = append(w.created, writer)
-
-	return writer, nil
 }
 
-// Add appends a record to the writer's buffer.
+// leastRecentlyUsed marks and returns the open writer used longest ago, or
+// nil if every writer is already closing. The caller holds w.mu.
+func (w *writerFactory) leastRecentlyUsed() *RollingDataWriter {
+	var victim *RollingDataWriter
+	for _, c := range w.created {
+		if c.evicted.Load() || c.unregistered.Load() {
+			continue
+		}
+		if victim == nil || c.lastUsed.Load() < victim.lastUsed.Load() {
+			victim = c
+		}
+	}
+	if victim != nil {
+		victim.evicted.Store(true)
+	}
+
+	return victim
+}
+
+// evictAndWait closes the writer to free its live slot. Adds that race with
+// it get ErrWriterClosed and go back to the factory.
+func (r *RollingDataWriter) evictAndWait() error {
+	r.unregister()
+	r.sendMu.Lock()
+	r.noMoreSends = true
+	r.sendMu.Unlock()
+
+	return r.closeAndWait()
+}
+
+// Add appends a record to the writer's buffer. It blocks while the
+// factory's queued-bytes budget is used up.
 func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
+	n := r.factory.queueWeight(record)
+	if n > 0 {
+		if err := r.factory.queueBudget.Acquire(r.ctx, n); err != nil {
+			return r.stoppedErr(err)
+		}
+	}
+	enqueued := false
+	defer func() {
+		if !enqueued {
+			r.releaseQueued(n)
+		}
+	}()
+
 	// Read lock held across the whole check-and-enqueue so it is atomic with
 	// stream's shutdown (which takes the write lock): once noMoreSends is set
 	// this returns before retaining, so nothing is enqueued into a dead channel.
@@ -425,22 +615,24 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	defer r.sendMu.RUnlock()
 
 	if r.noMoreSends {
-		return ErrWriterClosed
+		return r.stoppedErr(ErrWriterClosed)
 	}
 
 	record.Retain()
 	select {
-	case r.recordCh <- record:
-		return nil
-	case err, ok := <-r.errorCh:
-		record.Release()
-		if !ok {
-			return ErrWriterClosed
-		}
+	case r.recordCh <- queuedRecord{record, n}:
+		enqueued = true
 
-		return err
+		return nil
+	case <-r.errorCh:
+		record.Release()
+
+		return r.stoppedErr(ErrWriterClosed)
 	case <-r.ctx.Done():
 		record.Release()
+		if err := r.err(); err != nil {
+			return err
+		}
 
 		return r.ctx.Err()
 	}
@@ -448,13 +640,31 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 
 func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	defer r.wg.Done()
+	defer func() {
+		if r.token != nil {
+			<-r.token
+		}
+	}()
 	defer close(r.errorCh)
-	defer r.factory.writers.CompareAndDelete(r.key, r)
+	defer r.unregister()
 
 	alloc := compute.GetAllocator(r.ctx)
 
 	var currentWriter tblutils.FileWriter
 	var fileArrowSchema *arrow.Schema // per-file shredded schema; nil => factory default
+
+	// rolled reports the result of the rolled file being finalized in the
+	// background, if any.
+	var rolled chan error
+	waitRolled := func() error {
+		if rolled == nil {
+			return nil
+		}
+		err := <-rolled
+		rolled = nil
+
+		return err
+	}
 
 	// Set only when stream reaches the end of its input and finalizes without
 	// error. The cleanup defer uses it to skip cancelling ctx on the success
@@ -486,12 +696,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	// closed.
 	defer func() {
 		if rec := recover(); rec != nil {
-			switch e := rec.(type) {
-			case error:
-				r.sendError(fmt.Errorf("panic during rolling data file writing: %w", e))
-			default:
-				r.sendError(fmt.Errorf("panic during rolling data file writing: %v", e))
-			}
+			r.sendError(rollingPanicError(rec))
 		}
 		releaseBuf()
 		if currentWriter != nil {
@@ -506,7 +711,11 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		// noMoreSends makes the buffered set final, and the drain releases it.
 		// recordCh is not closed here: another goroutine may close it via
 		// closeInput (the drain's !ok case ends the loop then), and closing
-		// under a live sender could panic.
+		// under a live sender could panic. A pending rolled file is joined
+		// before the cancel so it finishes as an inline close would have.
+		if err := waitRolled(); err != nil {
+			r.sendError(err)
+		}
 		if !exitedCleanly {
 			r.cancel()
 		}
@@ -515,19 +724,32 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		r.noMoreSends = true
 		for {
 			select {
-			case record, ok := <-r.recordCh:
+			case item, ok := <-r.recordCh:
 				if !ok {
 					return
 				}
-				record.Release()
+				item.rec.Release()
+				r.releaseQueued(item.n)
 			default:
 				return
 			}
 		}
 	}()
 
-	closeWriter := func() error {
+	closeWriter := func(roll bool) error {
+		// One background close per writer keeps its files in order.
+		if err := waitRolled(); err != nil {
+			return err
+		}
 		if currentWriter == nil {
+			return nil
+		}
+		if roll && r.factory.tryRollClose() {
+			rolled = r.closeRolled(currentWriter, outputDataFilesCh)
+			currentWriter = nil
+			fileArrowSchema = nil
+			bootstrapping = r.factory.shredEnabled
+
 			return nil
 		}
 		df, err := currentWriter.Close()
@@ -582,7 +804,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		}
 
 		if allowRoll && currentWriter.BytesWritten() >= r.factory.targetFileSize {
-			return closeWriter()
+			return closeWriter(true)
 		}
 
 		return nil
@@ -617,21 +839,47 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 			}
 		}
 		if currentWriter != nil && currentWriter.BytesWritten() >= r.factory.targetFileSize {
-			return closeWriter()
+			return closeWriter(true)
 		}
 
 		return nil
 	}
 
-	for record := range r.recordCh {
-		converted, err := toRequestedSchema(r.ctx, r.factory.fileSchema,
-			r.factory.taskSchema, record, SchemaOptions{
-				DowncastTimestamp: true,
-				IncludeFieldIDs:   true,
-				UseWriteDefault:   true,
-				TableProperties:   r.factory.tableProps,
-			}, r.factory.arrowSchema)
-		record.Release()
+	projection := writeProjection{
+		requested: r.factory.fileSchema,
+		provided:  r.factory.taskSchema,
+		target:    r.factory.arrowSchema,
+		opts: SchemaOptions{
+			DowncastTimestamp: true,
+			IncludeFieldIDs:   true,
+			UseWriteDefault:   true,
+			TableProperties:   r.factory.tableProps,
+		},
+	}
+	for {
+		var item queuedRecord
+		var ok bool
+		select {
+		case item, ok = <-r.recordCh:
+		case err := <-rolled:
+			// A rolled file failed: stop now, as an inline close would.
+			rolled = nil
+			if err != nil {
+				r.sendError(err)
+
+				return
+			}
+
+			continue
+		}
+		if !ok {
+			break
+		}
+		// The budget bounds the queue only, so release it at dequeue: a
+		// shredding writer can hold converted batches until its buffer fills.
+		r.releaseQueued(item.n)
+		converted, err := projection.project(r.ctx, item.rec)
+		item.rec.Release()
 		if err != nil {
 			r.sendError(err)
 
@@ -723,7 +971,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 			return
 		}
 	}
-	if err := closeWriter(); err != nil {
+	if err := closeWriter(false); err != nil {
 		r.sendError(err)
 
 		return
@@ -780,7 +1028,47 @@ func inferShreddingFromBatches(buf []arrow.RecordBatch, limit int) map[int]arrow
 	return inferred
 }
 
+func (w *writerFactory) tryRollClose() bool {
+	select {
+	case w.rollCloses <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeRolled finalizes fw in the background so the next file can start, and
+// sends its data file to out. The returned channel gets the close error.
+func (r *RollingDataWriter) closeRolled(fw tblutils.FileWriter, out chan<- iceberg.DataFile) chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-r.factory.rollCloses }()
+		defer func() {
+			if rec := recover(); rec != nil {
+				_ = fw.Abort()
+				done <- rollingPanicError(rec)
+			}
+		}()
+		df, err := fw.Close()
+		if err == nil {
+			out <- df
+		}
+		done <- err
+	}()
+
+	return done
+}
+
+func rollingPanicError(rec any) error {
+	if e, ok := rec.(error); ok {
+		return fmt.Errorf("panic during rolling data file writing: %w", e)
+	}
+
+	return fmt.Errorf("panic during rolling data file writing: %v", rec)
+}
+
 func (r *RollingDataWriter) sendError(err error) {
+	r.streamErr.CompareAndSwap(nil, &err)
 	select {
 	case r.errorCh <- err:
 	default:
@@ -801,12 +1089,17 @@ func (r *RollingDataWriter) abort() {
 	r.closeInput()
 }
 
+func (r *RollingDataWriter) unregister() {
+	r.unregistered.Store(true)
+	r.factory.writers.CompareAndDelete(r.key, r)
+}
+
 func (r *RollingDataWriter) closeAndWait() error {
 	r.closeInput()
-	r.factory.writers.CompareAndDelete(r.key, r)
+	r.unregister()
 	r.wg.Wait()
 
-	if err := <-r.errorCh; err != nil {
+	if err := r.err(); err != nil {
 		r.cancel()
 
 		return fmt.Errorf("error in rolling data writer: %w", err)
@@ -819,21 +1112,47 @@ func (r *RollingDataWriter) closeAndWait() error {
 
 func (r *RollingDataWriter) abortAndWait() {
 	r.abort()
-	r.factory.writers.CompareAndDelete(r.key, r)
+	r.unregister()
 	r.wg.Wait()
 }
 
+// closeAll finalizes up to closeLimit writers at a time, so the last row
+// group and upload of each partition overlap instead of running one after
+// another. It returns the first error in writer order.
 func (w *writerFactory) closeAll() error {
 	defer w.stopCount()
 	writers := w.writerList()
-	var err error
-	for _, writer := range writers {
-		if closeErr := writer.closeAndWait(); closeErr != nil && err == nil {
-			err = closeErr
+	errs := make([]error, len(writers))
+	var g errgroup.Group
+	g.SetLimit(w.closeLimit())
+	for i, writer := range writers {
+		g.Go(func() error {
+			errs[i] = writer.closeAndWait()
+
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
 
-	return err
+	return nil
+}
+
+// closeLimit is twice the write workers. A final close mixes CPU (encode and
+// compress the last row group) with waiting on the upload, so two closes per
+// worker keep the CPUs busy while others wait. Each in-flight close holds a
+// row group, so fewer write workers also means less close-phase memory.
+func (w *writerFactory) closeLimit() int {
+	workers := w.writeWorkers
+	if workers <= 0 {
+		workers = config.EnvConfig.MaxWorkers
+	}
+
+	return max(1, workers*2)
 }
 
 func (w *writerFactory) abortAll() {

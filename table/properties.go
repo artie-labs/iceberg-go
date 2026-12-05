@@ -42,8 +42,10 @@ const (
 	ReadSplitTargetSizeDefault = 128 * 1024 * 1024 // 128 MiB
 
 	// ReadManifestListCacheEnabledKey controls reuse of decoded snapshot
-	// manifest lists across scans of a table handle. Disable it to avoid
-	// retaining manifest descriptors between operations.
+	// manifest lists across scans and commits of a table handle. Commits also
+	// keep the manifest list they write so the next commit does not read it
+	// back. Disable it to avoid retaining manifest descriptors between
+	// operations.
 	ReadManifestListCacheEnabledKey     = "read.manifest-list-cache.enabled"
 	ReadManifestListCacheEnabledDefault = true
 
@@ -139,12 +141,32 @@ const (
 	ParquetBatchSizeKey     = internal.ParquetBatchSizeKey
 	ParquetBatchSizeDefault = internal.ParquetBatchSizeDefault
 
+	// ParquetPreallocBinaryKey reserves string and binary read buffers from
+	// column chunk metadata instead of growing them. WithOptions overrides it
+	// per scan.
+	ParquetPreallocBinaryKey     = internal.ParquetPreallocBinaryKey
+	ParquetPreallocBinaryDefault = internal.ParquetPreallocBinaryDefault
+
+	// ParquetPageIndexReadKey skips the pages of a scan that the Parquet page
+	// index proves hold no matching row. WithOptions overrides it per scan.
+	ParquetPageIndexReadKey     = internal.ParquetPageIndexReadKey
+	ParquetPageIndexReadDefault = internal.ParquetPageIndexReadDefault
+
 	// ParquetCoalesceReadsKey fetches the projected column chunks of each
 	// row group together from non-local files, and fetches the next row groups
 	// ahead of the reader. WithOptions overrides it per scan.
 	ParquetCoalesceReadsKey     = internal.ParquetCoalesceReadsKey
 	ParquetCoalesceReadsDefault = internal.ParquetCoalesceReadsDefault
 
+	// ParquetLateMaterializationKey reads, from each row group the row filter
+	// checks, only the batches where it matches. It applies when no projected
+	// column is repeated and all have a page index, also to the scans of
+	// copy-on-write deletes. WithOptions overrides it per scan.
+	ParquetLateMaterializationKey     = internal.ParquetLateMaterializationKey
+	ParquetLateMaterializationDefault = internal.ParquetLateMaterializationDefault
+
+	// ManifestMergeEnabledKey merges data manifests on appends, overwrites,
+	// deletes, file replacements and row deltas. Delete manifests stay unmerged.
 	ManifestMergeEnabledKey     = "commit.manifest-merge.enabled"
 	ManifestMergeEnabledDefault = false
 
@@ -163,6 +185,12 @@ const (
 	WriteDeleteModeKey     = "write.delete.mode"
 	WriteDeleteModeDefault = WriteModeCopyOnWrite
 
+	// WriteEqualityDeleteAutoPositionKey lets Transaction.CommitEqualityDeletes
+	// write position deletes or deletion vectors instead of equality deletes
+	// when the keys hit few data files.
+	WriteEqualityDeleteAutoPositionKey     = "write.equality-delete.auto-position-deletes"
+	WriteEqualityDeleteAutoPositionDefault = false
+
 	MetadataDeleteAfterCommitEnabledKey     = "write.metadata.delete-after-commit.enabled"
 	MetadataDeleteAfterCommitEnabledDefault = false
 
@@ -180,6 +208,23 @@ const (
 	WriteDeleteTargetFileSizeBytesKey     = "write.delete.target-file-size-bytes"
 	WriteDeleteTargetFileSizeBytesDefault = 64 * 1024 * 1024 // 64 MB
 
+	// WriteFanoutMaxLiveWritersKey caps the partition writers a fanout write
+	// keeps open at once, raised to the number of write workers if that is
+	// larger. The least recently used writer is closed to make room, so input
+	// that cycles through more partitions than the cap writes about one file
+	// per partition per pass instead of one per partition. A value <= 0, the
+	// default, means no cap.
+	WriteFanoutMaxLiveWritersKey     = "write.fanout.max-live-writers"
+	WriteFanoutMaxLiveWritersDefault = 0
+
+	// WriteMaxQueuedBytesKey caps the record-batch bytes queued across all
+	// rolling writers of one write. A non-positive value turns the budget
+	// off, so only the per-writer batch count applies.
+	WriteMaxQueuedBytesKey     = "write.max-queued-bytes"
+	WriteMaxQueuedBytesDefault = 256 * 1024 * 1024 // 256 MiB
+
+	ParquetPageIndexEnabledKey      = internal.ParquetPageIndexEnabledKey
+	ParquetPageIndexEnabledDefault  = internal.ParquetPageIndexEnabledDefault
 	ParquetShredVariantsKey         = internal.ParquetShredVariantsKey
 	ParquetShredVariantsDefault     = internal.ParquetShredVariantsDefault
 	ParquetVariantBufferSizeKey     = internal.ParquetVariantBufferSizeKey

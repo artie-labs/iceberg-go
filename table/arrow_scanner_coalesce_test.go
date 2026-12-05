@@ -42,6 +42,7 @@ type remoteIO struct {
 	*iceio.MemFS
 	latency time.Duration
 	reads   atomic.Int64
+	bytes   atomic.Int64
 }
 
 type remoteFile struct {
@@ -64,6 +65,7 @@ func (r *remoteIO) Open(ctx context.Context, name string) (iceio.File, error) {
 
 func (f remoteFile) ReadAt(p []byte, off int64) (int, error) {
 	f.io.reads.Add(1)
+	f.io.bytes.Add(int64(len(p)))
 	time.Sleep(f.io.latency)
 
 	return f.File.ReadAt(p, off)
@@ -131,30 +133,45 @@ func scanCoalesced(tb testing.TB, metadata Metadata, rio *remoteIO, tasks []File
 }
 
 func TestArrowScanCoalescedReads(t *testing.T) {
-	metadata, rio, tasks := coalesceScanFixture(t, 6, 3, 100, 0)
-	projection, err := metadata.CurrentSchema().Select(true, "field_1", "field_4.count")
-	require.NoError(t, err)
-
-	for _, tc := range []struct {
-		name      string
-		projected *iceberg.Schema
+	// The size of the tail the reader fetches for the footer. A larger file
+	// has chunks served from inside the tail and one that crosses its start.
+	const tailReadSize = 512 << 10
+	for _, file := range []struct {
+		name                    string
+		rowGroups, rowsPerGroup int
+		large                   bool
 	}{
-		{name: "all columns", projected: metadata.CurrentSchema()},
-		{name: "projection", projected: projection},
+		{name: "small file", rowGroups: 3, rowsPerGroup: 100},
+		{name: "file larger than the tail read", rowGroups: 8, rowsPerGroup: 4096, large: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rio.reads.Store(0)
-			want := scanCoalesced(t, metadata, rio, tasks, tc.projected, false)
-			defer want.Release()
-			directReads := rio.reads.Swap(0)
+		t.Run(file.name, func(t *testing.T) {
+			metadata, rio, tasks := coalesceScanFixture(t, 6, file.rowGroups, file.rowsPerGroup, 0)
+			require.Equal(t, file.large, tasks[0].File.FileSizeBytes() > tailReadSize)
+			projection, err := metadata.CurrentSchema().Select(true, "field_1", "field_4.count")
+			require.NoError(t, err)
 
-			got := scanCoalesced(t, metadata, rio, tasks, tc.projected, true)
-			defer got.Release()
-			coalescedReads := rio.reads.Load()
+			for _, tc := range []struct {
+				name      string
+				projected *iceberg.Schema
+			}{
+				{name: "all columns", projected: metadata.CurrentSchema()},
+				{name: "projection", projected: projection},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					rio.reads.Store(0)
+					want := scanCoalesced(t, metadata, rio, tasks, tc.projected, false)
+					defer want.Release()
+					directReads := rio.reads.Swap(0)
 
-			require.Equal(t, int64(300), got.NumRows())
-			require.True(t, array.TableEqual(want, got), "coalesced scan returned different rows")
-			require.Less(t, coalescedReads, directReads)
+					got := scanCoalesced(t, metadata, rio, tasks, tc.projected, true)
+					defer got.Release()
+					coalescedReads := rio.reads.Load()
+
+					require.Equal(t, int64(file.rowGroups*file.rowsPerGroup), got.NumRows())
+					require.True(t, array.TableEqual(want, got), "coalesced scan returned different rows")
+					require.Less(t, coalescedReads, directReads)
+				})
+			}
 		})
 	}
 }

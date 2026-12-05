@@ -226,6 +226,29 @@ func TestRewriteFiles_RejectsDataSequenceNumberAboveSnapshot(t *testing.T) {
 	assert.Contains(t, err.Error(), "cannot be greater than new snapshot sequence number")
 }
 
+func TestRewriteFiles_RejectsDataSequenceNumberBelowReplacedFile(t *testing.T) {
+	for name, removeDeleteFile := range map[string]bool{"data files only": false, "with a delete file removed": true} {
+		t.Run(name, func(t *testing.T) {
+			tbl := newRewriteTestTable(t)
+			oldData := newDataFile(t, tbl.Location()+"/data/old-data.parquet")
+			posDel := newPosDeleteFile(t, tbl.Location()+"/data/old-pos-del.parquet")
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.NewRowDelta(nil).AddRows(oldData).AddDeletes(posDel).Commit(t.Context()))
+			tbl, err := tx.Commit(t.Context())
+			require.NoError(t, err)
+
+			rewrite := tbl.NewTransaction().NewRewrite(nil).DeleteFile(oldData).
+				AddDataFile(newDataFile(t, tbl.Location()+"/data/new-data.parquet")).DataSequenceNumber(0)
+			if removeDeleteFile {
+				rewrite = rewrite.DeleteFile(posDel)
+			}
+			err = rewrite.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrInvalidOperation)
+			assert.Contains(t, err.Error(), "below the data sequence number 1 of replaced file")
+		})
+	}
+}
+
 func TestRewriteFiles_AddDataFile_RejectsNonDataFile(t *testing.T) {
 	tbl := newRewriteTestTable(t)
 	tx := tbl.NewTransaction()

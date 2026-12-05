@@ -73,13 +73,19 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 		kind        string
 		cardinality int
 		clustered   bool
+		transform   iceberg.Transform
 	}{
-		{"Int64_64", "int64", 64, false},
-		{"Int64_16384", "int64", 16384, false},
-		{"Int32_64", "int32", 64, false},
-		{"String_1024", "string", 1024, false},
-		{"Int64_Clustered", "int64", 64, true},
-		{"Float64_Fallback", "float64", 64, false},
+		{"Int64_64", "int64", 64, false, nil},
+		{"Int64_16384", "int64", 16384, false, nil},
+		{"Int32_64", "int32", 64, false, nil},
+		{"String_1024", "string", 1024, false, nil},
+		{"Int64_Clustered", "int64", 64, true, nil},
+		{"Float64_Fallback", "float64", 64, false, nil},
+		{"TimestampDay_64", "timestamp", 64, false, iceberg.DayTransform{}},
+		{"BucketInt64_16", "int64", 16384, false, iceberg.BucketTransform{NumBuckets: 16}},
+		{"BucketString_16", "string", 1024, false, iceberg.BucketTransform{NumBuckets: 16}},
+		{"TruncateInt64_4", "int64", 16384, false, iceberg.TruncateTransform{Width: 4}},
+		{"TruncateString_7", "string", 1024, false, iceberg.TruncateTransform{Width: 7}},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
@@ -132,6 +138,19 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 				column = builder.NewArray()
 				builder.Release()
 				typ, arrowType = iceberg.PrimitiveTypes.Float64, arrow.PrimitiveTypes.Float64
+			case "timestamp":
+				arrowType = &arrow.TimestampType{Unit: arrow.Microsecond}
+				builder := array.NewTimestampBuilder(mem, arrowType.(*arrow.TimestampType))
+				for i := range rows {
+					builder.Append(arrow.Timestamp(int64(partitionAt(i))*86_400_000_000 + int64(i)))
+				}
+				column = builder.NewArray()
+				builder.Release()
+				typ = iceberg.PrimitiveTypes.Timestamp
+			}
+			transform := tc.transform
+			if transform == nil {
+				transform = iceberg.IdentityTransform{}
 			}
 			arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "part", Type: arrowType}}, nil)
 			record := array.NewRecordBatch(arrowSchema, []arrow.Array{column}, rows)
@@ -140,9 +159,13 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 			schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "part", Type: typ})
 			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 				SourceIDs: []int{1}, FieldID: 1000, Name: "partition",
-				Transform: iceberg.IdentityTransform{},
+				Transform: transform,
 			})
 			plan, err := newPartitionExtractionPlan(spec, schema, record.Schema())
+			if err != nil {
+				b.Fatal(err)
+			}
+			want, err := partitionExtractionPerRowForTest(plan, record)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -153,8 +176,8 @@ func BenchmarkFanoutTypedPartitionKeys(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if len(parts) != tc.cardinality {
-					b.Fatalf("got %d partitions, want %d", len(parts), tc.cardinality)
+				if len(parts) != len(want) {
+					b.Fatalf("got %d partitions, want %d", len(parts), len(want))
 				}
 				typedPartitionKeyBenchmarkSink = len(parts)
 			}

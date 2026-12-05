@@ -67,16 +67,10 @@ require (
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/sdk/metric v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0
-<<<<<<< HEAD
 	go.uber.org/goleak v1.3.0
-	gocloud.dev v0.47.0
-	golang.org/x/exp v0.0.0-20260813180055-c1d0aacb2297
-	golang.org/x/mod v0.42.0
-=======
 	gocloud.dev v0.49.0
 	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e
 	golang.org/x/mod v0.43.0
->>>>>>> 912bbcf5 (build(deps): bump the gomod_updates group with 16 updates (apache/iceberg-go#2685))
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/term v0.48.0

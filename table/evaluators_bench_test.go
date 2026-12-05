@@ -315,3 +315,79 @@ func BenchmarkInclusiveMetricsWideFile(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkInclusiveMetricsEvalRawBounds evaluates range filters on fixed-width
+// columns against files whose bounds are too large to box without allocating.
+func BenchmarkInclusiveMetricsEvalRawBounds(b *testing.B) {
+	const ts = int64(1_700_000_000_000_000)
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz},
+		iceberg.NestedField{ID: 3, Name: "price", Type: iceberg.PrimitiveTypes.Float64},
+		iceberg.NestedField{ID: 4, Name: "day", Type: iceberg.PrimitiveTypes.Date},
+	)
+
+	const fileCount = 256
+	files := make([]iceberg.DataFile, fileCount)
+	for i := range files {
+		lower := map[int][]byte{
+			1: mustMarshal(b, iceberg.Int64Literal(int64(i)*1_000_000)),
+			2: mustMarshal(b, iceberg.TimestampLiteral(ts+int64(i)*3_600_000_000)),
+			3: mustMarshal(b, iceberg.Float64Literal(float64(i)*10.5)),
+			4: mustMarshal(b, iceberg.DateLiteral(19_000+i)),
+		}
+		upper := map[int][]byte{
+			1: mustMarshal(b, iceberg.Int64Literal(int64(i+1)*1_000_000-1)),
+			2: mustMarshal(b, iceberg.TimestampLiteral(ts+int64(i+1)*3_600_000_000-1)),
+			3: mustMarshal(b, iceberg.Float64Literal(float64(i)*10.5+10)),
+			4: mustMarshal(b, iceberg.DateLiteral(19_000+i)),
+		}
+		builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			fmt.Sprintf("mem://f-%d.parquet", i), iceberg.ParquetFile, nil, nil, nil, 100, 1024)
+		if err != nil {
+			b.Fatal(err)
+		}
+		files[i] = builder.LowerBoundValues(lower).UpperBoundValues(upper).Build()
+	}
+
+	for _, tc := range []struct {
+		name   string
+		filter iceberg.BooleanExpression
+	}{
+		{"long", iceberg.NewAnd(
+			iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(100_000_000)),
+			iceberg.LessThan(iceberg.Reference("id"), int64(120_000_000)))},
+		{"timestamptz", iceberg.NewAnd(
+			iceberg.GreaterThan(iceberg.Reference("ts"), iceberg.Timestamp(ts+100*3_600_000_000)),
+			iceberg.LessThanEqual(iceberg.Reference("ts"), iceberg.Timestamp(ts+120*3_600_000_000)))},
+		{"double", iceberg.NewAnd(
+			iceberg.GreaterThanEqual(iceberg.Reference("price"), 1000.0),
+			iceberg.LessThan(iceberg.Reference("price"), 1200.0))},
+		{"date_equal", iceberg.EqualTo(iceberg.Reference("day"), iceberg.Date(19_100))},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			eval, err := newInclusiveMetricsEvaluator(schema, tc.filter, true, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if _, err := eval(files[i%fileCount]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func mustMarshal(tb testing.TB, lit iceberg.Literal) []byte {
+	tb.Helper()
+	data, err := lit.MarshalBinary()
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
+}

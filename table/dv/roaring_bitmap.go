@@ -18,7 +18,6 @@
 package dv
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -212,6 +211,17 @@ func (b *RoaringPositionBitmap) Cardinality() int64 {
 	return c
 }
 
+// SizeInBytes estimates the memory held by the bitmap, including a fixed
+// overhead for the bitmap and for each 32-bit key.
+func (b *RoaringPositionBitmap) SizeInBytes() int64 {
+	size := int64(200)
+	for _, bm := range b.bitmaps {
+		size += 144 + int64(bm.GetSizeInBytes())
+	}
+
+	return size
+}
+
 // Serialize writes in the Iceberg portable format (little-endian):
 //   - bitmap count (8 bytes, LE): number of non-empty bitmaps
 //   - for each bitmap in ascending key order: key (4 bytes, LE) + roaring portable data
@@ -226,11 +236,14 @@ func (b *RoaringPositionBitmap) Serialize(w io.Writer) error {
 	}
 	slices.Sort(keys)
 
-	if err := binary.Write(w, binary.LittleEndian, int64(len(keys))); err != nil {
+	var scratch [8]byte
+	binary.LittleEndian.PutUint64(scratch[:], uint64(len(keys)))
+	if _, err := w.Write(scratch[:]); err != nil {
 		return fmt.Errorf("write bitmap count: %w", err)
 	}
 	for _, key := range keys {
-		if err := binary.Write(w, binary.LittleEndian, key); err != nil {
+		binary.LittleEndian.PutUint32(scratch[:4], key)
+		if _, err := w.Write(scratch[:4]); err != nil {
 			return fmt.Errorf("write key %d: %w", key, err)
 		}
 		if _, err := b.bitmaps[key].WriteTo(w); err != nil {
@@ -257,13 +270,15 @@ func (b *RoaringPositionBitmap) serializedSize() uint64 {
 
 // DeserializeRoaringPositionBitmap reads a bitmap from the Iceberg portable format.
 // Format: [count] { [key][bitmap] } .....{[key_n][bitmap_n]}
+//
+// The returned bitmap shares memory with data, so data must not be modified
+// while the bitmap or any bitmap merged from it is in use. Mutating the
+// returned bitmap copies the affected containers and leaves data unchanged.
 func DeserializeRoaringPositionBitmap(data []byte) (*RoaringPositionBitmap, error) {
-	r := bytes.NewReader(data)
-
-	var count uint64
-	if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
-		return nil, fmt.Errorf("read bitmap count: %w", err)
+	if len(data) < 8 {
+		return nil, fmt.Errorf("read bitmap count: %w", io.ErrUnexpectedEOF)
 	}
+	count := binary.LittleEndian.Uint64(data)
 	if count > maxBitmapCount {
 		return nil, fmt.Errorf("bitmap count %d exceeds maximum allowed %d", count, maxBitmapCount)
 	}
@@ -271,28 +286,30 @@ func DeserializeRoaringPositionBitmap(data []byte) (*RoaringPositionBitmap, erro
 	b := &RoaringPositionBitmap{
 		bitmaps: make(map[uint32]*roaring.Bitmap, count),
 	}
+	off := 8
 	var lastKey uint32
-	hasLastKey := false
 
 	for i := range count {
-		var key uint32
-		if err := binary.Read(r, binary.LittleEndian, &key); err != nil {
-			return nil, fmt.Errorf("read key %d: %w", i, err)
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("read key %d: %w", i, io.ErrUnexpectedEOF)
 		}
-		if hasLastKey && key <= lastKey {
+		key := binary.LittleEndian.Uint32(data[off:])
+		off += 4
+		if i > 0 && key <= lastKey {
 			return nil, fmt.Errorf("keys must be ascending: got %d after %d", key, lastKey)
 		}
 
 		bm := roaring.New()
-		if _, err := bm.ReadFrom(r); err != nil {
+		n, err := bm.FromBuffer(data[off:])
+		if err != nil {
 			return nil, fmt.Errorf("read bitmap for key %d: %w", key, err)
 		}
+		off += int(n)
 		b.bitmaps[key] = bm
 		lastKey = key
-		hasLastKey = true
 	}
-	if r.Len() != 0 {
-		return nil, fmt.Errorf("trailing data after bitmaps: %d bytes", r.Len())
+	if off != len(data) {
+		return nil, fmt.Errorf("trailing data after bitmaps: %d bytes", len(data)-off)
 	}
 
 	return b, nil
@@ -399,6 +416,64 @@ func (b *RoaringPositionBitmap) ContainsAllInRange(start, end uint64) bool {
 	}
 
 	return true
+}
+
+// CardinalityInRange returns the number of set positions in [start, end).
+func (b *RoaringPositionBitmap) CardinalityInRange(start, end uint64) uint64 {
+	var n uint64
+	for start < end {
+		base := start >> 32 << 32
+		lo, hi := start-base, min(end-base, uint64(1)<<32)
+		if bm := b.bitmaps[uint32(start>>32)]; bm != nil {
+			n += bm.CardinalityInRange(lo, hi)
+		}
+		start = base + hi
+	}
+
+	return n
+}
+
+// ForEachUnsetInRange calls fn, in order, with the offset from start of each
+// position in [start, end) that is not set. It does not allocate a mask, and
+// skips fully set blocks, so it suits ranges that are mostly set.
+func (b *RoaringPositionBitmap) ForEachUnsetInRange(start, end uint64, fn func(offset uint64)) {
+	const block = 1024
+	for from := start; from < end; {
+		base := from >> 32 << 32
+		lo, hi := from-base, min(end-base, uint64(1)<<32)
+		bm := b.bitmaps[uint32(from>>32)]
+		// roaring's UnsetIterator skips unset bits in bitmap containers, so
+		// walk the set positions and report the gaps.
+		var it roaring.IntIterator
+		if bm != nil {
+			it.Initialize(bm)
+		}
+		for blockLo := lo; blockLo < hi; blockLo += block {
+			blockHi := min(blockLo+block, hi)
+			next := blockLo
+			if bm != nil {
+				if bm.CardinalityInRange(blockLo, blockHi) == blockHi-blockLo {
+					continue
+				}
+				it.AdvanceIfNeeded(uint32(blockLo))
+				for it.HasNext() {
+					pos := uint64(it.PeekNext())
+					if pos >= blockHi {
+						break
+					}
+					it.Next()
+					for ; next < pos; next++ {
+						fn(base + next - start)
+					}
+					next = pos + 1
+				}
+			}
+			for ; next < blockHi; next++ {
+				fn(base + next - start)
+			}
+		}
+		from = base + hi
+	}
 }
 
 // KeepMaskForRange returns a bit-packed Arrow Boolean keep-mask for [start, end).

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 
@@ -55,6 +56,10 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 		opts = append(opts, table.WithRetainLast(*cmd.RetainLast))
 	}
 
+	if len(cmd.SnapshotIDs) > 0 {
+		opts = append(opts, table.WithExpireSnapshotIDs(cmd.SnapshotIDs...))
+	}
+
 	opts = append(opts, table.WithPostCommit(false))
 
 	tx := tbl.NewTransaction()
@@ -70,6 +75,12 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	}
 
 	expired := diffSnapshots(tbl.Metadata().Snapshots(), staged.Metadata().Snapshots())
+	for _, id := range cmd.SnapshotIDs {
+		if !slices.ContainsFunc(expired, func(e SnapshotEntry) bool { return e.SnapshotID == id }) {
+			output.Error(fmt.Errorf("snapshot %d not found in %s", id, tableIDString(tbl)))
+			osExit(1)
+		}
+	}
 
 	result := ExpireSnapshotsResult{
 		DryRun:               cmd.DryRun,

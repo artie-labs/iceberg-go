@@ -20,6 +20,7 @@ package table_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -374,6 +375,149 @@ func TestMergeOnReadDeleteSkipsRowsAlreadyDeleted(t *testing.T) {
 	})
 }
 
+// A merge-on-read delete must not write a position delete or DV bit for a row an equality delete already removed.
+func TestMergeOnReadDeleteSkipsEqualityDeletedRows(t *testing.T) {
+	eqDelete := func(t *testing.T, tbl *table.Table, fieldIDs []int, sc *arrow.Schema, rows string) *table.Table {
+		t.Helper()
+		records, release := makeEqDeleteRecords(t, sc, rows)
+		defer release()
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), fieldIDs, records, nil))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		return tbl
+	}
+	deleteIDs := func(t *testing.T, tbl *table.Table, ids ...int64) (*table.Table, string) {
+		t.Helper()
+		tbl, err := tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), ids...), nil)
+		require.NoError(t, err)
+
+		return tbl, tbl.CurrentSnapshot().Summary.Properties["added-position-deletes"]
+	}
+	run := func(t *testing.T, tbl *table.Table, preDelete bool, wantTotal string) {
+		tbl = setDeleteMode(t, tbl, table.WriteModeMergeOnRead)
+		tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}, {"id": 4, "data": "d"}, {"id": 5, "data": "e"}]`)
+		if preDelete {
+			tbl, _ = deleteIDs(t, tbl, 5)
+		}
+		tbl = eqDelete(t, tbl, []int{1}, idKeyArrowSchema(t), `[{"id": 2}]`)
+		tbl, added := deleteIDs(t, tbl, 2, 3)
+
+		want := []int64{1, 4, 5}
+		if preDelete {
+			want = []int64{1, 4}
+		}
+		assert.Equal(t, want, sortedIDs(t, tbl))
+		assert.Equal(t, wantTotal, tbl.CurrentSnapshot().Summary.Properties["total-position-deletes"])
+		if !preDelete {
+			assert.Equal(t, "1", added, "id=2 was already deleted")
+		}
+	}
+
+	t.Run("v2", func(t *testing.T) {
+		run(t, newV2RowLineageTestTable(t), false, "1")
+	})
+	t.Run("v3", func(t *testing.T) {
+		run(t, newV3RowLineageTestTable(t), false, "1")
+	})
+	t.Run("v3 with existing DV", func(t *testing.T) {
+		run(t, newV3RowLineageTestTable(t), true, "2")
+	})
+
+	const tenRows = `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}, {"id": 4, "data": "d"}, {"id": 5, "data": "e"},
+		{"id": 6, "data": "f"}, {"id": 7, "data": "g"}, {"id": 8, "data": "h"}, {"id": 9, "data": "i"}, {"id": 10, "data": "j"}]`
+
+	for _, v := range []string{"2", "3"} {
+		t.Run("key re-inserted after the equality delete v"+v, func(t *testing.T) {
+			tbl := newMergeOnReadTestTableVersion(t, v)
+			tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}]`)
+			tbl = eqDelete(t, tbl, []int{1}, idKeyArrowSchema(t), `[{"id": 2}]`)
+			tbl = appendIDs(t, tbl, `[{"id": 2, "data": "B"}, {"id": 4, "data": "d"}]`)
+			require.Equal(t, []int64{1, 2, 3, 4}, sortedIDs(t, tbl))
+
+			tbl, added := deleteIDs(t, tbl, 2, 3)
+			assert.Equal(t, []int64{1, 4}, sortedIDs(t, tbl))
+			assert.Equal(t, "2", added, "the re-inserted id=2 is live and needs its own delete")
+		})
+
+		t.Run("equality delete scoped to another partition v"+v, func(t *testing.T) {
+			location := filepath.ToSlash(t.TempDir())
+			schema := iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+				iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
+			)
+			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "data", Transform: iceberg.IdentityTransform{}})
+			meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location, iceberg.Properties{
+				table.PropertyFormatVersion: v,
+				table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+			})
+			require.NoError(t, err)
+			metaLoc := location + "/metadata/v1.metadata.json"
+			fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+			tbl := table.New(table.Identifier{"db", "mor_delete_partitioned"}, meta, metaLoc, fsF,
+				&concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF})
+
+			tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "b"}, {"id": 4, "data": "b"}]`)
+			key, err := table.SchemaToArrowSchema(schema, nil, true, false)
+			require.NoError(t, err)
+			tbl = eqDelete(t, tbl, []int{1}, key, `[{"id": 2, "data": "a"}]`)
+			require.Equal(t, []int64{1, 2, 3, 4}, sortedIDs(t, tbl), "the equality delete covers partition a only")
+
+			tbl, added := deleteIDs(t, tbl, 2, 3)
+			assert.Equal(t, []int64{1, 4}, sortedIDs(t, tbl), "id=2 in partition b is live and must be deleted")
+			assert.Equal(t, "2", added)
+		})
+
+		t.Run("equality field dropped from the schema v"+v, func(t *testing.T) {
+			tbl := newMergeOnReadTestTableVersion(t, v)
+			tbl = appendIDs(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}]`)
+			dataKey := arrow.NewSchema([]arrow.Field{{
+				Name: "data", Type: arrow.BinaryTypes.String, Nullable: true,
+				Metadata: arrow.NewMetadata([]string{"PARQUET:field_id"}, []string{"2"}),
+			}}, nil)
+			tbl = eqDelete(t, tbl, []int{2}, dataKey, `[{"data": "b"}]`)
+			txn := tbl.NewTransaction()
+			require.NoError(t, txn.UpdateSchema(true, true).DeleteColumn([]string{"data"}).Commit())
+			tbl, err := txn.Commit(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, []int64{1, 3}, sortedIDs(t, tbl))
+
+			tbl, added := deleteIDs(t, tbl, 2, 3)
+			assert.Equal(t, []int64{1}, sortedIDs(t, tbl))
+			assert.Equal(t, "1", added)
+		})
+
+		for _, tc := range []struct {
+			name, key, wantAdded string
+			before, after        []int64
+		}{
+			{"non-matching key", `[{"id": 2, "k": 7}]`, "4", []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, []int64{1, 4, 5, 6, 7, 10}},
+			{"null key", `[{"id": 2, "k": null}, {"id": 9, "k": null}]`, "2", []int64{1, 3, 4, 5, 6, 7, 8, 10}, []int64{1, 4, 5, 6, 7, 10}},
+		} {
+			t.Run("equality field added after the data file, "+tc.name+" v"+v, func(t *testing.T) {
+				tbl := appendIDs(t, newMergeOnReadTestTableVersion(t, v), tenRows)
+				txn := tbl.NewTransaction()
+				require.NoError(t, txn.UpdateSchema(true, false).AddColumn([]string{"k"}, iceberg.PrimitiveTypes.Int64, "", false, nil).Commit())
+				tbl, err := txn.Commit(t.Context())
+				require.NoError(t, err)
+				kField, ok := tbl.Schema().FindFieldByName("k")
+				require.True(t, ok)
+				key, err := table.SchemaToArrowSchema(iceberg.NewSchema(0,
+					iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+					kField), nil, true, false)
+				require.NoError(t, err)
+				tbl = eqDelete(t, tbl, []int{1, kField.ID}, key, tc.key)
+				require.Equal(t, tc.before, sortedIDs(t, tbl))
+
+				tbl, added := deleteIDs(t, tbl, 2, 3, 8, 9)
+				assert.Equal(t, tc.after, sortedIDs(t, tbl))
+				assert.Equal(t, tc.wantAdded, added)
+			})
+		}
+	}
+}
+
 func TestMergeOnReadDeleteOnColumnAddedLater(t *testing.T) {
 	ctx := context.Background()
 	tbl := newMergeOnReadTestTable(t)
@@ -568,5 +712,54 @@ func TestMergeOnReadDeleteV3ReplacesOnlyChangedFilesDeletes(t *testing.T) {
 		assert.Equal(t, "1", summary["removed-delete-files"])
 		assert.Equal(t, "3", summary["total-position-deletes"])
 		assert.Equal(t, "2", summary["total-delete-files"])
+	})
+}
+
+// TestScanWithDeleteBitmapCache checks that scans sharing a cache apply the
+// same deletes as uncached scans, and that a full scan merges the bitmaps that
+// narrower scans cached.
+func TestScanWithDeleteBitmapCache(t *testing.T) {
+	newTable := func(t *testing.T) (*table.Table, string) {
+		tbl := newMergeOnReadTestTableVersion(t, "2")
+		tbl = appendRows(t, tbl, `[{"id":1,"data":"a"},{"id":2,"data":"b"}]`)
+		tbl = appendRows(t, tbl, `[{"id":3,"data":"c"},{"id":4,"data":"d"}]`)
+		tbl, err := tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(3)), nil)
+		require.NoError(t, err)
+		tasks, err := tbl.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 2)
+		require.Len(t, tasks[0].DeleteFiles, 1)
+
+		return tbl, tasks[0].DeleteFiles[0].FilePath()
+	}
+	below3 := table.WithRowFilter(iceberg.LessThan(iceberg.Reference("id"), int64(3)))
+	from3 := table.WithRowFilter(iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(3)))
+
+	t.Run("full scan uses bitmaps merged from narrower scans", func(t *testing.T) {
+		tbl, deletePath := newTable(t)
+		withCache := table.WithDeleteBitmapCache(table.NewDeleteBitmapCache(1 << 20))
+		require.Equal(t, []int64{2}, idsMatchingFilter(t, tbl, withCache, below3))
+		require.Equal(t, []int64{4}, idsMatchingFilter(t, tbl, withCache, from3))
+
+		require.NoError(t, os.Remove(deletePath))
+		require.Equal(t, []int64{2, 4}, idsMatchingFilter(t, tbl, withCache))
+	})
+
+	t.Run("concurrent scans share one cache", func(t *testing.T) {
+		tbl, _ := newTable(t)
+		withCache := table.WithDeleteBitmapCache(table.NewDeleteBitmapCache(1 << 20))
+		for i := range 8 {
+			t.Run(fmt.Sprintf("scan %d", i), func(t *testing.T) {
+				t.Parallel()
+				switch i % 3 {
+				case 0:
+					require.Equal(t, []int64{2}, idsMatchingFilter(t, tbl, withCache, below3))
+				case 1:
+					require.Equal(t, []int64{4}, idsMatchingFilter(t, tbl, withCache, from3))
+				default:
+					require.Equal(t, []int64{2, 4}, idsMatchingFilter(t, tbl, withCache))
+				}
+			})
+		}
 	})
 }

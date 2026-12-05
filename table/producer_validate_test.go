@@ -224,7 +224,7 @@ func TestRowDelta_ValidateNoDeletes(t *testing.T) {
 	cc := newEmptyConflictContext(t)
 	txn := newValidateTestTxn(t, nil)
 	rd := &RowDelta{txn: txn}
-	require.NoError(t, rd.validate(cc, nil))
+	require.NoError(t, rd.validate(cc, nil, nil))
 }
 
 // TestRowDelta_ValidatePosDeleteWithoutReference covers the realistic
@@ -236,7 +236,7 @@ func TestRowDelta_ValidatePosDeleteWithoutReference(t *testing.T) {
 	txn := newValidateTestTxn(t, nil)
 	posDelete := newTestPosDeleteFile(t, "pos-1.parquet", nil)
 	rd := &RowDelta{txn: txn, delFiles: []iceberg.DataFile{posDelete}}
-	require.NoError(t, rd.validate(cc, rd.referencedDataFiles()))
+	require.NoError(t, rd.validate(cc, rd.referencedDataFiles(), nil))
 }
 
 // TestRowDelta_ReferencedDataFilesAreDistinct pins what Commit checks:
@@ -266,7 +266,7 @@ func TestRowDelta_ValidateEqDeleteIsolationGates(t *testing.T) {
 			WriteDeleteIsolationLevelKey: string(level),
 		})
 		rd := &RowDelta{txn: txn, delFiles: []iceberg.DataFile{eqDelete}}
-		require.NoError(t, rd.validate(cc, nil), "%s + no concurrent should be nil", level)
+		require.NoError(t, rd.validate(cc, nil, nil), "%s + no concurrent should be nil", level)
 	}
 }
 
@@ -280,7 +280,7 @@ func TestRowDelta_ValidateInvalidIsolationLevel(t *testing.T) {
 	})
 	rd := &RowDelta{txn: txn, delFiles: []iceberg.DataFile{eqDelete}}
 
-	assert.ErrorIs(t, rd.validate(cc, nil), ErrInvalidIsolationLevel)
+	assert.ErrorIs(t, rd.validate(cc, nil, nil), ErrInvalidIsolationLevel)
 }
 
 func TestRowDelta_ValidateInvalidIsolationLevelWithPosDeletesOnly(t *testing.T) {
@@ -291,7 +291,7 @@ func TestRowDelta_ValidateInvalidIsolationLevelWithPosDeletesOnly(t *testing.T) 
 	})
 	rd := &RowDelta{txn: txn, delFiles: []iceberg.DataFile{posDelete}}
 
-	assert.ErrorIs(t, rd.validate(cc, nil), ErrInvalidIsolationLevel)
+	assert.ErrorIs(t, rd.validate(cc, nil, nil), ErrInvalidIsolationLevel)
 }
 
 func TestRowDelta_ValidateInvalidIsolationLevelWithNilContext(t *testing.T) {
@@ -300,17 +300,17 @@ func TestRowDelta_ValidateInvalidIsolationLevelWithNilContext(t *testing.T) {
 	})
 	rd := &RowDelta{txn: txn}
 
-	assert.ErrorIs(t, rd.validate(nil, nil), ErrInvalidIsolationLevel)
+	assert.ErrorIs(t, rd.validate(nil, nil, nil), ErrInvalidIsolationLevel)
 }
 
 func TestRewriteValidator_Smokes(t *testing.T) {
 	cc := newEmptyConflictContext(t)
 
 	// Empty rewrittenFiles short-circuits regardless of cc.
-	require.NoError(t, rewriteValidator(nil)(cc))
-	require.NoError(t, rewriteValidator(nil)(nil))
+	require.NoError(t, rewriteValidator(nil, nil)(cc))
+	require.NoError(t, rewriteValidator(nil, nil)(nil))
 
 	// Non-empty files but zero concurrent snapshots is also nil.
 	rewritten := newTestDataFile(t, *iceberg.UnpartitionedSpec, "a.parquet", nil)
-	require.NoError(t, rewriteValidator([]iceberg.DataFile{rewritten})(cc))
+	require.NoError(t, rewriteValidator([]iceberg.DataFile{rewritten}, nil)(cc))
 }

@@ -20,6 +20,7 @@ package table
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"sort"
 	"testing"
@@ -476,6 +477,176 @@ func BenchmarkPartitionExtractionConsecutiveRows(b *testing.B) {
 					}
 				}
 			})
+		})
+	}
+}
+
+func randomPartitionSource(r *rand.Rand, edges []int64) int64 {
+	switch r.IntN(4) {
+	case 0:
+		return edges[r.IntN(len(edges))]
+	case 1:
+		return r.Int64()
+	default:
+		return r.Int64N(2_000_000_000_000_000) - 1_000_000_000_000_000
+	}
+}
+
+func appendRandomPartitionSource(r *rand.Rand, builder array.Builder, nullPercent int) {
+	if r.IntN(100) < nullPercent {
+		builder.AppendNull()
+
+		return
+	}
+	switch b := builder.(type) {
+	case *array.Int32Builder:
+		b.Append(int32(randomPartitionSource(r, []int64{math.MinInt32, math.MaxInt32, -1, 0, 7})))
+	case *array.Int64Builder:
+		b.Append(randomPartitionSource(r, []int64{math.MinInt64, math.MaxInt64, -1, 0, 7}))
+	case *array.Date32Builder:
+		days := []int64{math.MinInt32, math.MaxInt32, -719468, -719469, -719467, -1, 0, 59}
+		b.Append(arrow.Date32(int32(randomPartitionSource(r, days))))
+	case *array.TimestampBuilder:
+		micros := []int64{math.MinInt64, math.MaxInt64, -1, 0, 86_400_000_000, -86_400_000_001}
+		b.Append(arrow.Timestamp(randomPartitionSource(r, micros)))
+	case *array.StringBuilder:
+		strs := []string{"", "a", "abc", "abcd", "é", "日本語テキスト", "a😀b😀", "\xff\xfeab", "ab\xc3", "Zürich"}
+		b.Append(strs[r.IntN(len(strs))])
+	case *array.Float64Builder:
+		b.Append(float64(r.IntN(5)) - 2)
+	}
+}
+
+func newRandomPartitionRecord(t *testing.T, fields []arrow.Field, rows, nullPercent int) arrow.RecordBatch {
+	t.Helper()
+	r := rand.New(rand.NewPCG(1, 2))
+	columns := make([]arrow.Array, len(fields))
+	for i, field := range fields {
+		builder := array.NewBuilder(memory.DefaultAllocator, field.Type)
+		for range rows {
+			appendRandomPartitionSource(r, builder, nullPercent)
+		}
+		columns[i] = builder.NewArray()
+		builder.Release()
+	}
+	record := array.NewRecordBatch(arrow.NewSchema(fields, nil), columns, int64(rows))
+	for _, column := range columns {
+		column.Release()
+	}
+	t.Cleanup(record.Release)
+
+	return record
+}
+
+func TestPartitionKeysMatchPerRowPath(t *testing.T) {
+	timestamp := &arrow.TimestampType{Unit: arrow.Microsecond}
+	timestampTz := &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}
+	sources := []struct {
+		name      string
+		arrowType arrow.DataType
+		typ       iceberg.Type
+		transform []iceberg.Transform
+	}{
+		{"int32", arrow.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Int32, []iceberg.Transform{
+			iceberg.IdentityTransform{}, iceberg.BucketTransform{NumBuckets: 16}, iceberg.TruncateTransform{Width: 10},
+		}},
+		{"int64", arrow.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Int64, []iceberg.Transform{
+			iceberg.IdentityTransform{}, iceberg.BucketTransform{NumBuckets: 16}, iceberg.TruncateTransform{Width: 10},
+		}},
+		{"date", arrow.FixedWidthTypes.Date32, iceberg.PrimitiveTypes.Date, []iceberg.Transform{
+			iceberg.IdentityTransform{},
+			iceberg.YearTransform{},
+			iceberg.MonthTransform{},
+			iceberg.DayTransform{},
+			iceberg.BucketTransform{NumBuckets: 16},
+		}},
+		{"timestamp", timestamp, iceberg.PrimitiveTypes.Timestamp, []iceberg.Transform{
+			iceberg.IdentityTransform{},
+			iceberg.YearTransform{},
+			iceberg.MonthTransform{},
+			iceberg.DayTransform{},
+			iceberg.HourTransform{},
+			iceberg.BucketTransform{NumBuckets: 16},
+		}},
+		{"timestamptz", timestampTz, iceberg.PrimitiveTypes.TimestampTz, []iceberg.Transform{
+			iceberg.IdentityTransform{},
+			iceberg.YearTransform{},
+			iceberg.MonthTransform{},
+			iceberg.DayTransform{},
+			iceberg.HourTransform{},
+			iceberg.BucketTransform{NumBuckets: 16},
+		}},
+		{"string", arrow.BinaryTypes.String, iceberg.PrimitiveTypes.String, []iceberg.Transform{
+			iceberg.IdentityTransform{}, iceberg.BucketTransform{NumBuckets: 16}, iceberg.TruncateTransform{Width: 2},
+		}},
+	}
+	fallback := arrow.Field{Name: "fallback", Type: arrow.PrimitiveTypes.Float64, Nullable: true}
+	fallbackField := iceberg.NestedField{ID: 2, Name: "fallback", Type: iceberg.PrimitiveTypes.Float64}
+	for _, source := range sources {
+		for _, transform := range source.transform {
+			t.Run(source.name+"/"+transform.String(), func(t *testing.T) {
+				arrowField := arrow.Field{Name: "source", Type: source.arrowType, Nullable: true}
+				schema := iceberg.NewSchema(0,
+					iceberg.NestedField{ID: 1, Name: "source", Type: source.typ},
+					fallbackField,
+				)
+				typed := iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "typed", Transform: transform}
+				other := iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "other", Transform: iceberg.IdentityTransform{}}
+				for _, tc := range []struct {
+					name        string
+					fields      []arrow.Field
+					spec        iceberg.PartitionSpec
+					nullPercent int
+					offset      int64
+				}{
+					{"random", []arrow.Field{arrowField}, iceberg.NewPartitionSpec(typed), 10, 0},
+					{"no_nulls", []arrow.Field{arrowField}, iceberg.NewPartitionSpec(typed), 0, 0},
+					{"all_nulls", []arrow.Field{arrowField}, iceberg.NewPartitionSpec(typed), 100, 0},
+					{"sliced", []arrow.Field{arrowField}, iceberg.NewPartitionSpec(typed), 10, 37},
+					{"typed_then_fallback", []arrow.Field{arrowField, fallback}, iceberg.NewPartitionSpec(typed, other), 10, 0},
+					{"fallback_then_typed", []arrow.Field{fallback, arrowField}, iceberg.NewPartitionSpec(other, typed), 10, 0},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						record := newRandomPartitionRecord(t, tc.fields, 2_000, tc.nullPercent)
+						if tc.offset > 0 {
+							record = record.NewSlice(tc.offset, record.NumRows()-tc.offset)
+							t.Cleanup(record.Release)
+						}
+						plan, err := newPartitionExtractionPlan(tc.spec, schema, record.Schema())
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, field := range plan.fields {
+							if (field.fieldID == 1000) != (field.keys != nil) {
+								t.Fatalf("field %d: unexpected key binder %v", field.fieldID, field.keys)
+							}
+						}
+						assertPartitionExtractionEquivalent(t, plan, record)
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestPartitionKeysFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transform iceberg.Transform
+		typ       iceberg.Type
+		arrowType arrow.DataType
+	}{
+		{"bucket[0]/int64", iceberg.BucketTransform{}, iceberg.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int64},
+		{"bucket[0]/string", iceberg.BucketTransform{}, iceberg.PrimitiveTypes.String, arrow.BinaryTypes.String},
+		{"truncate[0]/int64", iceberg.TruncateTransform{}, iceberg.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int64},
+		{"truncate[0]/string", iceberg.TruncateTransform{}, iceberg.PrimitiveTypes.String, arrow.BinaryTypes.String},
+		{"truncate/date", iceberg.TruncateTransform{Width: 10}, iceberg.PrimitiveTypes.Date, arrow.FixedWidthTypes.Date32},
+		{"bucket/timestamp_ns", iceberg.BucketTransform{NumBuckets: 16}, iceberg.PrimitiveTypes.TimestampNs, arrow.FixedWidthTypes.Timestamp_ns},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if keys := bindPartitionKeys(tc.transform, tc.typ, tc.arrowType); keys != nil {
+				t.Fatalf("got a key binder, want the per-row path")
+			}
 		})
 	}
 }

@@ -32,6 +32,7 @@ import (
 	"github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
+	"golang.org/x/sync/errgroup"
 )
 
 type Operation string
@@ -88,6 +89,7 @@ const (
 	totalRecordsKey           = "total-records"
 	totalFileSizeKey          = "total-files-size"
 	changedPartitionCountProp = "changed-partition-count"
+	partitionSummaryProp      = "partition-summaries-included"
 	changedPartitionPrefix    = "partitions."
 )
 
@@ -570,6 +572,62 @@ func (s Snapshot) entries(ctx context.Context, fio iceio.IO, manifestContent ice
 	}
 }
 
+// liveDeleteEntries yields the live entries of the snapshot's delete
+// manifests in manifest order, like entries(ctx, fio, ManifestContentDeletes, true).
+// It reads up to 8 manifests at a time and skips manifests with no added or
+// existing files, which hold only DELETED entries. No read is in flight while
+// it yields.
+func (s Snapshot) liveDeleteEntries(ctx context.Context, fio iceio.IO) iter.Seq2[iceberg.ManifestEntry, error] {
+	const maxConcurrentManifests = 8
+
+	return func(yield func(iceberg.ManifestEntry, error) bool) {
+		manifests, err := s.Manifests(ctx, fio)
+		if err != nil {
+			yield(nil, err)
+
+			return
+		}
+
+		live := make([]iceberg.ManifestFile, 0, len(manifests))
+		for _, m := range manifests {
+			// Unknown v1 counts are -1, so those manifests are kept.
+			if m.ManifestContent() == iceberg.ManifestContentDeletes && (m.HasAddedFiles() || m.HasExistingFiles()) {
+				live = append(live, m)
+			}
+		}
+
+		for window := range slices.Chunk(live, maxConcurrentManifests) {
+			read := make([][]iceberg.ManifestEntry, len(window))
+			g, gctx := errgroup.WithContext(ctx)
+			for i, m := range window {
+				g.Go(func() error {
+					for entry, err := range m.Entries(gctx, fio, true) {
+						if err != nil {
+							return err
+						}
+						read[i] = append(read[i], entry)
+					}
+
+					return nil
+				})
+			}
+			if err := g.Wait(); err != nil {
+				yield(nil, err)
+
+				return
+			}
+
+			for _, entries := range read {
+				for _, entry := range entries {
+					if !yield(entry, nil) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
 type MetadataLogEntry struct {
 	MetadataFile string `json:"metadata-file"`
 	TimestampMs  int64  `json:"timestamp-ms"`
@@ -778,7 +836,8 @@ func (s *SnapshotSummaryCollector) build() iceberg.Properties {
 	props := s.metrics.toProps()
 	changedPartitionsSize := len(s.partitionMetrics)
 	setWhenPositive(props, changedPartitionCountProp, int64(changedPartitionsSize))
-	if changedPartitionsSize <= s.maxChangedPartitionsForSummaries {
+	if changedPartitionsSize > 0 && changedPartitionsSize <= s.maxChangedPartitionsForSummaries {
+		props[partitionSummaryProp] = "true"
 		for partPath, updateMetricsPart := range s.partitionMetrics {
 			if summary := s.partitionSummary(&updateMetricsPart); len(summary) > 0 {
 				props[changedPartitionPrefix+partPath] = summary

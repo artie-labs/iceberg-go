@@ -941,7 +941,18 @@ func TestAllManifestsEarlyStopDoesNotFailConcurrentScan(t *testing.T) {
 	}, nil)
 	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), producerContextKey{}, true))
 	defer cancel()
-	all := tbl.AllManifests(ctx)
+	stop := make(chan struct{})
+	ranged := make(chan []error, 1)
+	go func() {
+		var errs []error
+		for _, err := range tbl.AllManifests(ctx) {
+			errs = append(errs, err)
+			<-stop
+
+			break
+		}
+		ranged <- errs
+	}()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -961,14 +972,8 @@ func TestAllManifestsEarlyStopDoesNotFailConcurrentScan(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("scan did not wait for the current snapshot")
 	}
-	count := 0
-	for _, err := range all {
-		require.NoError(t, err)
-		count++
-
-		break
-	}
-	require.Equal(t, 1, count)
+	close(stop)
+	require.Equal(t, []error{nil}, <-ranged)
 	select {
 	case err := <-done:
 		require.NoError(t, err)

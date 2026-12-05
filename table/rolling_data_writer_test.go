@@ -42,6 +42,7 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -101,15 +102,19 @@ func BenchmarkWriterFactoryCacheHit(b *testing.B) {
 }
 
 func (s *RollingDataWriterTestSuite) createWriterFactory(loc string, arrSchema *arrow.Schema, targetFileSize int64) (*writerFactory, *iceberg.Schema) {
+	return newTestWriterFactory(s.T(), loc, arrSchema, targetFileSize, iceberg.Properties{})
+}
+
+func newTestWriterFactory(tb testing.TB, loc string, arrSchema *arrow.Schema, targetFileSize int64, props iceberg.Properties) (*writerFactory, *iceberg.Schema) {
 	icebergSchema, err := ArrowSchemaToIcebergWithFreshIDs(arrSchema, false)
-	s.Require().NoError(err)
+	require.NoError(tb, err)
 
 	spec := iceberg.NewPartitionSpec()
-	meta, err := NewMetadata(icebergSchema, &spec, UnsortedSortOrder, loc, iceberg.Properties{})
-	s.Require().NoError(err)
+	meta, err := NewMetadata(icebergSchema, &spec, UnsortedSortOrder, loc, props)
+	require.NoError(tb, err)
 
 	metaBuilder, err := MetadataBuilderFromBase(meta, "")
-	s.Require().NoError(err)
+	require.NoError(tb, err)
 
 	writeUUID := uuid.New()
 	args := recordWritingArgs{
@@ -126,7 +131,7 @@ func (s *RollingDataWriterTestSuite) createWriterFactory(loc string, arrSchema *
 	}
 
 	factory, err := newWriterFactory(loc, args, metaBuilder, icebergSchema, targetFileSize)
-	s.Require().NoError(err)
+	require.NoError(tb, err)
 
 	return factory, icebergSchema
 }
@@ -303,6 +308,77 @@ func (s *RollingDataWriterTestSuite) TestCloseAllFinishesQueuedRecordsWithoutCan
 	}
 
 	s.Equal(expectedRows, actualRows, "all queued records should be flushed when closeAll is used")
+}
+
+func (s *RollingDataWriterTestSuite) TestLiveWriterCap() {
+	arrSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	record := s.buildRecord(arrSchema, 3)
+	defer record.Release()
+	type writerForFunc func(context.Context, string) (*RollingDataWriter, error)
+	newFactory := func() (*writerFactory, writerForFunc, chan iceberg.DataFile) {
+		factory, _ := s.createWriterFactory(filepath.ToSlash(s.T().TempDir()), arrSchema, 1024*1024)
+		factory.maxLive = 1
+		outputCh := make(chan iceberg.DataFile, 10)
+
+		return factory, func(ctx context.Context, partition string) (*RollingDataWriter, error) {
+			return factory.getOrCreateRollingDataWriter(ctx, partition, nil, outputCh, factory.currentSpec)
+		}, outputCh
+	}
+
+	s.Run("add retries on the writer that replaced an evicted one", func() {
+		factory, writerFor, outputCh := newFactory()
+		stale, err := writerFor(s.ctx, "a")
+		s.Require().NoError(err)
+		_, err = writerFor(s.ctx, "b")
+		s.Require().NoError(err)
+		s.Require().True(stale.evicted.Load())
+
+		calls := 0
+		s.Require().NoError(addWithRetry(record, func() (*RollingDataWriter, error) {
+			calls++
+			if calls == 1 {
+				return stale, nil
+			}
+
+			return writerFor(s.ctx, "a")
+		}))
+		s.Equal(2, calls)
+		s.Require().NoError(factory.closeAll())
+		s.Require().Len(outputCh, 1)
+		s.EqualValues(3, (<-outputCh).Count())
+	})
+
+	s.Run("eviction returns the close error of the evicted writer", func() {
+		factory, writerFor, _ := newFactory()
+		factory.fs = &liveCountingFS{failClose: 1}
+		victim, err := writerFor(s.ctx, "a")
+		s.Require().NoError(err)
+		s.Require().NoError(victim.Add(record))
+
+		_, err = writerFor(s.ctx, "b")
+		s.Require().ErrorIs(err, errLiveCloseFailed)
+		factory.abortAll()
+	})
+
+	s.Run("waits for a closing writer when no writer can be evicted", func() {
+		factory, writerFor, _ := newFactory()
+		closing, err := writerFor(s.ctx, "a")
+		s.Require().NoError(err)
+		closing.evicted.Store(true)
+
+		ctx, cancel := context.WithCancel(s.ctx)
+		cancel()
+		_, err = writerFor(ctx, "b")
+		s.Require().ErrorIs(err, context.Canceled)
+
+		s.Require().NoError(closing.closeAndWait())
+		_, err = writerFor(s.ctx, "b")
+		s.Require().NoError(err)
+		s.Require().NoError(factory.closeAll())
+	})
 }
 
 func (s *RollingDataWriterTestSuite) TestConcurrentGetOrCreateCreatesOneWriter() {
@@ -592,7 +668,7 @@ func (s *RollingDataWriterTestSuite) TestAddReturnsErrorAfterStreamStopsCleanly(
 	close(errorCh)
 
 	writer := &RollingDataWriter{
-		recordCh: make(chan arrow.RecordBatch),
+		recordCh: make(chan queuedRecord),
 		errorCh:  errorCh,
 		ctx:      s.ctx,
 	}
@@ -1127,7 +1203,7 @@ func (s *RollingDataWriterTestSuite) TestStreamErrorDrainsBufferedRecords() {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	writer := &RollingDataWriter{
-		recordCh: make(chan arrow.RecordBatch, 64),
+		recordCh: make(chan queuedRecord, 64),
 		errorCh:  make(chan error, 1),
 		factory:  factory,
 		ctx:      ctx,
@@ -1138,7 +1214,7 @@ func (s *RollingDataWriterTestSuite) TestStreamErrorDrainsBufferedRecords() {
 	for range numRecords {
 		record := s.buildRecord(arrSchema, 3)
 		record.Retain()
-		writer.recordCh <- record
+		writer.recordCh <- queuedRecord{rec: record}
 		record.Release()
 	}
 
@@ -1217,7 +1293,7 @@ func (s *RollingDataWriterTestSuite) TestConcurrentAddDuringStreamErrorLeaksNoth
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	writer := &RollingDataWriter{
-		recordCh: make(chan arrow.RecordBatch, 64),
+		recordCh: make(chan queuedRecord, 64),
 		errorCh:  make(chan error, 1),
 		factory:  factory,
 		ctx:      ctx,
@@ -1230,7 +1306,7 @@ func (s *RollingDataWriterTestSuite) TestConcurrentAddDuringStreamErrorLeaksNoth
 	// the real senders line up. Consumed and released by stream itself.
 	trigger := s.buildRecord(arrSchema, 3)
 	trigger.Retain()
-	writer.recordCh <- trigger
+	writer.recordCh <- queuedRecord{rec: trigger}
 	trigger.Release()
 	for !inOpen.Load() {
 		runtime.Gosched()
@@ -1262,4 +1338,46 @@ func (s *RollingDataWriterTestSuite) TestConcurrentAddDuringStreamErrorLeaksNoth
 	checked := s.mem.(*memory.CheckedAllocator)
 	s.Require().Zero(checked.CurrentAlloc(),
 		"no record may be stranded when a send completes after stream's shutdown drain")
+	s.True(factory.queueBudget.TryAcquire(WriteMaxQueuedBytesDefault), "all budget returned")
+}
+
+func (s *RollingDataWriterTestSuite) TestCloseAllFinalizesWritersConcurrently() {
+	const workers = 2
+	limit := 2 * workers
+
+	s.Run("overlaps closes up to twice the write workers", func() {
+		fs := &slowCloseFS{release: make(chan struct{})}
+		factory := openPartitionWriters(s.T(), fs, limit+3)
+		factory.writeWorkers = workers
+
+		done := make(chan error, 1)
+		go func() { done <- factory.closeAll() }()
+		released := false
+		defer func() {
+			if !released {
+				close(fs.release)
+				<-done
+			}
+		}()
+
+		s.Require().Eventually(func() bool { return fs.inFlight.Load() == int64(limit) },
+			5*time.Second, time.Millisecond, "closes ran one at a time")
+		close(fs.release)
+		released = true
+
+		s.Require().NoError(<-done)
+		s.Equal(int64(limit), fs.peak.Load())
+		s.Equal(int64(limit+3), fs.closed.Load())
+	})
+
+	s.Run("returns the first error in writer order and closes every writer", func() {
+		fs := &slowCloseFS{delay: time.Millisecond, failOn: "/p00"}
+		factory := openPartitionWriters(s.T(), fs, limit+3)
+		factory.writeWorkers = workers
+
+		err := factory.closeAll()
+		s.Require().ErrorContains(err, "upload failed")
+		s.Contains(err.Error(), "/p000/")
+		s.Equal(int64(limit+3), fs.closed.Load())
+	})
 }

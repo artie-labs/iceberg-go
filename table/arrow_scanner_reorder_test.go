@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +51,7 @@ type reorderGateIO struct {
 	closes     chan<- struct{}
 	released   bool
 	closed     int
+	opened     int
 }
 
 func (g *reorderGateIO) arm(headPath string, closes chan<- struct{}) {
@@ -65,6 +67,7 @@ func (g *reorderGateIO) arm(headPath string, closes chan<- struct{}) {
 
 func (g *reorderGateIO) Open(_ context.Context, name string) (iceio.File, error) {
 	g.mu.Lock()
+	g.opened++
 	headPath, gate := g.headPath, g.gate
 	g.mu.Unlock()
 
@@ -127,6 +130,13 @@ func (g *reorderGateIO) gatedCloses() int {
 	defer g.mu.Unlock()
 
 	return g.closed
+}
+
+func (g *reorderGateIO) opens() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.opened
 }
 
 func (g *reorderGateIO) release() {
@@ -292,6 +302,183 @@ func TestArrowScanReorderHeapBoundedWhileHeadTaskLags(t *testing.T) {
 	})
 }
 
+func TestArrowScanOrderedOpensNextFileWhileWaitingForCredit(t *testing.T) {
+	const (
+		files       = 32
+		rowsPerFile = 256
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(ctx, tasks)
+		require.NoError(t, err)
+		done := countRows(records)
+
+		synctest.Wait()
+		if got, want := gateIO.gatedCloses(), numWorkers-1; got != want {
+			t.Errorf("%d tasks fully read while task 0 was gated, want %d", got, want)
+		}
+		// Task 0, plus on each other worker the file it read and the next one
+		// it opened while it waits for its credit.
+		if got, want := gateIO.opens(), 2*numWorkers-1; got != want {
+			t.Errorf("%d files opened while task 0 was gated, want %d", got, want)
+		}
+
+		gateIO.release()
+		result := <-done
+		require.NoError(t, result.err)
+		require.Equal(t, int64(files*rowsPerFile), result.rows)
+		mem.AssertSize(t, 0)
+	})
+}
+
+func TestArrowScanRowLimitIgnoresErrorsAheadOfItsTurn(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 256
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		// Opened early by a worker that waits for its turn, past the limit.
+		require.NoError(t, os.Remove(tasks[numWorkers+1].File.FilePath()))
+
+		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers), WithLimit(10)).ReadTasks(context.Background(), tasks)
+		require.NoError(t, err)
+		done := countRows(records)
+
+		synctest.Wait()
+		gateIO.release()
+		result := <-done
+		require.NoError(t, result.err)
+		require.Equal(t, int64(10), result.rows)
+	})
+}
+
+func TestArrowScanOrderedDroppedFilesHandOffCredit(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 256
+		numWorkers  = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, iceio.LocalFS{})
+		for i := 1; i < files; i += 2 {
+			tasks[i].Residual = iceberg.AlwaysFalse{}
+		}
+
+		_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(context.Background(), tasks)
+		require.NoError(t, err)
+		result := <-countRows(records)
+		require.NoError(t, result.err)
+		require.Equal(t, int64(files/2*rowsPerFile), result.rows)
+	})
+}
+
+// Tasks near the end of the scan that send no rows must still send their last
+// record. If one does not, the later tasks fit in the window, every worker
+// exits and the scan ends without an error but with their rows gone.
+func TestArrowScanOrderedTailTasksWithoutRowsKeepExactRows(t *testing.T) {
+	const (
+		files       = 16
+		rowsPerFile = 4
+		numWorkers  = 4
+	)
+
+	for _, tc := range []struct {
+		name     string
+		residual iceberg.BooleanExpression
+	}{
+		{name: "dropped files", residual: iceberg.AlwaysFalse{}},
+		{name: "pruned row groups", residual: iceberg.LessThan(iceberg.Reference("id"), int64(-1))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := filepath.ToSlash(t.TempDir())
+				gateIO := &reorderGateIO{}
+				tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+				gateIO.arm(tasks[0].File.FilePath(), nil)
+
+				var want []int64
+				for i := range files {
+					if i >= files-numWorkers && i < files-1 {
+						tasks[i].Residual = tc.residual
+
+						continue
+					}
+					for r := range rowsPerFile {
+						want = append(want, int64(i*rowsPerFile+r))
+					}
+				}
+
+				_, records, err := tbl.Scan(WithMaxConcurrency(numWorkers)).ReadTasks(t.Context(), tasks)
+				require.NoError(t, err)
+				type result struct {
+					ids []int64
+					err error
+				}
+				done := make(chan result, 1)
+				go func() {
+					var got result
+					for rec, err := range records {
+						if err != nil {
+							got.err = err
+
+							break
+						}
+						got.ids = append(got.ids, rec.Column(0).(*array.Int64).Int64Values()...)
+						rec.Release()
+					}
+					done <- got
+				}()
+
+				synctest.Wait()
+				gateIO.release()
+				got := <-done
+				require.NoError(t, got.err)
+				require.Equal(t, want, got.ids)
+			})
+		})
+	}
+}
+
+type rowCount struct {
+	rows int64
+	err  error
+}
+
+func countRows(records iter.Seq2[arrow.RecordBatch, error]) <-chan rowCount {
+	done := make(chan rowCount, 1)
+	go func() {
+		var rows int64
+		for rec, err := range records {
+			if err != nil {
+				done <- rowCount{rows: rows, err: err}
+
+				return
+			}
+			rows += rec.NumRows()
+			rec.Release()
+		}
+		done <- rowCount{rows: rows}
+	}()
+
+	return done
+}
+
 func TestArrowScanReorderCancelWhileWorkersWaitForTaskCredits(t *testing.T) {
 	const (
 		files       = 16
@@ -300,8 +487,9 @@ func TestArrowScanReorderCancelWhileWorkersWaitForTaskCredits(t *testing.T) {
 	)
 
 	synctest.Test(t, func(t *testing.T) {
-		// With the first task gated, these tasks also fill and block the producer.
-		require.Greater(t, files, numWorkers+cap(newScanTaskChannel(files, numWorkers)))
+		// With the first task gated, each other worker reads one file and opens
+		// the next, so these tasks also fill and block the producer.
+		require.Greater(t, files, 2*numWorkers-1+cap(newScanTaskChannel(files, numWorkers)))
 
 		dir := filepath.ToSlash(t.TempDir())
 		gateIO := &reorderGateIO{}
@@ -341,32 +529,43 @@ func TestArrowScanReorderCancelWhileWorkersWaitForTaskCredits(t *testing.T) {
 
 func TestRecordSinkHandsOffCreditOnce(t *testing.T) {
 	ctx := context.Background()
-	task := tblutils.Enumerated[FileScanTask]{Index: 3}
-	out := make(chan enumeratedRecord, 4)
-	sink := newRecordSink(out)
-
-	require.NoError(t, sink.reserve(ctx))
-	sink.fail(task, errors.New("open failed"))
-	failed := <-out
-	require.Error(t, failed.Err)
-	require.NotNil(t, failed.credits)
-
-	blocked, cancel := context.WithCancel(ctx)
+	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.ErrorIs(t, sink.reserve(blocked), context.Canceled)
-	failed.credits.release()
-	require.NoError(t, sink.reserve(ctx))
+	head := tblutils.Enumerated[FileScanTask]{Index: 0}
+	next := tblutils.Enumerated[FileScanTask]{Index: 1}
 
-	sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 0}})
-	sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 1, Last: true}})
-	sink.fail(task, errors.New("close failed"))
-	first, last, afterLast := <-out, <-out, <-out
-	require.Nil(t, first.credits)
-	require.NotNil(t, last.credits)
-	require.Nil(t, afterLast.credits)
-	require.ErrorIs(t, sink.reserve(blocked), context.Canceled)
-	last.credits.release()
-	require.NoError(t, sink.reserve(ctx))
+	t.Run("last record carries the credit", func(t *testing.T) {
+		out := make(chan enumeratedRecord, 4)
+		sink := newRecordSink(out, newTaskWindow(1))
+		require.NoError(t, sink.reserve(ctx, head.Index))
+		require.NoError(t, sink.reserve(canceled, head.Index))
+		sink.send(enumeratedRecord{Task: head, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 0}})
+		sink.send(enumeratedRecord{Task: head, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 1, Last: true}})
+		sink.fail(ctx, head, errors.New("close failed"))
+		first, last, afterLast := <-out, <-out, <-out
+		require.Nil(t, first.credits)
+		require.NotNil(t, last.credits)
+		require.Nil(t, afterLast.credits)
+
+		require.ErrorIs(t, sink.reserve(canceled, next.Index), context.Canceled)
+		last.credits.release()
+		require.NoError(t, sink.reserve(ctx, next.Index))
+	})
+
+	t.Run("fail waits for the task's turn", func(t *testing.T) {
+		out := make(chan enumeratedRecord, 4)
+		window := newTaskWindow(1)
+		require.NoError(t, newRecordSink(out, window).reserve(ctx, head.Index))
+		sink := newRecordSink(out, window)
+		sink.fail(canceled, next, errors.New("open failed"))
+		require.Empty(t, out)
+
+		window.release()
+		sink.fail(ctx, next, errors.New("open failed"))
+		failed := <-out
+		require.Error(t, failed.Err)
+		require.NotNil(t, failed.credits)
+	})
 }
 
 func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {

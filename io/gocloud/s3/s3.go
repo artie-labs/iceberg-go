@@ -18,14 +18,20 @@
 package s3
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,21 +79,100 @@ func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, 
 		)))
 	}
 
-	httpClient, err := s3HTTPClientFromProps(props)
+	key, proxyURL, ok, err := s3HTTPClientKeyFromProps(props)
 	if err != nil {
 		return nil, err
 	}
-	if httpClient != nil {
-		opts = append(opts, config.WithHTTPClient(httpClient.buildable))
+	if ok {
+		opts = append(opts, config.WithHTTPClient(sharedS3HTTPClient(key, proxyURL, nil).buildable))
 	}
 
+	credsKey := s3CredsKey(props)
 	awscfg := new(aws.Config)
 	*awscfg, err = config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
 
+	own, ok := awscfg.Credentials.(*aws.CredentialsCache)
+	if ok && !remoteSigningEnabled(props) &&
+		!aws.IsCredentialsProvider(own, credentials.StaticCredentialsProvider{}) {
+		awscfg.Credentials = sharedCredentials{CredentialsCache: own, shared: sharedS3Credentials(credsKey, own)}
+	}
+
 	return awscfg, nil
+}
+
+// s3Creds holds one default-chain credentials cache per distinct setting, so
+// repeated LoadFS calls reuse expiring credentials from STS, IMDS or the
+// container endpoint instead of fetching them each time.
+var (
+	s3CredsMu sync.Mutex
+	s3Creds   = map[[32]byte]*aws.CredentialsCache{}
+)
+
+// sharedCredentials serves credentials that can expire from the shared cache,
+// which refreshes them. Credentials that never expire come from this call's
+// own cache, so a new LoadFS picks up a rotated key as it did before sharing.
+type sharedCredentials struct {
+	*aws.CredentialsCache
+	shared *aws.CredentialsCache
+}
+
+func (c sharedCredentials) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	creds, err := c.shared.Retrieve(ctx)
+	if err != nil || creds.CanExpire {
+		return creds, err
+	}
+
+	return c.CredentialsCache.Retrieve(ctx)
+}
+
+// s3CredsKey hashes everything the default credential chain depends on. It
+// hashes rather than stores the values so no secret is kept as a map key.
+func s3CredsKey(props map[string]string) [32]byte {
+	h := sha256.New()
+	for _, k := range []string{io.S3Region, io.S3ClientRegion, io.S3ProxyURI, io.S3ConnectTimeout} {
+		v, ok := props[k]
+		fmt.Fprintf(h, "%s=%t:%q\n", k, ok, v)
+	}
+
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "AWS_") {
+			env = append(env, kv)
+		}
+	}
+	slices.Sort(env)
+	for _, kv := range env {
+		fmt.Fprintf(h, "%q\n", kv)
+	}
+
+	cfgFile := cmp.Or(os.Getenv("AWS_CONFIG_FILE"), config.DefaultSharedConfigFilename())
+	credsFile := cmp.Or(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), config.DefaultSharedCredentialsFilename())
+	for _, f := range []string{cfgFile, credsFile} {
+		var mtime, size int64
+		if fi, err := os.Stat(f); err == nil {
+			mtime, size = fi.ModTime().UnixNano(), fi.Size()
+		}
+		fmt.Fprintf(h, "%q:%d:%d\n", f, mtime, size)
+	}
+
+	return [32]byte(h.Sum(nil))
+}
+
+func sharedS3Credentials(key [32]byte, p *aws.CredentialsCache) *aws.CredentialsCache {
+	s3CredsMu.Lock()
+	defer s3CredsMu.Unlock()
+	if shared, ok := s3Creds[key]; ok {
+		return shared
+	}
+	if len(s3Creds) >= 64 {
+		clear(s3Creds)
+	}
+	s3Creds[key] = p
+
+	return p
 }
 
 type s3HTTPClientKey struct {
@@ -97,44 +182,51 @@ type s3HTTPClientKey struct {
 }
 
 type s3HTTPClient struct {
+	key       s3HTTPClientKey
+	roots     *x509.CertPool
 	buildable *awshttp.BuildableClient
 	frozen    aws.HTTPClient
 }
 
-// s3HTTPClients holds one client per distinct proxy and connect timeout, so
-// FileIOs with the same settings share keep-alive connections instead of each
-// holding its own until s3IdleConnTimeout.
-var s3HTTPClients sync.Map // s3HTTPClientKey -> *s3HTTPClient
+// s3HTTPClients holds one client per distinct proxy, connect timeout and CA
+// bundle, so FileIOs with the same settings share keep-alive connections
+// instead of each holding its own until s3IdleConnTimeout. It is a slice
+// because a CertPool is not comparable.
+var (
+	s3HTTPClientsMu sync.Mutex
+	s3HTTPClients   []*s3HTTPClient
+)
 
-// s3HTTPClientFromProps returns the shared client for the s3.proxy-uri and
-// s3.connect-timeout properties, or nil if neither is set.
-func s3HTTPClientFromProps(props map[string]string) (*s3HTTPClient, error) {
+// s3HTTPClientKeyFromProps parses the s3.proxy-uri and s3.connect-timeout
+// properties. ok is false if neither is set.
+func s3HTTPClientKeyFromProps(props map[string]string) (key s3HTTPClientKey, proxyURL *url.URL, ok bool, err error) {
 	proxy, hasProxy := props[io.S3ProxyURI]
 	timeout, hasTimeout := props[io.S3ConnectTimeout]
-	if !hasProxy && !hasTimeout {
-		return nil, nil
-	}
-
-	var (
-		key      s3HTTPClientKey
-		proxyURL *url.URL
-		err      error
-	)
 	if hasProxy {
 		if proxyURL, err = url.Parse(proxy); err != nil {
-			return nil, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
+			return key, nil, false, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
 		}
 		key.hasProxy = true
 		key.proxy = proxyURL.String()
 	}
 	if hasTimeout {
 		if key.connectTimeout, err = parseS3ConnectTimeout(timeout); err != nil {
-			return nil, err
+			return key, nil, false, err
 		}
 	}
 
-	if c, ok := s3HTTPClients.Load(key); ok {
-		return c.(*s3HTTPClient), nil
+	return key, proxyURL, hasProxy || hasTimeout, nil
+}
+
+// sharedS3HTTPClient returns the shared client for the given settings. roots
+// replaces the system root CAs if it is not nil.
+func sharedS3HTTPClient(key s3HTTPClientKey, proxyURL *url.URL, roots *x509.CertPool) *s3HTTPClient {
+	s3HTTPClientsMu.Lock()
+	defer s3HTTPClientsMu.Unlock()
+	for _, c := range s3HTTPClients {
+		if c.key == key && c.roots.Equal(roots) {
+			return c
+		}
 	}
 
 	b := newS3BuildableClient()
@@ -148,10 +240,31 @@ func s3HTTPClientFromProps(props map[string]string) (*s3HTTPClient, error) {
 			d.Timeout = key.connectTimeout
 		})
 	}
+	if roots != nil {
+		b = b.WithTransportOptions(func(t *http.Transport) {
+			if t.TLSClientConfig == nil {
+				t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			t.TLSClientConfig.RootCAs = roots
+		})
+	}
 
-	c, _ := s3HTTPClients.LoadOrStore(key, &s3HTTPClient{buildable: b, frozen: b.Freeze()})
+	c := &s3HTTPClient{key: key, roots: roots, buildable: b, frozen: b.Freeze()}
+	s3HTTPClients = append(s3HTTPClients, c)
 
-	return c.(*s3HTTPClient), nil
+	return c
+}
+
+func findSharedS3HTTPClient(b *awshttp.BuildableClient) *s3HTTPClient {
+	s3HTTPClientsMu.Lock()
+	defer s3HTTPClientsMu.Unlock()
+	for _, c := range s3HTTPClients {
+		if c.buildable == b {
+			return c
+		}
+	}
+
+	return nil
 }
 
 func parseS3ConnectTimeout(timeout string) (time.Duration, error) {
@@ -272,8 +385,19 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 		awscfg.HTTPClient = defaultS3HTTPClient
 	} else if b, ok := awscfg.HTTPClient.(*awshttp.BuildableClient); ok {
 		// The SDK clones a BuildableClient's transport for non-legacy defaults
-		// modes, so hand it the frozen client.
-		if shared, _ := s3HTTPClientFromProps(props); shared != nil && b == shared.buildable {
+		// modes, and a CA bundle makes LoadDefaultConfig build a new client on
+		// every call, so hand it a frozen shared client.
+		if awsconfig.FromContext(ctx) == nil {
+			key, proxyURL, _, err := s3HTTPClientKeyFromProps(props)
+			if err != nil {
+				return nil, err
+			}
+			var roots *x509.CertPool
+			if tlsCfg := b.GetTransport().TLSClientConfig; tlsCfg != nil {
+				roots = tlsCfg.RootCAs
+			}
+			awscfg.HTTPClient = sharedS3HTTPClient(key, proxyURL, roots).frozen
+		} else if shared := findSharedS3HTTPClient(b); shared != nil {
 			awscfg.HTTPClient = shared.frozen
 		}
 	}
@@ -324,6 +448,19 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	}
 
 	return bucket, nil
+}
+
+func s3WriterOptions(props map[string]string) (*blob.WriterOptions, error) {
+	v, ok := props[io.S3MultipartNumThreads]
+	if !ok {
+		return &blob.WriterOptions{}, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return nil, fmt.Errorf("invalid %s %q: must be a positive integer", io.S3MultipartNumThreads, v)
+	}
+
+	return &blob.WriterOptions{MaxConcurrency: n}, nil
 }
 
 // awsChecksumSetupInputContextID is the ID of the SDK middleware that records

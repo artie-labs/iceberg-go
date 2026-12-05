@@ -38,6 +38,7 @@ import (
 	"github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/google/uuid"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/atype"
 	"github.com/twmb/avro/ocf"
@@ -424,7 +425,10 @@ func (m *manifestFile) Entries(ctx context.Context, fs iceio.IO, discardDeleted 
 }
 
 func getFieldIDMap(sc *avro.Schema) dataFileFieldMaps {
-	root := sc.Root()
+	return fieldIDMapFromRoot(sc.Root())
+}
+
+func fieldIDMapFromRoot(root *avro.SchemaNode) dataFileFieldMaps {
 	getField := func(node avro.SchemaNode, name string) *avro.SchemaField {
 		for i := range node.Fields {
 			if node.Fields[i].Name == name {
@@ -443,8 +447,13 @@ func getFieldIDMap(sc *avro.Schema) dataFileFieldMaps {
 
 	entryField := getField(*root, "data_file")
 	partitionField := getField(entryField.Type, "partition")
+	// The schema defines a named type, such as uuid_fixed, at its first use
+	// and refers to it by name after that. Expanding the references gives
+	// every partition field its type's logical type and size. Only the
+	// partition record is expanded: this runs on every manifest open.
+	partitionType := partitionField.Type.ExpandReferences()
 
-	for _, field := range partitionField.Type.Fields {
+	for _, field := range partitionType.Fields {
 		fid, ok := schemaFieldID(field)
 		if !ok {
 			continue
@@ -708,6 +717,52 @@ func NewManifestReaderWithProjection(
 	return newManifestReader(file, in, &projection)
 }
 
+type manifestReaderFieldsKey struct {
+	writerSchema  string
+	partitionSpec string
+}
+
+type manifestReaderFields struct {
+	maps       dataFileFieldMaps
+	isFallback bool
+}
+
+// Cached maps are shared by every reader with the same key and must stay read-only.
+var manifestReaderFieldsCache = func() *lru.Cache[manifestReaderFieldsKey, *manifestReaderFields] {
+	c, err := lru.New[manifestReaderFieldsKey, *manifestReaderFields](256)
+	if err != nil {
+		panic(err)
+	}
+
+	return c
+}()
+
+func manifestReaderFieldsFor(sc *avro.Schema, specJSON []byte) *manifestReaderFields {
+	key := manifestReaderFieldsKey{writerSchema: sc.String(), partitionSpec: string(specJSON)}
+	if f, ok := manifestReaderFieldsCache.Get(key); ok {
+		return f
+	}
+
+	root := sc.Root()
+	f := &manifestReaderFields{maps: fieldIDMapFromRoot(root)}
+	for _, field := range root.Fields {
+		if field.Name == "snapshot_id" {
+			f.isFallback = field.Type.Type != atype.Union
+
+			break
+		}
+	}
+	// day(...) partition values are days since the Unix epoch, but a manifest
+	// may encode them either as an Avro int carrying the "date" logical type or
+	// as a legacy plain Avro int. Overlay the manifest's partition spec so
+	// day-transform fields are always exposed as iceberg.Date, regardless of the
+	// Avro encoding used to write them.
+	applyDayTransformDates(specJSON, f.maps.idToType)
+	manifestReaderFieldsCache.Add(key, f)
+
+	return f
+}
+
 func newManifestReader(
 	file ManifestFile,
 	in io.Reader,
@@ -777,26 +832,9 @@ func newManifestReader(
 			content.String(), file.ManifestContent().String())
 	}
 
-	isFallback := false
-	if formatVersion == 1 {
-		root := sc.Root()
-		for _, f := range root.Fields {
-			if f.Name == "snapshot_id" {
-				if f.Type.Type != atype.Union {
-					isFallback = true
-				}
-
-				break
-			}
-		}
-	}
-	fieldMaps := getFieldIDMap(sc)
-	// day(...) partition values are days since the Unix epoch, but a manifest
-	// may encode them either as an Avro int carrying the "date" logical type or
-	// as a legacy plain Avro int. Overlay the manifest's partition spec so
-	// day-transform fields are always exposed as iceberg.Date, regardless of the
-	// Avro encoding used to write them.
-	applyDayTransformDates(metadata["partition-spec"], fieldMaps.idToType)
+	f := manifestReaderFieldsFor(sc, metadata["partition-spec"])
+	isFallback := formatVersion == 1 && f.isFallback
+	fieldMaps := f.maps
 
 	// A non-nil manifest-list first_row_id is the spec's inheritance signal and
 	// is only assigned by a v3+ manifest-list writer, so it — not the manifest
@@ -846,27 +884,31 @@ func (c *ManifestReader) ManifestContent() ManifestContent {
 	return c.content
 }
 
-// SchemaID returns the schema ID encoded in the avro file's metadata.
+// SchemaID returns the schema ID from the avro file's "schema-id" metadata
+// when present, and otherwise the ID in the "schema" metadata JSON.
 func (c *ManifestReader) SchemaID() (int, error) {
-	id, err := strconv.Atoi(string(c.rd.Metadata()["schema-id"]))
+	sc, err := c.Schema()
 	if err != nil {
-		return 0, fmt.Errorf("manifest file's 'schema-id' metadata is invalid: %w", err)
+		return 0, err
 	}
 
-	return id, nil
+	return sc.ID, nil
 }
 
 // Schema returns the schema encoded in the avro file's metadata.
 func (c *ManifestReader) Schema() (*Schema, error) {
 	if !c.schemaLoaded {
-		schemaID, err := c.SchemaID()
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(c.rd.Metadata()["schema"], &c.schema); err != nil {
+		meta := c.rd.Metadata()
+		if err := json.Unmarshal(meta["schema"], &c.schema); err != nil {
 			return nil, fmt.Errorf("manifest file's 'schema' metadata is invalid: %w", err)
 		}
-		c.schema.ID = schemaID
+		if raw, ok := meta["schema-id"]; ok {
+			id, err := strconv.Atoi(string(raw))
+			if err != nil {
+				return nil, fmt.Errorf("manifest file's 'schema-id' metadata is invalid: %w", err)
+			}
+			c.schema.ID = id
+		}
 		c.schemaLoaded = true
 	}
 
@@ -1821,17 +1863,11 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 		return nil, fmt.Errorf("unsupported manifest version: %d", version)
 	}
 
-	sc, err := partitionTypeToAvroSchema(spec.PartitionType(schema))
+	fileSchema, fieldMaps, err := manifestEntrySchemaFor(spec, schema, version)
 	if err != nil {
 		return nil, err
 	}
 
-	fileSchema, err := internal.NewManifestEntrySchema(sc, version)
-	if err != nil {
-		return nil, err
-	}
-
-	fieldMaps := getFieldIDMap(fileSchema)
 	partitionStats, partitionStatsErr := newPartitionSummaryStats(spec, schema)
 
 	w := &ManifestWriter{
@@ -1866,7 +1902,7 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 	wr, err := ocf.NewWriter(out, fileSchema,
 		ocf.WithSchema(fileSchema.String()),
 		ocf.WithMetadata(md),
-		ocf.WithCodec(ocf.DeflateCodec(-1)))
+		ocf.WithCodec(internal.NewDeflateCodec()))
 
 	w.writer = wr
 
@@ -2191,7 +2227,7 @@ func (m *ManifestListWriter) init(meta map[string][]byte) error {
 	wr, err := ocf.NewWriter(m.out, fileSchema,
 		ocf.WithSchema(fileSchema.String()),
 		ocf.WithMetadata(meta),
-		ocf.WithCodec(ocf.DeflateCodec(-1)))
+		ocf.WithCodec(internal.NewDeflateCodec()))
 	if err != nil {
 		return err
 	}

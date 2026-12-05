@@ -19,15 +19,25 @@ package s3
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	stdio "io"
 	"maps"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1185,4 +1195,282 @@ func countReadLoops() int {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
+}
+
+func TestLoadFSReusesConnectionsWithCABundle(t *testing.T) {
+	setup := func(t *testing.T, sharedConfig bool) (map[string]string, string) {
+		t.Helper()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "5")
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("hello"))
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		dir := t.TempDir()
+		ca := writePEM(t, dir, srv.Certificate().Raw)
+		cfgBody := "[default]\n"
+		if sharedConfig {
+			cfgBody += "ca_bundle = " + ca + "\n"
+			t.Setenv("AWS_CA_BUNDLE", "")
+		} else {
+			t.Setenv("AWS_CA_BUNDLE", ca)
+		}
+		cfgFile := filepath.Join(dir, "config")
+		require.NoError(t, os.WriteFile(cfgFile, []byte(cfgBody), 0o600))
+		t.Setenv("AWS_CONFIG_FILE", cfgFile)
+		t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+		t.Setenv("AWS_PROFILE", "")
+
+		return map[string]string{
+			io.S3EndpointURL:     srv.URL,
+			io.S3Region:          "us-east-1",
+			io.S3AccessKeyID:     "key",
+			io.S3SecretAccessKey: "secret",
+		}, dir
+	}
+
+	read := func(t *testing.T, props map[string]string) (string, error) {
+		t.Helper()
+		fs, err := io.LoadFS(t.Context(), props, "s3://bucket/key")
+		if err != nil {
+			return "", err
+		}
+		if c, ok := fs.(stdio.Closer); ok {
+			defer c.Close()
+		}
+		f, err := fs.Open(t.Context(), "s3://bucket/key")
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		data, err := stdio.ReadAll(f)
+
+		return string(data), err
+	}
+
+	tests := []struct {
+		name           string
+		defaultsMode   string
+		connectTimeout string
+		sharedConfig   bool
+	}{
+		{name: "env legacy defaults mode"},
+		{name: "env standard defaults mode", defaultsMode: "standard"},
+		{name: "env connect timeout", connectTimeout: "5"},
+		{name: "env connect timeout standard defaults mode", defaultsMode: "standard", connectTimeout: "5"},
+		{name: "shared config ca_bundle", sharedConfig: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AWS_DEFAULTS_MODE", tt.defaultsMode)
+			props, _ := setup(t, tt.sharedConfig)
+			if tt.connectTimeout != "" {
+				props[io.S3ConnectTimeout] = tt.connectTimeout
+			}
+
+			before := countReadLoops()
+			for range 10 {
+				data, err := read(t, props)
+				require.NoError(t, err)
+				require.Equal(t, "hello", data)
+			}
+
+			assert.LessOrEqual(t, countReadLoops()-before, 1)
+		})
+	}
+
+	t.Run("different bundle does not reuse client", func(t *testing.T) {
+		t.Setenv("AWS_DEFAULTS_MODE", "")
+		t.Setenv("AWS_MAX_ATTEMPTS", "1")
+		props, dir := setup(t, false)
+
+		data, err := read(t, props)
+		require.NoError(t, err)
+		require.Equal(t, "hello", data)
+
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "unrelated"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		require.NoError(t, err)
+		t.Setenv("AWS_CA_BUNDLE", writePEM(t, filepath.Join(dir, "other"), der))
+
+		_, err = read(t, props)
+		require.ErrorContains(t, err, "x509")
+	})
+}
+
+func writePEM(t *testing.T, dir string, der []byte) string {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	path := filepath.Join(dir, "ca.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+
+	return path
+}
+
+func credsServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"AccessKeyId":"AK","SecretAccessKey":"SK","Token":"T","Expiration":%q}`,
+			time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv, &hits
+}
+
+func setCredsEnv(t *testing.T, credsURL string) string {
+	t.Helper()
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", credsURL)
+	for _, k := range []string{
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN",
+		"AWS_CA_BUNDLE", "AWS_DEFAULTS_MODE",
+	} {
+		t.Setenv(k, "")
+	}
+	dir := t.TempDir()
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "config"))
+	credsFile := filepath.Join(dir, "credentials")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", credsFile)
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+
+	return credsFile
+}
+
+func TestLoadFSSharesDefaultCredentials(t *testing.T) {
+	retrieve := func(t *testing.T, props map[string]string) aws.Credentials {
+		t.Helper()
+		cfg, err := ParseAWSConfig(t.Context(), props)
+		require.NoError(t, err)
+		creds, err := cfg.Credentials.Retrieve(t.Context())
+		require.NoError(t, err)
+
+		return creds
+	}
+
+	t.Run("repeated LoadFS fetches credentials once", func(t *testing.T) {
+		creds, hits := credsServer(t)
+		setCredsEnv(t, creds.URL+"/creds")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "5")
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("hello"))
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		props := map[string]string{io.S3EndpointURL: srv.URL, io.S3Region: "us-east-1"}
+		for range 10 {
+			fs, err := io.LoadFS(t.Context(), props, "s3://bucket/key")
+			require.NoError(t, err)
+
+			f, err := fs.Open(t.Context(), "s3://bucket/key")
+			require.NoError(t, err)
+			data, err := stdio.ReadAll(f)
+			require.NoError(t, err)
+			require.Equal(t, "hello", string(data))
+			require.NoError(t, f.Close())
+
+			if c, ok := fs.(stdio.Closer); ok {
+				require.NoError(t, c.Close())
+			}
+		}
+
+		assert.Equal(t, int32(1), hits.Load())
+	})
+
+	t.Run("different region fetches again", func(t *testing.T) {
+		creds, hits := credsServer(t)
+		setCredsEnv(t, creds.URL+"/creds")
+
+		retrieve(t, map[string]string{io.S3Region: "us-east-1"})
+		retrieve(t, map[string]string{io.S3Region: "us-west-2"})
+		assert.Equal(t, int32(2), hits.Load())
+	})
+
+	t.Run("changed env fetches again", func(t *testing.T) {
+		creds, hits := credsServer(t)
+		setCredsEnv(t, creds.URL+"/creds")
+		props := map[string]string{io.S3Region: "us-east-1"}
+		retrieve(t, props)
+		require.Equal(t, int32(1), hits.Load())
+
+		other, otherHits := credsServer(t)
+		t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", other.URL+"/creds")
+		retrieve(t, props)
+		assert.Equal(t, int32(1), otherHits.Load())
+	})
+
+	t.Run("rewritten config file fetches again", func(t *testing.T) {
+		creds, hits := credsServer(t)
+		setCredsEnv(t, creds.URL+"/creds")
+		props := map[string]string{io.S3Region: "us-east-1"}
+		retrieve(t, props)
+
+		require.NoError(t, os.WriteFile(os.Getenv("AWS_CONFIG_FILE"), []byte("[default]\nregion=us-east-1\n"), 0o600))
+		retrieve(t, props)
+		assert.Equal(t, int32(2), hits.Load())
+	})
+
+	t.Run("explicit keys skip the shared provider", func(t *testing.T) {
+		creds, hits := credsServer(t)
+		setCredsEnv(t, creds.URL+"/creds")
+		retrieve(t, map[string]string{io.S3Region: "us-east-1"})
+
+		got := retrieve(t, map[string]string{
+			io.S3Region:          "us-east-1",
+			io.S3AccessKeyID:     "props-key",
+			io.S3SecretAccessKey: "props-secret",
+		})
+		assert.Equal(t, "props-key", got.AccessKeyID)
+		assert.Equal(t, int32(1), hits.Load())
+	})
+
+	t.Run("credentials that never expire are fetched per LoadFS", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"AccessKeyId":"AK%d","SecretAccessKey":"SK"}`, hits.Add(1))
+		}))
+		t.Cleanup(srv.Close)
+		setCredsEnv(t, srv.URL+"/creds")
+		props := map[string]string{io.S3Region: "us-east-1"}
+
+		first := retrieve(t, props).AccessKeyID
+		assert.NotEqual(t, first, retrieve(t, props).AccessKeyID)
+	})
+
+	t.Run("rewritten credentials file is picked up", func(t *testing.T) {
+		credsFile := setCredsEnv(t, "")
+		props := map[string]string{io.S3Region: "us-east-1"}
+
+		require.NoError(t, os.WriteFile(credsFile, []byte("[default]\naws_access_key_id=A\naws_secret_access_key=S\n"), 0o600))
+		fi, err := os.Stat(credsFile)
+		require.NoError(t, err)
+		assert.Equal(t, "A", retrieve(t, props).AccessKeyID)
+
+		require.NoError(t, os.WriteFile(credsFile, []byte("[default]\naws_access_key_id=B\naws_secret_access_key=S\n"), 0o600))
+		require.NoError(t, os.Chtimes(credsFile, fi.ModTime(), fi.ModTime()))
+		assert.Equal(t, "B", retrieve(t, props).AccessKeyID)
+	})
 }

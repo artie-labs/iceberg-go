@@ -17,7 +17,60 @@
 
 package dv
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	iceio "github.com/artie-labs/iceberg-go/io"
+)
+
+type discardWriteFS struct{ iceio.WriteFileIO }
+
+func (discardWriteFS) WriteFile(context.Context, string, []byte) error { return nil }
+
+func BenchmarkDVWriterFlush(b *testing.B) {
+	for _, tt := range []struct {
+		shape            string
+		files, positions int
+	}{
+		{"sparse", 1, 100_000},
+		{"sparse", 16, 100_000},
+		{"sparse", 64, 100_000},
+		{"sparse", 64, 10},
+		{"sparse", 1024, 10},
+		{"contiguous", 64, 100_000},
+		{"contiguous", 1024, 100_000},
+	} {
+		b.Run(fmt.Sprintf("%s/files=%d/positions=%d", tt.shape, tt.files, tt.positions), func(b *testing.B) {
+			bitmaps := make([]*RoaringPositionBitmap, tt.files)
+			for i := range bitmaps {
+				bitmaps[i] = NewRoaringPositionBitmap()
+				if tt.shape == "contiguous" {
+					bitmaps[i].SetRange(0, uint64(tt.positions))
+
+					continue
+				}
+				for j := range tt.positions {
+					bitmaps[i].Set(uint64(j) * 32)
+				}
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				w := NewDVWriter(discardWriteFS{}, unpartitionedResolver())
+				for i, bm := range bitmaps {
+					path := fmt.Sprintf("s3://bucket/data/file-%d.parquet", i)
+					w.entries[path] = &dvEntry{bitmap: bm}
+					w.order = append(w.order, path)
+				}
+				if _, err := w.Flush(b.Context(), "mem://bench/dv.puffin"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func BenchmarkDVWriterAddSinglePosition(b *testing.B) {
 	w := NewDVWriter(nil, nil)

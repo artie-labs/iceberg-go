@@ -99,6 +99,9 @@ const (
 	ParquetDictEnabledDefault                 = true
 	ParquetDictEncodingColumnEnabledKeyPrefix = "write.parquet.dict-encoding-enabled.column"
 
+	ParquetPageIndexEnabledKey     = "write.parquet.page-index.enabled"
+	ParquetPageIndexEnabledDefault = true
+
 	ParquetShredVariantsKey     = "write.parquet.shred-variants"
 	ParquetShredVariantsDefault = false
 	// Rows buffered per file to infer shredding (held per open partition writer).
@@ -107,6 +110,21 @@ const (
 
 	ParquetBatchSizeKey     = "read.parquet.batch-size"
 	ParquetBatchSizeDefault = 1 << 17 // 131072 rows
+
+	// Reserves each string/binary batch buffer up front from column chunk
+	// sizes. Off by default: buffers are not shrunk, so a short last batch
+	// keeps the full-batch reservation.
+	ParquetPreallocBinaryKey     = "read.parquet.prealloc-binary.enabled"
+	ParquetPreallocBinaryDefault = false
+
+	// Reads only the filter batches of a row group where the row filter
+	// matches, when no projected column is repeated and all have a page index.
+	ParquetLateMaterializationKey     = "read.parquet.late-materialization.enabled"
+	ParquetLateMaterializationDefault = false
+
+	// Skips pages that the page index proves hold no matching row.
+	ParquetPageIndexReadKey     = "read.parquet.page-index.enabled"
+	ParquetPageIndexReadDefault = false
 )
 
 type parquetFormat struct{}
@@ -301,9 +319,13 @@ func ResolveParquetStatsColumnPaths(props iceberg.Properties, tableSchema, fileS
 	return mapped
 }
 
-// maxWriteBatchRows caps arrow-go's write batch. 32 rows costs about 4% write time on narrow tables, and keeps
-// pages at 1 MiB for values up to 32 KiB.
-const maxWriteBatchRows = 32
+// arrow-go checks the page size only between write batches, so a page can grow to batch size × value size.
+// Schemas with only small fixed-width columns use arrow-go's default batch; others use 32 rows, which keeps
+// pages at 1 MiB for values up to 32 KiB. write.parquet.page-row-limit caps both.
+const (
+	maxWriteBatchRows           = 32
+	maxFixedWidthWriteBatchRows = 1024
+)
 
 func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 	pageVersion := props.Get(ParquetPageVersionKey, ParquetPageVersionDefault)
@@ -325,10 +347,9 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		parquet.WithDataPageSize(int64(props.GetInt(ParquetPageSizeBytesKey,
 			ParquetPageSizeBytesDefault))),
 		parquet.WithDataPageVersion(dpVersion),
-		// arrow-go checks the page size only between write batches, so a page can grow to batch size × value size.
-		// A small batch keeps pages near write.parquet.page-size-bytes when values are large.
+		// NewFileWriter lowers this to maxWriteBatchRows unless every column is small and fixed-width.
 		parquet.WithBatchSize(int64(min(props.GetInt(ParquetPageRowLimitKey, ParquetPageRowLimitDefault),
-			maxWriteBatchRows))),
+			maxFixedWidthWriteBatchRows))),
 		parquet.WithDictionaryPageSizeLimit(int64(props.GetInt(ParquetDictSizeBytesKey,
 			ParquetDictSizeBytesDefault))),
 	}
@@ -401,6 +422,12 @@ func (parquetFormat) GetWriteProperties(props iceberg.Properties) any {
 		dictEnabled = javaBool(val)
 	}
 	writerProps = append(writerProps, parquet.WithDictionaryDefault(dictEnabled))
+
+	pageIndexEnabled := ParquetPageIndexEnabledDefault
+	if val, ok := props[ParquetPageIndexEnabledKey]; ok {
+		pageIndexEnabled = javaBool(val)
+	}
+	writerProps = append(writerProps, parquet.WithPageIndexEnabled(pageIndexEnabled))
 
 	// Dictionary overrides use physical Parquet paths. Table writers resolve
 	// Bloom filter and statistics settings from logical names before building these properties.
@@ -850,7 +877,33 @@ func getWriteProperties(writeProps any, arrowSchema *arrow.Schema, arrProps pqar
 	}
 	wp = append(wp, costFallback...)
 
-	return parquet.NewWriterProperties(wp...), nil
+	props := parquet.NewWriterProperties(wp...)
+	if props.WriteBatchSize() > maxWriteBatchRows && !smallFixedWidthColumns(arrowSchema) {
+		props = parquet.NewWriterProperties(append(wp, parquet.WithBatchSize(maxWriteBatchRows))...)
+	}
+
+	return props, nil
+}
+
+// smallFixedWidthColumns reports whether every column is a flat fixed-width type of at most 32 bytes.
+func smallFixedWidthColumns(sc *arrow.Schema) bool {
+	for _, f := range sc.Fields() {
+		dt := f.Type
+		if ext, ok := dt.(arrow.ExtensionType); ok {
+			dt = ext.StorageType()
+		}
+		if d, ok := dt.(*arrow.DictionaryType); ok {
+			dt = d.ValueType
+		}
+		if r, ok := dt.(*arrow.RunEndEncodedType); ok {
+			dt = r.Encoded()
+		}
+		if fw, ok := dt.(arrow.FixedWidthDataType); !ok || fw.BitWidth() > 256 {
+			return false
+		}
+	}
+
+	return true
 }
 
 // dictCostFallbackProps returns a WithDictionaryCostFallbackFor(true) property per leaf, walking the arrow schema directly (extensions unwrapped) and falling back to pqarrow.ToParquet for list/map schemas.
@@ -1657,37 +1710,18 @@ type decAsIntAgg[T int32 | int64] struct {
 	*statsAggregator[T]
 }
 
-func (s *decAsIntAgg[T]) MinAsBytes() ([]byte, error) {
-	if s.curMin == nil {
+func (s *decAsIntAgg[T]) MinAsBytes() ([]byte, error) { return s.decimalBytes(s.curMin) }
+func (s *decAsIntAgg[T]) MaxAsBytes() ([]byte, error) { return s.decimalBytes(s.curMax) }
+
+func (s *decAsIntAgg[T]) decimalBytes(v iceberg.TypedLiteral[T]) ([]byte, error) {
+	if v == nil {
 		return nil, nil
 	}
 
-	lit := iceberg.DecimalLiteral(iceberg.Decimal{
-		Val:   decimal128.FromI64(int64(s.curMin.Value())),
+	return s.toBytes(iceberg.DecimalLiteral(iceberg.Decimal{
+		Val:   decimal128.FromI64(int64(v.Value())),
 		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
-	})
-	if s.truncLen > 0 {
-		return s.toBytes((&iceberg.TruncateTransform{Width: s.truncLen}).
-			Apply(iceberg.Optional[iceberg.Literal]{Valid: true, Val: lit}).Val)
-	}
-
-	return s.toBytes(lit)
-}
-
-func (s *decAsIntAgg[T]) MaxAsBytes() ([]byte, error) {
-	if s.curMax == nil {
-		return nil, nil
-	}
-
-	lit := iceberg.DecimalLiteral(iceberg.Decimal{
-		Val:   decimal128.FromI64(int64(s.curMax.Value())),
-		Scale: s.primitiveType.(iceberg.DecimalType).Scale(),
-	})
-	if s.truncLen <= 0 {
-		return s.toBytes(lit)
-	}
-
-	return nil, fmt.Errorf("%s cannot be truncated for upper bound", s.primitiveType)
+	}))
 }
 
 type wrappedBinaryStats struct {
@@ -2000,7 +2034,7 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 			stats = wrapStatsForType(stats, statsCol.IcebergTyp)
 
-			if !stats.HasMinMax() {
+			if !stats.HasMinMax() || hasNaNBound(stats) {
 				invalidateCol[fieldID] = struct{}{}
 				delete(colAggs, fieldID)
 
@@ -2037,6 +2071,18 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		VariantLowerBounds: vlo,
 		VariantUpperBounds: vup,
 	}
+}
+
+// hasNaNBound reports whether float min or max is NaN, so the row group's range is unknown.
+func hasNaNBound(stats metadata.TypedStatistics) bool {
+	switch s := stats.(type) {
+	case *metadata.Float32Statistics:
+		return math.IsNaN(float64(s.Min())) || math.IsNaN(float64(s.Max()))
+	case *metadata.Float64Statistics:
+		return math.IsNaN(s.Min()) || math.IsNaN(s.Max())
+	}
+
+	return false
 }
 
 // wrapStatsForType adapts Parquet stats so a StatsAgg reads Iceberg-typed min/max.
@@ -2169,6 +2215,8 @@ func (p parquetFormat) collectVariantBoundsWithColumns(meta *metadata.FileMetaDa
 			switch {
 			case serr != nil || !set || terr != nil || st == nil:
 				e.invalid = true
+			case st.HasMinMax() && hasNaNBound(st):
+				e.invalid = true
 			case st.HasMinMax():
 				if e.agg == nil {
 					agg, aerr := p.createStatsAgg(e.leaf.icebergType, st.Type().String(), 0)
@@ -2280,18 +2328,43 @@ type ParquetRowGroupTester struct {
 	// re-deriving them from the opened Parquet footer. Sparse split-offset lists
 	// fall back to the footer offsets.
 	PlanningSplitOffsets []int64
-	// Survivors, if non-nil, is reset and then filled with one span per row group
-	// that survives pruning, in file order, with positions relative to the full
-	// file. It lets callers reconstruct each emitted row's original position even
-	// when pruning skips groups. Set to nil when no group is skipped.
+	// Survivors, if non-nil, is reset and then filled with one span per run of
+	// rows read, in file order, with positions relative to the full file: a row
+	// group that survives pruning, or each row range read from it when late
+	// materialization narrows it. It lets callers reconstruct each emitted row's
+	// original position even when pruning skips rows. Set to nil when no row is
+	// skipped.
 	Survivors *[]RowGroupSpan
 	// FullyDeleted, if set, reports whether every row in a row group is deleted,
 	// given the absolute position of its first row and its row count. Such groups
 	// are skipped before any column is read.
 	FullyDeleted func(firstRowPos, numRows int64) bool
+	// RowFilter, if set, builds a filter that is checked on each surviving row
+	// group before the full projection is read. Groups where it matches no row
+	// are skipped. It may return nil.
+	RowFilter func() *RowGroupRowFilter
+	// AllMatch, if set, reports whether a row group's statistics, given the leaf
+	// columns of AllMatchFieldIDs, prove that every row matches the record filter.
+	AllMatch         func(*metadata.RowGroupMetaData, []int) bool
+	AllMatchFieldIDs []int
+	// Matched, if non-nil, is reset and then filled with the spans of surviving
+	// groups that AllMatch proves, adjacent spans merged. Positions count only
+	// the rows read, in the order the reader emits them.
+	Matched *[]RowGroupSpan
+	// PageRanges, if set, returns the rows of a row group that might match,
+	// from its page index. It is used only when ParquetPageIndexReadKey is on.
+	PageRanges func(rg *metadata.RowGroupMetaData, idx *metadata.RowGroupPageIndexReader, fieldIDToCol map[int]int) ([]RowRange, error)
 }
 
-// RowGroupSpan locates a surviving row group within the data file: the absolute
+// RowGroupRowFilter is a row filter that reads only its own leaf columns.
+type RowGroupRowFilter struct {
+	// Cols are the leaf columns the filter reads.
+	Cols []int
+	// Match counts the rows of a batch of Cols that match the filter.
+	Match func(arrow.RecordBatch) (int64, error)
+}
+
+// RowGroupSpan locates a run of rows read from the data file: the absolute
 // position of its first row and the number of rows it holds.
 type RowGroupSpan struct {
 	FirstRowPos int64
@@ -2301,12 +2374,13 @@ type RowGroupSpan struct {
 // prunes reports whether the tester has any statistics, dictionary, bloom
 // filter or delete check.
 func (t *ParquetRowGroupTester) prunes() bool {
-	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 || t.FullyDeleted != nil
+	return t.StatsFn != nil || len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0 ||
+		t.FullyDeleted != nil || t.RowFilter != nil || t.AllMatch != nil || t.PageRanges != nil
 }
 
 // RowGroupChecker applies a ParquetRowGroupTester's statistics, dictionary and
 // bloom filter checks to the row groups of one Parquet file. It ignores the
-// tester's range, Survivors and FullyDeleted. It is not safe for concurrent
+// tester's range, Survivors, Matched and FullyDeleted. It is not safe for concurrent
 // use, because the statistics evaluator keeps per-row-group state.
 type RowGroupChecker struct {
 	tester           *ParquetRowGroupTester
@@ -2316,6 +2390,7 @@ type RowGroupChecker struct {
 	dictionaryPreds  map[int][]int
 	dictionaryReader *file.Reader
 	bfReader         *metadata.BloomFilterReader
+	allMatchCols     []int
 }
 
 // NewRowGroupChecker returns a checker of rdr's row groups. cols are the leaf
@@ -2324,8 +2399,14 @@ type RowGroupChecker struct {
 func NewRowGroupChecker(tester *ParquetRowGroupTester, rdr *file.Reader, cols []int) *RowGroupChecker {
 	c := &RowGroupChecker{tester: tester, fileMeta: rdr.MetaData(), cols: cols}
 	if (tester.StatsFn != nil && len(tester.StatsFieldIDs) > 0) ||
-		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 {
+		len(tester.BloomPreds) > 0 || len(tester.DictionaryPreds) > 0 || tester.AllMatch != nil ||
+		tester.PageRanges != nil {
 		c.fieldIDToColIdx = buildFieldIDToColIdx(c.fileMeta)
+	}
+	for _, fieldID := range tester.AllMatchFieldIDs {
+		if colIdx, ok := c.fieldIDToColIdx[fieldID]; ok {
+			c.allMatchCols = append(c.allMatchCols, colIdx)
+		}
 	}
 	if tester.StatsFn != nil && tester.StatsFieldIDs != nil {
 		statsCols := make([]int, 0, len(tester.StatsFieldIDs))
@@ -2379,6 +2460,19 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 	}
 
 	return true, nil
+}
+
+// allMatch reports whether rg's statistics prove that every row matches the
+// record filter. It is false when a filter column has no field ID in the file.
+func (c *RowGroupChecker) allMatch(rg int, rgMeta *metadata.RowGroupMetaData) bool {
+	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
+		return false
+	}
+	if rgMeta == nil {
+		rgMeta = c.fileMeta.RowGroup(rg)
+	}
+
+	return c.tester.AllMatch(rgMeta, c.allMatchCols)
 }
 
 type wrapPqArrowReader struct {
@@ -2489,7 +2583,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		}
 	}
 
-	var rgList []int
+	var (
+		rgList []int
+		ranges [][]RowRange
+	)
 	if rowGroupTester != nil && (rangeSet || rowGroupTester.prunes()) {
 		fileMeta := w.ParquetReader().MetaData()
 		numRg := w.ParquetReader().NumRowGroups()
@@ -2515,6 +2612,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 
 		if rowGroupTester.Survivors != nil {
 			*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
+		}
+		var proven []bool
+		if rowGroupTester.Matched != nil {
+			proven = make([]bool, numRg)
 		}
 
 		rangeStart := rowGroupTester.Start
@@ -2567,13 +2668,41 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 				*rowGroupTester.Survivors = append(*rowGroupTester.Survivors,
 					RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
 			}
+			if proven != nil {
+				proven[rg] = checker.allMatch(rg, rgMeta)
+			}
 		}
 
-		// No group was skipped: emitted rows are contiguous from zero, so drop
+		if rowGroupTester.RowFilter != nil && rowFilterPays(fileMeta, cols, nil, rgList) {
+			if rf := rowGroupTester.RowFilter(); rf != nil && rowFilterPays(fileMeta, cols, rf.Cols, rgList) {
+				byRange := TablePropertiesFromContext(ctx).GetBool(ParquetLateMaterializationKey, ParquetLateMaterializationDefault)
+				var err error
+				rgList, ranges, err = w.prefilterRowGroups(ctx, rf, rgList, cols, rowGroupTester.Survivors, byRange)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		// Page ranges are skipped once the row filter narrowed a group: its
+		// survivors are then per range, and its ranges come from the data.
+		if ranges == nil && TablePropertiesFromContext(ctx).GetBool(ParquetPageIndexReadKey, ParquetPageIndexReadDefault) {
+			rgList, ranges = w.pageRanges(rowGroupTester, checker.fieldIDToColIdx, cols, rgList, proven)
+		}
+
+		if proven != nil {
+			*rowGroupTester.Matched = matchedSpans((*rowGroupTester.Matched)[:0], fileMeta, rgList, ranges, proven)
+		}
+
+		// No row was skipped: emitted rows are contiguous from zero, so drop
 		// the spans and let position cursors take their contiguous fast path.
-		if rowGroupTester.Survivors != nil && len(rgList) == numRg {
+		if rowGroupTester.Survivors != nil && len(rgList) == numRg && ranges == nil {
 			*rowGroupTester.Survivors = nil
 		}
+	}
+
+	if ranges != nil {
+		return w.readRowRanges(ctx, cols, rgList, ranges)
 	}
 
 	if w.coalescer != nil {
@@ -2581,6 +2710,234 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	}
 
 	return w.GetRecordReader(ctx, cols, rgList)
+}
+
+// pageRanges drops the groups of rgList whose page index rules out every row
+// and finds the rows to read of the others. Survivors become one span per
+// range. Nil ranges mean every kept group is read whole. Groups proven to
+// match, groups without a page index and index errors keep the whole group.
+func (w wrapPqArrowReader) pageRanges(
+	t *ParquetRowGroupTester, fieldIDToCol map[int]int, cols, rgList []int, proven []bool,
+) ([]int, [][]RowRange) {
+	idxReader := w.ParquetReader().GetPageIndexReader()
+	if t.PageRanges == nil || idxReader == nil {
+		return rgList, nil
+	}
+	meta := w.ParquetReader().MetaData()
+	for _, c := range orAll(cols, meta.Schema.NumColumns()) {
+		if meta.Schema.Column(c).MaxRepetitionLevel() > 0 {
+			return rgList, nil
+		}
+	}
+
+	kept := rgList[:0]
+	ranges := make([][]RowRange, 0, len(rgList))
+	var spans []RowGroupSpan
+	narrowed := false
+	for i, rg := range rgList {
+		rgMeta := meta.RowGroup(rg)
+		r := []RowRange{{0, rgMeta.NumRows()}}
+		if proven == nil || !proven[rg] {
+			if idx, err := idxReader.RowGroup(rg); err == nil && idx != nil {
+				if got, err := t.PageRanges(rgMeta, idx, fieldIDToCol); err == nil {
+					r = got
+				}
+			}
+		}
+		if len(r) == 0 {
+			continue
+		}
+		narrowed = narrowed || r[0].Start != 0 || r[0].End != rgMeta.NumRows()
+		kept = append(kept, rg)
+		ranges = append(ranges, r)
+		if t.Survivors != nil {
+			first := (*t.Survivors)[i].FirstRowPos
+			for _, rr := range r {
+				spans = append(spans, RowGroupSpan{FirstRowPos: first + rr.Start, NumRows: rr.End - rr.Start})
+			}
+		}
+	}
+	if t.Survivors != nil {
+		*t.Survivors = append((*t.Survivors)[:0], spans...)
+	}
+	if !narrowed {
+		return kept, nil
+	}
+
+	return kept, ranges
+}
+
+// matchedSpans appends to spans the proven groups of rgList, in emitted-row
+// positions, adjacent spans merged. Non-nil ranges are the rows read of each group.
+func matchedSpans(spans []RowGroupSpan, meta *metadata.FileMetaData, rgList []int, ranges [][]RowRange, proven []bool) []RowGroupSpan {
+	var readRows int64
+	for i, rg := range rgList {
+		numRows := meta.RowGroups[rg].GetNumRows()
+		if ranges != nil {
+			numRows = 0
+			for _, r := range ranges[i] {
+				numRows += r.End - r.Start
+			}
+		}
+		if proven[rg] {
+			if n := len(spans); n > 0 && spans[n-1].FirstRowPos+spans[n-1].NumRows == readRows {
+				spans[n-1].NumRows += numRows
+			} else {
+				spans = append(spans, RowGroupSpan{FirstRowPos: readRows, NumRows: numRows})
+			}
+		}
+		readRows += numRows
+	}
+
+	return spans
+}
+
+// rowFilterMinSkipBytes is the least average compressed size of the columns
+// outside the filter, per row group, for which the filter is checked first.
+// Below it, setting up the extra read costs more than skipping saves.
+const rowFilterMinSkipBytes = 1 << 20
+
+// rowFilterBatchSize is the batch size, in rows, of the filter column reads.
+const rowFilterBatchSize = 8192
+
+// rowFilterPays reports whether reading the filter columns of rgList first is
+// cheap next to the full projection: under a third of its compressed bytes,
+// with at least rowFilterMinSkipBytes per group left to skip. Nil filterCols
+// checks only the size of the projection.
+func rowFilterPays(meta *metadata.FileMetaData, cols, filterCols, rgList []int) bool {
+	if len(rgList) == 0 || (cols != nil && len(filterCols) >= len(cols)) {
+		return false
+	}
+
+	cols = orAll(cols, meta.Schema.NumColumns())
+	var filterBytes, allBytes int64
+	for _, rg := range rgList {
+		chunks := meta.RowGroups[rg].GetColumns()
+		for _, c := range filterCols {
+			if m := chunks[c].GetMetaData(); m != nil {
+				filterBytes += m.TotalCompressedSize
+			}
+		}
+		for _, c := range cols {
+			if m := chunks[c].GetMetaData(); m != nil {
+				allBytes += m.TotalCompressedSize
+			}
+		}
+	}
+
+	return filterBytes*3 < allBytes && allBytes-filterBytes >= rowFilterMinSkipBytes*int64(len(rgList))
+}
+
+// prefilterRowGroups drops the groups of rgList where rf matches no row, and
+// their spans from survivors. It keeps the rest unchecked once a checked batch
+// matched in over half its rows, or at least two groups matched and fewer than
+// a third of the checked groups were skipped or narrowed, since the filter is
+// then unlikely to skip enough to pay. With byRange, a checked group whose cols
+// are rangeReadable is narrowed to its matchingRanges: ranges then holds the
+// rows to read of each kept group, and survivors one span per range. Ranges is
+// nil when no group was narrowed.
+func (w wrapPqArrowReader) prefilterRowGroups(
+	ctx context.Context, rf *RowGroupRowFilter, rgList, cols []int, survivors *[]RowGroupSpan, byRange bool,
+) ([]int, [][]RowRange, error) {
+	mem := w.dictionaryMem
+	if mem == nil {
+		mem = memory.DefaultAllocator
+	}
+	// A small batch lets a group that matches stop after its first rows.
+	fr, err := pqarrow.NewFileReader(w.ParquetReader(), pqarrow.ArrowReadProperties{BatchSize: rowFilterBatchSize}, mem)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	meta := w.ParquetReader().MetaData()
+	kept := rgList[:0]
+	var ranges [][]RowRange // with byRange, one entry per kept group; nil is the whole group
+	planned, narrowed := 0, 0
+	dense := false
+	for i, rg := range rgList {
+		if ctx.Err() != nil {
+			return nil, nil, context.Cause(ctx)
+		}
+		skipped := i - len(kept) + narrowed
+		match := dense || (len(kept) >= 2 && len(kept) > 2*skipped)
+		var r []RowRange
+		if !match {
+			// Plan only the groups that are sure to be checked, so read-ahead
+			// does not fetch filter columns past the point the checks stop.
+			if w.coalescer != nil && i >= planned {
+				planned = min(len(rgList), i+max(2, 2*skipped+1)-len(kept))
+				w.coalescer.plan(meta, rf.Cols, rgList[i:planned])
+			}
+			if byRange && rangeReadable(meta, cols, rg) {
+				r, dense, err = matchingRanges(ctx, fr, rf, rg)
+				match = len(r) > 0
+			} else {
+				match, dense, err = rowGroupMatches(ctx, fr, rf, rg)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		if !match {
+			continue
+		}
+		if len(r) > 1 || (len(r) == 1 && r[0].End-r[0].Start < meta.RowGroup(rg).NumRows()) {
+			narrowed++
+		}
+		if survivors != nil {
+			(*survivors)[len(kept)] = (*survivors)[i]
+		}
+		kept = append(kept, rg)
+		if byRange {
+			ranges = append(ranges, r)
+		}
+	}
+	if survivors != nil {
+		*survivors = (*survivors)[:len(kept)]
+	}
+	if narrowed == 0 {
+		return kept, nil, nil
+	}
+
+	var spans []RowGroupSpan
+	for i, rg := range kept {
+		if numRows := meta.RowGroup(rg).NumRows(); ranges[i] == nil && numRows > 0 {
+			ranges[i] = []RowRange{{0, numRows}}
+		}
+		if survivors != nil {
+			for _, r := range ranges[i] {
+				spans = append(spans, RowGroupSpan{FirstRowPos: (*survivors)[i].FirstRowPos + r.Start, NumRows: r.End - r.Start})
+			}
+		}
+	}
+	if survivors != nil {
+		*survivors = spans
+	}
+
+	return kept, ranges, nil
+}
+
+// rowGroupMatches reports whether any row of group rg matches rf, and whether
+// the first batch with a match matched in over half its rows.
+func rowGroupMatches(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (match, dense bool, err error) {
+	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	if err != nil {
+		return false, false, err
+	}
+	defer rr.Release()
+
+	for rr.Next() {
+		rec := rr.RecordBatch()
+		n, err := rf.Match(rec)
+		if err != nil || n > 0 {
+			return n > 0, 2*n > rec.NumRows(), err
+		}
+	}
+	if err := rr.Err(); err != nil && !errors.Is(err, io.EOF) {
+		return false, false, err
+	}
+
+	return false, false, nil
 }
 
 // nonClosingReaderAtSeeker gives a temporary Parquet reader access to a shared
@@ -3122,8 +3479,9 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	coalescer, _ := src.(*coalescingReader)
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
-		Parallel:  true,
-		BatchSize: int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		Parallel:           true,
+		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		PreAllocBinaryData: props.GetBool(ParquetPreallocBinaryKey, ParquetPreallocBinaryDefault),
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {

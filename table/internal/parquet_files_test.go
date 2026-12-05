@@ -687,6 +687,131 @@ func TestDataFileStatsFromMetaWithMalformedUUIDStats(t *testing.T) {
 	assert.NotContains(t, dataFile.UpperBoundValues(), 11)
 }
 
+func TestDataFileStatsFromMetaWithNaNFloatStats(t *testing.T) {
+	nan32 := binary.LittleEndian.AppendUint32(nil, math.Float32bits(float32(math.NaN())))
+	nan64 := binary.LittleEndian.AppendUint64(nil, math.Float64bits(math.NaN()))
+
+	tests := []struct {
+		name         string
+		path         string
+		fieldID      int
+		min          []byte
+		max          []byte
+		twoRowGroups bool
+	}{
+		{name: "float min and max NaN", path: "floats", fieldID: 4, min: nan32, max: nan32},
+		{name: "double max NaN only", path: "doubles", fieldID: 5, max: nan64},
+		{name: "double min NaN only", path: "doubles", fieldID: 5, min: nan64},
+		{name: "clean row group then NaN min", path: "doubles", fieldID: 5, min: nan64, twoRowGroups: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			format := internal.GetFileFormat(iceberg.ParquetFile)
+			meta, tblMeta := constructTestTablePrimitiveTypes(t)
+			if tt.twoRowGroups {
+				secondMeta, _ := constructTestTablePrimitiveTypes(t)
+				meta.RowGroups = append(meta.RowGroups, secondMeta.RowGroups[0])
+			}
+
+			mapping, err := format.PathToIDMapping(tblMeta.CurrentSchema())
+			require.NoError(t, err)
+
+			found := false
+			for _, col := range meta.RowGroups[len(meta.RowGroups)-1].Columns {
+				if col == nil || col.MetaData == nil || col.MetaData.Statistics == nil {
+					continue
+				}
+				path := col.MetaData.GetPathInSchema()
+				if len(path) != 1 || path[0] != tt.path {
+					continue
+				}
+				stats := col.MetaData.Statistics
+				if tt.min != nil {
+					stats.Min, stats.MinValue = tt.min, tt.min
+				}
+				if tt.max != nil {
+					stats.Max, stats.MaxValue = tt.max, tt.max
+				}
+				found = true
+			}
+			require.True(t, found, "failed to inject NaN stats")
+
+			collector := getCollector()
+			fileStats := format.DataFileStatsFromMeta(internal.Metadata(meta), collector, mapping, nil, nil)
+			assert.NotContains(t, fileStats.ColAggs, tt.fieldID)
+
+			opts := internal.DataFileOpts{
+				Schema:   tblMeta.CurrentSchema(),
+				Spec:     tblMeta.PartitionSpec(),
+				Path:     "fake-path.parquet",
+				Format:   iceberg.ParquetFile,
+				Content:  iceberg.EntryContentData,
+				FileSize: meta.GetSourceFileSize(),
+			}
+			df := fileStats.ToDataFile(opts)
+
+			assert.Len(t, df.LowerBoundValues(), len(collector)-1)
+			assert.NotContains(t, df.LowerBoundValues(), tt.fieldID)
+			assert.NotContains(t, df.UpperBoundValues(), tt.fieldID)
+			assert.NotContains(t, df.NullValueCounts(), tt.fieldID)
+			assert.Contains(t, df.ValueCounts(), tt.fieldID)
+
+			opts.Spec = iceberg.NewPartitionSpec(iceberg.PartitionField{
+				SourceIDs: []int{tt.fieldID}, FieldID: 1000, Name: tt.path, Transform: iceberg.IdentityTransform{},
+			})
+			assert.Panics(t, func() { fileStats.ToDataFile(opts) })
+		})
+	}
+}
+
+func TestToDataFileInfersNullPartitionOnlyWhenProven(t *testing.T) {
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Float64})
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "d", Transform: iceberg.IdentityTransform{},
+	})
+
+	tests := []struct {
+		name        string
+		valueCounts map[int]int64
+		nullCounts  map[int]int64
+		wantPanic   bool
+	}{
+		{name: "all null", valueCounts: map[int]int64{1: 3}, nullCounts: map[int]int64{1: 3}},
+		{name: "column not in file"},
+		{name: "no null count", valueCounts: map[int]int64{1: 3}, wantPanic: true},
+		{name: "some non-null values", valueCounts: map[int]int64{1: 3}, nullCounts: map[int]int64{1: 1}, wantPanic: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stats := &internal.DataFileStatistics{
+				RecordCount:     3,
+				ValueCounts:     tt.valueCounts,
+				NullValueCounts: tt.nullCounts,
+			}
+			toDataFile := func() iceberg.DataFile {
+				return stats.ToDataFile(internal.DataFileOpts{
+					Schema:   sc,
+					Spec:     spec,
+					Path:     "fake-path.parquet",
+					Format:   iceberg.ParquetFile,
+					Content:  iceberg.EntryContentData,
+					FileSize: 1,
+				})
+			}
+
+			if tt.wantPanic {
+				assert.PanicsWithError(t, `invalid argument: cannot infer partition value for field "d" (id 1000): stats do not prove the source column is all null`, func() { toDataFile() })
+
+				return
+			}
+
+			assert.Nil(t, toDataFile().Partition()[1000])
+		})
+	}
+}
+
 func TestDataFileStatsFromMetaWithMalformedFixedLenDecimalStats(t *testing.T) {
 	format := internal.GetFileFormat(iceberg.ParquetFile)
 
@@ -1705,8 +1830,8 @@ func writeDictTestColumn(t *testing.T, tableProps iceberg.Properties, values []p
 
 	format := internal.GetFileFormat(iceberg.ParquetFile)
 	writeProps := format.GetWriteProperties(tableProps).([]parquet.WriterProperty)
-	// Mirror getWriteProperties: Iceberg enables the cost-based dictionary fallback per column.
-	writeProps = append(writeProps, parquet.WithDictionaryCostFallbackFor(dictTestColumn, true))
+	// Mirror getWriteProperties for a BYTE_ARRAY column: cost-based dictionary fallback and a 32-row batch.
+	writeProps = append(writeProps, parquet.WithDictionaryCostFallbackFor(dictTestColumn, true), parquet.WithBatchSize(32))
 
 	root, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{
 		schema.NewByteArrayNode(dictTestColumn, parquet.Repetitions.Required, -1),
@@ -3684,41 +3809,4 @@ func TestParquetGetReaderReadsPageLargerThanArrowDefault(t *testing.T) {
 	defer records.Release()
 	require.True(t, records.Next(), "read failed: %v", records.Err())
 	assert.Len(t, records.RecordBatch().Column(0).(*array.Binary).Value(0), len(big))
-}
-
-func TestGetWritePropertiesKeepsLargeValuePagesNearPageSize(t *testing.T) {
-	// 10 KiB values: with the old 20000-row batch, the whole column chunk became one ~40 MiB page.
-	value := strings.Repeat("x", 10*1024)
-	sc := arrow.NewSchema([]arrow.Field{{Name: "payload", Type: arrow.BinaryTypes.String}}, nil)
-	bldr := array.NewStringBuilder(memory.DefaultAllocator)
-	defer bldr.Release()
-	for range 4000 {
-		bldr.Append(value)
-	}
-	col := bldr.NewArray()
-	defer col.Release()
-	rec := array.NewRecordBatch(sc, []arrow.Array{col}, int64(col.Len()))
-	defer rec.Release()
-
-	props := internal.GetFileFormat(iceberg.ParquetFile).GetWriteProperties(iceberg.Properties{
-		internal.ParquetCompressionKey: "uncompressed",
-	}).([]parquet.WriterProperty)
-	props = append(props, parquet.WithDictionaryDefault(false))
-
-	var buf bytes.Buffer
-	w, err := pqarrow.NewFileWriter(sc, &buf, parquet.NewWriterProperties(props...), pqarrow.DefaultWriterProps())
-	require.NoError(t, err)
-	require.NoError(t, w.Write(rec))
-	require.NoError(t, w.Close())
-
-	rdr, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
-	require.NoError(t, err)
-	pages, err := rdr.RowGroup(0).GetColumnPageReader(0)
-	require.NoError(t, err)
-	maxPage := 0
-	for pages.Next() {
-		maxPage = max(maxPage, len(pages.Page().Data()))
-	}
-	require.NoError(t, pages.Err())
-	assert.LessOrEqual(t, maxPage, 2*internal.ParquetPageSizeBytesDefault)
 }

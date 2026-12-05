@@ -32,6 +32,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/scanmetrics"
@@ -423,21 +424,6 @@ func openManifestWithReadOptions(
 	return out, nil
 }
 
-// streamManifest reads live entries from a manifest, applying partition and
-// metrics filters before passing each match to visit. It deliberately does not
-// retain the entries, so callers can choose the smallest representation needed
-// for the next planning step.
-func streamManifest(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
-	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
-	projection *iceberg.ManifestEntryProjection,
-	dropColumnStats bool,
-	visit func(iceberg.ManifestEntry) error,
-) error {
-	return streamManifestWithReadOptions(ctx,
-		manifestIO, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
-		true, false, nil, visit)
-}
-
 func streamManifestWithReadOptions(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
 	projection *iceberg.ManifestEntryProjection,
@@ -567,8 +553,9 @@ type Scan struct {
 	includeRowLineage  bool
 	includeRowPosition bool
 
-	concurrency int
-	unordered   bool
+	concurrency   int
+	unordered     bool
+	pooledBuffers bool
 
 	// arrowBatchSize, when positive, caps the rows decoded per Arrow
 	// record batch, overriding the table's read.parquet.batch-size
@@ -576,6 +563,8 @@ type Scan struct {
 	// (like limit and concurrency) so WithOptions replacing the options
 	// map cannot silently drop it.
 	arrowBatchSize int
+
+	deleteBitmapCache *DeleteBitmapCache
 
 	// readRecords is a scan-local reader seam; nil uses (*arrowScan).GetRecords.
 	// Tests can wrap it to observe the task slice handed to the Arrow reader.
@@ -886,9 +875,52 @@ func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema,
 	if spec == nil {
 		return nil, fmt.Errorf("%w: id %d", ErrPartitionSpecNotFound, specID)
 	}
-	project := newInclusiveProjection(schema, *spec, caseSensitive)
+	project := &inclusiveProjection{projectionEvaluator{
+		spec:          *spec,
+		schema:        schema,
+		caseSensitive: caseSensitive,
+		skip:          promotedDateSourceFields(meta.Schemas(), schema, *spec),
+	}}
 
-	return project(rowFilter)
+	return project.Project(rowFilter)
+}
+
+// promotedDateSourceFields returns the partition field IDs whose source was
+// promoted from date to timestamp and whose transform value changes with that
+// promotion (identity, bucket). Their partition values mix days from older
+// files with timestamps from newer ones, so they cannot prune or simplify.
+// Hour cannot apply to a date, so its values all come after the promotion.
+func promotedDateSourceFields(schemas []*iceberg.Schema, schema *iceberg.Schema, spec iceberg.PartitionSpec) map[int]struct{} {
+	var skip map[int]struct{}
+	for _, f := range spec.Fields() {
+		switch f.Transform.(type) {
+		case iceberg.YearTransform, iceberg.MonthTransform, iceberg.DayTransform, iceberg.HourTransform, iceberg.VoidTransform:
+			continue
+		}
+		typ, ok := schema.FindTypeByID(f.FirstSourceID())
+		if !ok {
+			continue
+		}
+		switch typ.(type) {
+		case iceberg.TimestampType, iceberg.TimestampNsType:
+		default:
+			continue
+		}
+		wasDate := slices.ContainsFunc(schemas, func(s *iceberg.Schema) bool {
+			old, ok := s.FindTypeByID(f.FirstSourceID())
+
+			return ok && old.Equals(iceberg.PrimitiveTypes.Date)
+		})
+		if !wasDate {
+			continue
+		}
+		if skip == nil {
+			skip = make(map[int]struct{})
+		}
+		skip[f.FieldID] = struct{}{}
+	}
+
+	return skip
 }
 
 func buildManifestEvaluator(specID int, metadata Metadata, schema *iceberg.Schema, partitionFilters *keyDefaultMapErr[int, iceberg.BooleanExpression], caseSensitive bool) (func(iceberg.ManifestFile) (bool, error), error) {
@@ -1044,29 +1076,21 @@ func buildDVIndex(dvEntries []iceberg.ManifestEntry) (map[string]iceberg.Manifes
 }
 
 // matchDVToData returns the deletion vector that applies to the given data
-// entry, if any. A DV applies when the data file's sequence number is less
-// than or equal to the DV's sequence number.
-//
-// SequenceNum reports the -1 sentinel when an entry's sequence number is
-// unset (see manifest.go). Entries arrive here already inherited, so a
-// committed ADDED entry always carries a real (>= 0) sequence number; an
-// unset value comes from an EXISTING/DELETED entry missing its required
-// explicit sequence number, or a not-yet-committed manifest. Such an
-// indeterminate sequence number — on either side — is treated as "applies":
-// comparing a real data sequence number against an unset DV sequence (-1)
-// would never satisfy dataSeq <= -1 and would silently drop the DV,
-// resurfacing deleted rows; an unset data sequence likewise satisfies
-// -1 <= dvSeq for any known DV sequence.
-func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) []iceberg.DataFile {
+// entry, if any. A DV whose sequence number is lower than its data file's is
+// invalid metadata and returns an error. An unset sequence number (-1) on
+// either side is indeterminate, so the DV applies.
+func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) ([]iceberg.DataFile, error) {
 	dvEntry, ok := dvIndex[dataEntry.DataFile().FilePath()]
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	if dvSeq := dvEntry.DataSequenceNumber(); dvSeq < 0 || dataEntry.DataSequenceNumber() <= dvSeq {
-		return []iceberg.DataFile{dvEntry.DataFile()}
+	dvSeq, dataSeq := dvEntry.DataSequenceNumber(), dataEntry.DataSequenceNumber()
+	if dvSeq < 0 || dataSeq < 0 || dataSeq <= dvSeq {
+		return []iceberg.DataFile{dvEntry.DataFile()}, nil
 	}
 
-	return nil
+	return nil, fmt.Errorf("%w: deletion vector %s data sequence number (%d) must be greater than or equal to data file %s sequence number (%d)",
+		ErrInvalidMetadata, dvEntry.DataFile().FilePath(), dvSeq, dataEntry.DataFile().FilePath(), dataSeq)
 }
 
 // fetchPartitionSpecFilteredManifests retrieves the table's current snapshot,
@@ -1372,12 +1396,24 @@ func (scan *Scan) collectManifestEntriesWithSchemaOptionsAndMinSequenceNum(
 	return entries, nil
 }
 
-func (scan *Scan) dataManifestProjection(retainDataFileStats bool) (iceberg.ManifestEntryProjection, bool) {
-	includePruningStats := retainDataFileStats ||
-		(scan.rowFilter != nil && !scan.rowFilter.Equals(iceberg.AlwaysTrue{}))
-	dropColumnStats := includePruningStats && !retainDataFileStats
+// dataManifestProjection decodes all metric maps when equality deletes need
+// them, and otherwise only the maps the row filter reads, which are dropped
+// once the entry has been filtered. The entry cache keys on the projection, so
+// with a cache every row filter decodes all maps and shares one cached decode.
+func (scan *Scan) dataManifestProjection(
+	schema *iceberg.Schema, retainDataFileStats bool,
+) (iceberg.ManifestEntryProjection, bool, error) {
+	hasFilter := scan.rowFilter != nil && !scan.rowFilter.Equals(iceberg.AlwaysTrue{})
+	if retainDataFileStats || (hasFilter && scan.manifestEntryCache != nil) {
+		return iceberg.ManifestEntryProjection{IncludePruningStats: true}, !retainDataFileStats, nil
+	}
 
-	return iceberg.ManifestEntryProjection{IncludePruningStats: includePruningStats}, dropColumnStats
+	stats, err := inclusiveMetricsStats(schema, scan.rowFilter, scan.caseSensitive)
+	if err != nil {
+		return iceberg.ManifestEntryProjection{}, false, err
+	}
+
+	return iceberg.ManifestEntryProjection{Stats: stats}, stats != 0, nil
 }
 
 func splitManifestList(manifestList []iceberg.ManifestFile) (dataManifests, deleteManifests []iceberg.ManifestFile) {
@@ -1440,6 +1476,26 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 	projectScanColumns bool,
 	retainDataFileStats bool,
 ) ([]FileScanTask, error) {
+	return scan.planPrefetchedDataManifestTasks(
+		ctx, manifestList, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
+		projectScanColumns, retainDataFileStats, nil)
+}
+
+// planPrefetchedDataManifestTasks reads prefetched[i] in place of opening
+// manifestList[i] when that prefetch succeeded.
+func (scan *Scan) planPrefetchedDataManifestTasks(
+	ctx context.Context,
+	manifestList []iceberg.ManifestFile,
+	schema *iceberg.Schema,
+	acc *scanMetricsAccumulator,
+	minSeqNum int64,
+	posDeleteIndex *positionalDeleteIndex,
+	dvIndex map[string]iceberg.ManifestEntry,
+	eqDeleteIndex *equalityDeleteIndex,
+	projectScanColumns bool,
+	retainDataFileStats bool,
+	prefetched []prefetchedManifest,
+) ([]FileScanTask, error) {
 	metricsEval, err := newInclusiveMetricsEvaluator(
 		schema,
 		scan.rowFilter,
@@ -1479,6 +1535,19 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 		taskBuffer = make([]FileScanTask, totalCapacity)
 	}
 
+	var projection *iceberg.ManifestEntryProjection
+	dropColumnStats := false
+	if projectScanColumns {
+		p, drop, err := scan.dataManifestProjection(schema, retainDataFileStats)
+		if err != nil {
+			return nil, err
+		}
+		projection, dropColumnStats = &p, drop
+	}
+	// Statistics are needed while filtering and matching deletes, but are
+	// transient for the task returned to Arrow readers.
+	stripTaskColumnStats := projection != nil && projection.IncludePruningStats && !dropColumnStats
+
 	concurrencyLimit := min(scan.concurrency, len(manifestList))
 	manifestIO := newManifestIOBatch(scan.ioF, concurrencyLimit)
 	g, gctx := errgroup.WithContext(ctx)
@@ -1500,6 +1569,19 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 				return err
 			}
 			fs = scan.manifestContentCache.wrap(gctx, fs, manifest)
+			if index < len(prefetched) && prefetched[index].done != nil {
+				slot := &prefetched[index]
+				select {
+				case <-slot.done:
+				case <-gctx.Done():
+					return gctx.Err()
+				}
+				// A failed prefetch falls back to the ordinary open.
+				if slot.err == nil {
+					fs = &prefetchedManifestIO{IO: fs, path: manifest.FilePath(), content: slot.content}
+					slot.content = nil
+				}
+			}
 			partEval, err := partitionEvaluators.Get(int(manifest.PartitionSpecID()))
 			if err != nil {
 				return fmt.Errorf("failed to build partition evaluator for spec %d: %w", manifest.PartitionSpecID(), err)
@@ -1514,15 +1596,6 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 			} else {
 				tasks = make([]FileScanTask, 0,
 					max(0, int(manifest.AddedDataFiles())+int(manifest.ExistingDataFiles())))
-			}
-			var projection *iceberg.ManifestEntryProjection
-			dropColumnStats := false
-			stripTaskColumnStats := false
-			if projectScanColumns {
-				var p iceberg.ManifestEntryProjection
-				p, dropColumnStats = scan.dataManifestProjection(retainDataFileStats)
-				stripTaskColumnStats = p.IncludePruningStats && !dropColumnStats
-				projection = &p
 			}
 			var skipped int64
 			countedPartEval := countRejections(partEval, &skipped)
@@ -1539,8 +1612,6 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 					return err
 				}
 				if stripTaskColumnStats {
-					// Statistics are needed while filtering and matching deletes, but
-					// are transient for the task returned to Arrow readers.
 					task.File = iceberg.DataFileWithoutColumnStats(task.File)
 				}
 				tasks = append(tasks, task)
@@ -1632,10 +1703,12 @@ func fileScanTaskForDataEntry(
 	// would be wasteful I/O, and on a buggy writer whose DV omits prior
 	// positions, applying both would over-delete. Mirrors Java's
 	// DeleteFileIndex.forDataFile.
-	dvFiles := matchDVToData(entry, dvIndex)
+	dvFiles, err := matchDVToData(entry, dvIndex)
+	if err != nil {
+		return FileScanTask{}, err
+	}
 	var deleteFiles []iceberg.DataFile
 	if len(dvFiles) == 0 {
-		var err error
 		deleteFiles, err = posDeleteIndex.forDataFile(entry)
 		if err != nil {
 			return FileScanTask{}, err
@@ -1810,6 +1883,10 @@ func (scan *Scan) planFilesLocal(
 	// Step 2: Read delete manifests first so data entries can be turned into
 	// tasks immediately after their delete indexes are ready.
 	dataManifests, deleteManifests := splitManifestList(manifestList)
+	// Data manifest bytes are read while the delete manifests are read. The
+	// deferred stop runs before closePlanIO above.
+	prefetched, stopPrefetch := scan.startDataManifestPrefetch(ctx, dataManifests, len(deleteManifests))
+	defer stopPrefetch()
 	minSeqNum := minSequenceNum(manifestList)
 	deleteEntries := newManifestEntries()
 	if len(deleteManifests) > 0 {
@@ -1842,9 +1919,9 @@ func (scan *Scan) planFilesLocal(
 
 	// Step 4: Stream data entries into per-manifest task batches, then flatten
 	// them in manifest order.
-	plannedTasks, err := scan.planDataManifestTasksWithOptions(
+	plannedTasks, err := scan.planPrefetchedDataManifestTasks(
 		ctx, dataManifests, schema, acc, minSeqNum, posDeleteIndex, dvIndex, eqDeleteIndex,
-		projectScanColumns, retainDataFileStats)
+		projectScanColumns, retainDataFileStats, prefetched)
 	if err != nil {
 		return nil, err
 	}
@@ -2197,12 +2274,13 @@ func bindReadTasksResiduals(
 ) ([]FileScanTask, error) {
 	readTasks := tasks
 	clonedTasks := false
+	validator := &boundFilterSchemaVisitor{schema: schema}
 	for i := range tasks {
 		if tasks[i].Residual == nil {
 			continue
 		}
 
-		boundResidual, changed, err := bindTaskFilter(schema, tasks[i].Residual, caseSensitive)
+		boundResidual, changed, err := bindTaskFilterWith(validator, tasks[i].Residual, caseSensitive)
 		if err != nil {
 			return nil, fmt.Errorf("bind residual for task %d: %w", i, err)
 		}
@@ -2273,6 +2351,9 @@ func (scan *Scan) readFileTasksWithAddedDeletes(
 	addedDeletes []FileScanTask,
 	positionSinks map[string]func([]int64),
 ) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
+	if scan.pooledBuffers {
+		ctx = compute.WithAllocator(ctx, scanBufferPool)
+	}
 	as, readTasks, releasePlanIO, err := scan.arrowScanForTasks(ctx, tasks)
 	if err != nil {
 		return nil, nil, err
@@ -2426,6 +2507,7 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		concurrency:        scan.concurrency,
 		unordered:          scan.unordered,
 		arrowBatchSize:     scan.arrowBatchSize,
+		deleteBitmapCache:  scan.deleteBitmapCache,
 	}, readTasks, releasePlanIO, nil
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/table/dv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,9 +59,12 @@ func TestShreddedVariantSurvivesPositionalDelete(t *testing.T) {
 	batch := array.NewRecordBatch(sc, []arrow.Array{arr}, 5)
 	arr.Release()
 
-	// Delete positions 1 and 3; survivors are 0, 2, 4. processPositionalDeletes
+	// Delete positions 1 and 3; survivors are 0, 2, 4. processPositionalDeleteBitmap
 	// owns (releases) the batch it is handed.
-	survivors, err := processPositionalDeletes(ctx, set[int64]{1: {}, 3: {}}, (&rowPositionSource{}).cursor())(batch)
+	deletes := dv.NewRoaringPositionBitmap()
+	deletes.Set(1)
+	deletes.Set(3)
+	survivors, err := processPositionalDeleteBitmap(ctx, deletes, (&rowPositionSource{}).cursor())(batch)
 	require.NoError(t, err)
 
 	ice := iceberg.NewSchema(0, iceberg.NestedField{ID: 2, Name: "var", Type: iceberg.VariantType{}})

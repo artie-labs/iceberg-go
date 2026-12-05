@@ -56,6 +56,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uptrace/bun/driver/sqliteshim"
+	"go.uber.org/goleak"
 )
 
 var tableSchemaNested = iceberg.NewSchemaWithIdentifiers(1,
@@ -257,6 +258,7 @@ func (s *SqliteCatalogTestSuite) loadCatalogForTableCreation() *sqlcat.Catalog {
 		"init_catalog_tables": "true",
 	})
 	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = cat.Close() })
 
 	return cat.(*sqlcat.Catalog)
 }
@@ -271,6 +273,7 @@ func (s *SqliteCatalogTestSuite) loadCatalogWithV1Migration() *sqlcat.Catalog {
 		sqlcat.SchemaVersionKey: sqlcat.SchemaVersionV1,
 	})
 	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = cat.Close() })
 
 	return cat.(*sqlcat.Catalog)
 }
@@ -282,6 +285,7 @@ func (s *SqliteCatalogTestSuite) TearDownTest() {
 func (s *SqliteCatalogTestSuite) getDB() *sql.DB {
 	sqldb, err := sql.Open(sqliteshim.ShimName, s.catalogUri())
 	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = sqldb.Close() })
 
 	return sqldb
 }
@@ -295,6 +299,7 @@ func (s *SqliteCatalogTestSuite) getCatalogMemory() *sqlcat.Catalog {
 		"warehouse":       "file://" + s.warehouse,
 	})
 	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = cat.Close() })
 
 	return cat.(*sqlcat.Catalog)
 }
@@ -308,8 +313,19 @@ func (s *SqliteCatalogTestSuite) getCatalogSqlite() *sqlcat.Catalog {
 		"warehouse":       "file://" + s.warehouse,
 	})
 	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = cat.Close() })
 
 	return cat.(*sqlcat.Catalog)
+}
+
+func (s *SqliteCatalogTestSuite) TestHelpersCloseDB() {
+	opts := goleak.IgnoreCurrent()
+	s.Run("helpers", func() {
+		s.getCatalogMemory()
+		s.getCatalogSqlite()
+		s.getDB()
+	})
+	goleak.VerifyNone(s.T(), opts)
 }
 
 func (s *SqliteCatalogTestSuite) TestSqlCatalogType() {
@@ -563,6 +579,7 @@ func (s *SqliteCatalogTestSuite) loadCatalogV0NoOptIn() *sqlcat.Catalog {
 		"init_catalog_tables": "false",
 	})
 	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = cat.Close() })
 
 	return cat.(*sqlcat.Catalog)
 }
@@ -578,6 +595,7 @@ func (s *SqliteCatalogTestSuite) loadCatalogV0NoInitWithV1Optin() *sqlcat.Catalo
 		sqlcat.SchemaVersionKey: sqlcat.SchemaVersionV1,
 	})
 	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = cat.Close() })
 
 	return cat.(*sqlcat.Catalog)
 }
@@ -815,6 +833,7 @@ func (s *SqliteCatalogTestSuite) TestCatalogNameMatchesLoaderArg() {
 	const catalogName = "test_catalog"
 	cat, err := catalog.Load(ctx, catalogName, props)
 	s.Require().NoError(err)
+	defer cat.Close()
 	sqlCat, ok := cat.(*sqlcat.Catalog)
 	s.Require().True(ok, "expected *sqlcat.Catalog")
 	s.Equal(catalogName, sqlCat.Name(), "SQL catalog must surface the name passed to catalog.Load")
@@ -829,6 +848,7 @@ func (s *SqliteCatalogTestSuite) TestCatalogNameMatchesLoaderArg() {
 
 	otherCat, err := catalog.Load(ctx, "sql", props)
 	s.Require().NoError(err)
+	defer otherCat.Close()
 	otherSQLCat, ok := otherCat.(*sqlcat.Catalog)
 	s.Require().True(ok, "expected *sqlcat.Catalog")
 	s.Equal("sql", otherSQLCat.Name())
@@ -907,6 +927,7 @@ func (s *SqliteCatalogTestSuite) TestMetricsReporterWiring() {
 		maps.Copy(props, extra)
 		cat, err := catalog.Load(ctx, "default", props)
 		s.Require().NoError(err)
+		s.T().Cleanup(func() { _ = cat.Close() })
 
 		return cat.(*sqlcat.Catalog)
 	}
@@ -962,6 +983,7 @@ func (s *SqliteCatalogTestSuite) TestMetricsReporterWiring() {
 		goodProps["init_catalog_tables"] = "true"
 		good, err := catalog.Load(ctx, "default", goodProps)
 		s.Require().NoError(err)
+		defer good.Close()
 
 		tblID := s.randomTableIdentifier()
 		s.Require().NoError(good.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
@@ -972,6 +994,7 @@ func (s *SqliteCatalogTestSuite) TestMetricsReporterWiring() {
 		badProps[metrics.ReporterImplKey] = "does-not-exist"
 		bad, err := catalog.Load(ctx, "default", badProps)
 		s.Require().NoError(err)
+		defer bad.Close()
 
 		_, err = bad.LoadTable(ctx, tblID)
 		s.Require().Error(err)
@@ -2956,6 +2979,7 @@ func (s *SqliteCatalogTestSuite) TestCreateNamespaceConcurrent() {
 		"warehouse":       "file://" + s.warehouse,
 	})
 	s.Require().NoError(err)
+	defer loaded.Close()
 
 	cat := loaded.(*sqlcat.Catalog)
 	ctx := context.Background()
@@ -3541,7 +3565,8 @@ func (s *SqliteCatalogTestSuite) TestCommitTable() {
 		s.Require().NoError(err)
 
 		s.EqualValues(1, internal.ParseMetadataVersion(updated.MetadataLocation()))
-		s.Greater(updated.Metadata().LastUpdatedMillis(), originalLastUpdated)
+		s.GreaterOrEqual(updated.Metadata().LastUpdatedMillis(), originalLastUpdated)
+		s.Equal(updated.CurrentSnapshot().TimestampMs, updated.Metadata().LastUpdatedMillis())
 		logs := slices.Collect(updated.Metadata().PreviousFiles())
 		s.Len(logs, 1)
 		s.Equal(originalMetadataLocation, logs[0].MetadataFile)
@@ -3716,6 +3741,7 @@ func TestViewOperationsRejectInvalidIdentifiers(t *testing.T) {
 		"type":                  "sql",
 	})
 	require.NoError(t, err)
+	defer loaded.Close()
 	cat := loaded.(*sqlcat.Catalog)
 	require.NoError(t, cat.CreateSQLTables(context.Background()))
 	for _, err := range cat.ListViews(context.Background(), nil) {
@@ -3952,6 +3978,7 @@ func (s *SqliteCatalogTestSuite) TestCreateWaitsOnBusyTimeoutWhileWriteLockHeld(
 				"warehouse":       "file://" + s.warehouse,
 			})
 			s.Require().NoError(err)
+			defer cat.Close()
 			db := cat.(*sqlcat.Catalog)
 			identifier := s.randomTableIdentifier()
 			s.Require().NoError(db.CreateNamespace(ctx, catalog.NamespaceFromIdent(identifier), nil))
@@ -3997,6 +4024,7 @@ func (s *SqliteCatalogTestSuite) TestCreateFailsAfterOneBusyTimeoutWhileWriteLoc
 		"warehouse":       "file://" + s.warehouse,
 	})
 	s.Require().NoError(err)
+	defer cat.Close()
 	db := cat.(*sqlcat.Catalog)
 	identifier := s.randomTableIdentifier()
 	s.Require().NoError(db.CreateNamespace(ctx, catalog.NamespaceFromIdent(identifier), nil))

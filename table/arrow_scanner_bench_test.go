@@ -552,31 +552,39 @@ func BenchmarkArrowScanAddTaskProjectedFieldIDs(b *testing.B) {
 	}
 
 	for _, taskCount := range []int{1_000, 10_000, 100_000} {
-		b.Run(fmt.Sprintf("tasks=%d/residual=nil", taskCount), func(b *testing.B) {
-			tasks := make([]FileScanTask, taskCount)
-			scanner := &arrowScan{
-				scanSchema:     schema,
-				boundRowFilter: filter,
-			}
-			invariants := &arrowScanInvariants{projectedIDs: make(set[int], len(baseIDs))}
-			for _, id := range baseIDs {
-				invariants.projectedIDs[id] = struct{}{}
-			}
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				if err := scanner.addTaskProjectedFieldIDs(invariants, tasks); err != nil {
-					b.Fatal(err)
+		for _, residual := range []string{"nil", "bound"} {
+			b.Run(fmt.Sprintf("tasks=%d/residual=%s", taskCount, residual), func(b *testing.B) {
+				tasks := make([]FileScanTask, taskCount)
+				scanner := &arrowScan{
+					scanSchema:         schema,
+					boundRowFilter:     filter,
+					taskResidualsBound: residual == "bound",
 				}
-			}
+				if scanner.taskResidualsBound {
+					for i := range tasks {
+						tasks[i].Residual = filter
+					}
+				}
+				invariants := &arrowScanInvariants{projectedIDs: make(set[int], len(baseIDs))}
+				for _, id := range baseIDs {
+					invariants.projectedIDs[id] = struct{}{}
+				}
 
-			b.StopTimer()
-			if len(invariants.projectedIDs) != len(baseIDs) {
-				b.Fatalf("projected field IDs changed: got %d, want %d", len(invariants.projectedIDs), len(baseIDs))
-			}
-			b.ReportMetric(float64(taskCount), "tasks/op")
-		})
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					if err := scanner.addTaskProjectedFieldIDs(invariants, tasks); err != nil {
+						b.Fatal(err)
+					}
+				}
+
+				b.StopTimer()
+				if len(invariants.projectedIDs) != len(baseIDs) {
+					b.Fatalf("projected field IDs changed: got %d, want %d", len(invariants.projectedIDs), len(baseIDs))
+				}
+				b.ReportMetric(float64(taskCount), "tasks/op")
+			})
+		}
 	}
 }
 
@@ -882,6 +890,74 @@ func BenchmarkArrowScanOneTaskReadAhead(b *testing.B) {
 						b.Fatal(err)
 					}
 					record.Release()
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkArrowScanRowGroupAllMatch(b *testing.B) {
+	const rowGroups, rowsPerGroup = 4, ParquetBatchSizeDefault
+	metadata, fs, tasks, _, rowCount := benchmarkSplitParquetScanWithRowGroups(b, rowGroups, rowsPerGroup)
+	schema := metadata.CurrentSchema()
+
+	minID := func(id int64) iceberg.BooleanExpression {
+		return iceberg.GreaterThanEqual(iceberg.Reference("id"), id)
+	}
+	// Every payload starts with "payload-".
+	payloadRange := iceberg.NewAnd(
+		iceberg.GreaterThanEqual(iceberg.Reference("payload"), "p"),
+		iceberg.LessThan(iceberg.Reference("payload"), "q"))
+
+	for _, tc := range []struct {
+		name     string
+		filter   iceberg.BooleanExpression
+		wantRows int64
+	}{
+		{name: "all_groups_match", filter: minID(0), wantRows: rowCount},
+		{name: "half_pruned_half_match", filter: minID(rowCount / 2), wantRows: rowCount / 2},
+		{name: "boundary_inside_group", filter: minID(rowCount/2 + rowsPerGroup/2), wantRows: rowCount/2 - rowsPerGroup/2},
+		{name: "string_range", filter: payloadRange, wantRows: rowCount},
+		{
+			name: "four_predicates",
+			filter: iceberg.NewAnd(payloadRange, iceberg.NewAnd(minID(0),
+				iceberg.LessThan(iceberg.Reference("id"), rowCount))),
+			wantRows: rowCount,
+		},
+	} {
+		filter, err := iceberg.BindExpr(schema, tc.filter, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				scan := &arrowScan{
+					fs:              fs,
+					metadata:        metadata,
+					scanSchema:      schema,
+					projectedSchema: schema,
+					boundRowFilter:  filter,
+					caseSensitive:   true,
+					rowLimit:        -1,
+					concurrency:     1,
+				}
+				_, records, err := scan.GetRecords(b.Context(), tasks)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				var rows int64
+				for record, err := range records {
+					if err != nil {
+						b.Fatal(err)
+					}
+					rows += record.NumRows()
+					record.Release()
+				}
+				if rows != tc.wantRows {
+					b.Fatalf("unexpected row count: got %d, want %d", rows, tc.wantRows)
 				}
 			}
 		})

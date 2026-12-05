@@ -310,6 +310,7 @@ Tuning properties:
 | `s3.connect-timeout` (`io.S3ConnectTimeout`) | Either a number of seconds (`"60"`, `"60.0"`) or a Go duration (`"5s"`). |
 | `s3.force-virtual-addressing` (`io.S3ForceVirtualAddressing`) | Force virtual-host-style addressing. |
 | `s3.compat-mode` (`io.S3CompatMode`) | Enable for non-AWS S3 endpoints. Defaults to off. |
+| `s3.multipart.num-threads` (`io.S3MultipartNumThreads`) | Parts that one multipart upload sends at a time. Unset keeps the SDK default of 5. Each upload holds (num-threads + 1) 8 MiB part buffers. |
 | `s3.remote-signing-enabled` (`io.S3RemoteSigningEnabled`) | Set to `true` to have a REST service sign S3 requests. Defaults to `false`. |
 | `s3.signer.uri` (`io.S3SignerURI`) | Legacy signing service base URI. Requests use `<base>/v1/aws/s3/sign`. |
 
@@ -522,6 +523,8 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 | `write.format.default` | `parquet` | File format used when writing data files. Read in `table/writer.go` and `table/rolling_data_writer.go`. |
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
+| `write.fanout.max-live-writers` | `0` (no cap) | Most partition writers a fanout write keeps open at once, raised to the number of write workers if that is larger. The least recently used writer is closed to open another. This bounds memory but costs files: input that cycles through more partitions than the cap writes about one file per partition per pass, for example 3774 files instead of 128 for 128 partitions over 50 round-robin batches with a cap of 64. Sorted or clustered input is not affected. A value `<= 0` or an unparseable value means no cap. Fork-only, not an Iceberg Java property. Read in `table/rolling_data_writer.go`. |
+| `write.max-queued-bytes` | `268435456` (256 MiB) | Caps the record-batch bytes queued across the rolling writers of one writer factory; data, position-delete and equality-delete writes each get their own budget. A non-positive value turns it off. Fork-only, not an Iceberg Java property. Read in `table/rolling_data_writer.go`. |
 
 ### Scan reads
 
@@ -635,6 +638,7 @@ All defined in `table/internal/parquet_files.go` and read by the Parquet writer:
 | `write.parquet.stats-enabled.column.<name>` | `true` (per-column Parquet statistics toggle) |
 | `parquet.enable.dictionary` | `true` (global dictionary encoding switch; same key as Iceberg Java) |
 | `write.parquet.dict-encoding-enabled.column.<name>` | (per-column toggle, prefix-matched; overrides the global switch) |
+| `write.parquet.page-index.enabled` | `true` (write column and offset indexes; Iceberg Java always writes them) |
 | `write.parquet.shred-variants` | `false` (opt-in shredding of top-level variant columns) |
 | `write.parquet.variant-inference-buffer-size` | 100 rows (buffered per file to infer the shredding schema) |
 
@@ -689,5 +693,7 @@ settings, while position deletes always retain full `file_path` and `pos` bounds
 | `read.parquet.batch-size` | Arrow record-batch size used by the Parquet reader. |
 | `read.parquet.max-compressed-page-size-bytes` | Maximum compressed page body. Default: 64 MiB. |
 | `read.parquet.max-uncompressed-page-size-bytes` | Maximum uncompressed page body. Default: 256 MiB. |
+| `read.parquet.late-materialization.enabled` | Read only the filter batches of a row group where the row filter matches. Needs a page index and no repeated (list or map) projected column. Also applies to copy-on-write delete scans. Default: `false`. |
+| `read.parquet.page-index.enabled` | Skip the pages of a scan that the page index proves hold no matching row. Columns in lists or maps turn it off for the file. Default: `false`. |
 
 The page limits are Go-specific reader settings; Iceberg Java ignores them. Explicit values must be integers from `1` to `2147483647`, the largest size representable in a Parquet page header. Table properties apply to scans, deletes, delete-file inspection and maintenance. A scan can override them through `table.WithOptions` without changing saved metadata. Compressed and uncompressed limits are independent; raising one does not raise the other.

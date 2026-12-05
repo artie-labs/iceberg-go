@@ -23,6 +23,7 @@ import (
 	"errors"
 	"iter"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -492,4 +493,36 @@ func TestMapExecWithDiscardKeepsResultsCompletedAfterCancellation(t *testing.T) 
 	}
 	require.Equal(t, []int{1}, results)
 	require.Equal(t, 1, failures)
+}
+
+func TestMapExecWithDiscardQueuesOneInput(t *testing.T) {
+	const workers, inputs = 4, 20
+	var pulled atomic.Int32
+	input := func(yield func(int) bool) {
+		for i := range inputs {
+			pulled.Add(1)
+			if !yield(i) {
+				return
+			}
+		}
+	}
+	gate := make(chan struct{})
+	results := internal.MapExecWithDiscard(t.Context(), workers, iter.Seq[int](input), func(v int) (int, error) {
+		<-gate
+
+		return v, nil
+	}, func(int) {})
+
+	// Workers hold one input each, the queue holds one and the producer holds one.
+	require.Eventually(t, func() bool { return pulled.Load() >= workers+2 }, time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.EqualValues(t, workers+2, pulled.Load())
+	close(gate)
+
+	count := 0
+	for _, err := range results {
+		require.NoError(t, err)
+		count++
+	}
+	require.Equal(t, inputs, count)
 }

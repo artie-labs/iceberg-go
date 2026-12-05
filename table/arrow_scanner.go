@@ -52,8 +52,7 @@ import (
 const (
 	ScanOptionArrowUseLargeTypes = "arrow.use_large_types"
 	ScanOptionRowLineageEnabled  = "row_lineage.enabled"
-	// This must stay a power of two because appendFilePathChunk uses a bit mask
-	// for periodic cancellation checks.
+	// Rows between context cancellation checks in position delete loops.
 	positionalDeleteCancellationCheckInterval = 16 * 1024
 )
 
@@ -186,6 +185,7 @@ func readAllDeleteFiles(ctx context.Context, fs iceio.IO, tasks []FileScanTask, 
 // a loader must not be reused for a retry with a different context.
 type lazyPositionDeleteLoader struct {
 	fs      iceio.IO
+	cache   *DeleteBitmapCache
 	files   map[string]*lazyPositionDeleteFile
 	indexes []positionDeleteTaskIndex
 
@@ -346,12 +346,19 @@ func (l *lazyPositionDeleteLoader) loadDeleteFile(
 
 	cached.once.Do(func() {
 		defer cached.loaded.Store(true)
+		if bitmaps, ok := l.cache.get(cached.dataFile, cached.targets); ok {
+			cached.bitmaps = bitmaps
+
+			return
+		}
 		cached.bitmaps, cached.err = readPositionDeleteBitmapsForPaths(
 			ctx, l.fs, cached.dataFile, cached.targets)
 		if cached.err != nil {
 			cached.bitmaps = nil
 			cached.err = fmt.Errorf("read position deletes from %s: %w",
 				cached.dataFile.FilePath(), cached.err)
+		} else {
+			l.cache.put(cached.dataFile, cached.targets, cached.bitmaps)
 		}
 	})
 	if cached.err != nil {
@@ -491,7 +498,7 @@ func (l *lazyPositionDeleteLoader) release() {
 // perFileDVBitmaps maps each data-file path to the deletion-vector bitmap
 // that applies to it. Kept separate from perFilePosDeletes so the row-filter
 // pipeline can use compute.Filter on a Boolean mask built from Contains()
-// directly, instead of materializing positions into a set[int64] + Take.
+// directly, instead of materializing positions into a position map + Take.
 type perFileDVBitmaps = map[string]*dv.RoaringPositionBitmap
 
 // lazyDeletionVectorLoader indexes deletion-vector metadata for a scan, but
@@ -684,19 +691,39 @@ func newPosDeleteCursor(posCol *arrow.Chunked) (posDeleteCursor, error) {
 	return posDeleteCursor{chunks: arrays}, nil
 }
 
-func (c *posDeleteCursor) next() (int64, bool) {
-	for c.chunkIndex < len(c.chunks) && c.offset == c.chunks[c.chunkIndex].Len() {
-		c.chunkIndex++
-		c.offset = 0
-	}
-	if c.chunkIndex == len(c.chunks) {
-		return 0, false
+// appendTo validates the next n positions and appends them to builder. A nil
+// builder only validates.
+func (c *posDeleteCursor) appendTo(builder *array.Int64Builder, n int) error {
+	for n > 0 {
+		for c.chunkIndex < len(c.chunks) && c.offset == c.chunks[c.chunkIndex].Len() {
+			c.chunkIndex++
+			c.offset = 0
+		}
+		if c.chunkIndex == len(c.chunks) {
+			return fmt.Errorf("%w: position delete columns ended before file_path column",
+				iceberg.ErrInvalidSchema)
+		}
+
+		positions := c.chunks[c.chunkIndex].Int64Values()[c.offset:]
+		positions = positions[:min(n, len(positions))]
+		for _, pos := range positions {
+			if pos < 0 {
+				return fmt.Errorf("%w: negative pos %d in position delete file",
+					iceberg.ErrInvalidSchema, pos)
+			}
+		}
+		switch {
+		case builder == nil:
+		case len(positions) == 1:
+			builder.Append(positions[0])
+		default:
+			builder.AppendValues(positions, nil)
+		}
+		c.offset += len(positions)
+		n -= len(positions)
 	}
 
-	pos := c.chunks[c.chunkIndex].Value(c.offset)
-	c.offset++
-
-	return pos, true
+	return nil
 }
 
 type posDeleteAccumulator struct {
@@ -784,149 +811,117 @@ func (a *posDeleteAccumulator) appendFilePathChunk(ctx context.Context, filePath
 		return err
 	}
 
-	var dictionary arrow.Array
 	var indices *array.Dictionary
+	var cachedBuilders []*array.Int64Builder
+	var cachedSeen []bool
+	checkRows := false
 	if dict, ok := filePathChunk.(*array.Dictionary); ok {
 		indices = dict
-		if dict.Dictionary().NullN() > 0 {
-			dictionary = dict.Dictionary()
-		}
+		checkRows = dict.NullN() > 0 || dict.Dictionary().NullN() > 0
 		if size := dict.Dictionary().Len(); size > 0 && size <= maxPositionDeleteDictionaryCacheEntries {
-			return a.appendFilePathChunkWithDictionaryCache(
-				ctx, paths, dictionary, indices, dict, posCursor)
+			cachedBuilders = make([]*array.Int64Builder, size)
+			cachedSeen = make([]bool, size)
 		}
 	}
 
-	return a.appendFilePathChunkWithoutCache(
-		ctx, filePathChunk.Len(), paths, dictionary, indices, posCursor)
-}
-
-func (a *posDeleteAccumulator) appendFilePathChunkWithoutCache(
-	ctx context.Context,
-	length int,
-	paths arrow.TypedArray[string],
-	dictionary arrow.Array,
-	indices *array.Dictionary,
-	posCursor *posDeleteCursor,
-) error {
-	for i := range length {
-		if i&(positionalDeleteCancellationCheckInterval-1) == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+	// Position delete files are sorted by file_path, so rows arrive in runs
+	// that share one path. Resolve the builder once per run and append the
+	// run at once. The key of the row after a run is kept for the next run.
+	length := filePathChunk.Len()
+	var path string
+	var index int
+	if length > 0 {
+		if indices != nil {
+			index = indices.GetValueIndex(0)
+		} else {
+			path = paths.Value(0)
 		}
-
-		pos, ok := posCursor.next()
-		if !ok {
-			return fmt.Errorf("%w: position delete columns ended before file_path column",
-				iceberg.ErrInvalidSchema)
-		}
-		if pos < 0 {
-			return fmt.Errorf("%w: negative pos %d in position delete file",
-				iceberg.ErrInvalidSchema, pos)
-		}
-		if indices != nil && indices.IsNull(i) {
-			return fmt.Errorf("%w: null file_path dictionary index in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-		if dictionary != nil && dictionary.IsNull(indices.GetValueIndex(i)) {
-			return fmt.Errorf("%w: null file_path dictionary value in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-
-		path := paths.Value(i)
-		if len(a.targets) > 0 {
-			if _, ok := a.targets[path]; !ok {
-				continue
-			}
-		}
-
-		builder, ok := a.builders[path]
-		if !ok {
-			path = strings.Clone(path)
-			builder = array.NewInt64Builder(a.mem)
-			a.builders[path] = builder
-		}
-		builder.Append(pos)
 	}
 
-	return nil
-}
-
-func (a *posDeleteAccumulator) appendFilePathChunkWithDictionaryCache(
-	ctx context.Context,
-	paths arrow.TypedArray[string],
-	dictionary arrow.Array,
-	indices *array.Dictionary,
-	cachedIndices *array.Dictionary,
-	posCursor *posDeleteCursor,
-) error {
-	cachedBuilders := make([]*array.Int64Builder, cachedIndices.Dictionary().Len())
-	cachedSeen := make([]bool, len(cachedBuilders))
-
-	for i := range cachedIndices.Len() {
-		if i&(positionalDeleteCancellationCheckInterval-1) == 0 {
+	nextCancelCheck := 0
+	for start, end := 0, 0; start < length; start = end {
+		if start >= nextCancelCheck {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			nextCancelCheck = start + positionalDeleteCancellationCheckInterval
 		}
 
-		pos, ok := posCursor.next()
-		if !ok {
-			return fmt.Errorf("%w: position delete columns ended before file_path column",
-				iceberg.ErrInvalidSchema)
-		}
-		if pos < 0 {
-			return fmt.Errorf("%w: negative pos %d in position delete file",
-				iceberg.ErrInvalidSchema, pos)
-		}
-		if indices != nil && indices.IsNull(i) {
-			return fmt.Errorf("%w: null file_path dictionary index in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-		if dictionary != nil && dictionary.IsNull(indices.GetValueIndex(i)) {
-			return fmt.Errorf("%w: null file_path dictionary value in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-
-		// Resolve each dictionary index once per chunk. Several indexes may
-		// refer to the same file path, so retain the existing string-keyed
-		// builders as the source of truth.
-		cacheIndex := cachedIndices.GetValueIndex(i)
-		if cacheIndex >= 0 && cacheIndex < len(cachedSeen) && cachedSeen[cacheIndex] {
-			if builder := cachedBuilders[cacheIndex]; builder != nil {
-				builder.Append(pos)
-			}
-
-			continue
-		}
-
-		path := paths.Value(i)
-		if len(a.targets) > 0 {
-			if _, ok := a.targets[path]; !ok {
-				// A nil builder caches a rejected target as well.
-				if cacheIndex >= 0 && cacheIndex < len(cachedSeen) {
-					cachedSeen[cacheIndex] = true
+		if checkRows {
+			if err := validateFilePathRow(indices, start); err != nil {
+				// A bad pos on the same row is reported first.
+				if posErr := posCursor.appendTo(nil, 1); posErr != nil {
+					return posErr
 				}
 
-				continue
+				return err
 			}
 		}
 
-		builder, ok := a.builders[path]
-		if !ok {
-			path = strings.Clone(path)
-			builder = array.NewInt64Builder(a.mem)
-			a.builders[path] = builder
+		var builder *array.Int64Builder
+		if indices != nil {
+			runIndex := index
+			for end = start + 1; end < length && !indices.IsNull(end); end++ {
+				if index = indices.GetValueIndex(end); index != runIndex {
+					break
+				}
+			}
+			switch {
+			case cachedSeen == nil:
+				builder = a.builderFor(paths.Value(start))
+			case !cachedSeen[runIndex]:
+				cachedSeen[runIndex] = true
+				cachedBuilders[runIndex] = a.builderFor(paths.Value(start))
+				builder = cachedBuilders[runIndex]
+			default:
+				builder = cachedBuilders[runIndex]
+			}
+		} else {
+			runPath := path
+			for end = start + 1; end < length; end++ {
+				if path = paths.Value(end); path != runPath {
+					break
+				}
+			}
+			builder = a.builderFor(runPath)
 		}
-		if cacheIndex >= 0 && cacheIndex < len(cachedSeen) {
-			cachedSeen[cacheIndex] = true
-			cachedBuilders[cacheIndex] = builder
+
+		if err := posCursor.appendTo(builder, end-start); err != nil {
+			return err
 		}
-		builder.Append(pos)
 	}
 
 	return nil
+}
+
+func validateFilePathRow(indices *array.Dictionary, row int) error {
+	if indices.IsNull(row) {
+		return fmt.Errorf("%w: null file_path dictionary index in position delete file",
+			iceberg.ErrInvalidSchema)
+	}
+	if indices.Dictionary().IsNull(indices.GetValueIndex(row)) {
+		return fmt.Errorf("%w: null file_path dictionary value in position delete file",
+			iceberg.ErrInvalidSchema)
+	}
+
+	return nil
+}
+
+// builderFor returns nil when path is not a target.
+func (a *posDeleteAccumulator) builderFor(path string) *array.Int64Builder {
+	if len(a.targets) > 0 {
+		if _, ok := a.targets[path]; !ok {
+			return nil
+		}
+	}
+
+	builder, ok := a.builders[path]
+	if !ok {
+		builder = array.NewInt64Builder(a.mem)
+		a.builders[strings.Clone(path)] = builder
+	}
+
+	return builder
 }
 
 func (a *posDeleteAccumulator) appendChunked(ctx context.Context, filePathCol, posCol *arrow.Chunked) error {
@@ -998,60 +993,6 @@ func groupPosDeletesByFilePath(ctx context.Context, filePathCol, posCol *arrow.C
 	}
 
 	return acc.finish(), nil
-}
-
-const maxPositionalDeletePreallocation = 64 * 1024
-
-// collectPosDeletePositions serves producePosDeletesFromTask when a
-// transaction creates new delete records. Scan tasks use cached bitmaps instead.
-func collectPosDeletePositions(positionalDeletes positionDeletes) (set[int64], error) {
-	totalPositions := 0
-	for _, chunk := range positionalDeletes {
-		if chunk == nil {
-			continue
-		}
-		// The set only reserves a bounded hint. Stop summing once that
-		// hint is reached so a large collection of chunks cannot overflow
-		// int before the cap is applied.
-		if chunk.Len() >= maxPositionalDeletePreallocation-totalPositions {
-			totalPositions = maxPositionalDeletePreallocation
-
-			break
-		}
-		totalPositions += chunk.Len()
-	}
-
-	deletes := make(set[int64], min(totalPositions, maxPositionalDeletePreallocation))
-	for _, chunk := range positionalDeletes {
-		if chunk == nil {
-			return nil, fmt.Errorf("%w: nil pos column chunk in position delete file",
-				iceberg.ErrInvalidSchema)
-		}
-		if chunk.DataType().ID() != arrow.INT64 {
-			return nil, fmt.Errorf("%w: unsupported pos column type %s in position delete file",
-				iceberg.ErrInvalidSchema, chunk.DataType())
-		}
-		for _, arr := range chunk.Chunks() {
-			posArr, ok := arr.(*array.Int64)
-			if !ok {
-				return nil, fmt.Errorf("%w: unsupported pos chunk array type %T in position delete file",
-					iceberg.ErrInvalidSchema, arr)
-			}
-			if posArr.NullN() > 0 {
-				return nil, fmt.Errorf("%w: null pos in position delete file",
-					iceberg.ErrInvalidSchema)
-			}
-			for _, v := range posArr.Int64Values() {
-				if v < 0 {
-					return nil, fmt.Errorf("%w: negative pos %d in position delete file",
-						iceberg.ErrInvalidSchema, v)
-				}
-				deletes[v] = struct{}{}
-			}
-		}
-	}
-
-	return deletes, nil
 }
 
 func releasePosDeletes(deletes map[string]*arrow.Chunked) {
@@ -1323,47 +1264,12 @@ func positionDeleteProjectionIndices(schema *arrow.Schema, reader tblutils.FileR
 
 type set[T comparable] map[T]struct{}
 
-// combinePositionalDeletes builds the surviving-row index list for a single record
-// batch. The deletes set holds file-relative (global) positions; cursor maps each
-// batch row to its original file position (jumping across pruned row groups), and
-// the appended indices are batch-local (the loop counter): they index into the
-// batch handed to compute.Take, not into the whole file. Without batch-local
-// indices, the second and later batches of a file would pass indices >= the batch
-// length and compute.Take would fail with "index error: N out of bounds".
-//
-// A nil result means that no row in the batch was deleted. The index builder is
-// allocated lazily after the first deleted row so clean batches can pass through
-// without reconstructing their columns.
-func combinePositionalDeletes(mem memory.Allocator, deletes set[int64], cursor *rowPositionCursor, nrows int64) arrow.Array {
-	var bldr *array.Int64Builder
-
-	for i := range nrows {
-		if _, deleted := deletes[cursor.next()]; deleted {
-			if bldr == nil {
-				bldr = array.NewInt64Builder(mem)
-				bldr.Reserve(int(i))
-				for j := range i {
-					bldr.Append(j)
-				}
-			}
-
-			continue
-		}
-
-		if bldr != nil {
-			bldr.Append(i)
-		}
-	}
-
-	if bldr == nil {
-		return nil
-	}
-	defer bldr.Release()
-
-	return bldr.NewArray()
-}
-
 type recProcessFn func(arrow.RecordBatch) (arrow.RecordBatch, error)
+
+// denseDeleteSurvivorRatio picks the mask-free path when at most
+// nrows/denseDeleteSurvivorRatio rows of a batch survive. Past that, walking
+// the deleted positions costs more time than building a mask.
+const denseDeleteSurvivorRatio = 2048
 
 func combinePositionalDeleteBitmap(
 	mem memory.Allocator,
@@ -1378,9 +1284,27 @@ func combinePositionalDeleteBitmap(
 	var mask []byte
 	if !cursor.src.pruned() && cursor.consumed >= 0 && nrows >= 0 &&
 		nrows <= math.MaxInt64-cursor.consumed {
-		start := cursor.consumed
+		start, end := uint64(cursor.consumed), uint64(cursor.consumed+nrows)
 		cursor.consumed += nrows
-		mask = deletes.KeepMaskForRange(uint64(start), uint64(cursor.consumed))
+		deleted := deletes.CardinalityInRange(start, end)
+		if deleted == 0 {
+			return nil
+		}
+		// With few survivors a mask (one bit per row) costs more memory than
+		// the survivor indices, so visit the survivors directly.
+		if kept := nrows - int64(deleted); kept <= nrows/denseDeleteSurvivorRatio {
+			bldr := array.NewInt64Builder(mem)
+			defer bldr.Release()
+			if kept > 0 {
+				bldr.Resize(int(kept))
+			}
+			deletes.ForEachUnsetInRange(start, end, func(offset uint64) {
+				bldr.UnsafeAppend(int64(offset))
+			})
+
+			return bldr.NewArray()
+		}
+		mask = deletes.KeepMaskForRange(start, end)
 	} else {
 		mask = cursor.keepMask(deletes, nrows, math.MaxInt64)
 	}
@@ -1431,30 +1355,6 @@ func processPositionalDeleteBitmap(
 		defer r.Release()
 
 		indices := combinePositionalDeleteBitmap(mem, deletes, cursor, r.NumRows())
-		if indices == nil {
-			r.Retain()
-
-			return r, nil
-		}
-		defer indices.Release()
-
-		out, err := compute.Take(ctx, *compute.DefaultTakeOptions(),
-			compute.NewDatumWithoutOwning(r), compute.NewDatumWithoutOwning(indices))
-		if err != nil {
-			return nil, err
-		}
-
-		return out.(*compute.RecordDatum).Value, nil
-	}
-}
-
-func processPositionalDeletes(ctx context.Context, deletes set[int64], cursor *rowPositionCursor) recProcessFn {
-	mem := compute.GetAllocator(ctx)
-
-	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
-		defer r.Release()
-
-		indices := combinePositionalDeletes(mem, deletes, cursor, r.NumRows())
 		if indices == nil {
 			r.Retain()
 
@@ -1618,6 +1518,45 @@ func maskSelectsAll(mask compute.Datum, numRows int64) bool {
 	return int64(bitutil.CountSetBits(m.Value.Buffers()[1].Bytes(), m.Value.Offset(), m.Value.Len())) == numRows
 }
 
+// matchedBatches lets the record filter pass through read batches that lie
+// inside row groups whose statistics prove that every row matches the filter.
+type matchedBatches struct {
+	plan  *compiledFileFilterPlan
+	spans []tblutils.RowGroupSpan
+	next  int64
+	skip  bool
+	// ran is set once the filter has run cleanly on a batch of the task.
+	// Until then a type mismatch the filter would reject could make the
+	// statistics prove rows it cannot evaluate.
+	ran bool
+}
+
+// advance moves to the next read batch, of n rows.
+func (m *matchedBatches) advance(n int64) {
+	start := m.next
+	m.next += n
+	m.skip = false
+	for _, s := range m.spans {
+		if start >= s.FirstRowPos && m.next <= s.FirstRowPos+s.NumRows {
+			m.skip = true
+
+			return
+		}
+	}
+}
+
+func (m *matchedBatches) filter(f recProcessFn) recProcessFn {
+	return func(rec arrow.RecordBatch) (arrow.RecordBatch, error) {
+		if m.skip && m.ran {
+			return rec, nil
+		}
+		out, err := f(rec)
+		m.ran = err == nil
+
+		return out, err
+	}
+}
+
 type arrowScan struct {
 	fs              iceio.IO
 	metadata        Metadata
@@ -1642,6 +1581,9 @@ type arrowScan struct {
 	useLargeTypes bool
 	concurrency   int
 	unordered     bool
+	// keepEqualityDeleteSets keeps equality delete sets until the scan ends.
+	// Only the memory benchmark sets it, as a baseline.
+	keepEqualityDeleteSets bool
 
 	// deleteMatcher, when set, narrows the rows a merge-on-read delete scan reports; see WithDeleteRowMatcher.
 	deleteMatcher *deleteRowMatcher
@@ -1652,6 +1594,8 @@ type arrowScan struct {
 	// arrowBatchSize, when positive, overrides the table's
 	// read.parquet.batch-size property for this scan's reads.
 	arrowBatchSize int
+	// deleteBitmapCache, when set, keeps position-delete bitmaps across scans.
+	deleteBitmapCache *DeleteBitmapCache
 	// limitedReadProps, when set, are the table properties for data-file
 	// reads with the batch size shrunk to fit a small row limit.
 	limitedReadProps iceberg.Properties
@@ -1769,21 +1713,34 @@ func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	}
 }
 
+// fieldIDCollector adds the field IDs of a bound expression straight into a
+// set, so a residual per task does not build a map per leaf.
+type fieldIDCollector set[int]
+
+func (fieldIDCollector) VisitTrue() struct{}             { return struct{}{} }
+func (fieldIDCollector) VisitFalse() struct{}            { return struct{}{} }
+func (fieldIDCollector) VisitNot(struct{}) struct{}      { return struct{}{} }
+func (fieldIDCollector) VisitAnd(_, _ struct{}) struct{} { return struct{}{} }
+func (fieldIDCollector) VisitOr(_, _ struct{}) struct{}  { return struct{}{} }
+
+func (fieldIDCollector) VisitUnbound(iceberg.UnboundPredicate) struct{} {
+	panic("expression field IDs only works for bound expressions")
+}
+
+func (c fieldIDCollector) VisitBound(pred iceberg.BoundPredicate) struct{} {
+	c[pred.Ref().Field().ID] = struct{}{}
+
+	return struct{}{}
+}
+
 func addFilterFieldIDs(idset set[int], rowFilter iceberg.BooleanExpression) error {
 	if rowFilter == nil {
 		return nil
 	}
 
-	extracted, err := iceberg.ExtractFieldIDs(rowFilter)
-	if err != nil {
-		return err
-	}
+	_, err := iceberg.VisitExpr(rowFilter, fieldIDCollector(idset))
 
-	for _, id := range extracted {
-		idset[id] = struct{}{}
-	}
-
-	return nil
+	return err
 }
 
 func (as *arrowScan) projectedFieldIDs(rowFilter iceberg.BooleanExpression, equalityDeletes []*equalityDeleteSet) (set[int], error) {
@@ -1859,52 +1816,78 @@ func (as *arrowScan) addTaskProjectedFieldIDs(invariants *arrowScanInvariants, t
 	return nil
 }
 
+// maxInFlightTasksPerWorker bounds how many tasks per worker may have records
+// in the reorder heap.
 const maxInFlightTasksPerWorker = 1
 
-type taskCredits chan struct{}
-
-func newTaskCredits() taskCredits {
-	return make(taskCredits, maxInFlightTasksPerWorker)
+// taskWindow gates decoding in an ordered scan: task i may send records once
+// i < consumed + size, where consumed counts tasks whose last record the
+// consumer has taken. Workers may open the next file before their turn, but
+// the task the consumer needs next never waits.
+type taskWindow struct {
+	mu       sync.Mutex
+	size     int
+	consumed int
+	moved    chan struct{}
 }
 
-func (c taskCredits) acquire(ctx context.Context) error {
-	select {
-	case c <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return context.Cause(ctx)
+func newTaskWindow(numWorkers int) *taskWindow {
+	return &taskWindow{size: numWorkers * maxInFlightTasksPerWorker, moved: make(chan struct{})}
+}
+
+func (w *taskWindow) acquire(ctx context.Context, index int) error {
+	for {
+		w.mu.Lock()
+		open, moved := index < w.consumed+w.size, w.moved
+		w.mu.Unlock()
+		if open {
+			return nil
+		}
+		select {
+		case <-moved:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
 	}
 }
 
-func (c taskCredits) release() {
-	if c != nil {
-		<-c
+func (w *taskWindow) release() {
+	if w == nil {
+		return
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.consumed++
+	close(w.moved)
+	w.moved = make(chan struct{})
 }
 
 type enumeratedRecord struct {
 	Record  tblutils.Enumerated[arrow.RecordBatch]
 	Task    tblutils.Enumerated[FileScanTask]
 	Err     error
-	credits taskCredits
+	credits *taskWindow
 }
 
 type recordSink struct {
 	out       chan<- enumeratedRecord
-	credits   taskCredits
+	window    *taskWindow
 	held      bool
+	done      int // tasks below this index have handed off their credit
 	readAhead bool
 }
 
-func newRecordSink(out chan<- enumeratedRecord) *recordSink {
-	return &recordSink{out: out, credits: newTaskCredits()}
+// newRecordSink returns a sink for one worker. A nil window sends without
+// waiting, for unordered scans.
+func newRecordSink(out chan<- enumeratedRecord, window *taskWindow) *recordSink {
+	return &recordSink{out: out, window: window}
 }
 
-func (s *recordSink) reserve(ctx context.Context) error {
-	if s.credits == nil {
+func (s *recordSink) reserve(ctx context.Context, index int) error {
+	if s.window == nil || s.held {
 		return nil
 	}
-	if err := s.credits.acquire(ctx); err != nil {
+	if err := s.window.acquire(ctx, index); err != nil {
 		return err
 	}
 	s.held = true
@@ -1914,22 +1897,28 @@ func (s *recordSink) reserve(ctx context.Context) error {
 
 func (s *recordSink) send(rec enumeratedRecord) {
 	if rec.Record.Last {
-		rec.credits = s.handOff()
+		rec.credits = s.handOff(rec.Task.Index)
 	}
 	s.out <- rec
 }
 
-func (s *recordSink) fail(task tblutils.Enumerated[FileScanTask], err error) {
-	s.out <- enumeratedRecord{Task: task, Err: err, credits: s.handOff()}
+// fail waits for the task's turn before it sends err, so an error from a
+// file opened early is not reported if the scan stops before that task.
+func (s *recordSink) fail(ctx context.Context, task tblutils.Enumerated[FileScanTask], err error) {
+	if task.Index >= s.done && s.reserve(ctx, task.Index) != nil {
+		return
+	}
+	s.out <- enumeratedRecord{Task: task, Err: err, credits: s.handOff(task.Index)}
 }
 
-func (s *recordSink) handOff() taskCredits {
+func (s *recordSink) handOff(index int) *taskWindow {
 	if !s.held {
 		return nil
 	}
 	s.held = false
+	s.done = index + 1
 
-	return s.credits
+	return s.window
 }
 
 func (as *arrowScan) prepareToRead(
@@ -2209,16 +2198,20 @@ func positionDeleteFallbackNumericField(fields []iceberg.NestedField) (iceberg.N
 }
 
 func (as *arrowScan) getRecordFilter(ctx context.Context, fileSchema *iceberg.Schema, rowFilter iceberg.BooleanExpression) (recProcessFn, bool, error) {
-	if rowFilter == nil || rowFilter.Equals(iceberg.AlwaysTrue{}) {
-		return nil, false, nil
-	}
-
-	plan, err := compileFileFilterPlan(fileSchema, rowFilter, as.caseSensitive, true, false)
+	plan, err := as.compileRecordPlan(fileSchema, rowFilter)
 	if err != nil {
 		return nil, false, err
 	}
 
-	return as.recordProcessorWithExtracts(ctx, plan), plan.dropFile, nil
+	return as.getRecordFilterFromPlan(ctx, plan)
+}
+
+func (as *arrowScan) compileRecordPlan(fileSchema *iceberg.Schema, rowFilter iceberg.BooleanExpression) (*compiledFileFilterPlan, error) {
+	if rowFilter == nil || rowFilter.Equals(iceberg.AlwaysTrue{}) {
+		return nil, nil
+	}
+
+	return compileFileFilterPlan(fileSchema, rowFilter, as.caseSensitive, true, false)
 }
 
 // recordProcessorWithExtracts returns the plan's record filter, wrapped with the
@@ -2276,8 +2269,11 @@ func (filterBindingVisitor) VisitBound(iceberg.BoundPredicate) filterBindingStat
 	return filterBindingState{hasBound: true}
 }
 
+// boundFilterSchemaVisitor remembers the bound references it has validated,
+// so residuals that share leaves are checked once per schema.
 type boundFilterSchemaVisitor struct {
-	schema *iceberg.Schema
+	schema    *iceberg.Schema
+	validated map[iceberg.BoundReference]struct{}
 }
 
 func (boundFilterSchemaVisitor) VisitTrue() error  { return nil }
@@ -2306,8 +2302,11 @@ func (boundFilterSchemaVisitor) VisitUnbound(iceberg.UnboundPredicate) error {
 	return fmt.Errorf("%w: expected a fully bound scan task residual", iceberg.ErrInvalidArgument)
 }
 
-func (v boundFilterSchemaVisitor) VisitBound(pred iceberg.BoundPredicate) error {
+func (v *boundFilterSchemaVisitor) VisitBound(pred iceberg.BoundPredicate) error {
 	boundRef := pred.Ref()
+	if _, ok := v.validated[boundRef]; ok {
+		return nil
+	}
 	boundField := boundRef.Field()
 	effectiveField, ok := v.schema.FindFieldByID(boundField.ID)
 	if !ok {
@@ -2334,16 +2333,21 @@ func (v boundFilterSchemaVisitor) VisitBound(pred iceberg.BoundPredicate) error 
 			iceberg.ErrInvalidArgument, boundField.ID, boundRef.PosPath(), rebound.Ref().PosPath())
 	}
 
+	if v.validated == nil {
+		v.validated = make(map[iceberg.BoundReference]struct{})
+	}
+	v.validated[boundRef] = struct{}{}
+
 	return nil
 }
 
-func validateBoundFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression) error {
-	if schema == nil {
+func (v *boundFilterSchemaVisitor) validate(filter iceberg.BooleanExpression) error {
+	if v.schema == nil {
 		return fmt.Errorf("%w: cannot validate a bound scan task residual against a nil schema",
 			iceberg.ErrInvalidArgument)
 	}
 
-	validationErr, visitErr := iceberg.VisitExpr(filter, boundFilterSchemaVisitor{schema: schema})
+	validationErr, visitErr := iceberg.VisitExpr(filter, v)
 	if visitErr != nil {
 		return visitErr
 	}
@@ -2355,6 +2359,12 @@ func validateBoundFilter(schema *iceberg.Schema, filter iceberg.BooleanExpressio
 // produces a new expression. When changed is false, the returned expression is
 // the exact input value, after validating any already-bound predicates.
 func bindTaskFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression, caseSensitive bool) (iceberg.BooleanExpression, bool, error) {
+	return bindTaskFilterWith(&boundFilterSchemaVisitor{schema: schema}, filter, caseSensitive)
+}
+
+// bindTaskFilterWith is bindTaskFilter with a validator that callers can reuse
+// across residuals bound against the same schema.
+func bindTaskFilterWith(v *boundFilterSchemaVisitor, filter iceberg.BooleanExpression, caseSensitive bool) (iceberg.BooleanExpression, bool, error) {
 	if filter == nil {
 		return nil, false, nil
 	}
@@ -2368,7 +2378,7 @@ func bindTaskFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression, ca
 	}
 	if !state.hasUnbound {
 		if state.hasBound {
-			if err := validateBoundFilter(schema, filter); err != nil {
+			if err := v.validate(filter); err != nil {
 				return nil, false, err
 			}
 		}
@@ -2376,7 +2386,7 @@ func bindTaskFilter(schema *iceberg.Schema, filter iceberg.BooleanExpression, ca
 		return filter, false, nil
 	}
 
-	bound, err := iceberg.BindExpr(schema, filter, caseSensitive)
+	bound, err := iceberg.BindExpr(v.schema, filter, caseSensitive)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2417,7 +2427,7 @@ func fieldIndexByID(schema *arrow.Schema, fieldID int) int {
 	return -1
 }
 
-// rowPositionSource holds the surviving row groups for a single file read.
+// rowPositionSource holds the spans of rows read for a single file read.
 // processRecords populates spans (via the row-group tester) before any record is
 // read, then every position-keyed pipeline step takes its own cursor over the
 // shared, immutable spans. One source, many cursors: each step advances
@@ -2433,15 +2443,15 @@ func (s *rowPositionSource) cursor() *rowPositionCursor {
 	return &rowPositionCursor{src: s}
 }
 
-// pruned reports whether any row group was skipped, i.e. whether emitted rows
+// pruned reports whether any row was skipped, i.e. whether emitted rows
 // are non-contiguous. Read only after spans are populated.
 func (s *rowPositionSource) pruned() bool {
 	return len(s.spans) > 0
 }
 
 // rowPositionCursor maps each emitted row back to its original position in the
-// data file. Surviving row groups are visited in file order, so positions jump
-// across the gaps left by pruned groups, keeping _row_id = first_row_id +
+// data file. Spans are visited in file order, so positions jump across the
+// gaps left by skipped rows, keeping _row_id = first_row_id +
 // original position correct even while row-group pruning is active.
 type rowPositionCursor struct {
 	src      *rowPositionSource
@@ -2754,7 +2764,7 @@ func (as *arrowScan) processRecords(
 	posSource *rowPositionSource,
 	sink *recordSink,
 ) error {
-	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, nil, sink, nil)
+	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, nil, nil, sink, nil, nil)
 }
 
 // adjustParquetTaskRange keeps a planned range within the physical file when
@@ -2784,8 +2794,10 @@ func (as *arrowScan) processRecordsWithPlans(
 	pipeline []recProcessFn,
 	posSource *rowPositionSource,
 	fullyDeleted func(firstRowPos, numRows int64) bool,
+	rowGroupFilter func() *tblutils.RowGroupRowFilter,
 	sink *recordSink,
 	plans *compiledFileFilterPlans,
+	matched *matchedBatches,
 ) (err error) {
 	var (
 		testRowGroups any
@@ -2841,9 +2853,18 @@ func (as *arrowScan) processRecordsWithPlans(
 			tester.Survivors = &posSource.spans
 			tester.FullyDeleted = fullyDeleted
 		}
+		tester.RowFilter = rowGroupFilter
+		if matched != nil {
+			tester.AllMatch = newParquetRowGroupStrictEvaluator(matched.plan.strictFilter)
+			tester.AllMatchFieldIDs = matched.plan.strictFieldIDs
+			tester.Matched = &matched.spans
+		}
 		testRowGroups = tester
 	}
 
+	if err := sink.reserve(ctx, task.Index); err != nil {
+		return err
+	}
 	recRdr, err = rdr.GetRecords(ctx, columns, testRowGroups)
 	if err != nil {
 		return err
@@ -2869,6 +2890,9 @@ func (as *arrowScan) processRecordsWithPlans(
 		}
 
 		prev = rec
+		if matched != nil {
+			matched.advance(prev.NumRows())
+		}
 		for _, f := range pipeline {
 			prev, err = f(prev)
 			if err != nil {
@@ -2998,6 +3022,13 @@ func pruningFilterHasMissingInitialDefault(
 // promotions, defaults, and changed column ordering. A matching Arrow type alone
 // is not enough: the file field ID and Iceberg type must also agree.
 func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output *arrow.Schema) bool {
+	return canReuseProjection(requested, fileSchema, input, output, false)
+}
+
+// canReuseProjection is canReuseFlatProjection that, with allowNested, also
+// accepts struct, list and map columns whose Arrow layout already matches the
+// output. Such columns may still carry the input's nested field metadata.
+func canReuseProjection(requested, fileSchema *iceberg.Schema, input, output *arrow.Schema, allowNested bool) bool {
 	if requested == nil || fileSchema == nil || input == nil || output == nil {
 		return false
 	}
@@ -3007,18 +3038,16 @@ func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output
 		return false
 	}
 
+	// Cheap Arrow checks first, so input that does not qualify is rejected
+	// before the Iceberg schema walk.
 	for i, field := range fields {
-		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
-			return false
-		}
-		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
-		if !ok || fileField.Name != field.Name || !fileField.Type.Equals(field.Type) {
-			return false
-		}
-
 		source, target := input.Field(i), output.Field(i)
 		if source.Name != field.Name || target.Name != field.Name ||
 			!arrow.TypeEqual(source.Type, target.Type) || len(input.FieldIndices(field.Name)) != 1 {
+			return false
+		}
+		if _, primitive := field.Type.(iceberg.PrimitiveType); !primitive &&
+			(!allowNested || !reusableNested(source.Type, target.Type)) {
 			return false
 		}
 		if id, ok := source.Metadata.GetValue(ArrowParquetFieldIDKey); ok {
@@ -3029,13 +3058,72 @@ func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output
 		}
 	}
 
+	for _, field := range fields {
+		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
+		if !ok || fileField.Name != field.Name || !sameFileType(fileSchema, field.Type, fileField.Type) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sameFileType reports whether the file type matches the requested type with
+// no promotion, and every nested requested field exists in the file schema
+// under the same ID and name. Docs, defaults and nullability may differ: the
+// projection takes those from the requested schema.
+func sameFileType(fileSchema *iceberg.Schema, requested, file iceberg.Type) bool {
+	nested, ok := requested.(iceberg.NestedType)
+	if !ok {
+		return file.Equals(requested)
+	}
+	if requested.Type() != file.Type() {
+		return false
+	}
+	for _, field := range nested.Fields() {
+		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
+		if !ok || fileField.Name != field.Name || !sameFileType(fileSchema, field.Type, fileField.Type) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// reusableNested reports whether src, already TypeEqual to dst, is built only
+// of structs, lists, maps and plain leaves, and any field IDs it carries match
+// dst.
+func reusableNested(src, dst arrow.DataType) bool {
+	switch src.ID() {
+	case arrow.STRUCT, arrow.LIST, arrow.LARGE_LIST, arrow.MAP:
+	case arrow.EXTENSION, arrow.DICTIONARY:
+		return false
+	default:
+		_, nested := src.(arrow.NestedType)
+
+		return !nested
+	}
+
+	srcFields, dstFields := src.(arrow.NestedType).Fields(), dst.(arrow.NestedType).Fields()
+	for i, f := range srcFields {
+		if id, ok := f.Metadata.GetValue(ArrowParquetFieldIDKey); ok {
+			want, _ := dstFields[i].Metadata.GetValue(ArrowParquetFieldIDKey)
+			if id != want {
+				return false
+			}
+		}
+		if !reusableNested(f.Type, dstFields[i].Type) {
+			return false
+		}
+	}
+
 	return true
 }
 
 func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], sink *recordSink, positionalDeleteBitmap *dv.RoaringPositionBitmap, dvBitmap *dv.RoaringPositionBitmap, eqDeleteSets []*equalityDeleteSet, invariants *arrowScanInvariants) (err error) {
 	defer func() {
 		if err != nil {
-			sink.fail(task, err)
+			sink.fail(ctx, task, err)
 		}
 	}()
 
@@ -3212,11 +3300,16 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		}
 	}
 
+	var recordPlan *compiledFileFilterPlan
 	if filterPlans != nil && (readSchema == iceSchema || filterPlans.record == nil || len(filterPlans.record.extracts) == 0) {
-		filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, filterPlans.record)
+		recordPlan = filterPlans.record
 	} else {
-		filterFunc, dropFile, err = as.getRecordFilter(ctx, readSchema, rowFilter)
+		recordPlan, err = as.compileRecordPlan(readSchema, rowFilter)
+		if err != nil {
+			return err
+		}
 	}
+	filterFunc, dropFile, err = as.getRecordFilterFromPlan(ctx, recordPlan)
 	if err != nil {
 		return err
 	}
@@ -3227,6 +3320,9 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		if err != nil {
 			return err
 		}
+		if err = sink.reserve(ctx, task.Index); err != nil {
+			return err
+		}
 		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
 			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
 		}})
@@ -3234,8 +3330,25 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		return err
 	}
 
+	var matched *matchedBatches
 	if filterFunc != nil {
+		// Earlier steps only drop rows when the read schema is the file's, so
+		// the filter then sees the values the row-group statistics describe.
+		if readSchema == iceSchema && recordPlan.strictFilter != nil &&
+			task.Value.File.FileFormat() == iceberg.ParquetFile {
+			matched = &matchedBatches{plan: recordPlan}
+			filterFunc = matched.filter(filterFunc)
+		}
 		pipeline = append(pipeline, filterFunc)
+	}
+
+	// The filter is checked on raw file columns, so only when no step before it
+	// changes column values. With a row limit the scan may stop after a few
+	// batches, so checking every group first would cost more than it saves.
+	var rowGroupFilter func() *tblutils.RowGroupRowFilter
+	if filterFunc != nil && filterPlans != nil && readSchema == iceSchema && as.added == nil && as.rowLimit < 0 &&
+		task.Value.File.FileFormat() == iceberg.ParquetFile {
+		rowGroupFilter = func() *tblutils.RowGroupRowFilter { return as.rowGroupRowFilter(ctx, rdr, invariants) }
 	}
 
 	var lastInputSchema *arrow.Schema
@@ -3260,15 +3373,46 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, fullyDeleted, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, fullyDeleted, rowGroupFilter, sink, filterPlans, matched)
 
 	return err
 }
 
-func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], positionalDeletes positionDeletes, sink *recordSink, invariants *arrowScanInvariants) (err error) {
+// rowGroupRowFilter returns the scan's row filter compiled against only the
+// columns it reads from rdr, or nil if it cannot be.
+func (as *arrowScan) rowGroupRowFilter(ctx context.Context, rdr tblutils.FileReader, invariants *arrowScanInvariants) *tblutils.RowGroupRowFilter {
+	ids := set[int]{}
+	if err := addFilterFieldIDs(ids, as.boundRowFilter); err != nil {
+		return nil
+	}
+	arrowSchema, cols, err := rdr.PrunedSchema(ids, invariants.nameMapping)
+	if err != nil || len(cols) == 0 {
+		return nil
+	}
+	filterSchema, err := ArrowSchemaToIcebergWithOptions(arrowSchema, ArrowToIcebergOptions{
+		NameMapping:     invariants.nameMapping,
+		TableSchema:     invariants.tableSchema,
+		TableProperties: invariants.tableProperties,
+	})
+	if err != nil {
+		return nil
+	}
+	plans, err := as.cachedFileFilterPlans(filterSchema, false)
+	if err != nil {
+		return nil
+	}
+	plan := plans.record
+	if plan == nil || plan.recordFilter == nil || plan.dropFile || len(plan.extracts) > 0 {
+		return nil
+	}
+
+	return &tblutils.RowGroupRowFilter{Cols: cols, Match: plan.rowMatcher(ctx)}
+}
+
+func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutils.Enumerated[FileScanTask], positionalDeletes positionDeletes, eqDeleteSets []*equalityDeleteSet, sink *recordSink, invariants *arrowScanInvariants) (err error) {
 	defer func() {
 		if err != nil {
-			sink.fail(task, err)
+			sink.fail(ctx, task, err)
 		}
 	}()
 
@@ -3281,7 +3425,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		filterPlans *compiledFileFilterPlans
 	)
 
-	iceSchema, colIndices, rdr, err = as.prepareToRead(ctx, task.Value.File, invariants, nil)
+	iceSchema, colIndices, rdr, err = as.prepareToRead(ctx, task.Value.File, invariants, eqDeleteSets)
 	if err != nil {
 		return err
 	}
@@ -3311,12 +3455,12 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	pipeline := make([]recProcessFn, 0, 2)
 	pipeline = append(pipeline, enrichRecordsWithPosDeleteFields(ctx, task.Value.File, posSource.cursor()))
 	if len(positionalDeletes) > 0 {
-		deletes, err := collectPosDeletePositions(positionalDeletes)
+		deletes, err := collectPosDeleteBitmap(positionalDeletes)
 		if err != nil {
 			return err
 		}
 
-		pipeline = append(pipeline, processPositionalDeletes(ctx, deletes, posSource.cursor()))
+		pipeline = append(pipeline, processPositionalDeleteBitmap(ctx, deletes, posSource.cursor()))
 	}
 	if as.existingDeleteBitmaps != nil {
 		if existingDV := as.existingDeleteBitmaps[task.Value.File.FilePath()]; existingDV != nil && !existingDV.IsEmpty() {
@@ -3339,6 +3483,9 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		if err != nil {
 			return err
 		}
+		if err = sink.reserve(ctx, task.Index); err != nil {
+			return err
+		}
 		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
 			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
 		}})
@@ -3349,6 +3496,30 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	if filterFunc != nil {
 		pipeline = append(pipeline, filterFunc)
 	}
+	// Equality deletes drop rows, so they run after every step that reads a position cursor, and after the
+	// filter, so only matched rows are probed.
+	if len(eqDeleteSets) > 0 {
+		eqSchema, err := equalityDeleteReadSchema(enrichedIcebergSchema, invariants.tableSchema, as.metadata.Schemas(), eqDeleteSets)
+		if err != nil {
+			return err
+		}
+		eqFn, err := processEqualityDeletesColumnarForFile(ctx, eqDeleteSets, eqSchema, task.Value.File.FilePath())
+		if err != nil {
+			return err
+		}
+		if eqSchema == enrichedIcebergSchema {
+			pipeline = append(pipeline, eqFn)
+		} else {
+			convert := func(to, from *iceberg.Schema) recProcessFn {
+				return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+					defer r.Release()
+
+					return ToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties})
+				}
+			}
+			pipeline = append(pipeline, convert(eqSchema, enrichedIcebergSchema), eqFn, convert(enrichedIcebergSchema, eqSchema))
+		}
+	}
 	if as.deleteMatcher != nil {
 		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))
 	}
@@ -3358,7 +3529,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, enrichedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, nil, sink, filterPlans, nil)
 
 	return err
 }
@@ -3543,21 +3714,23 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 		numWorkers := min(as.concurrency, len(tasks))
 		taskChan := newScanTaskChannel(len(tasks), numWorkers)
 		records := make(chan enumeratedRecord, numWorkers)
+		var window *taskWindow
+		if !as.unordered {
+			window = newTaskWindow(numWorkers)
+		}
+		var eqRelease *equalityDeleteTaskRelease
+		if !as.keepEqualityDeleteSets {
+			eqRelease = newEqualityDeleteTaskRelease(equalityDeleteLoader, tasks)
+		}
 
 		var wg sync.WaitGroup
 		wg.Add(numWorkers)
 		for range numWorkers {
 			go func() {
 				defer wg.Done()
-				sink := &recordSink{out: records}
-				if !as.unordered {
-					sink = newRecordSink(records)
-				}
+				sink := newRecordSink(records, window)
 				sink.readAhead = readAhead
 				for {
-					if err := sink.reserve(scanCtx); err != nil {
-						return
-					}
 					select {
 					case <-scanCtx.Done():
 						return
@@ -3575,7 +3748,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 							var err error
 							positionalDeleteBitmap, err = positionDeleteLoader.load(scanCtx, loaderOffset+task.Index, filePath)
 							if err != nil {
-								sink.fail(task, err)
+								sink.fail(scanCtx, task, err)
 								cancel(err)
 
 								return
@@ -3584,14 +3757,14 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 
 						dvBitmap, err := dvLoader.load(scanCtx, filePath)
 						if err != nil {
-							sink.fail(task, err)
+							sink.fail(scanCtx, task, err)
 							cancel(err)
 
 							return
 						}
 						eqDeleteSets, err := equalityDeleteLoader.load(scanCtx, task.Value)
 						if err != nil {
-							sink.fail(task, err)
+							sink.fail(scanCtx, task, err)
 							cancel(err)
 
 							return
@@ -3606,6 +3779,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 
 							return
 						}
+						eqRelease.finish(task.Index)
 					}
 				}
 			}()
@@ -3615,6 +3789,7 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 			defer func() {
 				close(taskChan)
 				wg.Wait()
+				eqRelease.finishRest()
 				close(records)
 			}()
 
@@ -3645,6 +3820,11 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 // iteration reaches the task that encounters the error; a row limit or early
 // termination may finish the scan before the error is observed. Deletion-vector
 // errors are returned before the iterator is created.
+//
+// An ordered scan may open a data file and read its delete files while that
+// task waits for its turn, up to 2*concurrency-1 tasks ahead of the consumer.
+// Errors from that early work are held until the task is within concurrency
+// tasks of the consumer.
 func (as *arrowScan) GetRecords(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
 	resultSchema, reads, err := as.prepareTaskReads(ctx, tasks)
 	if err != nil {
@@ -3764,7 +3944,7 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 		}
 		tableProperties[ParquetBatchSizeKey] = batchSize
 	}
-	for _, key := range []string{ParquetMaxCompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesKey, ParquetCoalesceReadsKey} {
+	for _, key := range []string{ParquetMaxCompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesKey, ParquetCoalesceReadsKey, ParquetPreallocBinaryKey, ParquetLateMaterializationKey, ParquetPageIndexReadKey} {
 		if value, ok := as.options[key]; ok {
 			tableProperties = maps.Clone(tableProperties)
 			if tableProperties == nil {
@@ -3830,6 +4010,9 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	equalityDeleteLoader.addFieldIDs(invariants.projectedIDs)
 
 	positionDeleteLoader := newLazyPositionDeleteLoader(as.fs, tasks)
+	if positionDeleteLoader != nil {
+		positionDeleteLoader.cache = as.deleteBitmapCache
+	}
 	if as.added != nil {
 		if err := as.prepareAddedDeleteLoaders(invariants); err != nil {
 			positionDeleteLoader.release()
