@@ -118,6 +118,14 @@ type Transaction struct {
 	// failedCommits counts Commit calls that failed without committing. The
 	// next Commit resumes from a refresh, as the next retry attempt would.
 	failedCommits int
+
+	// mayHaveLanded is set after a throttled commit, which the catalog may
+	// have applied. CleanupStagedFiles then keeps the staged files.
+	mayHaveLanded bool
+
+	// landingUnknown is set when a resume could not tell whether a throttled
+	// commit landed.
+	landingUnknown bool
 }
 
 func (t *Transaction) recordStagedFile(path string) {
@@ -148,13 +156,33 @@ func (t *Transaction) checkActive() error {
 	return t.checkUsable()
 }
 
+// checkUsable reports whether the transaction can stage more work. After a
+// throttled commit only Commit may resume it: a later change would be lost if
+// the resume finds the commit landed, or would stop the resume from finding it.
 // The caller must hold t.mx.
 func (t *Transaction) checkUsable() error {
+	if err := t.checkCommittable(); err != nil {
+		return err
+	}
+	if t.mayHaveLanded {
+		return fmt.Errorf("%w: a previous commit was throttled and may have landed: call Commit to resume it, or reload the table if it returns ErrCommitLanded",
+			ErrCommitThrottled)
+	}
+
+	return nil
+}
+
+// The caller must hold t.mx.
+func (t *Transaction) checkCommittable() error {
 	if t.committed {
 		return errors.New("transaction has already been committed")
 	}
 	if t.aborted {
 		return errors.New("transaction has been aborted")
+	}
+	if t.unusable && t.landingUnknown {
+		return fmt.Errorf("%w: %w: a previous throttled commit may have landed, check the table before building a new transaction",
+			ErrTransactionUnusable, ErrCommitThrottled)
 	}
 	if t.unusable {
 		return fmt.Errorf("%w: a previous commit failed, build a new transaction",
@@ -2884,7 +2912,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 		return nil, err
 	}
 
-	if err := t.checkUsable(); err != nil {
+	if err := t.checkCommittable(); err != nil {
 		return nil, err
 	}
 
@@ -2897,6 +2925,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			withCommitNoReplay(t.noReplay),
 			withCommitPinnedRefs(t.pinnedRefs),
 			withCommitResume(t.failedCommits),
+			withCommitMayHaveLanded(t.mayHaveLanded),
 			withCommitReplay(replay),
 		)
 		if err != nil {
@@ -2906,10 +2935,16 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			// avoid a double-apply.
 			var unknown *commitStateUnknownError
 			switch {
+			case errors.Is(err, ErrCommitLanded):
+				t.committed = true
 			case errors.Is(err, ErrTransactionUnusable):
 				t.unusable = true
+				t.landingUnknown = errors.Is(err, ErrCommitThrottled)
 			case errors.As(err, &unknown):
 				t.committed = true
+			case errors.Is(err, ErrCommitThrottled):
+				t.failedCommits++
+				t.mayHaveLanded = true
 			default:
 				t.failedCommits++
 			}
@@ -2955,13 +2990,19 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 // unknown, t.committed is true and CleanupStagedFiles is a no-op so referenced files are never removed. Calling
 // CleanupStagedFiles marks the transaction aborted so it cannot be committed afterwards; if resolving FileIO or
 // removing a subset of files fails, the unremoved paths remain tracked so a retry with a fresh context can complete
-// cleanup.
+// cleanup. After a commit failed with ErrCommitThrottled, it deletes nothing and does not abort the transaction,
+// since that commit may have landed: a later Commit still resumes, or returns ErrCommitLanded.
 func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
 	}
 	t.mx.Lock()
 	if t.committed {
+		t.mx.Unlock()
+
+		return nil
+	}
+	if t.mayHaveLanded {
 		t.mx.Unlock()
 
 		return nil

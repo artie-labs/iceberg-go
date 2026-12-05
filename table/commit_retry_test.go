@@ -1598,6 +1598,532 @@ func TestTransactionCommit_TerminalOnUnknownState(t *testing.T) {
 	assert.Equal(t, int32(1), cat.attempts.Load(), "terminal failure must not reach the catalog again")
 }
 
+// landedThenThrottledCatalog applies every commit but answers the first one
+// with throttleErr, like a catalog that commits and then throttles (429).
+// With conflictFirst, a peer property change wins the first call (409).
+type landedThenThrottledCatalog struct {
+	metadata      Metadata
+	throttleErr   error
+	commits       int
+	conflictFirst bool
+	// refsOnly makes LoadTable return only the branch head, like a REST
+	// load with snapshot-loading-mode=refs.
+	refsOnly bool
+}
+
+func (c *landedThenThrottledCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	if !c.refsOnly {
+		return New(ident, c.metadata, "", fsF, c), nil
+	}
+
+	return loadRefsOnly(ident, c.metadata, fsF, c)
+}
+
+// loadRefsOnly loads meta with only its current snapshot, like a REST load
+// with snapshot-loading-mode=refs.
+func loadRefsOnly(ident Identifier, meta Metadata, fsF FSysF, cat CatalogIO) (*Table, error) {
+	b, err := MetadataBuilderFromBase(meta, "")
+	if err != nil {
+		return nil, err
+	}
+	var older []int64
+	for _, s := range meta.Snapshots() {
+		if s.SnapshotID != meta.CurrentSnapshot().SnapshotID {
+			older = append(older, s.SnapshotID)
+		}
+	}
+	if err := b.RemoveSnapshots(older, false); err != nil {
+		return nil, err
+	}
+	partial, err := b.Build()
+	if err != nil {
+		return nil, err
+	}
+
+	return New(ident, partial, "", fsF, cat, WithSnapshotHistoryLimitedToRefs(true)), nil
+}
+
+type landedThenThrottledFullHistoryCatalog struct {
+	*landedThenThrottledCatalog
+	fullLoads int
+}
+
+func (c *landedThenThrottledFullHistoryCatalog) LoadTableWithFullSnapshotHistory(_ context.Context, ident Identifier) (*Table, error) {
+	c.fullLoads++
+
+	return New(ident, c.metadata, "", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
+}
+
+func (c *landedThenThrottledCatalog) CommitTable(_ context.Context, _ Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
+	if c.conflictFirst {
+		c.conflictFirst = false
+		meta, err := UpdateTableMetadata(c.metadata, []Update{NewSetPropertiesUpdate(iceberg.Properties{"peer": "1"})}, "")
+		if err != nil {
+			return nil, "", err
+		}
+		c.metadata = meta
+
+		return nil, "", ErrCommitFailed
+	}
+	for _, r := range reqs {
+		if err := r.Validate(c.metadata); err != nil {
+			return nil, "", fmt.Errorf("%w: %w", ErrCommitFailed, err)
+		}
+	}
+	meta, err := UpdateTableMetadata(c.metadata, updates, "")
+	if err != nil {
+		return nil, "", err
+	}
+	c.metadata = meta
+	c.commits++
+	if c.commits == 1 {
+		return nil, "", c.throttleErr
+	}
+
+	return meta, "", nil
+}
+
+func assertLandedReadable(t *testing.T, meta Metadata, wfs *memIO, dataPaths ...string) {
+	t.Helper()
+	exists := func(path string) bool {
+		_, ok := wfs.files[path]
+
+		return ok
+	}
+	landed := meta.CurrentSnapshot()
+	require.NotNil(t, landed)
+	require.True(t, exists(landed.ManifestList), "landed manifest list %s was deleted", landed.ManifestList)
+	manifests, err := landed.Manifests(t.Context(), wfs)
+	require.NoError(t, err)
+	var live []string
+	for _, m := range manifests {
+		require.True(t, exists(m.FilePath()), "landed manifest %s was deleted", m.FilePath())
+		for entry, entryErr := range m.Entries(t.Context(), wfs, true) {
+			require.NoError(t, entryErr)
+			live = append(live, entry.DataFile().FilePath())
+		}
+	}
+	assert.ElementsMatch(t, dataPaths, live, "each data file must be live exactly once")
+}
+
+func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
+	const dataPath = "mem://default/table-location/data/f.parquet"
+	throttled := fmt.Errorf("too many requests: %w", ErrCommitThrottled)
+	spec := iceberg.NewPartitionSpec()
+
+	setup := func(t *testing.T, conflictFirst bool) (*Transaction, *landedThenThrottledCatalog, *memIO) {
+		wfs := newMemIO(1<<20, nil)
+		meta, err := NewMetadata(simpleSchema(), &spec, UnsortedSortOrder, "mem://default/table-location",
+			iceberg.Properties{
+				PropertyFormatVersion: "2", CommitNumRetriesKey: "1",
+				CommitMinRetryWaitMsKey: "1", CommitMaxRetryWaitMsKey: "2",
+			})
+		require.NoError(t, err)
+		cat := &landedThenThrottledCatalog{metadata: meta, throttleErr: throttled, conflictFirst: conflictFirst}
+		tx := newOCCTable(t, meta, wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, dataPath, nil)}, nil))
+
+		return tx, cat, wfs
+	}
+	t.Run("cleanup after throttle", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assertLandedReadable(t, cat.metadata, wfs, dataPath)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded, "cleanup after a throttle must keep the transaction resumable")
+		assert.Equal(t, 1, cat.commits)
+	})
+
+	t.Run("resume does not commit again", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		landed := cat.metadata.CurrentSnapshot()
+		require.NotNil(t, landed)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.NotErrorIs(t, err, ErrTransactionUnusable, "a caller must not rebuild a commit that landed")
+		_, err = tx.Commit(t.Context())
+		assert.ErrorContains(t, err, "already been committed")
+		assert.Equal(t, 1, cat.commits, "the resume must not resubmit a commit that already landed")
+		assert.Len(t, cat.metadata.Snapshots(), 1)
+		assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assertLandedReadable(t, cat.metadata, wfs, dataPath)
+	})
+
+	resumeAfterPeersInRefsMode := func(t *testing.T, cat CatalogIO, ltc *landedThenThrottledCatalog, tx *Transaction, wfs *memIO, peers int) error {
+		t.Helper()
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		landed := ltc.metadata.CurrentSnapshot()
+		require.NotNil(t, landed)
+
+		paths := []string{dataPath}
+		for i := range peers {
+			peerPath := fmt.Sprintf("mem://default/table-location/data/peer-%d.parquet", i)
+			paths = append(paths, peerPath)
+			peer := newOCCTable(t, ltc.metadata, wfs, cat).NewTransaction()
+			require.NoError(t, peer.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, peerPath, nil)}, nil))
+			_, err = peer.Commit(t.Context())
+			require.NoError(t, err)
+		}
+		peerHead := ltc.metadata.CurrentSnapshot().SnapshotID
+		ltc.refsOnly = true
+
+		_, resumeErr := tx.Commit(t.Context())
+		require.Error(t, resumeErr)
+		assert.Equal(t, 1+peers, ltc.commits, "the resume must not resubmit a commit that already landed")
+		assert.Equal(t, peerHead, ltc.metadata.CurrentSnapshot().SnapshotID)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assertLandedReadable(t, ltc.metadata, wfs, paths...)
+
+		return resumeErr
+	}
+
+	t.Run("resume in refs mode after a peer commit", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		err := resumeAfterPeersInRefsMode(t, cat, cat, tx, wfs, 1)
+		assert.ErrorIs(t, err, ErrCommitLanded, "the peer head's parent is the landed snapshot")
+		assert.NotErrorIs(t, err, ErrTransactionUnusable)
+	})
+
+	t.Run("resume in refs mode after two peer commits", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		err := resumeAfterPeersInRefsMode(t, cat, cat, tx, wfs, 2)
+		assert.ErrorIs(t, err, ErrTransactionUnusable)
+		assert.ErrorIs(t, err, ErrCommitThrottled, "the caller must be told the commit may have landed")
+		assert.ErrorIs(t, err, errThrottledCommitLandingUnknown)
+
+		_, err = tx.Commit(t.Context())
+		assert.ErrorIs(t, err, ErrTransactionUnusable)
+		assert.ErrorIs(t, err, ErrCommitThrottled, "a later Commit must still say the commit may have landed")
+		assert.Equal(t, 3, cat.commits)
+	})
+
+	t.Run("resume in refs mode with full history loader after two peer commits", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		full := &landedThenThrottledFullHistoryCatalog{landedThenThrottledCatalog: cat}
+		tx.tbl.cat = full
+		err := resumeAfterPeersInRefsMode(t, full, cat, tx, wfs, 2)
+		assert.ErrorIs(t, err, ErrCommitLanded, "the landed snapshot is an ancestor of the peer head")
+		assert.Positive(t, full.fullLoads)
+	})
+
+	t.Run("resume in refs mode with a staged expiry", func(t *testing.T) {
+		tx, cat, _ := setup(t, false)
+		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithPostCommit(false)))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		cat.refsOnly = true
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded, "the landed check must run before the refs-only expiry check")
+		assert.Equal(t, 1, cat.commits)
+	})
+
+	t.Run("append staged after the throttle is rejected", func(t *testing.T) {
+		tx, cat, wfs := setup(t, false)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+
+		const laterPath = "mem://default/table-location/data/later.parquet"
+		err = tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, laterPath, nil)}, nil)
+		require.ErrorIs(t, err, ErrCommitThrottled, "staging on a throttled transaction must be refused")
+		assert.NotErrorIs(t, err, ErrTransactionUnusable)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.Equal(t, 1, cat.commits)
+		assertLandedReadable(t, cat.metadata, wfs, dataPath)
+	})
+
+	t.Run("property change staged after the throttle is rejected", func(t *testing.T) {
+		tx, cat, _ := setup(t, false)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+
+		err = tx.SetProperties(iceberg.Properties{"k": "v"})
+		require.ErrorIs(t, err, ErrCommitThrottled, "a change staged now would be lost when the resume finds the commit landed")
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.Equal(t, 1, cat.commits)
+	})
+
+	t.Run("resume after a peer expired part of a landed commit", func(t *testing.T) {
+		tx, cat, _ := setup(t, false)
+		const secondPath = "mem://default/table-location/data/second.parquet"
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{newTestDataFile(t, spec, secondPath, nil)}, nil))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		snaps := cat.metadata.Snapshots()
+		require.Len(t, snaps, 2)
+
+		b, err := MetadataBuilderFromBase(cat.metadata, "")
+		require.NoError(t, err)
+		require.NoError(t, b.RemoveSnapshots([]int64{snaps[0].SnapshotID}, false))
+		cat.metadata, err = b.Build()
+		require.NoError(t, err)
+
+		_, err = tx.Commit(t.Context())
+		assert.ErrorIs(t, err, ErrCommitThrottled, "the caller must be told the commit may have landed")
+		assert.ErrorIs(t, err, ErrTransactionUnusable)
+		assert.ErrorIs(t, err, errThrottledCommitLandingUnknown)
+		assert.Equal(t, 1, cat.commits)
+	})
+
+	t.Run("rebuilt list after 409 then 429", func(t *testing.T) {
+		tx, cat, wfs := setup(t, true)
+		staged := stagedManifestLists(tx.meta.updates)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		require.NotNil(t, cat.metadata.CurrentSnapshot())
+		assert.NotContains(t, staged, cat.metadata.CurrentSnapshot().ManifestList, "the landed list must be a rebuilt one")
+		assertLandedReadable(t, cat.metadata, wfs, dataPath)
+	})
+
+	t.Run("resume after merge append rebuilt by 409 then 429", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", iceberg.Properties{ManifestMergeEnabledKey: "true", ManifestMinMergeCountKey: "2"})
+		cat := &landedThenThrottledCatalog{metadata: f.h1, throttleErr: throttled}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, throttled)
+		landed := cat.metadata.CurrentSnapshot()
+		require.NotNil(t, landed)
+		manifests, err := landed.Manifests(t.Context(), f.wfs)
+		require.NoError(t, err)
+		require.Len(t, manifests, 1, "the rebuild must merge the peer's manifests")
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded, "the landed list is the one rebuilt on attempt 1")
+		assert.Equal(t, 1, cat.commits)
+		assert.Equal(t, landed.SnapshotID, cat.metadata.CurrentSnapshot().SnapshotID)
+		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
+			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f3.parquet",
+			retryCleanupLocation+"/data/f4.parquet")
+	})
+}
+
+// throttledNotLandedCatalog answers the first commit with a throttle error
+// without applying it, and applies every later commit.
+type throttledNotLandedCatalog struct {
+	metadata Metadata
+	calls    int
+	// peer, if set, wins the first call (409) before the throttled one.
+	peer Metadata
+	// refsOnly loads only the current snapshot.
+	refsOnly bool
+}
+
+func (c *throttledNotLandedCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	if c.refsOnly {
+		return loadRefsOnly(ident, c.metadata, nil, c)
+	}
+
+	return New(ident, c.metadata, "", nil, c), nil
+}
+
+func (c *throttledNotLandedCatalog) CommitTable(_ context.Context, _ Identifier, _ []Requirement, updates []Update) (Metadata, string, error) {
+	if c.peer != nil {
+		c.metadata, c.peer = c.peer, nil
+
+		return nil, "", ErrCommitFailed
+	}
+	c.calls++
+	if c.calls == 1 {
+		return nil, "", fmt.Errorf("too many requests: %w", ErrCommitThrottled)
+	}
+	meta, err := UpdateTableMetadata(c.metadata, updates, "")
+	if err != nil {
+		return nil, "", err
+	}
+	c.metadata = meta
+
+	return meta, "", nil
+}
+
+func TestTransactionCommit_ThrottledCommitThatDidNotLand(t *testing.T) {
+	t.Run("resume commits once", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, cat.metadata.Snapshots(), len(f.h0.Snapshots())+1)
+		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
+			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f4.parquet")
+	})
+
+	t.Run("resume in refs mode with the branch head unchanged commits once", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0, refsOnly: true}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err, "the head is the snapshot the commit was built on, so it did not land")
+		assert.Len(t, cat.metadata.Snapshots(), len(f.h0.Snapshots())+1)
+	})
+
+	t.Run("resume in refs mode after 409 then 429 commits once", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0, peer: f.h1, refsOnly: true}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err, "the peer head's parent is the snapshot the commit was built on")
+		assert.Len(t, cat.metadata.Snapshots(), len(f.h1.Snapshots())+1)
+	})
+
+	t.Run("resume in refs mode of a commit without a snapshot", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0, refsOnly: true}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.SetProperties(iceberg.Properties{"k": "v"}))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err, "a commit without a snapshot has nothing to find in the history")
+		assert.Equal(t, "v", cat.metadata.Properties()["k"])
+	})
+
+	t.Run("changes staged after the throttle are rejected and the resume commits once", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		require.ErrorIs(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f5")}, nil), ErrCommitThrottled)
+		require.ErrorIs(t, tx.SetProperties(iceberg.Properties{"k": "v"}), ErrCommitThrottled)
+
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, cat.metadata.Snapshots(), len(f.h0.Snapshots())+1)
+		assert.NotContains(t, cat.metadata.Properties(), "k")
+		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
+			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f4.parquet")
+	})
+
+	t.Run("resume after cleanup commits once", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &throttledNotLandedCatalog{metadata: f.h0}
+		tx := newOCCTable(t, f.h0, f.wfs, cat).NewTransaction()
+		require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "f4")}, nil))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitThrottled)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err, "cleanup after a throttle must keep the transaction resumable")
+		assert.Len(t, cat.metadata.Snapshots(), len(f.h0.Snapshots())+1)
+		assertLandedReadable(t, cat.metadata, f.wfs, retryCleanupLocation+"/data/f1.parquet",
+			retryCleanupLocation+"/data/f2.parquet", retryCleanupLocation+"/data/f4.parquet")
+	})
+}
+
+func TestThrottledCommitLanded(t *testing.T) {
+	const dir = "mem://default/table-location/metadata/"
+	spec := iceberg.NewPartitionSpec()
+	base, err := NewMetadata(simpleSchema(), &spec, UnsortedSortOrder, "mem://default/table-location",
+		iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+	snap := func(id int64, parent *int64, list string) *Snapshot {
+		return &Snapshot{
+			SnapshotID: id, ParentSnapshotID: parent, SequenceNumber: id, TimestampMs: base.LastUpdatedMillis(),
+			ManifestList: dir + list, Summary: &Summary{Operation: OpAppend},
+		}
+	}
+	withHead := func(t *testing.T, s *Snapshot) Metadata {
+		meta, err := UpdateTableMetadata(base, []Update{
+			NewAddSnapshotUpdate(s), NewSetSnapshotRefUpdate(MainBranch, s.SnapshotID, BranchRef, -1, -1, -1),
+		}, "")
+		require.NoError(t, err)
+
+		return meta
+	}
+	built := int64(1)
+	staged := []Update{NewAddSnapshotUpdate(snap(10, &built, "snap-10-0-aaaa.avro"))}
+
+	t.Run("head with the staged ID from another commit", func(t *testing.T) {
+		meta := withHead(t, snap(10, &built, "snap-10-0-bbbb.avro"))
+		landed, known := throttledCommitLanded(meta, true, MainBranch, staged)
+		assert.False(t, landed)
+		assert.False(t, known)
+	})
+
+	t.Run("refs-only head of a landed multi-snapshot commit", func(t *testing.T) {
+		first := int64(10)
+		second := snap(11, &first, "snap-11-0-aaaa.avro")
+		meta := withHead(t, second)
+		landed, known := throttledCommitLanded(meta, true, MainBranch, append(slices.Clone(staged), NewAddSnapshotUpdate(second)))
+		assert.False(t, landed, "the first staged snapshot is not loaded")
+		assert.False(t, known)
+	})
+
+	t.Run("full history holding only some staged snapshots", func(t *testing.T) {
+		first := int64(10)
+		second := snap(11, &first, "snap-11-0-aaaa.avro")
+		meta := withHead(t, second)
+		landed, known := throttledCommitLanded(meta, false, MainBranch, append(slices.Clone(staged), NewAddSnapshotUpdate(second)))
+		assert.False(t, landed)
+		assert.False(t, known, "a peer may have expired part of the landed commit")
+	})
+
+	t.Run("walk ends at a root that is not the base", func(t *testing.T) {
+		meta := withHead(t, snap(5, nil, "snap-5-0-cccc.avro"))
+		landed, known := throttledCommitLanded(meta, true, MainBranch, staged)
+		assert.False(t, landed)
+		assert.False(t, known, "the staged commit was built on a snapshot the walk never met")
+	})
+
+	t.Run("walk ends at a root when the commit had no base", func(t *testing.T) {
+		meta := withHead(t, snap(5, nil, "snap-5-0-cccc.avro"))
+		landed, known := throttledCommitLanded(meta, true, MainBranch, []Update{NewAddSnapshotUpdate(snap(10, nil, "snap-10-0-aaaa.avro"))})
+		assert.False(t, landed)
+		assert.True(t, known)
+	})
+}
+
+func TestSameCommitManifestList(t *testing.T) {
+	const dir = "mem://default/table-location/metadata/"
+	const list = dir + "snap-42-0-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro"
+	for _, tc := range []struct {
+		name, other string
+		want        bool
+	}{
+		{"same list", list, true},
+		{"rebuilt on a later attempt", dir + "snap-42-3-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro", true},
+		{"other commit", dir + "snap-42-0-1c7f8b4d-6d2f-4066-8e3c-7b2f1f2cad22.avro", false},
+		{"other snapshot ID", dir + "snap-43-0-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro", false},
+		{"other directory", "mem://other/metadata/snap-42-0-0b6e7a3c-5c1e-4f55-9d2b-6a1f0e1b9c11.avro", false},
+		{"not a manifest list name", dir + "list.avro", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, sameCommitManifestList(list, tc.other))
+		})
+	}
+}
+
 // baseCommitCatalog records the base location of each CommitTableFromBase call.
 type baseCommitCatalog struct {
 	flakyCatalog

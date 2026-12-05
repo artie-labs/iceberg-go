@@ -4683,6 +4683,7 @@ func (r *RestCatalogSuite) TestCommitTableClassifiesRejections() {
 		{http.StatusForbidden, "ForbiddenException", []error{rest.ErrForbidden, rest.ErrRESTError}, true},
 		{http.StatusNotFound, "NoSuchTableException", []error{catalog.ErrNoSuchTable}, true},
 		{http.StatusConflict, "CommitFailedException", []error{table.ErrCommitFailed, rest.ErrRESTError}, false},
+		{http.StatusTooManyRequests, "RateLimitedException", []error{table.ErrCommitThrottled, rest.ErrRESTError}, false},
 		{http.StatusInternalServerError, "CommitStateUnknownException", []error{rest.ErrCommitStateUnknown}, false},
 	} {
 		jsonBody, err := json.Marshal(map[string]any{
@@ -4716,6 +4717,47 @@ func (r *RestCatalogSuite) TestCommitTableClassifiesRejections() {
 			})
 		}
 	}
+}
+
+func (r *RestCatalogSuite) TestTransactionCommitThrottledStaysCommittable() {
+	ctx := r.T().Context()
+	const location = "s3://warehouse/db/tbl"
+	meta, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
+	r.Require().NoError(err)
+	response := map[string]any{"metadata-location": location + "/metadata/v1.metadata.json", "metadata": meta}
+
+	r.mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+		r.NoError(json.NewEncoder(w).Encode(response))
+	})
+	var posts atomic.Int32
+	r.mux.HandleFunc("POST /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+		if posts.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			r.NoError(json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"message": "slow down", "type": "RateLimitedException", "code": http.StatusTooManyRequests},
+			}))
+
+			return
+		}
+		r.NoError(json.NewEncoder(w).Encode(response))
+	})
+
+	cat, err := rest.NewCatalog(ctx, "rest", r.srv.URL, rest.WithOAuthToken(TestToken))
+	r.Require().NoError(err)
+	tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+	r.Require().NoError(err)
+
+	tx := tbl.NewTransaction()
+	r.Require().NoError(tx.SetProperties(map[string]string{"k": "v"}))
+
+	_, err = tx.Commit(ctx)
+	r.Require().Error(err)
+	r.ErrorIs(err, table.ErrCommitThrottled)
+	r.ErrorIs(err, rest.ErrRESTError)
+
+	_, err = tx.Commit(ctx)
+	r.Require().NoError(err)
+	r.EqualValues(2, posts.Load())
 }
 
 func (r *RestCatalogSuite) TestUpdateTableErrCommitStateUnknown() {
@@ -4761,6 +4803,16 @@ func (r *RestCatalogSuite) TestUpdateTableErrCommitStateUnknown() {
 				"%d should return ErrCommitStateUnknown, got: %v", code, err)
 		})
 	}
+
+	statusCode = http.StatusTooManyRequests
+	r.Run("429", func() {
+		_, err := cat.UpdateTable(context.Background(), table.Identifier{"db", "tbl"}, []table.Requirement{}, []table.Update{})
+		r.Require().Error(err)
+		r.ErrorIs(err, table.ErrCommitThrottled)
+		r.NotErrorIs(err, table.ErrCommitRejected)
+		r.ErrorIs(err, rest.ErrRESTError)
+		r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+	})
 }
 
 func (r *RestCatalogSuite) TestCommitTransactionSuccess() {
@@ -4947,6 +4999,18 @@ func (r *RestCatalogSuite) TestCommitTransactionErrCommitStateUnknown() {
 				"%d should return ErrCommitStateUnknown, got: %v", code, err)
 		})
 	}
+
+	statusCode = http.StatusTooManyRequests
+	r.Run("429", func() {
+		err := cat.CommitTransaction(context.Background(), []table.TableCommit{
+			{Identifier: table.Identifier{"db", "t1"}, Requirements: []table.Requirement{}, Updates: []table.Update{}},
+		})
+		r.Require().Error(err)
+		r.ErrorIs(err, table.ErrCommitThrottled)
+		r.NotErrorIs(err, table.ErrCommitRejected)
+		r.ErrorIs(err, rest.ErrRESTError)
+		r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+	})
 }
 
 // TestEndpointNegotiation drives a catalog against a server that advertises only

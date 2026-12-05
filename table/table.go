@@ -30,6 +30,7 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"path"
 	"runtime"
 	"slices"
 	"strings"
@@ -83,6 +84,31 @@ var ErrCommitFailed = errors.New("commit failed, refresh and try again")
 // are treated as conflicts.
 var ErrCommitRejected = errors.New("commit rejected")
 
+// ErrCommitThrottled means the catalog throttled the commit, for example a
+// REST 429, and may still have applied it. A later Transaction.Commit
+// refreshes and resumes, and returns ErrCommitLanded if the snapshot already
+// landed. Transaction.CleanupStagedFiles keeps the staged files. A multi-table
+// commit does not resume: it marks its transactions committed. It does not
+// match ErrCommitRejected. After a throttle, the transaction refuses to
+// stage more changes with an error that matches ErrCommitThrottled.
+//
+// If the refreshed table can't show whether the commit landed, for example
+// because it holds only its refs, Commit fails with an error that matches both
+// ErrCommitThrottled and ErrTransactionUnusable. The commit may have landed,
+// so do not rebuild the operation: reload the table with full snapshot
+// history and look for the snapshot ID of Transaction.StagedTable first.
+var ErrCommitThrottled = errors.New("commit throttled")
+
+// ErrCommitLanded means a throttled commit had already landed: the refreshed
+// table holds the snapshot this transaction staged. The transaction is
+// committed, so a later Commit fails and CleanupStagedFiles deletes nothing.
+// Do not rebuild the operation, which would apply it twice. It does not match
+// ErrTransactionUnusable.
+var ErrCommitLanded = errors.New("commit already landed")
+
+var errThrottledCommitLandingUnknown = errors.New(
+	"cannot tell from the refreshed snapshot history whether the throttled commit landed: do not rebuild it")
+
 // ErrTransactionUnusable means this transaction can't be committed again,
 // because after a refresh the commit fails a check that every later attempt
 // would fail too. An error can match both ErrTransactionUnusable and
@@ -102,7 +128,8 @@ var ErrCommitRejected = errors.New("commit rejected")
 // missing (ErrDataFilesMissing), when a RowDelta retry detects a duplicate
 // live data file path (ErrDuplicateDataFiles), or when a RowDelta deletion
 // vector's partition does not match its data file on the branch head
-// (ErrInvalidOperation).
+// (ErrInvalidOperation). An error that also matches ErrCommitThrottled means
+// the commit may have landed, so a new transaction could apply it twice.
 var ErrTransactionUnusable = errors.New("transaction cannot be committed again")
 
 // ErrWriteIORequired is returned by write paths when the table's file system
@@ -654,6 +681,11 @@ type commitOpts struct {
 	// before its first submission, as the next retry attempt would.
 	resumes int
 
+	// mayHaveLanded is set once an earlier Commit call of the same
+	// transaction was throttled. Its files may be referenced by a landed
+	// snapshot, so a failed call keeps them.
+	mayHaveLanded bool
+
 	replay *stagedReplay
 }
 
@@ -685,6 +717,10 @@ func withCommitPinnedRefs(refs map[string]struct{}) commitOption {
 
 func withCommitResume(resumes int) commitOption {
 	return func(o *commitOpts) { o.resumes = resumes }
+}
+
+func withCommitMayHaveLanded(mayHaveLanded bool) commitOption {
+	return func(o *commitOpts) { o.mayHaveLanded = mayHaveLanded }
 }
 
 func withCommitReplay(replay *stagedReplay) commitOption {
@@ -751,7 +787,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			landed = newMeta
 		}
 		primeCommittedManifestLists(t.manifestCache, landed, updates)
-		if !cleanupOrphans {
+		if !cleanupOrphans || (!committed && co.mayHaveLanded) {
 			return
 		}
 		remove := slices.Collect(maps.Keys(rebuiltLists))
@@ -851,8 +887,11 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// the new branch head so re-submission is not rejected
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
+			// A throttled commit that landed is found by its snapshot ID,
+			// which a refs-only load misses once a peer commits on top.
+			needHistory := co.replay.hasExpirationRecords() || co.mayHaveLanded
 			load := t.cat.LoadTable
-			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && co.replay.hasExpirationRecords() {
+			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && needHistory {
 				load = loader.LoadTableWithFullSnapshotHistory
 			}
 			fresh, refreshErr := load(retryCtx, slices.Clone(t.identifier))
@@ -862,6 +901,16 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			if t.metadata != nil && fresh.metadata != nil {
 				if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
 					return nil, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
+				}
+			}
+			if co.mayHaveLanded {
+				landed, known := throttledCommitLanded(fresh.metadata, fresh.snapshotHistoryRefsOnly, co.branch, updates)
+				if landed {
+					return nil, fmt.Errorf("%w: the throttled commit is in the refreshed table", ErrCommitLanded)
+				}
+				if !known {
+					return nil, fmt.Errorf("%w: %w: %w", ErrTransactionUnusable, ErrCommitThrottled,
+						errThrottledCommitLandingUnknown)
 				}
 			}
 			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
@@ -1007,6 +1056,13 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// Suppress orphan cleanup for the same reason: one of the orphaned
 		// manifest-list files may actually be the snapshot the catalog accepted.
 		// Rejected commits cannot reference these files, so cleanup is safe.
+		// A throttled commit may have landed, so it keeps them but stays
+		// resumable.
+		if errors.Is(err, ErrCommitThrottled) {
+			cleanupOrphans = false
+
+			return nil, err
+		}
 		if !errors.Is(err, ErrCommitFailed) {
 			if errors.Is(err, ErrCommitRejected) {
 				return nil, err
@@ -1848,4 +1904,96 @@ func newDecompressor(r io.Reader, codec string) (io.ReadCloser, error) {
 	default:
 		return nil, fmt.Errorf("unsupported metadata decompression codec: %s", codec)
 	}
+}
+
+// landedSnapshots reports whether meta holds every snapshot that updates add,
+// each with a manifest list written by the same commit.
+func landedSnapshots(meta Metadata, updates []Update) bool {
+	found := false
+	for _, u := range updates {
+		su, ok := u.(*addSnapshotUpdate)
+		if !ok {
+			continue
+		}
+		s := meta.SnapshotByID(su.Snapshot.SnapshotID)
+		if s == nil || !sameCommitManifestList(su.Snapshot.ManifestList, s.ManifestList) {
+			return false
+		}
+		found = true
+	}
+
+	return found
+}
+
+// throttledCommitLanded reports whether a throttled commit of updates is in
+// meta. known is false when meta can't tell: a refs-only meta that does not
+// show whether the commit landed below a later snapshot on branch, or a meta
+// that holds only some of the staged snapshots.
+func throttledCommitLanded(meta Metadata, refsOnly bool, branch string, updates []Update) (landed, known bool) {
+	if landedSnapshots(meta, updates) {
+		return true, true
+	}
+	added := make(map[int64]struct{})
+	var base *int64
+	for _, u := range updates {
+		if su, ok := u.(*addSnapshotUpdate); ok {
+			if len(added) == 0 {
+				base = su.Snapshot.ParentSnapshotID
+			}
+			added[su.Snapshot.SnapshotID] = struct{}{}
+		}
+	}
+	if len(added) == 0 {
+		return false, true
+	}
+	if !refsOnly {
+		// A peer may have expired part of a landed commit.
+		for id := range added {
+			if meta.SnapshotByID(id) != nil {
+				return false, false
+			}
+		}
+
+		return false, true
+	}
+	// If the commit landed on branch, a walk down from the head meets its
+	// snapshot before the snapshot it was built on.
+	var id *int64
+	if head := meta.SnapshotByName(branch); head != nil {
+		id = &head.SnapshotID
+	}
+	for id != nil {
+		if base != nil && *id == *base {
+			return false, true
+		}
+		s := meta.SnapshotByID(*id)
+		if _, ok := added[*id]; ok {
+			// Reached by a parent ID but not loaded: the commit landed. If it is
+			// loaded, landedSnapshots failed because another staged snapshot is
+			// not loaded or its manifest list is from another commit.
+			return s == nil, s == nil
+		}
+		if s == nil {
+			return false, false
+		}
+		id = s.ParentSnapshotID
+	}
+
+	return false, base == nil
+}
+
+// sameCommitManifestList reports whether two manifest lists
+// (snap-{snapshot ID}-{attempt}-{commit UUID}.avro) belong to the same
+// snapshot and commit, from any attempt.
+func sameCommitManifestList(a, b string) bool {
+	if a == b {
+		return true
+	}
+	dirA, nameA := path.Split(a)
+	dirB, nameB := path.Split(b)
+	partsA := strings.SplitN(nameA, "-", 4)
+	partsB := strings.SplitN(nameB, "-", 4)
+
+	return dirA == dirB && len(partsA) == 4 && len(partsB) == 4 && partsA[0] == "snap" &&
+		partsB[0] == "snap" && partsA[1] == partsB[1] && partsA[3] == partsB[3]
 }
