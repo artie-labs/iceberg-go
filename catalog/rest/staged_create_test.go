@@ -91,12 +91,31 @@ func TestStageCreateTableDefersPublication(t *testing.T) {
 	{
 		// Additional updates are visible locally but are not committed by staging.
 		staged, commit, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "tbl"}, schema,
-			catalog.WithStagedUpdates(table.NewSetPropertiesUpdate(iceberg.Properties{"source": "router"})))
+			catalog.WithStagedUpdates(
+				table.NewSetCurrentSchemaUpdate(-1),
+				table.NewSetDefaultSpecUpdate(-1),
+				table.NewSetDefaultSortOrderUpdate(-1),
+				table.NewSetPropertiesUpdate(iceberg.Properties{"source": "router"})))
 		require.NoError(t, err)
 		assert.Equal(t, "router", staged.Properties()["source"])
 		assert.Equal(t, 2, creates)
 		assert.Equal(t, 1, commits)
 		assert.Equal(t, table.NewSetPropertiesUpdate(iceberg.Properties{"source": "router"}), commit.Updates[len(commit.Updates)-1])
+	}
+	{
+		// Applying an add-sort-order locally must not rewrite its commit payload ID.
+		order, err := table.NewSortOrder(99, []table.SortField{{SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortDESC, NullOrder: table.NullsLast}})
+		require.NoError(t, err)
+		update := table.NewAddSortOrderUpdate(&order)
+		before, err := json.Marshal(update)
+		require.NoError(t, err)
+		staged, commit, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "tbl"}, schema,
+			catalog.WithStagedUpdates(update, table.NewSetDefaultSortOrderUpdate(-1)))
+		require.NoError(t, err)
+		after, err := json.Marshal(commit.Updates[len(commit.Updates)-2])
+		require.NoError(t, err)
+		assert.JSONEq(t, string(before), string(after))
+		assert.NotEqual(t, 99, staged.SortOrder().OrderID())
 	}
 }
 

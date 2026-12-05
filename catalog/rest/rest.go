@@ -1834,7 +1834,18 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		updates := stagedCreateUpdates(ret.Metadata, cfg.StagedUpdates)
 		commit = table.TableCommit{Identifier: slices.Clone(identifier), Requirements: table.RequirementsForCreateTable(updates), Updates: updates}
 		if len(cfg.StagedUpdates) > 0 {
-			ret.Metadata, err = table.UpdateTableMetadata(ret.Metadata, cfg.StagedUpdates, "")
+			// Apply the same sequence the server will receive, including the derived
+			// add-* updates needed by -1 references. Decode a separate copy because
+			// applying updates can assign IDs into their payloads.
+			encoded, err := json.Marshal(updates)
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
+			var localUpdates table.Updates
+			if err := json.Unmarshal(encoded, &localUpdates); err != nil {
+				return nil, table.TableCommit{}, err
+			}
+			ret.Metadata, err = table.UpdateTableMetadata(ret.Metadata, localUpdates, "")
 			if err != nil {
 				return nil, table.TableCommit{}, err
 			}
