@@ -81,12 +81,14 @@ func TestScanNotEqualTruncatedStringBounds(t *testing.T) {
 				if col == "s" {
 					return iceberg.NotEqualTo(iceberg.Reference(col), v)
 				}
+
 				return iceberg.NotEqualTo(iceberg.Reference(col), binVal(v))
 			}
 			litIn := func() iceberg.BooleanExpression {
 				if col == "s" {
 					return iceberg.NotIn(iceberg.Reference(col), v)
 				}
+
 				return iceberg.NotIn(iceberg.Reference(col), binVal(v))
 			}
 			var want []int64
