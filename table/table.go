@@ -1576,7 +1576,7 @@ func WithUnordered() ScanOption {
 }
 
 // WithPooledBuffers makes the scan decode into buffers that are reused after
-// a batch is released, which lowers GC work and peak memory. A released
+// a batch is released, which lowers GC work and can lower peak memory. A released
 // batch's memory is then rewritten by later batches: do not keep values that
 // point into a batch, such as strings from [array.String.Value], after
 // calling Release. It replaces the allocator set on the context.

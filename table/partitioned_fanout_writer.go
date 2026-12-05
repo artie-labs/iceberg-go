@@ -103,9 +103,14 @@ func partitionRecordsEqual(left, right partitionRecord) bool {
 	return true
 }
 
+// clonePartitionValue copies values that can point into an Arrow buffer, which
+// may be reused after the batch is released.
 func clonePartitionValue(value any) any {
-	if bytes, ok := value.([]byte); ok {
-		return slices.Clone(bytes)
+	switch v := value.(type) {
+	case []byte:
+		return slices.Clone(v)
+	case string:
+		return strings.Clone(v)
 	}
 
 	return value
@@ -755,8 +760,8 @@ type partitionMapNode struct {
 	// partitionCount is maintained by the root node for the current batch and
 	// sizes the single result slice returned by collectPartitions.
 	partitionCount int
-	// strs, on the root node, owns copies of string keys: a key can point
-	// into a batch's buffer, which may be reused after Release.
+	// strs, on the root node, owns copies of string partition values, which
+	// outlive the batch. Map keys need no copy: the map is built per batch.
 	strs stringArena
 }
 
@@ -877,9 +882,6 @@ func (n *partitionMapNode) getOrCreateKeys(keys []partitionKey, fieldInfo []part
 		val, ok := node.keyChild(key)
 		if !ok {
 			newNode := newPartitionMapNode()
-			if key.kind == partitionKeyString {
-				key.s = n.strs.own(key.s)
-			}
 			node.setKeyChild(*key, newNode)
 			node = newNode
 		} else {
