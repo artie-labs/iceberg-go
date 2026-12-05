@@ -1,0 +1,93 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package rest_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/catalog/rest"
+	"github.com/artie-labs/iceberg-go/table"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestStageCreateTableDefersPublication(t *testing.T) {
+	location := "file://" + t.TempDir()
+	metadata := strings.ReplaceAll(tableMetadataV1JSON(""), "s3://warehouse/db/tbl", location)
+	var creates, commits int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/config":
+			_, _ = w.Write([]byte(`{"overrides":{}}`))
+		case "/v1/namespaces/db/tables":
+			creates++
+			var request map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+			assert.Equal(t, true, request["stage-create"])
+			assert.Equal(t, "tbl", request["name"])
+			// Staged tables need not have a metadata file yet.
+			_, _ = w.Write([]byte(`{"metadata":` + metadata + `}`))
+		case "/v1/namespaces/db/tables/tbl":
+			commits++
+			var request struct {
+				Requirements []map[string]any `json:"requirements"`
+				Updates      []map[string]any `json:"updates"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+			assert.Equal(t, []map[string]any{{"type": "assert-create"}}, request.Requirements)
+			assert.NotEmpty(t, request.Updates)
+			_, _ = w.Write([]byte(`{"metadata-location":"` + location + `/metadata.json","metadata":` + metadata + `}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
+	require.NoError(t, err)
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	{
+		staged, commit, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "tbl"}, schema)
+		require.NoError(t, err)
+		assert.Equal(t, 1, creates)
+		assert.Zero(t, commits)
+		assert.Equal(t, location, staged.Location())
+		assert.Empty(t, staged.MetadataLocation())
+		_, err = staged.FS(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, []table.Requirement{table.AssertCreate()}, commit.Requirements)
+		_, _, err = client.CommitTable(t.Context(), commit.Identifier, commit.Requirements, commit.Updates)
+		require.NoError(t, err)
+		assert.Equal(t, 1, commits)
+	}
+	{
+		// Additional updates are visible locally but are not committed by staging.
+		staged, commit, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "tbl"}, schema,
+			catalog.WithStagedUpdates(table.NewSetPropertiesUpdate(iceberg.Properties{"source": "router"})))
+		require.NoError(t, err)
+		assert.Equal(t, "router", staged.Properties()["source"])
+		assert.Equal(t, 2, creates)
+		assert.Equal(t, 1, commits)
+		assert.Equal(t, table.NewSetPropertiesUpdate(iceberg.Properties{"source": "router"}), commit.Updates[len(commit.Updates)-1])
+	}
+}
