@@ -1698,6 +1698,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 		numWorkers := min(concurrency, len(tasks))
 		records := make(chan enumeratedRecord, numWorkers)
 		window := newTaskWindow(numWorkers)
+		eqRelease := newEqualityDeleteTaskRelease(eqLoader, tasks)
 
 		var wg sync.WaitGroup
 		wg.Add(numWorkers)
@@ -1726,6 +1727,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 							return
 						}
+						eqRelease.finish(task.Index)
 					}
 				}
 			}()
@@ -1740,6 +1742,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 			close(taskChan)
 
 			wg.Wait()
+			eqRelease.finishRest()
 			close(records)
 		}()
 

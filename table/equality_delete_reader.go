@@ -439,6 +439,8 @@ type equalityDeleteFileSet struct {
 	id       int
 	groupKey string
 	*equalityDeleteSet
+	// comboKeys are the lazy loader's combinations that contain this set.
+	comboKeys []any
 }
 
 func newEqualityDeleteFileSet(id int, deleteSet *equalityDeleteSet) *equalityDeleteFileSet {
@@ -621,6 +623,8 @@ type lazyEqualityDeleteLoader struct {
 	files        map[string]*lazyEqualityDeleteFile
 	singleFile   *lazyEqualityDeleteFile
 	combinations sync.Map
+	// mu guards the files' set and refs, and the sets' comboKeys.
+	mu sync.Mutex
 }
 
 type lazyEqualityDeleteFile struct {
@@ -631,9 +635,16 @@ type lazyEqualityDeleteFile struct {
 
 	once   sync.Once
 	loaded atomic.Bool
-	set    *equalityDeleteFileSet
-	err    error
+	// refs counts the task references that are not done. At zero the loader
+	// drops the set and the combinations that contain it. It sits in the
+	// padding after loaded, so the struct stays in its size class.
+	refs int32
+	set  *equalityDeleteFileSet
+	err  error
 }
+
+var errEqualityDeleteLoaderReleased = fmt.Errorf(
+	"%w: equality delete file already released", ErrInvalidOperation)
 
 type lazyEqualityDeleteCombination struct {
 	once sync.Once
@@ -660,6 +671,8 @@ func newLazyEqualityDeleteLoader(
 		for _, dataFile := range task.EqualityDeleteFiles {
 			if loader.files == nil && firstFile != nil &&
 				firstFile.hasPointerIdentity && dataFile == firstFile.dataFile {
+				firstFile.refs++
+
 				continue
 			}
 			if dataFile.ContentType() != iceberg.EntryContentEqDeletes {
@@ -679,6 +692,7 @@ func newLazyEqualityDeleteLoader(
 						dataFile:           dataFile,
 						fieldIDs:           fieldIDs,
 						hasPointerIdentity: dataFileHasPointerIdentity(dataFile),
+						refs:               1,
 					}
 
 					continue
@@ -689,6 +703,7 @@ func newLazyEqualityDeleteLoader(
 					); err != nil {
 						return nil, err
 					}
+					firstFile.refs++
 
 					continue
 				}
@@ -702,6 +717,7 @@ func newLazyEqualityDeleteLoader(
 				); err != nil {
 					return nil, err
 				}
+				file.refs++
 
 				continue
 			}
@@ -716,6 +732,7 @@ func newLazyEqualityDeleteLoader(
 				dataFile:           dataFile,
 				fieldIDs:           fieldIDs,
 				hasPointerIdentity: dataFileHasPointerIdentity(dataFile),
+				refs:               1,
 			}
 		}
 	}
@@ -729,6 +746,83 @@ func newLazyEqualityDeleteLoader(
 	}
 
 	return loader, nil
+}
+
+// done drops a finished task's references to its delete files, resolved the
+// same way load resolves them. After a file's last reference the loader drops
+// its set and the combinations that contain it; tasks still running keep the
+// sets they hold.
+func (l *lazyEqualityDeleteLoader) done(task FileScanTask) {
+	if l == nil || len(task.EqualityDeleteFiles) == 0 {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(task.EqualityDeleteFiles) == 1 {
+		if file := l.singleFile; file != nil && file.hasPointerIdentity && task.EqualityDeleteFiles[0] == file.dataFile {
+			l.dropRef(file)
+
+			return
+		}
+	}
+	for _, dataFile := range task.EqualityDeleteFiles {
+		if dataFile.ContentType() != iceberg.EntryContentEqDeletes {
+			continue
+		}
+		if file, ok := l.files[dataFile.FilePath()]; ok {
+			l.dropRef(file)
+		}
+	}
+}
+
+// equalityDeleteTaskRelease calls done once for each task of a scan: when the
+// task finishes, or in finishRest for tasks that a stopped scan did not finish.
+type equalityDeleteTaskRelease struct {
+	loader   *lazyEqualityDeleteLoader
+	tasks    []FileScanTask
+	finished []bool
+}
+
+// newEqualityDeleteTaskRelease returns nil, which does nothing, for a nil
+// loader. finish and finishRest must not run concurrently for the same index.
+func newEqualityDeleteTaskRelease(loader *lazyEqualityDeleteLoader, tasks []FileScanTask) *equalityDeleteTaskRelease {
+	if loader == nil {
+		return nil
+	}
+
+	return &equalityDeleteTaskRelease{loader: loader, tasks: tasks, finished: make([]bool, len(tasks))}
+}
+
+func (r *equalityDeleteTaskRelease) finish(i int) {
+	if r == nil || r.finished[i] {
+		return
+	}
+	r.finished[i] = true
+	r.loader.done(r.tasks[i])
+}
+
+// finishRest must run after every worker has stopped.
+func (r *equalityDeleteTaskRelease) finishRest() {
+	if r == nil {
+		return
+	}
+	for i := range r.tasks {
+		r.finish(i)
+	}
+}
+
+// dropRef must be called with l.mu held.
+func (l *lazyEqualityDeleteLoader) dropRef(file *lazyEqualityDeleteFile) {
+	file.refs--
+	if file.refs != 0 || file.set == nil {
+		return
+	}
+
+	for _, key := range file.set.comboKeys {
+		l.combinations.Delete(key)
+	}
+	file.set = nil
 }
 
 func (l *lazyEqualityDeleteLoader) needsSchemaHistory() bool {
@@ -760,6 +854,12 @@ func (l *lazyEqualityDeleteLoader) addFieldIDs(idset set[int]) {
 }
 
 func (l *lazyEqualityDeleteLoader) loadFile(ctx context.Context, file *lazyEqualityDeleteFile) (*equalityDeleteFileSet, error) {
+	l.mu.Lock()
+	released := file.refs <= 0
+	l.mu.Unlock()
+	if released {
+		return nil, fmt.Errorf("%w: %s", errEqualityDeleteLoaderReleased, file.dataFile.FilePath())
+	}
 	file.once.Do(func() {
 		defer file.loaded.Store(true)
 		deleteSchema := l.tableSchema
@@ -774,10 +874,25 @@ func (l *lazyEqualityDeleteLoader) loadFile(ctx context.Context, file *lazyEqual
 			return
 		}
 
-		file.set = newEqualityDeleteFileSet(file.id, deleteSet)
+		fileSet := newEqualityDeleteFileSet(file.id, deleteSet)
+		l.mu.Lock()
+		if file.refs > 0 {
+			file.set = fileSet
+		}
+		l.mu.Unlock()
 	})
+	if file.err != nil {
+		return nil, file.err
+	}
 
-	return file.set, file.err
+	l.mu.Lock()
+	fileSet := file.set
+	l.mu.Unlock()
+	if fileSet == nil {
+		return nil, fmt.Errorf("%w: %s", errEqualityDeleteLoaderReleased, file.dataFile.FilePath())
+	}
+
+	return fileSet, nil
 }
 
 func (l *lazyEqualityDeleteLoader) combine(files []*equalityDeleteFileSet) *equalityDeleteSet {
@@ -796,7 +911,15 @@ func (l *lazyEqualityDeleteLoader) combine(files []*equalityDeleteFileSet) *equa
 	}
 	entryValue, ok := l.combinations.Load(key)
 	if !ok {
-		entryValue, _ = l.combinations.LoadOrStore(key, &lazyEqualityDeleteCombination{})
+		var loaded bool
+		entryValue, loaded = l.combinations.LoadOrStore(key, &lazyEqualityDeleteCombination{})
+		if !loaded {
+			l.mu.Lock()
+			for _, file := range files {
+				file.comboKeys = append(file.comboKeys, key)
+			}
+			l.mu.Unlock()
+		}
 	}
 	entry := entryValue.(*lazyEqualityDeleteCombination)
 	entry.once.Do(func() {
