@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -102,9 +103,14 @@ func partitionRecordsEqual(left, right partitionRecord) bool {
 	return true
 }
 
+// clonePartitionValue copies values that can point into an Arrow buffer, which
+// may be reused after the batch is released.
 func clonePartitionValue(value any) any {
-	if bytes, ok := value.([]byte); ok {
-		return slices.Clone(bytes)
+	switch v := value.(type) {
+	case []byte:
+		return slices.Clone(v)
+	case string:
+		return strings.Clone(v)
 	}
 
 	return value
@@ -754,6 +760,26 @@ type partitionMapNode struct {
 	// partitionCount is maintained by the root node for the current batch and
 	// sizes the single result slice returned by collectPartitions.
 	partitionCount int
+	// strs, on the root node, owns copies of string partition values, which
+	// outlive the batch. Map keys need no copy: the map is built per batch.
+	strs stringArena
+}
+
+// stringArena copies strings into shared chunks, so owning many short keys
+// costs one allocation per chunk instead of one per key.
+type stringArena struct{ buf []byte }
+
+func (a *stringArena) own(s string) string {
+	if s == "" {
+		return ""
+	}
+	if cap(a.buf)-len(a.buf) < len(s) {
+		a.buf = make([]byte, 0, max(4096, len(s)))
+	}
+	start := len(a.buf)
+	a.buf = append(a.buf, s...)
+
+	return unsafe.String(&a.buf[start], len(s))
 }
 
 func newPartitionMapNode() *partitionMapNode {
@@ -874,12 +900,14 @@ func (n *partitionMapNode) getOrCreateKeys(keys []partitionKey, fieldInfo []part
 	// First time seeing this partition: box and copy the values so they don't get overwritten.
 	partitionValues := make(map[int]any, len(keys))
 	partRecCopy := make(partitionRecord, len(keys))
-	for i, key := range keys {
+	for i := range keys {
+		key := &keys[i]
 		var value any
 		switch key.kind {
 		case partitionKeyInt:
 			value = fieldInfo[i].keys.box(key.i)
 		case partitionKeyString:
+			key.s = n.strs.own(key.s)
 			value = key.s
 		default:
 			value = clonePartitionValue(key.v)
