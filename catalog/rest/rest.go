@@ -1384,6 +1384,19 @@ func (r *Catalog) checkValidNamespace(ident table.Identifier) error {
 	return nil
 }
 
+// tableIOLocation uses the table directory when a staged table has no metadata file.
+// Keep an absent location empty so the IO registry can use its warehouse fallback.
+func tableIOLocation(metadata table.Metadata, metadataLocation string) string {
+	if metadataLocation != "" {
+		return metadataLocation
+	}
+	if location := strings.TrimRight(metadata.Location(), "/"); location != "" {
+		return location + "/"
+	}
+
+	return ""
+}
+
 func (r *Catalog) tableFromResponse(
 	_ context.Context,
 	identifier []string,
@@ -1400,22 +1413,23 @@ func (r *Catalog) tableFromResponse(
 	if err != nil {
 		return nil, err
 	}
+	ioLocation := tableIOLocation(metadata, loc)
 	var fsF func(context.Context) (iceio.IO, error)
 	if credsVended {
 		refresher := &vendedCredentialRefresher{
 			mu:         semaphore.NewWeighted(1),
 			identifier: identifier,
 			ioRegistry: r.ioRegistry,
-			location:   loc,
+			location:   ioLocation,
 			props:      config,
 			vended:     vended,
 			fetchCreds: func(ctx context.Context, ident []string) (iceberg.Properties, error) {
-				return r.fetchTableCreds(ctx, ident, loc)
+				return r.fetchTableCreds(ctx, ident, ioLocation)
 			},
 		}
 		fsF = refresher.loadFS
 	} else {
-		fsF = loadRegistryFSFunc(r.ioRegistry, config, loc)
+		fsF = loadRegistryFSFunc(r.ioRegistry, config, ioLocation)
 	}
 
 	loadFS := fsF
@@ -1534,7 +1548,8 @@ func (r *Catalog) fetchTableCreds(ctx context.Context, ident []string, location 
 // metadata.Properties() into table.WithSavedConfig().
 func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table) (*table.Table, error) {
 	metadataLoc := tbl.MetadataLocation()
-	resp, err := r.fetchTableCreds(ctx, tbl.Identifier(), metadataLoc)
+	ioLocation := tableIOLocation(tbl.Metadata(), metadataLoc)
+	resp, err := r.fetchTableCreds(ctx, tbl.Identifier(), ioLocation)
 	if err != nil {
 		return nil, err
 	}
@@ -1548,7 +1563,7 @@ func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table)
 	config := maps.Clone(r.props)
 	maps.Copy(config, tbl.SavedConfig())
 	scanCfg := maps.Clone(config)
-	mergeVendedCredentials(config, resp, metadataLoc)
+	mergeVendedCredentials(config, resp, ioLocation)
 
 	opts := []table.Option{
 		table.WithSavedConfig(tbl.SavedConfig()),
@@ -1729,13 +1744,28 @@ func (r *Catalog) functionIdentifierPath(ident table.Identifier) (identifierPath
 }
 
 func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
+	created, _, err := r.createTable(ctx, identifier, schema, false, opts...)
+
+	return created, err
+}
+
+// StageCreateTable allocates a new table without publishing it. The returned commit
+// creates it atomically through CommitTable or CommitTransaction. Later table changes
+// must be appended to that commit, not committed through the returned Table.
+// Discarding the commit leaves the table invisible, with
+// any staged files left for orphan cleanup. The server must honor stage-create.
+func (r *Catalog) StageCreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, table.TableCommit, error) {
+	return r.createTable(ctx, identifier, schema, true, opts...)
+}
+
+func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, stageOnly bool, opts ...catalog.CreateTableOpt) (*table.Table, table.TableCommit, error) {
 	if err := r.endpoints.check(endpointCreateTable); err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
 	identPath, err := r.tableIdentifierPath(identifier)
 	if err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
 	// Resolve the reporter before the create POST mutates the server: it is
@@ -1745,7 +1775,7 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	// caches this for that tableFromResponse call. Resolved from the
 	// client-supplied properties only (see the reporterProps field).
 	if _, err := r.reporter.Get(r.reporterProps); err != nil {
-		return nil, fmt.Errorf("failed to initialize metrics reporter: %w", err)
+		return nil, table.TableCommit{}, fmt.Errorf("failed to initialize metrics reporter: %w", err)
 	}
 
 	cfg := catalog.NewCreateTableCfg()
@@ -1761,17 +1791,20 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 		// the schema in this request before encoding the payload, since ordinary
 		// PartitionSpec JSON must remain lenient for historical metadata.
 		if _, err := cfg.PartitionSpec.BindToSchema(schema, nil, nil); err != nil {
-			return nil, err
+			return nil, table.TableCommit{}, err
 		}
 	}
 
-	stagedCreate := len(cfg.StagedUpdates) > 0
+	stagedCreate := stageOnly
+	if len(cfg.StagedUpdates) > 0 {
+		stagedCreate = true
+	}
 	if stagedCreate {
 		// Phase two runs after the server has created the staged table. Check
 		// that its updates can be encoded now, before the first POST can leave an
 		// orphaned staged table on a local serialization error.
 		if _, err := json.Marshal(cfg.StagedUpdates); err != nil {
-			return nil, fmt.Errorf("failed to encode staged create updates: %w", err)
+			return nil, table.TableCommit{}, fmt.Errorf("failed to encode staged create updates: %w", err)
 		}
 	}
 
@@ -1787,19 +1820,40 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 
 	path, err := identPath.namespaceReqPath(endpointCreateTable)
 	if err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
 	ret, err := doPost[createTableRequest, loadTableResponse](ctx, r.baseURI, path, payload,
 		r.cl, map[int]error{http.StatusNotFound: catalog.ErrNoSuchNamespace, http.StatusConflict: catalog.ErrTableAlreadyExists}, r.mutationHeaders())
 	if err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
-	if stagedCreate {
+	var commit table.TableCommit
+	if stageOnly {
+		updates := stagedCreateUpdates(ret.Metadata, cfg.StagedUpdates)
+		commit = table.TableCommit{Identifier: slices.Clone(identifier), Requirements: table.RequirementsForCreateTable(updates), Updates: updates}
+		if len(cfg.StagedUpdates) > 0 {
+			// Apply the same sequence the server will receive, including the derived
+			// add-* updates needed by -1 references. Decode a separate copy because
+			// applying updates can assign IDs into their payloads.
+			encoded, err := json.Marshal(updates)
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
+			var localUpdates table.Updates
+			if err := json.Unmarshal(encoded, &localUpdates); err != nil {
+				return nil, table.TableCommit{}, err
+			}
+			ret.Metadata, err = table.UpdateTableMetadata(ret.Metadata, localUpdates, "")
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
+		}
+	} else if stagedCreate {
 		meta, metaLoc, err := r.commitStagedCreate(ctx, identifier, ret.Metadata, cfg.StagedUpdates)
 		if err != nil {
-			return nil, err
+			return nil, table.TableCommit{}, err
 		}
 		ret.Metadata = meta
 		ret.MetadataLoc = metaLoc
@@ -1808,10 +1862,13 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
-	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
+	created, err := r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
+
+	return created, commit, err
 }
 
 // commitStagedCreate performs the second phase of a staged table
@@ -1824,6 +1881,12 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 // If phase 2 fails, the server is left with an orphaned staged table
 // (no automatic rollback).
 func (r *Catalog) commitStagedCreate(ctx context.Context, identifier table.Identifier, meta table.Metadata, stagedUpdates []table.Update) (table.Metadata, string, error) {
+	updates := stagedCreateUpdates(meta, stagedUpdates)
+
+	return r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
+}
+
+func stagedCreateUpdates(meta table.Metadata, stagedUpdates []table.Update) []table.Update {
 	// Build updates from server-returned metadata, mirroring Java's
 	// RESTSessionCatalog.createChanges.
 	updates := make([]table.Update, 0, len(stagedUpdates)+10)
@@ -1860,7 +1923,7 @@ func (r *Catalog) commitStagedCreate(ctx context.Context, identifier table.Ident
 	// Append user-provided staged updates at the end.
 	updates = append(updates, stagedUpdates...)
 
-	return r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
+	return updates
 }
 
 func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
@@ -2038,8 +2101,9 @@ func (r *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
 	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
 }
@@ -2106,8 +2170,9 @@ func (r *Catalog) loadTableWithMode(ctx context.Context, identifier table.Identi
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
 	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved),
 		table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)),
