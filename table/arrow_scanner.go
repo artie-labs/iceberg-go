@@ -2117,8 +2117,9 @@ func addCarrierLeafIDs(requested, physical iceberg.NestedField, ids set[int]) {
 	case *iceberg.StructType:
 		if req, ok := requested.Type.(*iceberg.StructType); ok {
 			matched := false
-			for _, child := range req.FieldList {
-				for _, physicalChild := range typ.FieldList {
+			physicalChildren := typ.Fields()
+			for _, child := range req.Fields() {
+				for _, physicalChild := range physicalChildren {
 					if child.ID == physicalChild.ID {
 						addCarrierLeafIDs(child, physicalChild, ids)
 						matched = true
@@ -2129,8 +2130,8 @@ func addCarrierLeafIDs(requested, physical iceberg.NestedField, ids set[int]) {
 				return
 			}
 		}
-		if len(typ.FieldList) > 0 {
-			fallbackLeafIDs(typ.FieldList, ids)
+		if typ.NumFields() > 0 {
+			fallbackLeafIDs(typ.Fields(), ids)
 		}
 	case *iceberg.ListType:
 		if req, ok := requested.Type.(*iceberg.ListType); ok {

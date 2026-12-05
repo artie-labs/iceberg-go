@@ -213,7 +213,7 @@ func TestPartitionTypeToAvroSchemaDuplicateNamedTypes(t *testing.T) {
 		},
 		{
 			"two decimal fields different precision",
-			&StructType{FieldList: []NestedField{
+			&StructType{fields: []NestedField{
 				{ID: 1, Name: "a", Type: DecimalType{precision: 10, scale: 2}, Required: false},
 				{ID: 2, Name: "b", Type: DecimalType{precision: 12, scale: 2}, Required: false},
 			}},
