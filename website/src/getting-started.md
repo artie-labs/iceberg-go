@@ -25,14 +25,14 @@ on each run and removes them when it exits.
 
 ## Install
 
-This walkthrough uses Iceberg Go v0.7.0 and requires Go 1.25.9 or later.
+This walkthrough uses Iceberg Go v0.8.4 and requires Go 1.26.3 or later.
 Create a new directory and run:
 
 ```sh
 go mod init iceberg-go-tutorial
-go get github.com/apache/iceberg-go@v0.7.0 \
-  github.com/apache/arrow-go/v18@v18.8.0 \
-  github.com/uptrace/bun/driver/sqliteshim@v1.2.18
+go get github.com/artie-labs/iceberg-go@v0.8.4 \
+  github.com/apache/arrow-go/v18@v18.9.0 \
+  github.com/uptrace/bun/driver/sqliteshim@v1.3.0
 ```
 
 ## Create, write, and read a table
@@ -54,9 +54,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/catalog"
-	_ "github.com/apache/iceberg-go/catalog/sql"
+	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/catalog"
+	_ "github.com/artie-labs/iceberg-go/catalog/sql"
 	"github.com/uptrace/bun/driver/sqliteshim"
 )
 
