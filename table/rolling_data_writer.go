@@ -124,16 +124,10 @@ type writerFactory struct {
 	partitionIDCounter atomic.Int64
 	mu                 sync.Mutex
 
-<<<<<<< HEAD
 	// created holds every writer getOrCreateRollingDataWriter made and did
 	// not evict cleanly, guarded by mu. A writer whose stream fails leaves
 	// writers, but closeAll and abortAll still join it and only closeAll
 	// reads its error.
-=======
-	// created holds every writer getOrCreateRollingDataWriter made, guarded by
-	// mu. A writer whose stream fails leaves writers, but closeAll and
-	// abortAll still join it and only closeAll reads its error.
->>>>>>> 78103238 (fix(table): report the error from a rolling writer that left the factory (apache/iceberg-go#2672))
 	created []*RollingDataWriter
 }
 
@@ -566,15 +560,6 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 			w.created = slices.DeleteFunc(w.created, func(c *RollingDataWriter) bool { return c == victim })
 		}
 	}
-<<<<<<< HEAD
-=======
-
-	writer := w.newRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec)
-	w.writers.Store(key, writer)
-	w.created = append(w.created, writer)
-
-	return writer, nil
->>>>>>> 78103238 (fix(table): report the error from a rolling writer that left the factory (apache/iceberg-go#2672))
 }
 
 // leastRecentlyUsed marks and returns the open writer used longest ago, or
