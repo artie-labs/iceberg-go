@@ -21,11 +21,13 @@ import (
 	"math/bits"
 	"sync"
 	"unsafe"
+
+	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
 // scanBufferPool is shared by every scan with [WithPooledBuffers], so buffers
 // freed by one scan are reused by the next.
-var scanBufferPool = &bufferPool{}
+var scanBufferPool memory.Allocator = &bufferPool{}
 
 // bufferPool is an Arrow allocator that reuses freed buffers, grouped by
 // power-of-two size. It hands out zeroed memory, as Go's allocator does.
@@ -51,6 +53,8 @@ func (p *bufferPool) Allocate(size int) []byte {
 	return make([]byte, 1<<c)[:size:size]
 }
 
+// Free must get back a slice from Allocate or Reallocate, unchanged: it
+// widens the slice to its size class. arrow-go's Buffer does this.
 func (p *bufferPool) Free(b []byte) {
 	if cap(b) == 0 {
 		return
@@ -61,6 +65,14 @@ func (p *bufferPool) Free(b []byte) {
 }
 
 func (p *bufferPool) Reallocate(size int, b []byte) []byte {
+	if cap(b) > 0 && size > 0 && sizeClass(size) == sizeClass(cap(b)) {
+		nb := unsafe.Slice(&b[:1][0], 1<<sizeClass(size))[:size:size]
+		if size > len(b) {
+			clear(nb[len(b):])
+		}
+
+		return nb
+	}
 	nb := p.Allocate(size)
 	copy(nb, b)
 	p.Free(b)

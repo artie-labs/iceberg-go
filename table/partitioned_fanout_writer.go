@@ -840,7 +840,8 @@ func (n *partitionMapNode) setKeyChild(key partitionKey, child any) {
 	case partitionKeyInt:
 		n.setChild(key.i, child)
 	case partitionKeyString:
-		n.setChild(key.s, child)
+		// The key may point into a batch's buffer, which can be reused after Release.
+		n.setChild(strings.Clone(key.s), child)
 	default:
 		n.setChild(key.v, child)
 	}
@@ -880,7 +881,7 @@ func (n *partitionMapNode) getOrCreateKeys(keys []partitionKey, fieldInfo []part
 		case partitionKeyInt:
 			value = fieldInfo[i].keys.box(key.i)
 		case partitionKeyString:
-			value = key.s
+			value = strings.Clone(key.s)
 		default:
 			value = clonePartitionValue(key.v)
 		}

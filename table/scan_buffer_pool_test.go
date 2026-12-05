@@ -21,15 +21,50 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/require"
 )
+
+// poisonOnFree counts allocations and overwrites buffers when they are freed,
+// so a read after Release returns garbage instead of the old values.
+type poisonOnFree struct {
+	under  memory.Allocator
+	allocs atomic.Int64
+}
+
+func (p *poisonOnFree) Allocate(n int) []byte {
+	p.allocs.Add(1)
+
+	return p.under.Allocate(n)
+}
+
+func (p *poisonOnFree) Reallocate(n int, b []byte) []byte {
+	nb := p.Allocate(n)
+	copy(nb, b)
+	p.Free(b)
+
+	return nb
+}
+
+func (p *poisonOnFree) Free(b []byte) {
+	for i := range b {
+		b[i] = 0xAB
+	}
+	p.under.Free(b)
+}
 
 func TestScanWithPooledBuffers(t *testing.T) {
 	const files, rowsPerFile = 8, 256
 	tbl, tasks := newReorderScanFixture(t, filepath.ToSlash(t.TempDir()), files, rowsPerFile, &reorderGateIO{})
+
+	pool := &poisonOnFree{under: &bufferPool{}}
+	prev := scanBufferPool
+	scanBufferPool = pool
+	t.Cleanup(func() { scanBufferPool = prev })
 
 	scanIDs := func(opts ...ScanOption) []int64 {
 		_, records, err := tbl.Scan(append(opts, WithMaxConcurrency(4), WithArrowBatchSize(64))...).ReadTasks(context.Background(), tasks)
@@ -46,16 +81,18 @@ func TestScanWithPooledBuffers(t *testing.T) {
 
 	want := scanIDs()
 	require.Len(t, want, files*rowsPerFile)
-	// Repeat so later scans decode into buffers freed by earlier ones.
+	require.Zero(t, pool.allocs.Load(), "a default scan must not use the pool")
+
 	for range 3 {
 		require.Equal(t, want, scanIDs(WithPooledBuffers()))
 		got := scanIDs(WithPooledBuffers(), WithUnordered())
 		slices.Sort(got)
 		require.Equal(t, want, got)
 	}
+	require.Positive(t, pool.allocs.Load())
 }
 
-func TestBufferPoolReturnsZeroedMemory(t *testing.T) {
+func TestBufferPool(t *testing.T) {
 	p := &bufferPool{}
 	b := p.Allocate(100)
 	require.Len(t, b, 100)
@@ -63,14 +100,27 @@ func TestBufferPoolReturnsZeroedMemory(t *testing.T) {
 	for i := range b {
 		b[i] = 0xff
 	}
-	p.Free(b)
 
-	b = p.Allocate(70)
-	require.Len(t, b, 70)
-	require.Equal(t, make([]byte, 70), b)
+	// Same size class: reuses the array and zeroes the new tail.
+	grown := p.Reallocate(120, b)
+	require.Same(t, &b[0], &grown[0])
+	require.Len(t, grown, 120)
+	require.Equal(t, make([]byte, 20), grown[100:])
 
-	b = p.Reallocate(200, append(b[:0], 1, 2, 3)[:70])
-	require.Len(t, b, 200)
-	require.Equal(t, []byte{1, 2, 3}, b[:3])
-	require.Equal(t, make([]byte, 130), b[70:])
+	// Next class: new array, old bytes copied, tail zeroed.
+	moved := p.Reallocate(200, grown)
+	require.Len(t, moved, 200)
+	require.Equal(t, byte(0xff), moved[99])
+	require.Equal(t, make([]byte, 100), moved[100:])
+	for i := range moved {
+		moved[i] = 0xff
+	}
+	p.Free(moved)
+
+	// A reused buffer comes back zeroed. sync.Pool may drop items, so retry.
+	for range 100 {
+		got := p.Allocate(150)
+		require.Equal(t, make([]byte, 150), got)
+		p.Free(got)
+	}
 }
