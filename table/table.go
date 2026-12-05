@@ -125,17 +125,12 @@ var errThrottledCommitLandingUnknown = errors.New(
 // commit branch's head assertion is rebased. A staged update that cannot
 // apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
-<<<<<<< HEAD
-// missing (ErrDataFilesMissing), when a RowDelta retry detects a duplicate
-// live data file path (ErrDuplicateDataFiles), or when a RowDelta deletion
-// vector's partition does not match its data file on the branch head
-// (ErrInvalidOperation). An error that also matches ErrCommitThrottled means
-// the commit may have landed, so a new transaction could apply it twice.
-=======
-// missing (ErrDataFilesMissing), or when a RowDelta, AddDataFiles or
+// missing (ErrDataFilesMissing), when a RowDelta, AddDataFiles or
 // AddDataFilesByPath retry detects a duplicate live data file path
-// (ErrDuplicateDataFiles).
->>>>>>> f4370a0f (fix(table): reject concurrently added duplicate files in AddDataFiles and AddDataFilesByPath (apache/iceberg-go#2678))
+// (ErrDuplicateDataFiles), or when a RowDelta deletion vector's partition does
+// not match its data file on the branch head (ErrInvalidOperation). An error
+// that also matches ErrCommitThrottled means the commit may have landed, so a
+// new transaction could apply it twice.
 var ErrTransactionUnusable = errors.New("transaction cannot be committed again")
 
 // ErrWriteIORequired is returned by write paths when the table's file system
