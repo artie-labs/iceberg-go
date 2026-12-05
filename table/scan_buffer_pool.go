@@ -1,0 +1,69 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package table
+
+import (
+	"math/bits"
+	"sync"
+	"unsafe"
+)
+
+// scanBufferPool is shared by every scan with [WithPooledBuffers], so buffers
+// freed by one scan are reused by the next.
+var scanBufferPool = &bufferPool{}
+
+// bufferPool is an Arrow allocator that reuses freed buffers, grouped by
+// power-of-two size. It hands out zeroed memory, as Go's allocator does.
+type bufferPool struct {
+	pools [64]sync.Pool
+}
+
+func sizeClass(n int) int { return bits.Len(uint(n - 1)) }
+
+func (p *bufferPool) Allocate(size int) []byte {
+	if size <= 0 {
+		return nil
+	}
+	c := sizeClass(size)
+	if v := p.pools[c].Get(); v != nil {
+		b := (*v.(*[]byte))[:size:size]
+		clear(b)
+
+		return b
+	}
+
+	// arrow-go treats cap() as usable length, so cap must equal size.
+	return make([]byte, 1<<c)[:size:size]
+}
+
+func (p *bufferPool) Free(b []byte) {
+	if cap(b) == 0 {
+		return
+	}
+	c := sizeClass(cap(b))
+	full := unsafe.Slice(&b[:1][0], 1<<c)
+	p.pools[c].Put(&full)
+}
+
+func (p *bufferPool) Reallocate(size int, b []byte) []byte {
+	nb := p.Allocate(size)
+	copy(nb, b)
+	p.Free(b)
+
+	return nb
+}

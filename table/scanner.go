@@ -32,6 +32,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/scanmetrics"
@@ -552,8 +553,9 @@ type Scan struct {
 	includeRowLineage  bool
 	includeRowPosition bool
 
-	concurrency int
-	unordered   bool
+	concurrency   int
+	unordered     bool
+	pooledBuffers bool
 
 	// arrowBatchSize, when positive, caps the rows decoded per Arrow
 	// record batch, overriding the table's read.parquet.batch-size
@@ -2349,6 +2351,9 @@ func (scan *Scan) readFileTasksWithAddedDeletes(
 	addedDeletes []FileScanTask,
 	positionSinks map[string]func([]int64),
 ) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
+	if scan.pooledBuffers {
+		ctx = compute.WithAllocator(ctx, scanBufferPool)
+	}
 	as, readTasks, releasePlanIO, err := scan.arrowScanForTasks(ctx, tasks)
 	if err != nil {
 		return nil, nil, err
