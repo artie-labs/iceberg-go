@@ -56,7 +56,15 @@ func TestStageCreateTableDefersPublication(t *testing.T) {
 			}
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 			assert.Equal(t, []map[string]any{{"type": "assert-create"}}, request.Requirements)
-			assert.NotEmpty(t, request.Updates)
+			actions := make(map[string]int)
+			for _, update := range request.Updates {
+				action, ok := update["action"].(string)
+				require.True(t, ok)
+				actions[action]++
+			}
+			for _, action := range []string{"assign-uuid", "upgrade-format-version", "add-schema", "set-current-schema", "add-spec", "set-default-spec", "add-sort-order", "set-default-sort-order", "set-location"} {
+				assert.Equal(t, 1, actions[action], action)
+			}
 			_, _ = w.Write([]byte(`{"metadata-location":"` + location + `/metadata.json","metadata":` + metadata + `}`))
 		default:
 			http.NotFound(w, r)
@@ -92,22 +100,43 @@ func TestStageCreateTableDefersPublication(t *testing.T) {
 	}
 }
 
-func TestStageCreateTableSeedsDirectoryCredentials(t *testing.T) {
+func TestStagedTableDirectoryCredentials(t *testing.T) {
 	const location = "stagecreds://warehouse/db/tbl"
 	recorder := &ioPropsRecorder{}
 	recorder.register(t, "stagecreds")
-	client := newCredsTestCatalog(t, credsCatalogOpts{routes: map[string]http.HandlerFunc{
-		"/v1/namespaces/db/tables": func(w http.ResponseWriter, r *http.Request) {
-			assert.Equal(t, http.MethodPost, r.Method)
-			response := storageCredentialsBody(location+"/", map[string]string{"s3.session-token": "staged-token"})
-			response["metadata"] = json.RawMessage(strings.ReplaceAll(tableMetadataV1JSON(""), "s3://warehouse/db/tbl", location))
-			assert.NoError(t, json.NewEncoder(w).Encode(response))
+	response := func(w http.ResponseWriter, _ *http.Request) {
+		body := storageCredentialsBody(location+"/", map[string]string{"s3.session-token": "staged-token"})
+		body["metadata"] = json.RawMessage(strings.ReplaceAll(tableMetadataV1JSON(""), "s3://warehouse/db/tbl", location))
+		assert.NoError(t, json.NewEncoder(w).Encode(body))
+	}
+	client := newCredsTestCatalog(t, credsCatalogOpts{
+		creds: func(w http.ResponseWriter, _ *http.Request) {
+			assert.NoError(t, json.NewEncoder(w).Encode(storageCredentialsBody(location+"/", map[string]string{"s3.session-token": "refreshed-token"})))
 		},
-	}})
-	staged, _, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "tbl"},
+		routes: map[string]http.HandlerFunc{
+			"/v1/namespaces/db/tables":     response,
+			"/v1/namespaces/db/tables/tbl": response,
+			"/v1/namespaces/db/register":   response,
+		},
+	})
+	identifier := table.Identifier{"db", "tbl"}
+	staged, _, err := client.StageCreateTable(t.Context(), identifier,
 		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64}))
 	require.NoError(t, err)
-	_, err = staged.FS(t.Context())
+	for _, load := range []func() (*table.Table, error){
+		func() (*table.Table, error) { return staged, nil },
+		func() (*table.Table, error) { return client.LoadTable(t.Context(), identifier) },
+		func() (*table.Table, error) { return client.RegisterTable(t.Context(), identifier, "metadata.json") },
+	} {
+		tbl, err := load()
+		require.NoError(t, err)
+		_, err = tbl.FS(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "staged-token", recorder.lastLoad(t)["s3.session-token"])
+	}
+	refreshed, err := client.RefreshTableCredentials(t.Context(), staged)
 	require.NoError(t, err)
-	assert.Equal(t, "staged-token", recorder.lastLoad(t)["s3.session-token"])
+	_, err = refreshed.FS(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "refreshed-token", recorder.lastLoad(t)["s3.session-token"])
 }

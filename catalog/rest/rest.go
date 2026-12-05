@@ -1384,6 +1384,19 @@ func (r *Catalog) checkValidNamespace(ident table.Identifier) error {
 	return nil
 }
 
+// tableIOLocation uses the table directory when a staged table has no metadata file.
+// Keep an absent location empty so the IO registry can use its warehouse fallback.
+func tableIOLocation(metadata table.Metadata, metadataLocation string) string {
+	if metadataLocation != "" {
+		return metadataLocation
+	}
+	if location := strings.TrimRight(metadata.Location(), "/"); location != "" {
+		return location + "/"
+	}
+
+	return ""
+}
+
 func (r *Catalog) tableFromResponse(
 	_ context.Context,
 	identifier []string,
@@ -1400,10 +1413,7 @@ func (r *Catalog) tableFromResponse(
 	if err != nil {
 		return nil, err
 	}
-	ioLocation := loc
-	if ioLocation == "" {
-		ioLocation = strings.TrimRight(metadata.Location(), "/") + "/"
-	}
+	ioLocation := tableIOLocation(metadata, loc)
 	var fsF func(context.Context) (iceio.IO, error)
 	if credsVended {
 		refresher := &vendedCredentialRefresher{
@@ -1538,7 +1548,8 @@ func (r *Catalog) fetchTableCreds(ctx context.Context, ident []string, location 
 // metadata.Properties() into table.WithSavedConfig().
 func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table) (*table.Table, error) {
 	metadataLoc := tbl.MetadataLocation()
-	resp, err := r.fetchTableCreds(ctx, tbl.Identifier(), metadataLoc)
+	ioLocation := tableIOLocation(tbl.Metadata(), metadataLoc)
+	resp, err := r.fetchTableCreds(ctx, tbl.Identifier(), ioLocation)
 	if err != nil {
 		return nil, err
 	}
@@ -1552,7 +1563,7 @@ func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table)
 	config := maps.Clone(r.props)
 	maps.Copy(config, tbl.SavedConfig())
 	scanCfg := maps.Clone(config)
-	mergeVendedCredentials(config, resp, metadataLoc)
+	mergeVendedCredentials(config, resp, ioLocation)
 
 	opts := []table.Option{
 		table.WithSavedConfig(tbl.SavedConfig()),
@@ -1840,10 +1851,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	ioLocation := ret.MetadataLoc
-	if ioLocation == "" {
-		ioLocation = strings.TrimRight(ret.Metadata.Location(), "/") + "/"
-	}
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
 	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
 	mergeVendedCredentials(config, vended, ioLocation)
 
@@ -2082,8 +2090,9 @@ func (r *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
 	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
 }
@@ -2150,8 +2159,9 @@ func (r *Catalog) loadTableWithMode(ctx context.Context, identifier table.Identi
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
 	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved),
 		table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)),
