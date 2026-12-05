@@ -91,3 +91,23 @@ func TestStageCreateTableDefersPublication(t *testing.T) {
 		assert.Equal(t, table.NewSetPropertiesUpdate(iceberg.Properties{"source": "router"}), commit.Updates[len(commit.Updates)-1])
 	}
 }
+
+func TestStageCreateTableSeedsDirectoryCredentials(t *testing.T) {
+	const location = "stagecreds://warehouse/db/tbl"
+	recorder := &ioPropsRecorder{}
+	recorder.register(t, "stagecreds")
+	client := newCredsTestCatalog(t, credsCatalogOpts{routes: map[string]http.HandlerFunc{
+		"/v1/namespaces/db/tables": func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPost, r.Method)
+			response := storageCredentialsBody(location+"/", map[string]string{"s3.session-token": "staged-token"})
+			response["metadata"] = json.RawMessage(strings.ReplaceAll(tableMetadataV1JSON(""), "s3://warehouse/db/tbl", location))
+			assert.NoError(t, json.NewEncoder(w).Encode(response))
+		},
+	}})
+	staged, _, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "tbl"},
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64}))
+	require.NoError(t, err)
+	_, err = staged.FS(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "staged-token", recorder.lastLoad(t)["s3.session-token"])
+}

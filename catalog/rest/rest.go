@@ -1402,7 +1402,7 @@ func (r *Catalog) tableFromResponse(
 	}
 	ioLocation := loc
 	if ioLocation == "" {
-		ioLocation = metadata.Location()
+		ioLocation = strings.TrimRight(metadata.Location(), "/") + "/"
 	}
 	var fsF func(context.Context) (iceio.IO, error)
 	if credsVended {
@@ -1842,7 +1842,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 	credsVended := len(ret.StorageCredentials) > 0
 	ioLocation := ret.MetadataLoc
 	if ioLocation == "" {
-		ioLocation = ret.Metadata.Location()
+		ioLocation = strings.TrimRight(ret.Metadata.Location(), "/") + "/"
 	}
 	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
 	mergeVendedCredentials(config, vended, ioLocation)
