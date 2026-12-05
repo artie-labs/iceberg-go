@@ -329,21 +329,16 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 				// prioritizing caller-supplied value.
 				fieldIDToPartitionData[field.FieldID] = partitionVal
 			case field.Transform.PreservesOrder() && sourceFieldFound:
-<<<<<<< HEAD
+				if _, incomplete := d.incompleteBounds[field.FirstSourceID()]; incomplete {
+					panic(fmt.Errorf("%w: cannot infer partition field %q (id %d) from incomplete Parquet bounds; supply a partition value",
+						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
+				}
 				val := d.partitionValueWithSourceType(field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
 				if val == nil && d.mayHaveNonNullValues(field.FirstSourceID()) {
 					panic(fmt.Errorf("%w: cannot infer partition value for field %q (id %d): stats do not prove the source column is all null",
 						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
 				}
 				fieldIDToPartitionData[field.FieldID] = val
-=======
-				if _, incomplete := d.incompleteBounds[field.FirstSourceID()]; incomplete {
-					panic(fmt.Errorf("%w: cannot infer partition field %q (id %d) from incomplete Parquet bounds; supply a partition value",
-						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
-				}
-				fieldIDToPartitionData[field.FieldID] = d.partitionValueWithSourceType(
-					field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
->>>>>>> 4ffcc3b4 (fix(table): omit incomplete Parquet statistics (apache/iceberg-go#2597))
 			case field.Transform.PreservesOrder():
 				// Preserve the existing error path for an invalid schema. This branch
 				// is not part of the valid hot path because sourceFieldFound is false.

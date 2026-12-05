@@ -301,7 +301,7 @@ func TestGetRecordsPageRanges(t *testing.T) {
 	t.Run("matched counts read rows", func(t *testing.T) {
 		tester := &ParquetRowGroupTester{
 			PageRanges: pages,
-			AllMatch:   func(rg *metadata.RowGroupMetaData, _ []int) bool { return rg.Ordinal() == 1 },
+			AllMatch:   func(_ *metadata.FileMetaData, rg int, _ []int) bool { return rg == 1 },
 			Matched:    &[]RowGroupSpan{},
 		}
 		read(t, on, open(), cols, tester)

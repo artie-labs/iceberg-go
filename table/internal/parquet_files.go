@@ -2257,13 +2257,9 @@ func (p parquetFormat) collectVariantBoundsWithColumns(meta *metadata.FileMetaDa
 			switch {
 			case serr != nil || !set || terr != nil || st == nil:
 				e.invalid = true
-<<<<<<< HEAD
-			case st.HasMinMax() && hasNaNBound(st):
+			case hasBounds && st.HasMinMax() && hasNaNBound(st):
 				e.invalid = true
-			case st.HasMinMax():
-=======
 			case hasBounds && st.HasMinMax():
->>>>>>> 4ffcc3b4 (fix(table): omit incomplete Parquet statistics (apache/iceberg-go#2597))
 				if e.agg == nil {
 					agg, aerr := p.createStatsAgg(e.leaf.icebergType, st.Type().String(), 0)
 					if aerr != nil {
@@ -2394,7 +2390,7 @@ type ParquetRowGroupTester struct {
 	RowFilter func() *RowGroupRowFilter
 	// AllMatch, if set, reports whether a row group's statistics, given the leaf
 	// columns of AllMatchFieldIDs, prove that every row matches the record filter.
-	AllMatch         func(*metadata.RowGroupMetaData, []int) bool
+	AllMatch         func(meta *metadata.FileMetaData, rowGroup int, columns []int) bool
 	AllMatchFieldIDs []int
 	// Matched, if non-nil, is reset and then filled with the spans of surviving
 	// groups that AllMatch proves, adjacent spans merged. Positions count only
@@ -2491,11 +2487,11 @@ func (c *RowGroupChecker) Keep(rg int) (bool, error) {
 
 // keep is Keep with rg's metadata, which it reads from the footer when nil.
 func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool, error) {
-	if rgMeta == nil && (c.tester.StatsFn != nil || c.bfReader != nil || len(c.dictionaryPreds) > 0) {
+	if rgMeta == nil && len(c.dictionaryPreds) > 0 {
 		rgMeta = c.fileMeta.RowGroup(rg)
 	}
 	if c.tester.StatsFn != nil {
-		use, err := c.tester.StatsFn(rgMeta, c.cols)
+		use, err := c.tester.StatsFn(c.fileMeta, rg, c.cols)
 		if err != nil || !use {
 			return false, err
 		}
@@ -2517,11 +2513,8 @@ func (c *RowGroupChecker) allMatch(rg int, rgMeta *metadata.RowGroupMetaData) bo
 	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
 		return false
 	}
-	if rgMeta == nil {
-		rgMeta = c.fileMeta.RowGroup(rg)
-	}
 
-	return c.tester.AllMatch(rgMeta, c.allMatchCols)
+	return c.tester.AllMatch(c.fileMeta, rg, c.allMatchCols)
 }
 
 type wrapPqArrowReader struct {
@@ -2762,35 +2755,12 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 				}
 				use = offset >= rangeStart && offset < rangeEnd
 			}
-<<<<<<< HEAD
 			if use && rowGroupTester.FullyDeleted != nil && rowGroupTester.FullyDeleted(pos, numRows) {
 				use = false
 			}
 			if use {
 				var err error
 				use, err = checker.keep(rg, rgMeta)
-=======
-			if use && rowGroupTester.StatsFn != nil {
-				var err error
-				use, err = rowGroupTester.StatsFn(fileMeta, rg, statsCols)
-				if err != nil {
-					return nil, err
-				}
-			}
-
-			if use && len(dictionaryPredsByColumn) > 0 {
-				if rgMeta == nil {
-					rgMeta = fileMeta.RowGroup(rg)
-				}
-				use = checkRowGroupDictionaries(
-					dictionaryReader, fileMeta, rgMeta, rg,
-					dictionaryPredsByColumn, rowGroupTester.DictionaryPreds)
-			}
-
-			if use && bfReader != nil {
-				var err error
-				use, err = checkRowGroupBloomFilters(bfReader, rg, fieldIDToColIdx, rowGroupTester.BloomPreds)
->>>>>>> 4ffcc3b4 (fix(table): omit incomplete Parquet statistics (apache/iceberg-go#2597))
 				if err != nil {
 					return nil, err
 				}
