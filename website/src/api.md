@@ -70,13 +70,9 @@ defer cat.Close()
 
 ```go
 import (
-<<<<<<< HEAD
-    "github.com/artie-labs/iceberg-go/catalog/glue"
-=======
     "context"
 
-    "github.com/apache/iceberg-go/catalog/glue"
->>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
+    "github.com/artie-labs/iceberg-go/catalog/glue"
     "github.com/aws/aws-sdk-go-v2/config"
 )
 
@@ -91,15 +87,10 @@ defer cat.Close()
 
 ```go
 import (
-<<<<<<< HEAD
-    "github.com/artie-labs/iceberg-go"
-    "github.com/artie-labs/iceberg-go/catalog/hive"
-=======
     "context"
 
-    "github.com/apache/iceberg-go"
-    "github.com/apache/iceberg-go/catalog/hive"
->>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
+    "github.com/artie-labs/iceberg-go"
+    "github.com/artie-labs/iceberg-go/catalog/hive"
 )
 
 cat, err := hive.NewCatalog(context.Background(), iceberg.Properties{},
@@ -113,16 +104,10 @@ defer cat.Close()
 
 ```go
 import (
-<<<<<<< HEAD
-    "github.com/artie-labs/iceberg-go"
-    "github.com/artie-labs/iceberg-go/catalog/hadoop"
-    "context"
-=======
     "context"
 
-    "github.com/apache/iceberg-go"
-    "github.com/apache/iceberg-go/catalog/hadoop"
->>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
+    "github.com/artie-labs/iceberg-go"
+    "github.com/artie-labs/iceberg-go/catalog/hadoop"
 )
 
 cat, err := hadoop.NewCatalog(context.Background(), "default", "file:///tmp/warehouse", iceberg.Properties{})
@@ -136,14 +121,9 @@ defer cat.Close()
 
 ```go
 import (
-<<<<<<< HEAD
     "github.com/artie-labs/iceberg-go"
     "github.com/artie-labs/iceberg-go/catalog"
-=======
-    "github.com/apache/iceberg-go"
-    "github.com/apache/iceberg-go/catalog"
-    _ "github.com/apache/iceberg-go/catalog/rest"
->>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
+    _ "github.com/artie-labs/iceberg-go/catalog/rest"
 )
 
 cat, err := catalog.Load(ctx, "default", iceberg.Properties{

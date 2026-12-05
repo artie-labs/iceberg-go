@@ -27,25 +27,16 @@ Go requirement in that tag's `go.mod`.
 From your Go module, install the latest release:
 
 ```sh
-<<<<<<< HEAD
-go get -u github.com/artie-labs/iceberg-go
-=======
-go get github.com/apache/iceberg-go@latest
->>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
+go get github.com/artie-labs/iceberg-go@latest
 ```
 
 Start with the [Getting Started](./getting-started.md) walkthrough or see
 [Releases](./releases.md#using-a-release) for version selection.
 
-<<<<<<< HEAD
-```go
-import "github.com/artie-labs/iceberg-go"
-=======
 ## CLI
 
 ```sh
-go install github.com/apache/iceberg-go/cmd/iceberg@latest
->>>>>>> adcaa2cc (docs: make Getting Started runnable on a released version (apache/iceberg-go#2682))
+go install github.com/artie-labs/iceberg-go/cmd/iceberg@latest
 ```
 
 See the [CLI guide](./cli.md) for command examples and source builds.
