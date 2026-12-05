@@ -188,4 +188,4 @@ require (
 // v0.7.1 was tagged by mistake; it is identical to v0.7.16.
 retract v0.7.1
 
-replace github.com/apache/arrow-go/v18 => github.com/artie-labs/arrow-go/v18 v18.9.1-0.20261205001328-47f9429efe5f
+replace github.com/apache/arrow-go/v18 v18.9.0 => github.com/artie-labs/arrow-go/v18 v18.9.0-artie.1
