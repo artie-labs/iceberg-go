@@ -274,7 +274,7 @@ func benchScanRows(b *testing.B, scan *arrowScan, data iceberg.DataFile, wantRow
 }
 
 var rowFilterListSchema = iceberg.NewSchema(0, append(rowFilterTestSchema.Fields(), iceberg.NestedField{
-	ID: 4, Name: "tags", Type: &iceberg.ListType{ElementID: 5, Element: iceberg.PrimitiveTypes.Int64, ElementRequired: true}, Required: true,
+	ID: 4, Name: "tags", Type: iceberg.NewListType(5, iceberg.PrimitiveTypes.Int64, true), Required: true,
 })...)
 
 // filterBatchRows is the batch size of the scan's row filter checks.
@@ -447,9 +447,9 @@ var rowFilterShapeFileSchema = iceberg.NewSchema(0,
 	iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 	iceberg.NestedField{ID: 2, Name: "n", Type: iceberg.PrimitiveTypes.Int64},
 	iceberg.NestedField{ID: 3, Name: "f", Type: iceberg.PrimitiveTypes.Float64},
-	iceberg.NestedField{ID: 4, Name: "s", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-		{ID: 6, Name: "a", Type: iceberg.PrimitiveTypes.Int64},
-	}}},
+	iceberg.NestedField{ID: 4, Name: "s", Type: iceberg.NewStructType(
+		iceberg.NestedField{ID: 6, Name: "a", Type: iceberg.PrimitiveTypes.Int64},
+	)},
 	iceberg.NestedField{ID: 5, Name: "payload", Type: iceberg.PrimitiveTypes.String, Required: true},
 )
 

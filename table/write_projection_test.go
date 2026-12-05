@@ -217,21 +217,18 @@ func TestWriteProjectionRecomputesOnSchemaChange(t *testing.T) {
 func nestedWriteSchema() *iceberg.Schema {
 	return iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 2, Name: "point", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-			{ID: 5, Name: "x", Type: iceberg.PrimitiveTypes.Float64, Required: true},
-			{ID: 6, Name: "label", Type: iceberg.PrimitiveTypes.String, Doc: "point label"},
-		}}},
-		iceberg.NestedField{ID: 3, Name: "events", Type: &iceberg.ListType{
-			ElementID: 7,
-			Element: &iceberg.StructType{FieldList: []iceberg.NestedField{
-				{ID: 8, Name: "at", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-				{ID: 9, Name: "kind", Type: iceberg.PrimitiveTypes.String},
-			}},
-		}},
-		iceberg.NestedField{ID: 4, Name: "tags", Type: &iceberg.MapType{
-			KeyID: 10, KeyType: iceberg.PrimitiveTypes.String,
-			ValueID: 11, ValueType: iceberg.PrimitiveTypes.String,
-		}},
+		iceberg.NestedField{ID: 2, Name: "point", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 5, Name: "x", Type: iceberg.PrimitiveTypes.Float64, Required: true},
+			iceberg.NestedField{ID: 6, Name: "label", Type: iceberg.PrimitiveTypes.String, Doc: "point label"},
+		)},
+		iceberg.NestedField{ID: 3, Name: "events", Type: iceberg.NewListType(7, iceberg.NewStructType(
+			iceberg.NestedField{ID: 8, Name: "at", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 9, Name: "kind", Type: iceberg.PrimitiveTypes.String},
+		), false)},
+		iceberg.NestedField{ID: 4, Name: "tags", Type: iceberg.NewMapType(
+			10, iceberg.PrimitiveTypes.String,
+			11, iceberg.PrimitiveTypes.String, false,
+		)},
 	)
 }
 

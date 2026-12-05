@@ -97,7 +97,7 @@ func SchemaWithRowPositionColumns(s *Schema, filePath, rowPos bool) *Schema {
 		fields = append(fields, RowPosition())
 	}
 
-	return NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs, fields...)
+	return NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs(), fields...)
 }
 
 // IsReservedFieldID reports whether fieldID falls in the range the spec reserves
