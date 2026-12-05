@@ -564,13 +564,11 @@ type Scan struct {
 	// map cannot silently drop it.
 	arrowBatchSize int
 
-<<<<<<< HEAD
 	deleteBitmapCache *DeleteBitmapCache
-=======
+
 	// dictionaryColumns holds the names given to WithDictionaryColumns,
 	// resolved to field IDs only when the scan reads.
 	dictionaryColumns []string
->>>>>>> 64941cb5 (feat(table): add `WithDictionaryColumns` scan option (apache/iceberg-go#2677))
 
 	// readRecords is a scan-local reader seam; nil uses (*arrowScan).GetRecords.
 	// Tests can wrap it to observe the task slice handed to the Arrow reader.
@@ -2558,11 +2556,8 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		concurrency:        scan.concurrency,
 		unordered:          scan.unordered,
 		arrowBatchSize:     scan.arrowBatchSize,
-<<<<<<< HEAD
 		deleteBitmapCache:  scan.deleteBitmapCache,
-=======
 		dictionaryFieldIDs: dictionaryFieldIDs,
->>>>>>> 64941cb5 (feat(table): add `WithDictionaryColumns` scan option (apache/iceberg-go#2677))
 	}, readTasks, releasePlanIO, nil
 }
 
