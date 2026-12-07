@@ -1289,28 +1289,33 @@ func processPositionalDeleteBitmap(
 			start, end := uint64(cursor.consumed), uint64(cursor.consumed+nrows)
 			cursor.consumed += nrows
 			deleted := deletes.CardinalityInRange(start, end)
-			if deleted == 0 {
-				r.Retain()
-
-				return r, nil
-			}
-			if kept := nrows - int64(deleted); kept <= nrows/denseDeleteSurvivorRatio {
+			switch kept := nrows - int64(deleted); {
+			case deleted == 0:
+			case kept <= nrows/denseDeleteSurvivorRatio:
 				return takeSurvivors(ctx, mem, r, deletes, start, end, kept)
+			default:
+				keepBits = deletes.KeepMaskForRange(start, end)
 			}
-			keepBits = deletes.KeepMaskForRange(start, end)
 		} else {
 			keepBits = cursor.keepMask(deletes, nrows, math.MaxInt64)
 		}
-		if keepBits == nil {
-			r.Retain()
 
-			return r, nil
-		}
-		mask := array.NewBoolean(int(nrows), memory.NewBufferBytes(keepBits), nil, 0)
-		defer mask.Release()
-
-		return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
+		return filterByKeepBits(ctx, r, keepBits)
 	}
+}
+
+// filterByKeepBits keeps the rows of r whose bit is set in keepBits. A nil
+// keepBits keeps every row. The caller still owns r.
+func filterByKeepBits(ctx context.Context, r arrow.RecordBatch, keepBits []byte) (arrow.RecordBatch, error) {
+	if keepBits == nil {
+		r.Retain()
+
+		return r, nil
+	}
+	mask := array.NewBoolean(int(r.NumRows()), memory.NewBufferBytes(keepBits), nil, 0)
+	defer mask.Release()
+
+	return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
 }
 
 // takeSurvivors selects the few rows of r in [start, end) that are not
@@ -1366,17 +1371,8 @@ func filterByDeletionVector(ctx context.Context, bitmap *dv.RoaringPositionBitma
 
 			maskEnd := min(nextIdx, rowCount)
 			keepBits := bitmap.KeepMaskForRange(uint64(currentIdx), uint64(maskEnd))
-			if keepBits == nil {
-				r.Retain()
-
-				return r, nil
-			}
-
-			if nextIdx <= rowCount {
-				mask := array.NewBoolean(int(nrows), memory.NewBufferBytes(keepBits), nil, 0)
-				defer mask.Release()
-
-				return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
+			if keepBits == nil || nextIdx <= rowCount {
+				return filterByKeepBits(ctx, r, keepBits)
 			}
 
 			// A stale row count can end inside this batch. Leave the
@@ -1393,16 +1389,7 @@ func filterByDeletionVector(ctx context.Context, bitmap *dv.RoaringPositionBitma
 			return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
 		}
 
-		keepBits := cursor.keepMask(bitmap, nrows, rowCount)
-		if keepBits == nil {
-			r.Retain()
-
-			return r, nil
-		}
-		mask := array.NewBoolean(int(nrows), memory.NewBufferBytes(keepBits), nil, 0)
-		defer mask.Release()
-
-		return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
+		return filterByKeepBits(ctx, r, cursor.keepMask(bitmap, nrows, rowCount))
 	}
 }
 
