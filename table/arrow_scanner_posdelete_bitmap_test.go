@@ -126,7 +126,7 @@ func TestProcessPositionalDeleteBitmapPaths(t *testing.T) {
 			b.SetRange(8, 4000)
 			b.SetRange(4001, nrows)
 		}, want: []int64{7, 4000}},
-		{name: "mask", delete: func(b *dv.RoaringPositionBitmap) { b.SetRange(1, nrows-1) }, want: []int64{0, nrows - 1}},
+		{name: "mask", delete: func(b *dv.RoaringPositionBitmap) { b.SetRange(1, nrows-3) }, want: []int64{0, nrows - 3, nrows - 2, nrows - 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
