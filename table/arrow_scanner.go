@@ -1266,83 +1266,10 @@ type set[T comparable] map[T]struct{}
 
 type recProcessFn func(arrow.RecordBatch) (arrow.RecordBatch, error)
 
-// denseDeleteSurvivorRatio picks the mask-free path when at most
-// nrows/denseDeleteSurvivorRatio rows of a batch survive. Past that, walking
-// the deleted positions costs more time than building a mask.
+// denseDeleteSurvivorRatio picks the survivor-index path when at most
+// nrows/denseDeleteSurvivorRatio rows of a batch survive. Past that, a
+// keep-mask filter is cheaper.
 const denseDeleteSurvivorRatio = 2048
-
-func combinePositionalDeleteBitmap(
-	mem memory.Allocator,
-	deletes *dv.RoaringPositionBitmap,
-	cursor *rowPositionCursor,
-	nrows int64,
-) arrow.Array {
-	// Unpruned batches occupy one contiguous file range. Query the bitmap once
-	// rather than doing a roaring lookup for every row, including clean batches.
-	// Advancing the cursor matters even when no rows are deleted. Pruned
-	// batches query the bitmap once per contiguous run.
-	var mask []byte
-	if !cursor.src.pruned() && cursor.consumed >= 0 && nrows >= 0 &&
-		nrows <= math.MaxInt64-cursor.consumed {
-		start, end := uint64(cursor.consumed), uint64(cursor.consumed+nrows)
-		cursor.consumed += nrows
-		deleted := deletes.CardinalityInRange(start, end)
-		if deleted == 0 {
-			return nil
-		}
-		// With few survivors a mask (one bit per row) costs more memory than
-		// the survivor indices, so visit the survivors directly.
-		if kept := nrows - int64(deleted); kept <= nrows/denseDeleteSurvivorRatio {
-			bldr := array.NewInt64Builder(mem)
-			defer bldr.Release()
-			if kept > 0 {
-				bldr.Resize(int(kept))
-			}
-			deletes.ForEachUnsetInRange(start, end, func(offset uint64) {
-				bldr.UnsafeAppend(int64(offset))
-			})
-
-			return bldr.NewArray()
-		}
-		mask = deletes.KeepMaskForRange(start, end)
-	} else {
-		mask = cursor.keepMask(deletes, nrows, math.MaxInt64)
-	}
-	if mask == nil {
-		return nil
-	}
-
-	kept := 0
-	for _, value := range mask {
-		kept += bits.OnesCount8(value)
-	}
-
-	bldr := array.NewInt64Builder(mem)
-	defer bldr.Release()
-	if kept > 0 {
-		bldr.Resize(kept)
-	}
-	if kept <= int(nrows)/2 {
-		// For dense deletes, visit surviving bits instead of every row.
-		// Both mask builders clear padding bits in the final byte.
-		for byteIndex, keep := range mask {
-			for keep != 0 {
-				bit := bits.TrailingZeros8(keep)
-				bldr.UnsafeAppend(int64(byteIndex*8 + bit))
-				keep &= keep - 1
-			}
-		}
-	} else {
-		// Dense keep masks are faster with a straight row scan.
-		for i := range nrows {
-			if mask[i>>3]&(1<<uint(i&7)) != 0 {
-				bldr.UnsafeAppend(i)
-			}
-		}
-	}
-
-	return bldr.NewArray()
-}
 
 func processPositionalDeleteBitmap(
 	ctx context.Context,
@@ -1354,22 +1281,65 @@ func processPositionalDeleteBitmap(
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
-		indices := combinePositionalDeleteBitmap(mem, deletes, cursor, r.NumRows())
-		if indices == nil {
-			r.Retain()
-
-			return r, nil
+		nrows := r.NumRows()
+		var keepBits []byte
+		// Unpruned batches occupy one contiguous file range, so the bitmap is
+		// queried once per batch. Pruned batches go one contiguous run at a time.
+		if !cursor.src.pruned() && cursor.consumed >= 0 && nrows <= math.MaxInt64-cursor.consumed {
+			start, end := uint64(cursor.consumed), uint64(cursor.consumed+nrows)
+			cursor.consumed += nrows
+			deleted := deletes.CardinalityInRange(start, end)
+			switch kept := nrows - int64(deleted); {
+			case deleted == 0:
+			case kept <= nrows/denseDeleteSurvivorRatio:
+				return takeSurvivors(ctx, mem, r, deletes, start, end, kept)
+			default:
+				keepBits = deletes.KeepMaskForRange(start, end)
+			}
+		} else {
+			keepBits = cursor.keepMask(deletes, nrows, math.MaxInt64)
 		}
-		defer indices.Release()
 
-		out, err := compute.Take(ctx, *compute.DefaultTakeOptions(),
-			compute.NewDatumWithoutOwning(r), compute.NewDatumWithoutOwning(indices))
-		if err != nil {
-			return nil, err
-		}
-
-		return out.(*compute.RecordDatum).Value, nil
+		return filterByKeepBits(ctx, r, keepBits)
 	}
+}
+
+// filterByKeepBits keeps the rows of r whose bit is set in keepBits. A nil
+// keepBits keeps every row. The caller still owns r.
+func filterByKeepBits(ctx context.Context, r arrow.RecordBatch, keepBits []byte) (arrow.RecordBatch, error) {
+	if keepBits == nil {
+		r.Retain()
+
+		return r, nil
+	}
+	mask := array.NewBoolean(int(r.NumRows()), memory.NewBufferBytes(keepBits), nil, 0)
+	defer mask.Release()
+
+	return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
+}
+
+// takeSurvivors selects the few rows of r in [start, end) that are not
+// deleted, without building a mask for the whole batch.
+func takeSurvivors(ctx context.Context, mem memory.Allocator, r arrow.RecordBatch, deletes *dv.RoaringPositionBitmap, start, end uint64, kept int64) (arrow.RecordBatch, error) {
+	if kept == 0 {
+		return r.NewSlice(0, 0), nil
+	}
+	bldr := array.NewInt64Builder(mem)
+	defer bldr.Release()
+	bldr.Resize(int(kept))
+	deletes.ForEachUnsetInRange(start, end, func(offset uint64) {
+		bldr.UnsafeAppend(int64(offset))
+	})
+	indices := bldr.NewArray()
+	defer indices.Release()
+
+	out, err := compute.Take(ctx, *compute.DefaultTakeOptions(),
+		compute.NewDatumWithoutOwning(r), compute.NewDatumWithoutOwning(indices))
+	if err != nil {
+		return nil, err
+	}
+
+	return out.(*compute.RecordDatum).Value, nil
 }
 
 func deletionVectorKeepsRow(bitmap *dv.RoaringPositionBitmap, rowCount, pos int64) bool {
@@ -1401,17 +1371,8 @@ func filterByDeletionVector(ctx context.Context, bitmap *dv.RoaringPositionBitma
 
 			maskEnd := min(nextIdx, rowCount)
 			keepBits := bitmap.KeepMaskForRange(uint64(currentIdx), uint64(maskEnd))
-			if keepBits == nil {
-				r.Retain()
-
-				return r, nil
-			}
-
-			if nextIdx <= rowCount {
-				mask := array.NewBoolean(int(nrows), memory.NewBufferBytes(keepBits), nil, 0)
-				defer mask.Release()
-
-				return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
+			if keepBits == nil || nextIdx <= rowCount {
+				return filterByKeepBits(ctx, r, keepBits)
 			}
 
 			// A stale row count can end inside this batch. Leave the
@@ -1428,16 +1389,7 @@ func filterByDeletionVector(ctx context.Context, bitmap *dv.RoaringPositionBitma
 			return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
 		}
 
-		keepBits := cursor.keepMask(bitmap, nrows, rowCount)
-		if keepBits == nil {
-			r.Retain()
-
-			return r, nil
-		}
-		mask := array.NewBoolean(int(nrows), memory.NewBufferBytes(keepBits), nil, 0)
-		defer mask.Release()
-
-		return compute.FilterRecordBatch(ctx, r, mask, compute.DefaultFilterOptions())
+		return filterByKeepBits(ctx, r, cursor.keepMask(bitmap, nrows, rowCount))
 	}
 }
 
