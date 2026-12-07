@@ -223,3 +223,24 @@ func resolveEndpoints(advertised []string, viewEndpointsSupported bool) endpoint
 
 	return s
 }
+
+// SupportsListNamespaces reports whether the server supports listing namespaces.
+// ListNamespaces returns an empty result without an error when the endpoint is
+// not advertised, so callers that require a complete listing can check this first.
+func (r *Catalog) SupportsListNamespaces() bool {
+	return r != nil && r.endpoints.contains(endpointListNamespaces)
+}
+
+// SupportsListTables reports whether the server supports listing tables.
+// ListTables yields no results without an error when the endpoint is not
+// advertised, so callers that require a complete listing can check this first.
+func (r *Catalog) SupportsListTables() bool {
+	return r != nil && r.endpoints.contains(endpointListTables)
+}
+
+// SupportsListViews reports whether the server supports listing views.
+// ListViews yields no results without an error when the endpoint is not
+// advertised, so callers that require a complete listing can check this first.
+func (r *Catalog) SupportsListViews() bool {
+	return r != nil && r.endpoints.contains(endpointListViews)
+}
