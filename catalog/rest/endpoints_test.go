@@ -178,3 +178,45 @@ func TestResolveEndpointsAdvertised(t *testing.T) {
 	assert.False(t, s.contains(endpointLoadView))
 	assert.Len(t, s, 2)
 }
+
+func TestCatalogSupportsListingEndpoints(t *testing.T) {
+	t.Parallel()
+
+	{
+		var nilCatalog *Catalog
+		assert.False(t, nilCatalog.SupportsListNamespaces())
+		assert.False(t, nilCatalog.SupportsListTables())
+		assert.False(t, nilCatalog.SupportsListViews())
+	}
+	{
+		// Unnegotiated catalog (nil endpointSet) fails closed.
+		cat := &Catalog{}
+		assert.False(t, cat.SupportsListNamespaces())
+		assert.False(t, cat.SupportsListTables())
+		assert.False(t, cat.SupportsListViews())
+	}
+	{
+		// Default fallback includes namespaces and tables, but not views.
+		cat := &Catalog{endpoints: resolveEndpoints(nil, false)}
+		assert.True(t, cat.SupportsListNamespaces())
+		assert.True(t, cat.SupportsListTables())
+		assert.False(t, cat.SupportsListViews())
+	}
+	{
+		// Default fallback with view-endpoints-supported includes views.
+		cat := &Catalog{endpoints: resolveEndpoints(nil, true)}
+		assert.True(t, cat.SupportsListNamespaces())
+		assert.True(t, cat.SupportsListTables())
+		assert.True(t, cat.SupportsListViews())
+	}
+	{
+		// Explicit advertised endpoints only allow what was advertised.
+		cat := &Catalog{endpoints: resolveEndpoints([]string{
+			endpointListNamespaces.String(),
+			endpointListViews.String(),
+		}, false)}
+		assert.True(t, cat.SupportsListNamespaces())
+		assert.False(t, cat.SupportsListTables())
+		assert.True(t, cat.SupportsListViews())
+	}
+}
