@@ -108,3 +108,37 @@ func TestCollectPosDeleteBitmapDeduplicates64BitPositions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []uint64{0, 2, 1 << 32, math.MaxInt64}, slices.Collect(bitmap.Positions()))
 }
+
+func TestProcessPositionalDeleteBitmapPaths(t *testing.T) {
+	const nrows = 4096
+	values := make([]int64, nrows)
+	for i := range values {
+		values[i] = int64(i)
+	}
+	for _, tc := range []struct {
+		name   string
+		delete func(*dv.RoaringPositionBitmap)
+		want   []int64
+	}{
+		{name: "all deleted", delete: func(b *dv.RoaringPositionBitmap) { b.SetRange(0, nrows) }, want: []int64{}},
+		{name: "few survivors", delete: func(b *dv.RoaringPositionBitmap) {
+			b.SetRange(0, 7)
+			b.SetRange(8, 4000)
+			b.SetRange(4001, nrows)
+		}, want: []int64{7, 4000}},
+		{name: "mask", delete: func(b *dv.RoaringPositionBitmap) { b.SetRange(1, nrows-1) }, want: []int64{0, nrows - 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			bitmap := dv.NewRoaringPositionBitmap()
+			tc.delete(bitmap)
+			process := processPositionalDeleteBitmap(compute.WithAllocator(t.Context(), mem), bitmap, (&rowPositionSource{}).cursor())
+
+			out, err := process(checkedInt64RecordBatch(mem, values...))
+			require.NoError(t, err)
+			defer out.Release()
+			assert.Equal(t, tc.want, out.Column(0).(*array.Int64).Int64Values())
+		})
+	}
+}
