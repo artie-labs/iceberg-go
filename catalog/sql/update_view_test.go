@@ -28,9 +28,9 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
 )

@@ -32,12 +32,12 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
 	cataloginternal "github.com/artie-labs/iceberg-go/catalog/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/metrics"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/view"
 	"github.com/beltran/gohive/hive_metastore"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )

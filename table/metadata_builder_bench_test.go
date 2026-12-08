@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 )
 
 var (

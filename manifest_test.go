@@ -38,7 +38,6 @@ import (
 	"github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/iomock"
 	iceio "github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -539,7 +538,7 @@ func TestPartitionFieldStatsAcceptsConvertibleValues(t *testing.T) {
 			name:  "uuid from array",
 			typ:   PrimitiveTypes.UUID,
 			value: [16]byte{1, 2, 3, 4},
-			want:  NewLiteral(uuid.UUID{1, 2, 3, 4}),
+			want:  NewLiteral(UUID{1, 2, 3, 4}),
 		},
 		{
 			name:  "decimal from decimal literal",
@@ -639,7 +638,7 @@ func TestPartitionFieldStatsRejectsSentinelLiterals(t *testing.T) {
 }
 
 func TestPartitionFieldStatsRejectsInvalidUUIDLengths(t *testing.T) {
-	for _, value := range [][]byte{make([]byte, len(uuid.UUID{})-1), make([]byte, len(uuid.UUID{})+1)} {
+	for _, value := range [][]byte{make([]byte, len(UUID{})-1), make([]byte, len(UUID{})+1)} {
 		stats, err := newPartitionFieldStat(PrimitiveTypes.UUID)
 		if err != nil {
 			t.Fatal(err)
@@ -3274,7 +3273,7 @@ func TestAvroEncodePartitionDataUsesDeclaredDecimalFixedSize(t *testing.T) {
 // first's named type.
 func TestManifestRoundTripFixedPartitions(t *testing.T) {
 	dec := func(v int64, scale int) Decimal { return Decimal{Val: decimal128.FromI64(v), Scale: scale} }
-	ua, ub := uuid.UUID{1, 2, 3}, uuid.UUID{4, 5, 6}
+	ua, ub := UUID{1, 2, 3}, UUID{4, 5, 6}
 	for _, tt := range []struct {
 		name   string
 		types  []Type // one source column and identity partition field per type

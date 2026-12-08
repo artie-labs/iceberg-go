@@ -24,7 +24,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
 	"github.com/artie-labs/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 )
 
 type PartitionStructBuilder struct {

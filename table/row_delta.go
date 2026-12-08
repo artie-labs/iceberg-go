@@ -24,7 +24,6 @@ import (
 	"maps"
 
 	"github.com/artie-labs/iceberg-go"
-	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
 )
 
@@ -291,19 +290,12 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		return err
 	}
 
-	dvs := make(map[string]dvStamp)
-	for _, f := range rd.delFiles {
-		if !IsDeletionVector(f) {
-			continue
-		}
-		key, err := dvPartitionKey(f)
-		if err != nil {
-			return err
-		}
-		dvs[explicitReferencedDataFile(f)] = dvStamp{path: f.FilePath(), key: key}
+	if err := rd.validateDeletesMatchAddedDataFiles(); err != nil {
+		return err
 	}
 
-	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles, dvs)
+	deletes := rd.deletesByDataFile()
+	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles, deletes)
 	if err != nil {
 		return err
 	}
@@ -394,17 +386,17 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	// and a later call must not change what this validator checks.
 	staged := *rd
 	rd.txn.addValidator(func(cc *conflictContext) error {
-		return staged.validate(cc, referenced, dvs)
+		return staged.validate(cc, referenced, deletes)
 	})
 
 	return rd.txn.apply(updates, reqs)
 }
 
 // referencedDataFiles returns the distinct data files that this delta's
-// position deletes name in referenced_data_file. A position delete that
-// leaves the field unset, such as a v2 file covering several data files,
-// names its targets only in its file_path column, which is not read here,
-// so those targets go unchecked.
+// position deletes target, named in referenced_data_file or in equal
+// file_path bounds (see referencedDataFilePath). A position delete that
+// covers several data files names its targets only in its file_path
+// column, which is not read here, so those targets go unchecked.
 func (rd *RowDelta) referencedDataFiles() []string {
 	var referenced []string
 	seen := make(map[string]struct{})
@@ -412,13 +404,13 @@ func (rd *RowDelta) referencedDataFiles() []string {
 		if f.ContentType() != iceberg.EntryContentPosDeletes {
 			continue
 		}
-		ref := iceberginternal.BorrowedDataFileReferencedDataFile(f)
-		if ref == nil || *ref == "" {
+		ref := referencedDataFilePath(f)
+		if ref == "" {
 			continue
 		}
-		if _, ok := seen[*ref]; !ok {
-			seen[*ref] = struct{}{}
-			referenced = append(referenced, *ref)
+		if _, ok := seen[ref]; !ok {
+			seen[ref] = struct{}{}
+			referenced = append(referenced, ref)
 		}
 	}
 
@@ -532,6 +524,41 @@ func (rd *RowDelta) validateAddedDeletionVectors() error {
 					ErrDuplicateDeleteFiles, blob.path, blob.offset, blob.length)
 			}
 			addedBlobs[blob] = struct{}{}
+		}
+	}
+
+	return nil
+}
+
+// deletesByDataFile groups this delta's position deletes that target a
+// single data file, a deletion vector or a v2 position delete that names it
+// in referenced_data_file or in equal file_path bounds, by that file's path.
+func (rd *RowDelta) deletesByDataFile() map[string][]iceberg.DataFile {
+	byRef := make(map[string][]iceberg.DataFile)
+	for _, f := range rd.delFiles {
+		if f.ContentType() != iceberg.EntryContentPosDeletes {
+			continue
+		}
+		if ref := referencedDataFilePath(f); ref != "" {
+			byRef[ref] = append(byRef[ref], f)
+		}
+	}
+
+	return byRef
+}
+
+// validateDeletesMatchAddedDataFiles rejects a position delete scoped to a
+// data file added in the same delta when their partition spec or partition
+// differ. Deletes for data files already on the branch head are checked by
+// validateDataFilesExist when the transaction commits.
+func (rd *RowDelta) validateDeletesMatchAddedDataFiles() error {
+	byRef := rd.deletesByDataFile()
+	if len(byRef) == 0 {
+		return nil
+	}
+	for _, df := range rd.dataFiles {
+		if err := validateDeletesMatchDataFile(df, byRef[df.FilePath()]); err != nil {
+			return err
 		}
 	}
 
@@ -768,7 +795,7 @@ func (rd *RowDelta) removedEarlierInTransaction(ctx context.Context, fs iceio.IO
 //
 // Data-only RowDelta commits skip the delete-related checks above. The
 // concurrent duplicate-path check still applies on retry.
-func (rd *RowDelta) validate(cc *conflictContext, referenced []string, dvs map[string]dvStamp) error {
+func (rd *RowDelta) validate(cc *conflictContext, referenced []string, deletes map[string][]iceberg.DataFile) error {
 	meta, err := rd.txn.txnMeta()
 	if err != nil {
 		return err
@@ -804,7 +831,7 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string, dvs map[s
 	}
 
 	if len(referenced) > 0 {
-		if err := validateDataFilesExist(cc, referenced, dvs); err != nil {
+		if err := validateDataFilesExist(cc, referenced, deletes); err != nil {
 			return err
 		}
 	}

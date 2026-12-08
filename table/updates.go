@@ -29,8 +29,8 @@ import (
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
 )
 
 // These are the various update actions defined in the iceberg spec
