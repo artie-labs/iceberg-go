@@ -41,6 +41,7 @@ import (
 	"github.com/artie-labs/iceberg-go/awsconfig"
 	"github.com/artie-labs/iceberg-go/catalog"
 	cataloginternal "github.com/artie-labs/iceberg-go/catalog/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	_ "github.com/artie-labs/iceberg-go/io/gocloud"
 	"github.com/artie-labs/iceberg-go/table"
@@ -51,7 +52,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	"github.com/awsdocs/aws-doc-sdk-examples/gov2/testtools"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )

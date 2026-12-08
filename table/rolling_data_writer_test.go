@@ -39,9 +39,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -80,9 +80,15 @@ func BenchmarkWriterFactoryCacheHit(b *testing.B) {
 		b.Run(strconv.Itoa(partitionCount)+"_partitions", func(b *testing.B) {
 			factory := &writerFactory{}
 			partitions := make([]string, partitionCount)
+			values := make([]map[int]any, partitionCount)
 			for i := range partitionCount {
 				partitions[i] = strconv.Itoa(i)
-				factory.writers.Store(rollingWriterKey{factory.currentSpec.ID(), partitions[i]}, &RollingDataWriter{})
+				values[i] = map[int]any{1000: partitions[i]}
+				key, err := canonicalPartitionKey(int32(factory.currentSpec.ID()), values[i])
+				if err != nil {
+					b.Fatal(err)
+				}
+				factory.writers.Store(key, &RollingDataWriter{})
 			}
 
 			b.ReportAllocs()
@@ -90,7 +96,7 @@ func BenchmarkWriterFactoryCacheHit(b *testing.B) {
 				var i int
 				for pb.Next() {
 					writer, err := factory.getOrCreateRollingDataWriter(
-						context.Background(), partitions[i%partitionCount], nil, nil, factory.currentSpec)
+						context.Background(), partitions[i%partitionCount], values[i%partitionCount], nil, factory.currentSpec)
 					if err != nil || writer == nil {
 						b.Fatalf("get existing writer: writer=%v, err=%v", writer, err)
 					}
@@ -324,7 +330,7 @@ func (s *RollingDataWriterTestSuite) TestLiveWriterCap() {
 		outputCh := make(chan iceberg.DataFile, 10)
 
 		return factory, func(ctx context.Context, partition string) (*RollingDataWriter, error) {
-			return factory.getOrCreateRollingDataWriter(ctx, partition, nil, outputCh, factory.currentSpec)
+			return factory.getOrCreateRollingDataWriter(ctx, partition, map[int]any{1000: partition}, outputCh, factory.currentSpec)
 		}, outputCh
 	}
 
@@ -440,6 +446,27 @@ func (s *RollingDataWriterTestSuite) TestWriterKeysIncludeSpecAndAreRemoved() {
 	second.abortAndWait()
 	_, secondExists = factory.writers.Load(second.key)
 	s.False(secondExists)
+}
+
+func (s *RollingDataWriterTestSuite) TestWriterKeysUsePartitionValuesNotPath() {
+	factory := &writerFactory{}
+	output := make(chan iceberg.DataFile)
+	spec := iceberg.NewPartitionSpecID(0)
+	nullWriter, err := factory.getOrCreateRollingDataWriter(s.ctx, "cat=null", map[int]any{1000: nil}, output, spec)
+	s.Require().NoError(err)
+	defer nullWriter.abortAndWait()
+	stringWriter, err := factory.getOrCreateRollingDataWriter(s.ctx, "cat=null", map[int]any{1000: "null"}, output, spec)
+	s.Require().NoError(err)
+	defer stringWriter.abortAndWait()
+	s.NotSame(nullWriter, stringWriter)
+
+	again, err := factory.getOrCreateRollingDataWriter(s.ctx, "cat=null", map[int]any{1000: "null"}, output, spec)
+	s.Require().NoError(err)
+	s.Same(stringWriter, again)
+
+	_, err = factory.getOrCreateRollingDataWriter(s.ctx, "cat=x", map[int]any{1000: time.Time{}}, output, spec)
+	s.ErrorContains(err, "unsupported partition value type time.Time")
+	s.Len(factory.created, 2)
 }
 
 func (s *RollingDataWriterTestSuite) TestAbortAndWaitCancelsContext() {

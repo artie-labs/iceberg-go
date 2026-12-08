@@ -35,8 +35,8 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/config"
 	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -1628,6 +1628,16 @@ func manifestPaths(ctx context.Context, fio iceio.IO, s *Snapshot) (map[string]s
 	}
 
 	return paths, nil
+}
+
+// trackReplacementPaths records the manifest paths already checked
+// while staging a replacement so a replay only scans new data manifests.
+func (sp *snapshotProducer) trackReplacementPaths(paths, checkedManifests map[string]struct{}) {
+	if len(paths) == 0 {
+		return
+	}
+	sp.duplicateCheckPaths = maps.Clone(paths)
+	sp.checkedManifests = checkedManifests
 }
 
 // checkDuplicatePaths fails if a data file live on parent has a path in

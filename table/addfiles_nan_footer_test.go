@@ -213,7 +213,7 @@ func TestAddFilesNaNFooterBoundsDoNotPruneRows(t *testing.T) {
 			df := tasks[0].File
 			require.NotContains(t, df.LowerBoundValues(), tt.fieldID)
 			require.NotContains(t, df.UpperBoundValues(), tt.fieldID)
-			require.NotContains(t, df.NullValueCounts(), tt.fieldID)
+			require.Contains(t, df.NullValueCounts(), tt.fieldID)
 			require.EqualValues(t, 4, df.ValueCounts()[tt.fieldID])
 			require.Contains(t, df.LowerBoundValues(), 1)
 

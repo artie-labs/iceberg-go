@@ -22,9 +22,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

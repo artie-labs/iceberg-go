@@ -34,9 +34,9 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
 	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	icebergio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -392,6 +392,10 @@ func GetUpdatedPropsAndUpdateSummary(currentProps iceberg.Properties, removals [
 		updated      = make([]string, 0, len(updates))
 	)
 
+	if updatedProps == nil && len(updates) > 0 {
+		updatedProps = make(iceberg.Properties, len(updates))
+	}
+
 	for _, key := range removals {
 		if _, exists := updatedProps[key]; exists {
 			delete(updatedProps, key)
@@ -400,7 +404,7 @@ func GetUpdatedPropsAndUpdateSummary(currentProps iceberg.Properties, removals [
 	}
 
 	for key, value := range updates {
-		if updatedProps[key] != value {
+		if previous, exists := updatedProps[key]; !exists || previous != value {
 			updated = append(updated, key)
 			updatedProps[key] = value
 		}

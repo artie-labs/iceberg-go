@@ -22,7 +22,7 @@ import (
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/twmb/murmur3"
 )
 
@@ -94,10 +94,7 @@ func (slp *simpleLocationProvider) NewTableMetadataFileLocation(newVersion int) 
 			iceberg.ErrInvalidArgument, newVersion)
 	}
 
-	newUUID, err := uuid.NewRandom()
-	if err != nil {
-		return "", err
-	}
+	newUUID := uuid.New()
 
 	compression := slp.tableProps.Get(MetadataCompressionKey, MetadataCompressionDefault)
 	var ext string

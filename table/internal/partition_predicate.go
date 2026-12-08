@@ -25,7 +25,7 @@ import (
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 )
 
 // BuildPartitionMatchPredicate constructs a BooleanExpression matching all rows

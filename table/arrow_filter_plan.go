@@ -213,7 +213,7 @@ func (as *arrowScan) cachedFileFilterPlans(fileSchema *iceberg.Schema, includePr
 		pruningFilter = as.boundRowFilter
 	}
 
-	pruning, err := compilePruningPlan(fileSchema, as.logicalFilterSchema(), pruningFilter, as.caseSensitive)
+	pruning, err := compilePruningPlan(fileSchema, as.logicalFilterSchema(as.projectedSchema), pruningFilter, as.caseSensitive)
 	if err != nil {
 		return nil, err
 	}
@@ -401,21 +401,24 @@ func compileFileFilterPlan(
 		// Variant extract terms have no row-group statistics. The spec prunes them
 		// at the file level via variant bounds (format/spec.md "Bounds for Variant"),
 		// so they are excluded from the row-group stats/dictionary/bloom filter here.
-		pruneFilter := boundFilter
+		//
+		// Pruning is translated separately from the record filter because it keeps
+		// geospatial bbox predicates, which the record filter cannot express.
+		pruneBase := rowFilter
 		if len(extracts) > 0 {
-			stripped, err := stripExtractPredicates(rowFilter)
+			pruneBase, err = stripExtractPredicates(rowFilter)
 			if err != nil {
 				return nil, err
 			}
-			pruneFilter, err = iceberg.TranslateColumnNames(stripped, fileSchema)
+		}
+		pruneFilter, err := iceberg.TranslateColumnNamesForPruning(pruneBase, fileSchema)
+		if err != nil {
+			return nil, err
+		}
+		if !pruneFilter.Equals(iceberg.AlwaysFalse{}) && !pruneFilter.Equals(iceberg.AlwaysTrue{}) {
+			pruneFilter, err = iceberg.BindExpr(fileSchema, pruneFilter, caseSensitive)
 			if err != nil {
 				return nil, err
-			}
-			if !pruneFilter.Equals(iceberg.AlwaysFalse{}) && !pruneFilter.Equals(iceberg.AlwaysTrue{}) {
-				pruneFilter, err = iceberg.BindExpr(fileSchema, pruneFilter, caseSensitive)
-				if err != nil {
-					return nil, err
-				}
 			}
 		}
 
@@ -548,4 +551,38 @@ func (extractStripper) VisitBound(pred iceberg.BoundPredicate) strippedResult {
 	}
 
 	return strippedResult{expr: pred}
+}
+
+// missingNestedInitialDefaultVisitor finds predicates over historical nested
+// fields that must be materialized before row filtering. A missing child has
+// its initial default only when its parent struct is present.
+type missingNestedInitialDefaultVisitor struct {
+	fileSchema *iceberg.Schema
+}
+
+func (missingNestedInitialDefaultVisitor) VisitTrue() bool                { return false }
+func (missingNestedInitialDefaultVisitor) VisitFalse() bool               { return false }
+func (missingNestedInitialDefaultVisitor) VisitNot(child bool) bool       { return child }
+func (missingNestedInitialDefaultVisitor) VisitAnd(left, right bool) bool { return left || right }
+func (missingNestedInitialDefaultVisitor) VisitOr(left, right bool) bool  { return left || right }
+func (missingNestedInitialDefaultVisitor) VisitUnbound(iceberg.UnboundPredicate) bool {
+	return false
+}
+
+func (v missingNestedInitialDefaultVisitor) VisitBound(pred iceberg.BoundPredicate) bool {
+	ref := pred.Ref()
+	if len(ref.PosPath()) <= 1 || ref.Field().InitialDefault == nil {
+		return false
+	}
+	_, found := v.fileSchema.FindFieldByID(ref.Field().ID)
+
+	return !found
+}
+
+func filterHasMissingNestedInitialDefault(filter iceberg.BooleanExpression, fileSchema *iceberg.Schema) (bool, error) {
+	if filter == nil || fileSchema == nil {
+		return false, nil
+	}
+
+	return iceberg.VisitExpr(filter, missingNestedInitialDefaultVisitor{fileSchema: fileSchema})
 }

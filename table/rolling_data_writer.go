@@ -34,9 +34,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/config"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
@@ -117,6 +117,8 @@ type writerFactory struct {
 	live     chan struct{}
 	useClock atomic.Int64
 
+	// writers maps canonicalPartitionKey(spec ID, partition values) to its writer.
+	// it keys by values, not path: a null value and the string "null" share the path cat=null.
 	writers            sync.Map
 	nextCount          func() (int, bool)
 	stopCount          func()
@@ -361,20 +363,15 @@ func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string
 	}, arrowSchema)
 }
 
-type rollingWriterKey struct {
-	specID int
-	path   string
-}
-
 // RollingDataWriter writes Arrow records for a specific partition, rolling to
 // new data files when the actual compressed file size reaches the target.
 type RollingDataWriter struct {
-	key          rollingWriterKey
-	partitionKey string
-	partitionID  int
-	fileCount    atomic.Int64
-	recordCh     chan queuedRecord
-	errorCh      chan error
+	key           string
+	partitionPath string
+	partitionID   int
+	fileCount     atomic.Int64
+	recordCh      chan queuedRecord
+	errorCh       chan error
 	// streamErr keeps the first stream error. errorCh holds one value, so
 	// with many readers (parked producers, the close) only one would get it.
 	streamErr       atomic.Pointer[error]
@@ -464,15 +461,16 @@ func (w *writerFactory) recordQueueCapacity() int {
 }
 
 func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) *RollingDataWriter {
-	return w.startRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec, nil)
+	return w.startRollingDataWriter(ctx, "", partition, partitionValues, outputDataFilesCh, spec, nil)
 }
 
-func (w *writerFactory) startRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec, token chan struct{}) *RollingDataWriter {
+func (w *writerFactory) startRollingDataWriter(ctx context.Context, key, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec, token chan struct{}) *RollingDataWriter {
 	ctx, cancel := context.WithCancel(ctx)
 	partitionID := int(w.partitionIDCounter.Add(1) - 1)
+
 	writer := &RollingDataWriter{
-		key:             rollingWriterKey{spec.ID(), partition},
-		partitionKey:    partition,
+		key:             key,
+		partitionPath:   partition,
 		partitionID:     partitionID,
 		recordCh:        make(chan queuedRecord, w.recordQueueCapacity()),
 		errorCh:         make(chan error, 1),
@@ -492,7 +490,10 @@ func (w *writerFactory) startRollingDataWriter(ctx context.Context, partition st
 }
 
 func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) (*RollingDataWriter, error) {
-	key := rollingWriterKey{spec.ID(), partition}
+	key, err := canonicalPartitionKey(int32(spec.ID()), partitionValues)
+	if err != nil {
+		return nil, fmt.Errorf("building writer key for partition %s: %w", partition, err)
+	}
 	if existing, ok := w.writers.Load(key); ok {
 		if writer, ok := existing.(*RollingDataWriter); ok {
 			return writer, nil
@@ -530,7 +531,7 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 			}
 		}
 		if token != nil || w.live == nil {
-			writer := w.startRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec, token)
+			writer := w.startRollingDataWriter(ctx, key, partition, partitionValues, outputDataFilesCh, spec, token)
 			w.writers.Store(key, writer)
 			w.created = append(w.created, writer)
 
@@ -634,7 +635,7 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 			return err
 		}
 
-		return r.ctx.Err()
+		return r.stoppedErr(r.ctx.Err())
 	}
 }
 
@@ -768,7 +769,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		fileCount := int(r.fileCount.Add(1))
 		var err error
 		currentWriter, err = r.factory.openFileWriter(
-			r.ctx, r.partitionKey, r.partitionValues, r.partitionID, fileCount, fileArrowSchema, r.spec)
+			r.ctx, r.partitionPath, r.partitionValues, r.partitionID, fileCount, fileArrowSchema, r.spec)
 
 		return err
 	}
@@ -880,6 +881,11 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		r.releaseQueued(item.n)
 		converted, err := projection.project(r.ctx, item.rec)
 		item.rec.Release()
+		if err == nil {
+			if err = checkRequiredNulls(r.factory.fileSchema, converted); err != nil {
+				converted.Release()
+			}
+		}
 		if err != nil {
 			r.sendError(err)
 

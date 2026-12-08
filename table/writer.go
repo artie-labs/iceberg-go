@@ -29,9 +29,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/config"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // WriteTask writes all its Batches into one file. The rolling writer bypasses
@@ -231,6 +231,9 @@ func (w *defaultDataFileWriter) writeFile(ctx context.Context, partitionValues m
 		}
 		batches[i] = rec
 		defer rec.Release()
+		if err := checkRequiredNulls(w.fileSchema, rec); err != nil {
+			return nil, err
+		}
 	}
 
 	filePath := w.loc.NewDataLocation(

@@ -600,14 +600,17 @@ func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {
 		}()
 
 		synctest.Wait()
-		if got, want := gateIO.gatedCloses(), (numWorkers-1)*maxInFlightTasksPerWorker; got != want {
-			t.Errorf("%d tasks fully read while task 0 was gated in Open, want (workers - 1) x maxInFlightTasksPerWorker = %d", got, want)
+		// With 1 batch per file, unblocked workers fill the records channel
+		// (numWorkers) and the writer pipeline (recordBatchBufferSize + 2),
+		// then block with their next batch in hand before closing those files.
+		if got, want := gateIO.gatedCloses(), numWorkers+recordBatchBufferSize+2; got != want {
+			t.Errorf("%d tasks fully read while task 0 was gated in Open and writer was gated in Create, want workers + recordBatchBufferSize + 2 = %d", got, want)
 		}
 
 		gateIO.release()
 		synctest.Wait()
-		if got, want := gateIO.gatedCloses(), numWorkers*maxInFlightTasksPerWorker+recordBatchBufferSize+2; got != want {
-			t.Errorf("%d tasks fully read while the writer was gated in Create, want workers x maxInFlightTasksPerWorker + recordBatchBufferSize + 2 = %d", got, want)
+		if got, want := gateIO.gatedCloses(), numWorkers+recordBatchBufferSize+2; got != want {
+			t.Errorf("%d tasks fully read while the writer was gated in Create, want workers + recordBatchBufferSize + 2 = %d", got, want)
 		}
 
 		gateIO.releaseCreate()

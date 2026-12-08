@@ -52,7 +52,10 @@ func newWriterCacheFixture(tb testing.TB, partitionCount int) (*partitionedFanou
 	for i := range parts {
 		rec := partitionRecord{int32(19000 + i/4), fmt.Sprintf("region-%d", i%4)}
 		parts[i] = &partitionInfo{partitionRec: rec, partitionValues: map[int]any{1000: rec[0], 1001: rec[1]}}
-		key := rollingWriterKey{spec.ID(), p.partitionPath(rec)}
+		key, err := canonicalPartitionKey(int32(spec.ID()), parts[i].partitionValues)
+		if err != nil {
+			tb.Fatal(err)
+		}
 		factory.writers.Store(key, &RollingDataWriter{key: key, factory: factory})
 	}
 

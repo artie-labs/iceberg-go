@@ -125,7 +125,7 @@ func openPartitionWriters(tb testing.TB, fs iceio.WriteFileIO, partitions int) *
 
 	outputCh := make(chan iceberg.DataFile, partitions)
 	for i := range partitions {
-		writer, err := factory.getOrCreateRollingDataWriter(context.Background(), fmt.Sprintf("p%03d", i), nil, outputCh, spec)
+		writer, err := factory.getOrCreateRollingDataWriter(context.Background(), fmt.Sprintf("p%03d", i), map[int]any{1000: i}, outputCh, spec)
 		require.NoError(tb, err)
 		require.NoError(tb, writer.Add(record))
 	}

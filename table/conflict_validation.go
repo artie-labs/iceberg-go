@@ -49,14 +49,12 @@ package table
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"math"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,7 +64,6 @@ import (
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -609,7 +606,10 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 // Cost is O(all data manifests × all entries) regardless of
 // len(referencedPaths); callers MUST batch referenced paths into a
 // single call rather than calling once per path.
-func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs map[string]dvStamp) error {
+// deletes maps a data file path to the added position delete files scoped to
+// it; each live data file found is checked with validateDeletesMatchDataFile
+// in the same manifest walk.
+func validateDataFilesExist(cc *conflictContext, referencedPaths []string, deletes map[string][]iceberg.DataFile) error {
 	if len(referencedPaths) == 0 {
 		return nil
 	}
@@ -664,7 +664,7 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs m
 			if _, ok := needed[path]; ok {
 				delete(needed, path)
 				foundLast = remaining.Add(-1) == 0
-				if err := checkDVTarget(dvs, entry.DataFile()); err != nil && mismatch == nil {
+				if err := validateDeletesMatchDataFile(entry.DataFile(), deletes[path]); err != nil && mismatch == nil {
 					// The data file cannot change, so a mismatch ends the transaction.
 					mismatch = fmt.Errorf("%w: validation failed: %w", ErrTransactionUnusable, err)
 				}
@@ -747,7 +747,7 @@ func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, h
 //
 // A retry sees the same changes: it reuses the staged snapshots' added manifests and
 // fails if a file one of them removes is gone from the fresh parent (checkRemovedFiles).
-func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, dvs map[string]dvStamp) ([]string, error) {
+func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, deletes map[string][]iceberg.DataFile) ([]string, error) {
 	if len(referenced) == 0 {
 		return nil, nil
 	}
@@ -824,7 +824,7 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	for _, path := range referenced {
 		// Not committed yet, so no concurrent commit can remove it.
 		if df, ok := live[path]; ok {
-			if err := checkDVTarget(dvs, df); err != nil {
+			if err := validateDeletesMatchDataFile(df, deletes[path]); err != nil {
 				return nil, err
 			}
 
@@ -842,12 +842,6 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 
 	return head, nil
-}
-
-// dvStamp is the path and partition key (dvPartitionKey) of a deletion
-// vector, which must equal the key of the data file it references.
-type dvStamp struct {
-	path, key string
 }
 
 // dvPartitionKey is canonicalPartitionKey without null values, so a partition
@@ -868,20 +862,32 @@ func dvPartitionKey(df iceberg.DataFile) (string, error) {
 	return key, nil
 }
 
-// checkDVTarget returns ErrInvalidOperation if df is the target of a deletion
-// vector in dvs stamped with another spec or partition.
-func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
-	dv, ok := dvs[df.FilePath()]
-	if !ok {
+// validateDeletesMatchDataFile rejects a delete in dels, each scoped to
+// data, whose partition spec or partition differs from data's. The spec
+// requires them to match. Scans match deletion vectors by path alone, so a
+// mismatched DV would otherwise commit and be applied, and a mismatched v2
+// position delete would commit a table whose scans fail.
+func validateDeletesMatchDataFile(data iceberg.DataFile, dels []iceberg.DataFile) error {
+	if len(dels) == 0 {
 		return nil
 	}
-	key, err := dvPartitionKey(df)
+	dataKey, err := dvPartitionKey(data)
 	if err != nil {
 		return err
 	}
-	if key != dv.key {
-		return fmt.Errorf("%w: deletion vector %s has partition spec or values that do not match referenced data file %s",
-			ErrInvalidOperation, dv.path, df.FilePath())
+	for _, del := range dels {
+		if del.SpecID() != data.SpecID() {
+			return fmt.Errorf("%w: delete file %s uses partition spec %d, but its referenced data file %s uses partition spec %d; write the delete file with the data file's spec",
+				ErrInvalidOperation, del.FilePath(), del.SpecID(), data.FilePath(), data.SpecID())
+		}
+		delKey, err := dvPartitionKey(del)
+		if err != nil {
+			return err
+		}
+		if delKey != dataKey {
+			return fmt.Errorf("%w: delete file %s partition does not match its referenced data file %s",
+				ErrInvalidOperation, del.FilePath(), data.FilePath())
+		}
 	}
 
 	return nil
@@ -1520,107 +1526,6 @@ func isNaNPartitionLiteral(lit iceberg.Literal, fieldType iceberg.Type) bool {
 	return false
 }
 
-// canonicalPartitionKey returns a deterministic, injective string key for a
-// (specID, partition) tuple. Partition values are compared post-transform
-// (direct equality), matching Java's DeleteFileIndex — no transform-aware
-// logic is needed because both sides store the same post-transform
-// representation.
-//
-// Values are encoded type-normalized across the known Avro-decode and
-// write-side representations (see appendCanonicalPartitionValue):
-// integer-backed types are unified per field, so e.g. an int32 and an
-// iceberg.Date carrying the same day match. An unknown value type fails the
-// key build rather than falling back to lossy formatting that could silently
-// mismatch.
-//
-// Different spec IDs never match, even with identical-looking tuples:
-// Java's DeleteFileIndex keys its PartitionMap by specId, and field IDs
-// are only meaningful within a single spec.
 func canonicalPartitionKey(specID int32, partition map[int]any) (string, error) {
-	var idStorage [8]int
-	ids := idStorage[:0]
-	if len(partition) > len(idStorage) {
-		ids = make([]int, 0, len(partition))
-	}
-	for id := range partition {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-
-	var bufStorage [256]byte
-	buf := strconv.AppendInt(bufStorage[:0], int64(specID), 10)
-	buf = append(buf, '|')
-	for _, id := range ids {
-		buf = strconv.AppendInt(buf, int64(id), 10)
-		buf = append(buf, ':')
-		var err error
-		buf, err = appendCanonicalPartitionValue(buf, partition[id])
-		if err != nil {
-			return "", fmt.Errorf("partition field %d: %w", id, err)
-		}
-		buf = append(buf, ';')
-	}
-
-	return string(buf), nil
-}
-
-// appendCanonicalPartitionValue encodes one partition value into dst by
-// semantic class, so different Go representations of the same logical
-// value produce the same bytes:
-//
-//   - integer-backed types (int/int32/int64, Date, Time, Timestamp,
-//     TimestampNano) collapse into one class — within a single
-//     (specID, fieldID) the logical type is fixed, so this only
-//     tolerates decoder representation drift, never conflates two
-//     logical values of one field;
-//   - uuid.UUID and []byte collapse into raw-bytes hex;
-//   - Decimal and DecimalLiteral collapse into (scale, unscaled).
-//
-// String values are length-prefixed so keys stay injective for inputs
-// containing the field separators. Unknown types return an error.
-func appendCanonicalPartitionValue(dst []byte, v any) ([]byte, error) {
-	switch v := v.(type) {
-	case nil:
-		return append(dst, 'z'), nil
-	case bool:
-		return strconv.AppendBool(append(dst, 'b', ':'), v), nil
-	case int:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case int32:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case int64:
-		return strconv.AppendInt(append(dst, 'i', ':'), v, 10), nil
-	case iceberg.Date:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.Time:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.Timestamp:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.TimestampNano:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case float32:
-		return strconv.AppendFloat(append(dst, 'f', ':'), float64(v), 'x', -1, 64), nil
-	case float64:
-		return strconv.AppendFloat(append(dst, 'f', ':'), v, 'x', -1, 64), nil
-	case string:
-		dst = strconv.AppendInt(append(dst, 's', ':'), int64(len(v)), 10)
-
-		return append(append(dst, ':'), v...), nil
-	case []byte:
-		return hex.AppendEncode(append(dst, 'B', ':'), v), nil
-	case uuid.UUID:
-		return hex.AppendEncode(append(dst, 'B', ':'), v[:]), nil
-	case iceberg.Decimal:
-		return appendCanonicalPartitionDecimal(dst, v), nil
-	case iceberg.DecimalLiteral:
-		return appendCanonicalPartitionDecimal(dst, iceberg.Decimal(v)), nil
-	default:
-		return nil, fmt.Errorf("unsupported partition value type %T in canonical key", v)
-	}
-}
-
-func appendCanonicalPartitionDecimal(dst []byte, v iceberg.Decimal) []byte {
-	dst = strconv.AppendInt(append(dst, 'd', ':'), int64(v.Scale), 10)
-
-	return append(append(dst, ':'), v.Val.BigInt().String()...)
+	return internal.CanonicalPartitionKey(specID, partition)
 }
