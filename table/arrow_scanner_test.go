@@ -355,7 +355,7 @@ func TestAppendPositionDeleteColumns(t *testing.T) {
 			}()
 
 			appendPos := appendPositionColumn(ctx, (&rowPositionSource{}).cursor())
-			appendPath := appendFilePathColumn(ctx, "file://test_path.parquet")
+			appendPath := appendFilePathColumn(mem, "file://test_path.parquet")
 			for i, b := range tc.inputBatches {
 				out, err := appendPos(b)
 				require.NoError(t, err)

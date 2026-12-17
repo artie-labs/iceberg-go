@@ -18,6 +18,7 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1414,9 +1415,7 @@ func appendPositionColumn(ctx context.Context, cursor *rowPositionCursor) recPro
 }
 
 // appendFilePathColumn appends path as the last column of every row.
-func appendFilePathColumn(ctx context.Context, path string) recProcessFn {
-	mem := compute.GetAllocator(ctx)
-
+func appendFilePathColumn(mem memory.Allocator, path string) recProcessFn {
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
@@ -1554,6 +1553,9 @@ type arrowScan struct {
 	// existingDeleteBitmaps, when set, holds per-file already-deleted row positions (v3 DVs and legacy deletes)
 	// skipped before delete filters and deleteMatcher run.
 	existingDeleteBitmaps map[string]*dv.RoaringPositionBitmap
+	// filePathAllocator allocates the file_path column of generated position deletes when the context's allocator reuses
+	// memory: writers keep the paths after the batch is released. Nil uses the context's allocator.
+	filePathAllocator memory.Allocator
 
 	// arrowBatchSize, when positive, overrides the table's
 	// read.parquet.batch-size property for this scan's reads.
@@ -3508,7 +3510,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	if as.deleteMatcher != nil {
 		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))
 	}
-	pipeline = append(pipeline, appendFilePathColumn(ctx, task.Value.File.FilePath()), func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+	pipeline = append(pipeline, appendFilePathColumn(cmp.Or(as.filePathAllocator, compute.GetAllocator(ctx)), task.Value.File.FilePath()), func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
 		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, stampedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})

@@ -57,14 +57,23 @@ func (p *poisonOnFree) Free(b []byte) {
 	p.under.Free(b)
 }
 
-func TestScanWithPooledBuffers(t *testing.T) {
-	const files, rowsPerFile = 8, 256
-	tbl, tasks := newReorderScanFixture(t, filepath.ToSlash(t.TempDir()), files, rowsPerFile, &reorderGateIO{})
-
+// PoisonScanBufferPool overwrites pooled buffers as they're freed until t ends, so a use after release shows up.
+func PoisonScanBufferPool(t *testing.T) *poisonOnFree {
 	pool := &poisonOnFree{under: &bufferPool{}}
 	prev := scanBufferPool
 	scanBufferPool = pool
 	t.Cleanup(func() { scanBufferPool = prev })
+
+	return pool
+}
+
+func (p *poisonOnFree) Allocs() int64 { return p.allocs.Load() }
+
+func TestScanWithPooledBuffers(t *testing.T) {
+	const files, rowsPerFile = 8, 256
+	tbl, tasks := newReorderScanFixture(t, filepath.ToSlash(t.TempDir()), files, rowsPerFile, &reorderGateIO{})
+
+	pool := PoisonScanBufferPool(t)
 
 	scanIDs := func(opts ...ScanOption) []int64 {
 		_, records, err := tbl.Scan(append(opts, WithMaxConcurrency(4), WithArrowBatchSize(64))...).ReadTasks(context.Background(), tasks)

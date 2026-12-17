@@ -96,6 +96,30 @@ func TestDeleteRowMatcher(t *testing.T) {
 			assert.Equal(t, "2", tbl.CurrentSnapshot().Summary.Properties["total-position-deletes"])
 		})
 	}
+	for _, formatVersion := range []string{"2", "3"} {
+		t.Run("deletes with pooled buffers on v"+formatVersion, func(t *testing.T) {
+			tbl := newTable(t, formatVersion)
+			// A second file, so one file's buffers are reused while the other's deletes are still being written.
+			data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+				`[{"id":5,"data":"a"},{"id":1,"data":"b"},{"id":4,"data":"b"}]`,
+			})
+			require.NoError(t, err)
+			defer data.Release()
+			tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
+			require.NoError(t, err)
+
+			pool := table.PoisonScanBufferPool(t)
+			tbl, err = tbl.Delete(ctx, superset, nil, table.WithDeleteRowMatcher([]string{"id", "data"}, pairs("1:a")))
+			require.NoError(t, err)
+			require.Zero(t, pool.Allocs(), "a default delete must not use the pool")
+			tbl, err = tbl.Delete(ctx, superset, nil, table.WithDeletePooledBuffers(),
+				table.WithDeleteRowMatcher([]string{"id", "data"}, pairs("1:a", "4:b")))
+			require.NoError(t, err)
+			require.Positive(t, pool.Allocs())
+			assert.ElementsMatch(t, []int64{2, 3, 5, 1}, idsInTable(t, tbl))
+			assert.Equal(t, "3", tbl.CurrentSnapshot().Summary.Properties["total-position-deletes"])
+		})
+	}
 	t.Run("keeps rows the matcher rejects", func(t *testing.T) {
 		// The filter alone would delete id 4 too.
 		tbl, err := newTable(t, "2").Delete(ctx, superset, nil, table.WithDeleteRowMatcher([]string{"id", "data"}, pairs("1:a")))

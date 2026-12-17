@@ -179,7 +179,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	return updater, wfs, nil
 }
 
-func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotProps iceberg.Properties, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) (*snapshotProducer, error) {
+func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotProps iceberg.Properties, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher, pooledBuffers bool) (*snapshotProducer, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -252,7 +252,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		for _, entry := range withPartialDeletions {
 			partialFiles = append(partialFiles, entry.DataFile())
 		}
-		referenced, err := t.writePositionDeletesForFiles(ctx, fs, updater, dvs, folded, eqDeletes, partialFiles, filter, caseSensitive, concurrency, commitUUID, matcher)
+		referenced, err := t.writePositionDeletesForFiles(ctx, fs, updater, dvs, folded, eqDeletes, partialFiles, filter, caseSensitive, concurrency, commitUUID, matcher, pooledBuffers)
 		if err != nil {
 			return nil, err
 		}
@@ -298,6 +298,7 @@ type deleteOperation struct {
 	caseSensitive bool
 	concurrency   int
 	rowMatcher    *deleteRowMatcher
+	pooledBuffers bool
 }
 
 // DeleteRowMatcher reports, for each row of a batch the delete filter matched, whether to delete it. The batch holds
@@ -318,6 +319,15 @@ type deleteRowMatcher struct {
 func WithDeleteRowMatcher(columns []string, match DeleteRowMatcher) DeleteOption {
 	return func(op *deleteOperation) {
 		op.rowMatcher = &deleteRowMatcher{columns: columns, match: match}
+	}
+}
+
+// WithDeletePooledBuffers makes a merge-on-read delete decode the rows it tests into buffers that are reused once a
+// batch is done, like [WithPooledBuffers] for a scan. A [DeleteRowMatcher] must then not keep values that point into
+// its batch, such as strings from [array.String.Value], after it returns. Copy-on-write deletes ignore it.
+func WithDeletePooledBuffers() DeleteOption {
+	return func(op *deleteOperation) {
+		op.pooledBuffers = true
 	}
 }
 
@@ -401,7 +411,7 @@ func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpressi
 			return err
 		}
 	case WriteModeMergeOnRead:
-		updater, err = t.performMergeOnReadDeletion(ctx, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency, deleteOp.rowMatcher)
+		updater, err = t.performMergeOnReadDeletion(ctx, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency, deleteOp.rowMatcher, deleteOp.pooledBuffers)
 		if err != nil {
 			return err
 		}
@@ -1339,7 +1349,7 @@ func isNullPositionDeletePath(values arrow.TypedArray[string], column arrow.Arra
 // files that match filter, appends them to updater, and returns the distinct
 // data-file paths those deletes reference, including paths in v2 delete files
 // that cover more than one data file.
-func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO, updater *snapshotProducer, dvs liveDeletionVectors, folded foldedPositionDeletes, eqDeletes map[string][]iceberg.DataFile, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, commitUUID uuid.UUID, matcher *deleteRowMatcher) ([]string, error) {
+func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO, updater *snapshotProducer, dvs liveDeletionVectors, folded foldedPositionDeletes, eqDeletes map[string][]iceberg.DataFile, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, commitUUID uuid.UUID, matcher *deleteRowMatcher, pooledBuffers bool) ([]string, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -1371,7 +1381,7 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	// live one, and a seed from a shared v2 delete file would bring back rows that DV deleted.
 	maps.Copy(existingDVBitmaps, folded.seeds)
 
-	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, existingDVBitmaps, eqDeletes, filter, caseSensitive, concurrency, matcher)
+	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, existingDVBitmaps, eqDeletes, filter, caseSensitive, concurrency, matcher, pooledBuffers)
 	if err != nil {
 		return nil, err
 	}
@@ -1567,7 +1577,7 @@ func foldPositionDeletes(ctx context.Context, fs io.IO, partial []iceberg.Manife
 	return folded, nil
 }
 
-func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs io.IO, files []iceberg.DataFile, existingDVBitmaps map[string]*dv.RoaringPositionBitmap, eqDeletes map[string][]iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher) (seq2 iter.Seq2[arrow.RecordBatch, error], err error) {
+func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs io.IO, files []iceberg.DataFile, existingDVBitmaps map[string]*dv.RoaringPositionBitmap, eqDeletes map[string][]iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, matcher *deleteRowMatcher, pooledBuffers bool) (seq2 iter.Seq2[arrow.RecordBatch, error], err error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -1677,6 +1687,11 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 	}
 	if eqLoader.needsSchemaHistory() {
 		eqLoader.tableSchemas = builtMeta.Schemas()
+	}
+
+	if pooledBuffers {
+		scanner.filePathAllocator = compute.GetAllocator(ctx)
+		ctx = compute.WithAllocator(ctx, scanBufferPool)
 	}
 
 	return func(yield func(arrow.RecordBatch, error) bool) {
