@@ -29,19 +29,28 @@ import (
 // freed by one scan are reused by the next.
 var scanBufferPool memory.Allocator = &bufferPool{}
 
-// bufferPool is an Arrow allocator that reuses freed buffers, grouped by
-// power-of-two size. It hands out zeroed memory, as Go's allocator does.
+// bufferPool is an Arrow allocator that reuses freed buffers, grouped by size
+// class. It hands out zeroed memory, as Go's allocator does.
 type bufferPool struct {
-	pools [64]sync.Pool
+	pools [4 * 64]sync.Pool
 }
 
-func sizeClass(n int) int { return bits.Len(uint(n - 1)) }
+// sizeClass returns the class of n-byte buffers and the size they are rounded
+// up to. Every doubling has four classes, so at most a fifth of a buffer over
+// 16 bytes is unused; a column chunk can be tens of megabytes.
+func sizeClass(n int) (class, size int) {
+	shift := max(bits.Len(uint(n-1)), 4) - 3
+	steps := (n-1)>>shift + 1 // 5 to 8, or less under 16 bytes
+	steps = max(steps, 5)
+
+	return 4*shift + steps - 5, steps << shift
+}
 
 func (p *bufferPool) Allocate(size int) []byte {
 	if size <= 0 {
 		return nil
 	}
-	c := sizeClass(size)
+	c, rounded := sizeClass(size)
 	if v := p.pools[c].Get(); v != nil {
 		b := (*v.(*[]byte))[:size:size]
 		clear(b)
@@ -50,7 +59,7 @@ func (p *bufferPool) Allocate(size int) []byte {
 	}
 
 	// arrow-go treats cap() as usable length, so cap must equal size.
-	return make([]byte, 1<<c)[:size:size]
+	return make([]byte, rounded)[:size:size]
 }
 
 // Free must get back a slice from Allocate or Reallocate, unchanged: it
@@ -59,19 +68,22 @@ func (p *bufferPool) Free(b []byte) {
 	if cap(b) == 0 {
 		return
 	}
-	c := sizeClass(cap(b))
-	full := unsafe.Slice(&b[:1][0], 1<<c)
+	c, rounded := sizeClass(cap(b))
+	full := unsafe.Slice(&b[:1][0], rounded)
 	p.pools[c].Put(&full)
 }
 
 func (p *bufferPool) Reallocate(size int, b []byte) []byte {
-	if cap(b) > 0 && size > 0 && sizeClass(size) == sizeClass(cap(b)) {
-		nb := unsafe.Slice(&b[:1][0], 1<<sizeClass(size))[:size:size]
-		if size > len(b) {
-			clear(nb[len(b):])
-		}
+	if cap(b) > 0 && size > 0 {
+		c, rounded := sizeClass(size)
+		if old, _ := sizeClass(cap(b)); c == old {
+			nb := unsafe.Slice(&b[:1][0], rounded)[:size:size]
+			if size > len(b) {
+				clear(nb[len(b):])
+			}
 
-		return nb
+			return nb
+		}
 	}
 	nb := p.Allocate(size)
 	copy(nb, b)

@@ -18,6 +18,7 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1393,44 +1394,54 @@ func filterByDeletionVector(ctx context.Context, bitmap *dv.RoaringPositionBitma
 	}
 }
 
-// enrichRecordsWithPosDeleteFields enriches a RecordBatch with the columns declared in the PositionalDeleteArrowSchema
-// so that during the pipeline filtering stages that sheds filtered out records, we still have a way to
-// preserve the original position of those records.
-func enrichRecordsWithPosDeleteFields(ctx context.Context, filePath iceberg.DataFile, cursor *rowPositionCursor) recProcessFn {
+// appendPositionColumn appends each row's original file position as the last column, so the steps that drop rows keep it.
+func appendPositionColumn(ctx context.Context, cursor *rowPositionCursor) recProcessFn {
 	mem := compute.GetAllocator(ctx)
 
-	return func(inData arrow.RecordBatch) (outData arrow.RecordBatch, err error) {
-		defer inData.Release()
+	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+		defer r.Release()
 
-		schema := inData.Schema()
-		fieldIdx := schema.NumFields()
-		schema, err = schema.AddField(fieldIdx, PositionalDeleteArrowSchema.Field(0))
-		if err != nil {
-			return nil, err
+		bldr := array.NewInt64Builder(mem)
+		defer bldr.Release()
+		bldr.Reserve(int(r.NumRows()))
+		for range r.NumRows() {
+			bldr.UnsafeAppend(cursor.next())
 		}
-		schema, err = schema.AddField(fieldIdx+1, PositionalDeleteArrowSchema.Field(1))
-		if err != nil {
-			return nil, err
-		}
+		positions := bldr.NewArray()
+		defer positions.Release()
 
-		rb := array.NewRecordBuilder(mem, PositionalDeleteArrowSchema)
-		defer rb.Release()
-
-		filePathBldr, posBldr := rb.Field(0).(*array.StringBuilder), rb.Field(1).(*array.Int64Builder)
-
-		for range inData.NumRows() {
-			filePathBldr.Append(filePath.FilePath())
-			posBldr.Append(cursor.next())
-		}
-
-		newCols := rb.NewRecordBatch()
-		defer newCols.Release()
-
-		columns := append(inData.Columns(), newCols.Column(0), newCols.Column(1))
-		outData = array.NewRecordBatch(schema, columns, inData.NumRows())
-
-		return outData, err
+		return appendColumn(r, PositionalDeleteArrowSchema.Field(1), positions)
 	}
+}
+
+// appendFilePathColumn appends path as the last column of every row.
+func appendFilePathColumn(mem memory.Allocator, path string) recProcessFn {
+	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+		defer r.Release()
+
+		rows := int(r.NumRows())
+		bldr := array.NewStringBuilder(mem)
+		defer bldr.Release()
+		bldr.Reserve(rows)
+		bldr.ReserveData(rows * len(path))
+		for range rows {
+			bldr.Append(path)
+		}
+		paths := bldr.NewArray()
+		defer paths.Release()
+
+		return appendColumn(r, PositionalDeleteArrowSchema.Field(0), paths)
+	}
+}
+
+// appendColumn returns r with column appended. The caller still owns both.
+func appendColumn(r arrow.RecordBatch, field arrow.Field, column arrow.Array) (arrow.RecordBatch, error) {
+	schema, err := r.Schema().AddField(r.Schema().NumFields(), field)
+	if err != nil {
+		return nil, err
+	}
+
+	return array.NewRecordBatch(schema, append(slices.Clone(r.Columns()), column), r.NumRows()), nil
 }
 
 func filterRecords(ctx context.Context, recordFilter expr.Expression) recProcessFn {
@@ -1542,6 +1553,9 @@ type arrowScan struct {
 	// existingDeleteBitmaps, when set, holds per-file already-deleted row positions (v3 DVs and legacy deletes)
 	// skipped before delete filters and deleteMatcher run.
 	existingDeleteBitmaps map[string]*dv.RoaringPositionBitmap
+	// filePathAllocator allocates the file_path column of generated position deletes when the context's allocator reuses
+	// memory: writers keep the paths after the batch is released. Nil uses the context's allocator.
+	filePathAllocator memory.Allocator
 
 	// arrowBatchSize, when positive, overrides the table's
 	// read.parquet.batch-size property for this scan's reads.
@@ -3413,8 +3427,11 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return err
 	}
 
-	fields := append(iceSchema.Fields(), iceberg.PositionalDeleteSchema.Fields()...)
+	// The file path goes on last, so only the rows to delete get a copy of it, not every row read.
+	pathField, posField := iceberg.PositionalDeleteSchema.Field(0), iceberg.PositionalDeleteSchema.Field(1)
+	fields := append(iceSchema.Fields(), posField)
 	enrichedIcebergSchema := iceberg.NewSchema(iceSchema.ID+1, fields...)
+	stampedIcebergSchema := iceberg.NewSchema(iceSchema.ID+1, append(slices.Clone(fields), pathField)...)
 
 	// Each row's original file position is stamped into the generated delete
 	// records and matched against any pre-existing positional deletes. Under the
@@ -3423,7 +3440,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	// emitted positions correct across the gaps.
 	posSource := &rowPositionSource{}
 	pipeline := make([]recProcessFn, 0, 2)
-	pipeline = append(pipeline, enrichRecordsWithPosDeleteFields(ctx, task.Value.File, posSource.cursor()))
+	pipeline = append(pipeline, appendPositionColumn(ctx, posSource.cursor()))
 	if len(positionalDeletes) > 0 {
 		deletes, err := collectPosDeleteBitmap(positionalDeletes)
 		if err != nil {
@@ -3493,10 +3510,10 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	if as.deleteMatcher != nil {
 		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))
 	}
-	pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+	pipeline = append(pipeline, appendFilePathColumn(cmp.Or(as.filePathAllocator, compute.GetAllocator(ctx)), task.Value.File.FilePath()), func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
-		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, enrichedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})
+		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, stampedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})
 	})
 
 	err = as.processRecordsWithPlans(ctx, task, iceSchema, as.boundRowFilter, rdr, colIndices, pipeline, posSource, nil, nil, sink, filterPlans, nil)
