@@ -289,15 +289,15 @@ func TestArrowScanInvariantsStartWithRequestedFields(t *testing.T) {
 	assert.Equal(t, set[int]{2: {}}, invariants.projectedIDs)
 }
 
-func TestEnrichRecordsWithPosDeleteFields(t *testing.T) {
+func TestAppendPositionDeleteColumns(t *testing.T) {
 	testSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "first_name", Type: &arrow.StringType{}, Nullable: false},
 		{Name: "last_name", Type: &arrow.StringType{}, Nullable: false},
 		{Name: "age", Type: &arrow.Int32Type{}, Nullable: true},
 	}, nil)
 	schemaWithPosDelete := arrow.NewSchema(append(testSchema.Fields(),
-		arrow.Field{Name: "file_path", Type: &arrow.StringType{}, Nullable: false, Metadata: arrow.MetadataFrom(map[string]string{ArrowParquetFieldIDKey: strconv.Itoa(2147483546)})},
 		arrow.Field{Name: "pos", Type: &arrow.Int64Type{}, Nullable: false, Metadata: arrow.MetadataFrom(map[string]string{ArrowParquetFieldIDKey: strconv.Itoa(2147483545)})},
+		arrow.Field{Name: "file_path", Type: &arrow.StringType{}, Nullable: false, Metadata: arrow.MetadataFrom(map[string]string{ArrowParquetFieldIDKey: strconv.Itoa(2147483546)})},
 	), nil)
 
 	testCases := []struct {
@@ -354,9 +354,12 @@ func TestEnrichRecordsWithPosDeleteFields(t *testing.T) {
 				}
 			}()
 
-			enrichFn := enrichRecordsWithPosDeleteFields(ctx, &mockDataFile{path: "file://test_path.parquet"}, (&rowPositionSource{}).cursor())
+			appendPos := appendPositionColumn(ctx, (&rowPositionSource{}).cursor())
+			appendPath := appendFilePathColumn(ctx, "file://test_path.parquet")
 			for i, b := range tc.inputBatches {
-				out, err := enrichFn(b)
+				out, err := appendPos(b)
+				require.NoError(t, err)
+				out, err = appendPath(out)
 				require.NoError(t, err)
 
 				assert.Equal(t, schemaWithPosDelete, out.Schema())
