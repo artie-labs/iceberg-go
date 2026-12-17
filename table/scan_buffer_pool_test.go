@@ -19,6 +19,7 @@ package table
 
 import (
 	"context"
+	"math"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -111,10 +112,10 @@ func TestBufferPool(t *testing.T) {
 	}
 
 	// Same size class: reuses the array and zeroes the new tail.
-	grown := p.Reallocate(120, b)
+	grown := p.Reallocate(110, b)
 	require.Same(t, &b[0], &grown[0])
-	require.Len(t, grown, 120)
-	require.Equal(t, make([]byte, 20), grown[100:])
+	require.Len(t, grown, 110)
+	require.Equal(t, make([]byte, 10), grown[100:])
 
 	// Next class: new array, old bytes copied, tail zeroed.
 	moved := p.Reallocate(200, grown)
@@ -128,8 +129,30 @@ func TestBufferPool(t *testing.T) {
 
 	// A reused buffer comes back zeroed. sync.Pool may drop items, so retry.
 	for range 100 {
-		got := p.Allocate(150)
-		require.Equal(t, make([]byte, 150), got)
+		got := p.Allocate(195)
+		require.Equal(t, make([]byte, 195), got)
 		p.Free(got)
 	}
+}
+
+func TestBufferPoolSizeClass(t *testing.T) {
+	prevClass, prevSize := -1, 0
+	for n := 1; n <= 1<<16; n++ {
+		class, size := sizeClass(n)
+		require.GreaterOrEqual(t, size, n)
+		if n > 16 {
+			require.LessOrEqual(t, size-n, size/5, "n=%d", n)
+		}
+		// Free looks the class up again from the size the caller asked for, and
+		// every buffer in a class must have the same size.
+		if class == prevClass {
+			require.Equal(t, prevSize, size)
+		} else {
+			require.Greater(t, class, prevClass)
+			require.Equal(t, prevSize+1, n)
+		}
+		prevClass, prevSize = class, size
+	}
+	class, _ := sizeClass(math.MaxInt)
+	require.Less(t, class, len(bufferPool{}.pools))
 }
