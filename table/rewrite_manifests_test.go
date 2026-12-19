@@ -800,6 +800,142 @@ func TestRewriteManifestsLeavesDeleteManifests(t *testing.T) {
 	assert.Equal(t, beforeDeletePath, afterDeletePath, "delete manifest must survive verbatim")
 }
 
+func TestRewriteManifestsDeleteContent(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	fs := iceio.LocalFS{}
+
+	meta, err := table.NewMetadata(rewriteSchema(), iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, dir, iceberg.Properties{
+			table.PropertyFormatVersion:   "2",
+			table.ManifestMergeEnabledKey: "false",
+		})
+	require.NoError(t, err)
+
+	cat := &mergeCatalog{meta: meta}
+	tbl := table.New(table.Identifier{"default", "del_rewrite"}, meta, dir+"/metadata/00000.json",
+		func(_ context.Context) (iceio.IO, error) { return fs, nil }, cat)
+
+	const numData = 2
+	const numDeletes = 3
+	tbl = appendSeparateManifests(t, ctx, tbl, fs, dir, "data", numData)
+
+	for i := range numDeletes {
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.NewRowDelta(nil).
+			AddDeletes(buildPosDeleteFile(t, fmt.Sprintf("%s/data/pos-del-%d.parquet", dir, i))).
+			Commit(ctx))
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+	}
+
+	type entryMeta struct {
+		seqNum     int64
+		fileSeqNum int64
+		snapshotID int64
+	}
+	beforeManifests, err := tbl.CurrentSnapshot().Manifests(ctx, fs)
+	require.NoError(t, err)
+
+	var beforeDataPaths []string
+	beforeDeletes := map[string]entryMeta{}
+	for _, m := range beforeManifests {
+		if m.ManifestContent() == iceberg.ManifestContentData {
+			beforeDataPaths = append(beforeDataPaths, m.FilePath())
+			continue
+		}
+		for e, iterErr := range m.Entries(ctx, fs, true) {
+			require.NoError(t, iterErr)
+			require.NotNil(t, e.FileSequenceNumber())
+			beforeDeletes[e.DataFile().FilePath()] = entryMeta{
+				seqNum:     e.DataSequenceNumber(),
+				fileSeqNum: *e.FileSequenceNumber(),
+				snapshotID: e.SnapshotID(),
+			}
+		}
+	}
+	require.Len(t, beforeDataPaths, numData)
+	require.Len(t, beforeDeletes, numDeletes)
+
+	{
+		// Unsupported ManifestContent is rejected.
+		txn := tbl.NewTransaction()
+		_, err := txn.RewriteManifests(ctx, table.WithRewriteManifestContent(iceberg.ManifestContent(99)))
+		require.Error(t, err)
+	}
+
+	{
+		// Bin-packed delete manifest rewrite merges delete manifests and preserves data manifests and sequence numbers.
+		txn := tbl.NewTransaction()
+		res, err := txn.RewriteManifests(ctx, table.WithRewriteManifestContent(iceberg.ManifestContentDeletes))
+		require.NoError(t, err)
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+
+		require.Len(t, res.AddedManifests, 1)
+		assert.Equal(t, iceberg.ManifestContentDeletes, res.AddedManifests[0].ManifestContent())
+		assert.Len(t, res.RewrittenManifests, numDeletes)
+
+		snap := tbl.CurrentSnapshot()
+		require.NotNil(t, snap)
+		assert.Equal(t, "1", snap.Summary.Properties["manifests-created"])
+		assert.Equal(t, strconv.Itoa(numDeletes), snap.Summary.Properties["manifests-replaced"])
+		assert.Equal(t, strconv.Itoa(numData), snap.Summary.Properties["manifests-kept"])
+
+		afterManifests, err := snap.Manifests(ctx, fs)
+		require.NoError(t, err)
+		var afterDataPaths []string
+		afterDeletes := map[string]entryMeta{}
+		var afterDelCount int
+		for _, m := range afterManifests {
+			if m.ManifestContent() == iceberg.ManifestContentData {
+				afterDataPaths = append(afterDataPaths, m.FilePath())
+				continue
+			}
+			afterDelCount++
+			assert.Equal(t, iceberg.ManifestContentDeletes, m.ManifestContent())
+			for e, iterErr := range m.Entries(ctx, fs, true) {
+				require.NoError(t, iterErr)
+				require.NotNil(t, e.FileSequenceNumber())
+				afterDeletes[e.DataFile().FilePath()] = entryMeta{
+					seqNum:     e.DataSequenceNumber(),
+					fileSeqNum: *e.FileSequenceNumber(),
+					snapshotID: e.SnapshotID(),
+				}
+			}
+		}
+		assert.ElementsMatch(t, beforeDataPaths, afterDataPaths, "data manifests must survive verbatim")
+		assert.Equal(t, 1, afterDelCount, "delete manifests merged into one")
+		assert.Equal(t, beforeDeletes, afterDeletes, "delete entry sequence numbers and snapshot IDs must be preserved")
+	}
+
+	{
+		// Clustered delete manifest rewrite writes output manifests with ManifestContentDeletes.
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.NewRowDelta(nil).
+			AddDeletes(buildPosDeleteFile(t, dir+"/data/pos-del-extra.parquet")).
+			Commit(ctx))
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+
+		txn = tbl.NewTransaction()
+		res, err := txn.RewriteManifests(ctx,
+			table.WithRewriteManifestContent(iceberg.ManifestContentDeletes),
+			table.WithRewriteManifestClusterBy(func(df iceberg.DataFile) any {
+				return filepath.Base(df.FilePath())
+			}),
+		)
+		require.NoError(t, err)
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+
+		require.Len(t, res.AddedManifests, numDeletes+1)
+		for _, m := range res.AddedManifests {
+			assert.Equal(t, iceberg.ManifestContentDeletes, m.ManifestContent())
+		}
+	}
+}
+
 // trackingFS wraps LocalFS and records the paths it creates and removes so a
 // test can assert that orphaned manifests are cleaned up after a commit.
 type trackingFS struct {
