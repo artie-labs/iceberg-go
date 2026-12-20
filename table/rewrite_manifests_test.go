@@ -842,6 +842,7 @@ func TestRewriteManifestsDeleteContent(t *testing.T) {
 	for _, m := range beforeManifests {
 		if m.ManifestContent() == iceberg.ManifestContentData {
 			beforeDataPaths = append(beforeDataPaths, m.FilePath())
+
 			continue
 		}
 		for e, iterErr := range m.Entries(ctx, fs, true) {
@@ -890,6 +891,7 @@ func TestRewriteManifestsDeleteContent(t *testing.T) {
 		for _, m := range afterManifests {
 			if m.ManifestContent() == iceberg.ManifestContentData {
 				afterDataPaths = append(afterDataPaths, m.FilePath())
+
 				continue
 			}
 			afterDelCount++
@@ -926,7 +928,7 @@ func TestRewriteManifestsDeleteContent(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		tbl, err = txn.Commit(ctx)
+		_, err = txn.Commit(ctx)
 		require.NoError(t, err)
 
 		require.Len(t, res.AddedManifests, numDeletes+1)
