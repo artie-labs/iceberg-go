@@ -354,7 +354,8 @@ func (u *upgradeFormatVersionUpdate) Apply(builder *MetadataBuilder) error {
 
 type addSchemaUpdate struct {
 	baseUpdate
-	Schema *iceberg.Schema `json:"schema"`
+	Schema       *iceberg.Schema `json:"schema"`
+	LastColumnID *int            `json:"last-column-id,omitempty"`
 }
 
 // NewAddSchemaUpdate creates a new update that adds the given schema and updates the lastColumnID based on the schema.
@@ -365,7 +366,25 @@ func NewAddSchemaUpdate(schema *iceberg.Schema) *addSchemaUpdate {
 	}
 }
 
+// NewAddSchemaUpdateWithLastColumnID creates a new add-schema update carrying
+// the optional deprecated last-column-id field on the wire. Note that standard
+// Iceberg REST servers (and addSchemaUpdate.Apply) ignore this deprecated field
+// and derive last-column-id from the schema's highest field ID; use
+// MetadataBuilder.AddSchemaWithLastColumnID or SetLastColumnID for direct
+// local/catalog-side metadata construction.
+func NewAddSchemaUpdateWithLastColumnID(schema *iceberg.Schema, lastColumnID int) *addSchemaUpdate {
+	return &addSchemaUpdate{
+		baseUpdate:   baseUpdate{ActionName: UpdateAddSchema},
+		Schema:       schema,
+		LastColumnID: &lastColumnID,
+	}
+}
+
 func (u *addSchemaUpdate) Apply(builder *MetadataBuilder) error {
+	if u.Schema == nil {
+		return fmt.Errorf("%w: update %q requires field %q", iceberg.ErrInvalidArgument, UpdateAddSchema, "schema")
+	}
+
 	return builder.AddSchema(u.Schema)
 }
 
