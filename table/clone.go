@@ -364,6 +364,16 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 			ErrCloneUnsupported, *srcSnap.KeyID)
 	}
 
+	// Always verify full content parity for the current schema so reads against
+	// the destination's current schema (columns, types, defaults) cannot diverge
+	// from the source even when the snapshot pins an older schema.
+	srcCurSchema := srcMeta.CurrentSchema()
+	dstCurSchema := meta.CurrentSchema()
+	if srcCurSchema == nil || dstCurSchema == nil || !schemasEqualForParity(srcCurSchema, dstCurSchema) {
+		return nil, fmt.Errorf("%w: destination current schema does not match source current schema",
+			iceberg.ErrInvalidArgument)
+	}
+
 	// Verify full schema content parity for the snapshot schema (or current
 	// schema when the snapshot carries no schema-id) before writing any files.
 	var targetSchemaID int
@@ -384,12 +394,6 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 		}
 		targetSchemaID = *srcSnap.SchemaID
 	} else {
-		srcCurSchema := srcMeta.CurrentSchema()
-		dstCurSchema := meta.CurrentSchema()
-		if srcCurSchema == nil || dstCurSchema == nil || !schemasEqualForParity(srcCurSchema, dstCurSchema) {
-			return nil, fmt.Errorf("%w: destination current schema does not match source current schema",
-				iceberg.ErrInvalidArgument)
-		}
 		targetSchemaID = dstCurSchema.ID
 	}
 
