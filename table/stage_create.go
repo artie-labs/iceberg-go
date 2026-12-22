@@ -212,13 +212,18 @@ func normalizeLocationForOverlap(raw string) string {
 			scheme = "wasb"
 		}
 
-		if scheme == "file" && strings.HasPrefix(rest, "/") {
-			clean := path.Clean(rest)
-			if clean == "/" {
-				return "/"
+		if scheme == "file" {
+			if strings.HasPrefix(strings.ToLower(rest), "localhost/") {
+				rest = rest[len("localhost"):]
 			}
+			if strings.HasPrefix(rest, "/") {
+				clean := path.Clean(rest)
+				if clean == "/" {
+					return "/"
+				}
 
-			return strings.TrimRight(clean, "/")
+				return strings.TrimRight(clean, "/")
+			}
 		}
 
 		var authority, p string
@@ -239,6 +244,12 @@ func normalizeLocationForOverlap(raw string) string {
 		}
 
 		return scheme + "://" + authority + clean
+	}
+
+	// Normalize Hadoop-style single-slash local file URIs (file:/tmp/wh/src)
+	// identically to file:///tmp/wh/src and /tmp/wh/src.
+	if len(trimmed) > len("file:/") && strings.EqualFold(trimmed[:len("file:/")], "file:/") {
+		trimmed = trimmed[len("file:"):]
 	}
 
 	clean := path.Clean(trimmed)
@@ -1084,6 +1095,25 @@ func VerifyStagedCreateRESTParity(phase1Base, target Metadata, phase2Updates []U
 	}
 
 	return replayOnBase, nil
+}
+
+// VerifyCommittedPreservedMetadata verifies that the table metadata returned by
+// a catalog after phase-2 commit matches the expected preserved target metadata
+// across format version, UUID, location, schemas (IDs and field IDs), partition
+// specs, sort orders, high-water marks, and properties. Callers that use
+// StageCreateTable with WithPreserveIDs or WithSourceMetadata and commit
+// TableCommit.Updates themselves should call this on the server's committed
+// metadata response to fail closed if the catalog silently renumbered IDs.
+func VerifyCommittedPreservedMetadata(expected, committed Metadata) error {
+	if expected == nil || committed == nil {
+		return fmt.Errorf("%w: expected and committed metadata are required", ErrStagedCreatePreservationUnsupported)
+	}
+	if err := assertPreservedMetadataParity(expected, committed, false); err != nil {
+		return fmt.Errorf("%w: committed metadata parity mismatch: %w",
+			ErrStagedCreatePreservationUnsupported, err)
+	}
+
+	return nil
 }
 
 func replayWireUpdatesFromEmpty(encodedUpdates []byte) (Metadata, error) {

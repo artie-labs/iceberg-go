@@ -479,7 +479,10 @@ func WithStagedUpdates(updates ...table.Update) CreateTableOpt {
 // [iceberg.ErrNotImplemented]. REST catalogs fail closed with
 // [table.ErrStagedCreatePreservationUnsupported] if the requested IDs cannot be
 // faithfully committed through standard Iceberg REST TableUpdates on top of the
-// phase-1 staged table.
+// phase-1 staged table, or if the server's committed phase-2 metadata disagrees
+// with the requested metadata. Callers using StageCreateTable and committing
+// TableCommit.Updates directly should verify the server's committed metadata
+// with [table.VerifyCommittedPreservedMetadata].
 func WithPreserveIDs() CreateTableOpt {
 	return func(cfg *CreateTableCfg) {
 		cfg.PreserveIDs = true

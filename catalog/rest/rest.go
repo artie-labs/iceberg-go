@@ -1929,6 +1929,15 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		if freshUUID == uuid.Nil || freshUUID == cfg.SourceMetadata.TableUUID() {
 			freshUUID = uuid.New()
 		}
+		// Check overlap against both the unfiltered phase-1 server properties
+		// (so server-assigned write.data.path / write.metadata.path cannot bypass
+		// the check) and the merged destination properties.
+		if err := table.ValidateNonOverlappingLocations(
+			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
+			ret.Metadata.Location(), ret.Metadata.Properties(), true,
+		); err != nil {
+			return nil, table.TableCommit{}, err
+		}
 		mergedProps := table.FilterCompatibleProperties(ret.Metadata.Properties())
 		maps.Copy(mergedProps, table.FilterCompatibleProperties(cfg.SourceMetadata.Properties()))
 		maps.Copy(mergedProps, cfg.Properties)
@@ -2034,12 +2043,25 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		var meta table.Metadata
 		var metaLoc string
 		if preservedMeta != nil {
+			expectedCommitted := preservedMeta
+			if len(cfg.StagedUpdates) > 0 {
+				expectedCommitted, err = table.ApplyStagedUpdates(preservedMeta, cfg.StagedUpdates)
+				if err != nil {
+					return nil, table.TableCommit{}, err
+				}
+			}
 			meta, metaLoc, err = r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
+			if err := table.VerifyCommittedPreservedMetadata(expectedCommitted, meta); err != nil {
+				return nil, table.TableCommit{}, err
+			}
 		} else {
 			meta, metaLoc, err = r.commitStagedCreate(ctx, identifier, ret.Metadata, cfg.StagedUpdates)
-		}
-		if err != nil {
-			return nil, table.TableCommit{}, err
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
 		}
 		ret.Metadata = meta
 		ret.MetadataLoc = metaLoc

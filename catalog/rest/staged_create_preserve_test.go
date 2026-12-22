@@ -788,3 +788,105 @@ func TestCreateTable_WithSourceMetadata_TwoPhaseCommitsPreservedMetadata(t *test
 	assert.Equal(t, sourceMeta.LastColumnID(), created.Metadata().LastColumnID())
 	assert.Equal(t, slices.Collect(sourceMeta.EncryptionKeys()), slices.Collect(created.Metadata().EncryptionKeys()))
 }
+
+func TestCreateTable_WithSourceMetadata_FailsClosedWhenServerRenumbersOnCommit(t *testing.T) {
+	srcLoc := "file://" + t.TempDir() + "/src"
+	dstLoc := "file://" + t.TempDir() + "/dst"
+	sourceMeta := buildRESTPreservableSourceTable(t, 2, srcLoc)
+	serverUUID := uuid.New()
+
+	var phase1Meta table.Metadata
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/config":
+			_, _ = w.Write([]byte(`{"overrides":{}}`))
+		case "/v1/namespaces/db/tables":
+			var createReq struct {
+				Schema        *iceberg.Schema               `json:"schema"`
+				PartitionSpec *iceberg.UnboundPartitionSpec `json:"partition-spec"`
+				WriteOrder    *table.SortOrder              `json:"write-order"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&createReq))
+			var spec *iceberg.PartitionSpec
+			if createReq.PartitionSpec != nil {
+				s := createReq.PartitionSpec.PartitionSpec
+				spec = &s
+			}
+			order := table.UnsortedSortOrder
+			if createReq.WriteOrder != nil {
+				order = *createReq.WriteOrder
+			}
+			var err error
+			phase1Meta, err = table.NewMetadataWithUUID(createReq.Schema, spec, order, dstLoc, iceberg.Properties{table.PropertyFormatVersion: "2"}, serverUUID)
+			require.NoError(t, err)
+			raw, err := json.Marshal(phase1Meta)
+			require.NoError(t, err)
+			_, _ = w.Write([]byte(`{"metadata":` + string(raw) + `}`))
+		case "/v1/namespaces/db/tables/dst":
+			// Simulate a buggy or non-conforming server that silently ignores phase-2
+			// schema/spec/order updates and returns only the phase-1 metadata.
+			raw, err := json.Marshal(phase1Meta)
+			require.NoError(t, err)
+			_, _ = w.Write([]byte(`{"metadata-location":"` + dstLoc + `/metadata/00000.metadata.json","metadata":` + string(raw) + `}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
+	require.NoError(t, err)
+
+	_, err = client.CreateTable(
+		t.Context(),
+		table.Identifier{"db", "dst"},
+		nil,
+		catalog.WithSourceMetadata(sourceMeta),
+		catalog.WithLocation(dstLoc),
+	)
+	require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+	assert.Contains(t, err.Error(), "committed metadata parity mismatch")
+}
+
+func TestStageCreateTable_WithSourceMetadata_RejectsHadoopFileOverlapAndUnfilteredServerPaths(t *testing.T) {
+	baseDir := t.TempDir()
+	srcLoc := "file:" + baseDir + "/src"
+	sourceMeta := buildRESTPreservableSourceTable(t, 2, srcLoc)
+
+	// Hadoop single-slash file:/... overlaps with file:///..., file://localhost/..., and /...
+	require.ErrorIs(t, table.ValidateNonOverlappingLocation(srcLoc, "file://"+baseDir+"/src/nested"), iceberg.ErrInvalidArgument)
+	require.ErrorIs(t, table.ValidateNonOverlappingLocation(srcLoc, "file://localhost"+baseDir+"/src/nested"), iceberg.ErrInvalidArgument)
+	require.ErrorIs(t, table.ValidateNonOverlappingLocation(srcLoc, baseDir+"/src/nested"), iceberg.ErrInvalidArgument)
+
+	// Unfiltered phase-1 server write.data.path overlapping source fails even if filtered out of mergedProps.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/config":
+			_, _ = w.Write([]byte(`{"overrides":{}}`))
+		case "/v1/namespaces/db/tables":
+			phase1, err := table.NewMetadata(sourceMeta.CurrentSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "file://"+baseDir+"/dst", iceberg.Properties{
+				table.PropertyFormatVersion: "2",
+				table.WriteDataPathKey:      "file://" + baseDir + "/src/data",
+			})
+			require.NoError(t, err)
+			raw, err := json.Marshal(phase1)
+			require.NoError(t, err)
+			_, _ = w.Write([]byte(`{"metadata":` + string(raw) + `}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
+	require.NoError(t, err)
+
+	_, _, err = client.StageCreateTable(
+		t.Context(),
+		table.Identifier{"db", "dst"},
+		nil,
+		catalog.WithSourceMetadata(sourceMeta),
+		catalog.WithLocation("file://"+baseDir+"/dst"),
+	)
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+}
