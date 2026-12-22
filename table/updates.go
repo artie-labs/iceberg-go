@@ -354,7 +354,8 @@ func (u *upgradeFormatVersionUpdate) Apply(builder *MetadataBuilder) error {
 
 type addSchemaUpdate struct {
 	baseUpdate
-	Schema *iceberg.Schema `json:"schema"`
+	Schema       *iceberg.Schema `json:"schema"`
+	LastColumnID *int            `json:"last-column-id,omitempty"`
 }
 
 // NewAddSchemaUpdate creates a new update that adds the given schema and updates the lastColumnID based on the schema.
@@ -365,7 +366,24 @@ func NewAddSchemaUpdate(schema *iceberg.Schema) *addSchemaUpdate {
 	}
 }
 
+// NewAddSchemaUpdateWithLastColumnID creates a new add-schema update carrying an
+// explicit last-column-id high-water mark so dropped columns' field IDs are never reused.
+func NewAddSchemaUpdateWithLastColumnID(schema *iceberg.Schema, lastColumnID int) *addSchemaUpdate {
+	return &addSchemaUpdate{
+		baseUpdate:   baseUpdate{ActionName: UpdateAddSchema},
+		Schema:       schema,
+		LastColumnID: &lastColumnID,
+	}
+}
+
 func (u *addSchemaUpdate) Apply(builder *MetadataBuilder) error {
+	if u.Schema == nil {
+		return fmt.Errorf("%w: update %q requires field %q", iceberg.ErrInvalidArgument, UpdateAddSchema, "schema")
+	}
+	if u.LastColumnID != nil {
+		return builder.AddSchemaWithLastColumnID(u.Schema, *u.LastColumnID)
+	}
+
 	return builder.AddSchema(u.Schema)
 }
 

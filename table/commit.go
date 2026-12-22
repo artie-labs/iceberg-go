@@ -33,6 +33,22 @@ type TableCommit struct {
 	Updates      []Update
 }
 
+// AppendUpdates returns a copy of this TableCommit with extra updates appended,
+// without mutating the receiver's Updates slice. This is useful when layering
+// transaction updates (such as an initial cloned snapshot) onto the commit
+// returned by StageCreateTable.
+func (c TableCommit) AppendUpdates(extra ...Update) TableCommit {
+	updates := make([]Update, len(c.Updates), len(c.Updates)+len(extra))
+	copy(updates, c.Updates)
+	updates = append(updates, extra...)
+
+	return TableCommit{
+		Identifier:   slices.Clone(c.Identifier),
+		Requirements: slices.Clone(c.Requirements),
+		Updates:      updates,
+	}
+}
+
 // TableCommit returns a TableCommit representing the pending changes in this
 // transaction without actually committing them. This is intended for
 // multi-table transactions where several TableCommit values are collected

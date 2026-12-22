@@ -85,12 +85,25 @@ type CreateTableCfg struct {
 	commonCreateCfg
 	PartitionSpec *iceberg.PartitionSpec
 	SortOrder     table.SortOrder
+	SortOrderSet  bool
 	// StagedUpdates holds additional table.Update operations that cause
 	// the REST catalog to use a two-phase staged creation. Phase 1
 	// sends a minimal create with stage-create=true; phase 2 commits
 	// with an assert-create requirement and all updates atomically.
 	// Non-REST catalogs ignore this field.
 	StagedUpdates []table.Update
+	// PreserveIDs instructs staged table creation to preserve exact schema
+	// field IDs (including nested structs/lists/maps), identifier field IDs,
+	// column defaults, partition spec IDs and field IDs, and sort order IDs
+	// without renumbering when the server normalizes the phase-1 response.
+	PreserveIDs bool
+	// SourceMetadata, when non-nil, preserves the source table's schemas,
+	// multi-spec partition history, sort orders, high-water marks
+	// (last-column-id, last-partition-id, last-sequence-number, next-row-id),
+	// format version, and compatible properties (excluding location,
+	// credential, ownership, and maintenance-private properties) while
+	// allocating a fresh table UUID and non-overlapping destination location.
+	SourceMetadata table.Metadata
 }
 
 func NewCreateTableCfg() CreateTableCfg {
@@ -425,6 +438,7 @@ func WithPartitionSpec(spec *iceberg.PartitionSpec) CreateTableOpt {
 func WithSortOrder(order table.SortOrder) CreateTableOpt {
 	return func(cfg *CreateTableCfg) {
 		cfg.SortOrder = order
+		cfg.SortOrderSet = true
 	}
 }
 
@@ -443,6 +457,32 @@ func WithProperties(props iceberg.Properties) CreateTableOpt {
 func WithStagedUpdates(updates ...table.Update) CreateTableOpt {
 	return func(cfg *CreateTableCfg) {
 		cfg.StagedUpdates = append(cfg.StagedUpdates, updates...)
+	}
+}
+
+// WithPreserveIDs instructs staged table creation to preserve exact schema
+// field IDs (including nested structs/lists/maps), identifier field IDs,
+// column defaults, partition spec IDs and field IDs, and sort order IDs
+// without renumbering.
+func WithPreserveIDs() CreateTableOpt {
+	return func(cfg *CreateTableCfg) {
+		cfg.PreserveIDs = true
+	}
+}
+
+// WithSourceMetadata configures staged table creation to preserve a source
+// table's exact schemas and nested field IDs, identifier field IDs, defaults,
+// evolved partition spec history, sort orders, ID high-water marks
+// (last-column-id, last-partition-id, last-sequence-number, and v3
+// next-row-id), format version, and compatible table properties (including
+// schema.name-mapping.default), while keeping a fresh table UUID and
+// non-overlapping destination location.
+func WithSourceMetadata(source table.Metadata) CreateTableOpt {
+	return func(cfg *CreateTableCfg) {
+		cfg.SourceMetadata = source
+		if source != nil {
+			cfg.PreserveIDs = true
+		}
 	}
 }
 
