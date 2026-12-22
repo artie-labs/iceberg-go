@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -32,24 +33,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func buildSourceTableForRESTTest(t *testing.T, formatVersion int, srcLoc string) table.Metadata {
+// buildRESTPreservableSourceTable builds a rich multi-schema, multi-spec,
+// multi-sort-order table whose IDs and high-water marks are faithfully
+// preservable over standard Iceberg REST staged-create/commit updates:
+//   - Schema 0 has contiguous initial field IDs 1..3 (so even a standard
+//     renumbering REST server produces identical field IDs in phase 1).
+//   - Schema 1 drops field 2 ("old_region") and adds nested struct/list/map
+//     fields (with deliberate gaps 5..14, v3 defaults, and identifier IDs).
+//   - Specs 0 and 1 are sequential (0, 1) with exact field IDs 1000 and 1002.
+//   - Sort orders 0, 1, 2 are sequential with default 2.
+//   - High-water marks equal the highest present IDs (last-column-id == 14,
+//     last-partition-id == 1002, last-sequence-number == 0, next-row-id == 0).
+func buildRESTPreservableSourceTable(t *testing.T, formatVersion int, srcLoc string) table.Metadata {
 	t.Helper()
 
 	histSchema := iceberg.NewSchemaWithIdentifiers(0, []int{1},
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 3, Name: "old_region", Type: iceberg.PrimitiveTypes.String, Required: false},
-		iceberg.NestedField{ID: 5, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+		iceberg.NestedField{ID: 2, Name: "old_region", Type: iceberg.PrimitiveTypes.String, Required: false},
+		iceberg.NestedField{ID: 3, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
 	)
 	var statusInit, statusWrite any
 	if formatVersion >= 3 {
 		statusInit = "new"
 		statusWrite = "open"
 	}
-	curSchema := iceberg.NewSchemaWithIdentifiers(2, []int{1, 12},
+	curSchema := iceberg.NewSchemaWithIdentifiers(1, []int{1, 8},
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 5, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+		iceberg.NestedField{ID: 3, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
 		iceberg.NestedField{
-			ID:             8,
+			ID:             5,
 			Name:           "status",
 			Type:           iceberg.PrimitiveTypes.String,
 			Required:       false,
@@ -57,13 +69,13 @@ func buildSourceTableForRESTTest(t *testing.T, formatVersion int, srcLoc string)
 			WriteDefault:   statusWrite,
 		},
 		iceberg.NestedField{
-			ID:       10,
+			ID:       7,
 			Name:     "profile",
 			Required: true,
 			Type: iceberg.NewStructType(
-				iceberg.NestedField{ID: 12, Name: "org_id", Type: iceberg.PrimitiveTypes.String, Required: true},
-				iceberg.NestedField{ID: 14, Name: "tags", Type: iceberg.NewListType(15, iceberg.PrimitiveTypes.String, false)},
-				iceberg.NestedField{ID: 18, Name: "kv", Type: iceberg.NewMapType(19, iceberg.PrimitiveTypes.String, 20, iceberg.PrimitiveTypes.Int64, false)},
+				iceberg.NestedField{ID: 8, Name: "org_id", Type: iceberg.PrimitiveTypes.String, Required: true},
+				iceberg.NestedField{ID: 10, Name: "tags", Type: iceberg.NewListType(11, iceberg.PrimitiveTypes.String, false)},
+				iceberg.NestedField{ID: 12, Name: "kv", Type: iceberg.NewMapType(13, iceberg.PrimitiveTypes.String, 14, iceberg.PrimitiveTypes.Int64, false)},
 			),
 		},
 	)
@@ -79,23 +91,22 @@ func buildSourceTableForRESTTest(t *testing.T, formatVersion int, srcLoc string)
 	f1000 := 1000
 	spec0, err := iceberg.NewPartitionSpecOpts(
 		iceberg.WithSpecID(0),
-		iceberg.AddPartitionFieldBySourceID(3, "old_region", iceberg.IdentityTransform{}, histSchema, &f1000),
+		iceberg.AddPartitionFieldBySourceID(2, "old_region", iceberg.IdentityTransform{}, histSchema, &f1000),
 	)
 	require.NoError(t, err)
 	require.NoError(t, bldr.AddPartitionSpecPreservingID(&spec0))
 
-	require.NoError(t, bldr.AddSchemaWithLastColumnID(curSchema, 29))
+	require.NoError(t, bldr.AddSchema(curSchema))
 	require.NoError(t, bldr.SetCurrentSchemaID(curSchema.ID))
 
 	f1002 := 1002
 	spec1, err := iceberg.NewPartitionSpecOpts(
 		iceberg.WithSpecID(1),
-		iceberg.AddPartitionFieldBySourceID(5, "event_day", iceberg.DayTransform{}, curSchema, &f1002),
+		iceberg.AddPartitionFieldBySourceID(3, "event_day", iceberg.DayTransform{}, curSchema, &f1002),
 	)
 	require.NoError(t, err)
 	require.NoError(t, bldr.AddPartitionSpecPreservingID(&spec1))
 	require.NoError(t, bldr.SetDefaultSpecID(spec1.ID()))
-	require.NoError(t, bldr.SetLastPartitionID(1006))
 
 	order0 := table.UnsortedSortOrder
 	order1, err := table.NewSortOrder(1, []table.SortField{
@@ -111,11 +122,11 @@ func buildSourceTableForRESTTest(t *testing.T, formatVersion int, srcLoc string)
 	require.NoError(t, bldr.AddSortOrderPreservingID(&order2))
 	require.NoError(t, bldr.SetDefaultSortOrderID(2))
 
-	if formatVersion >= 2 {
-		require.NoError(t, bldr.SetLastSequenceNumber(25))
-	}
 	if formatVersion >= 3 {
-		require.NoError(t, bldr.SetNextRowID(1200))
+		require.NoError(t, bldr.AddEncryptionKey(table.EncryptionKey{
+			KeyID:                "key-1",
+			EncryptedKeyMetadata: "c2VjcmV0",
+		}))
 	}
 
 	require.NoError(t, bldr.SetProperties(iceberg.Properties{
@@ -125,6 +136,8 @@ func buildSourceTableForRESTTest(t *testing.T, formatVersion int, srcLoc string)
 		table.WriteDataPathKey:      srcLoc + "/custom-data",
 		table.WriteMetadataPathKey:  srcLoc + "/custom-meta",
 		"s3.secret-access-key":      "do-not-copy",
+		"fs.s3a.secret.key":         "do-not-copy-hadoop",
+		"fs.azure.account.key":      "do-not-copy-azure",
 		"owner":                     "source-owner",
 		"maintenance.lock":          "source-lock",
 	}))
@@ -135,21 +148,23 @@ func buildSourceTableForRESTTest(t *testing.T, formatVersion int, srcLoc string)
 	return meta
 }
 
-// TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering
-// verifies that even when a REST catalog server renumbers schema field IDs,
-// partition spec IDs/field IDs, and sort order IDs in its phase-1 stage-create
-// response, StageCreateTable with WithSourceMetadata preserves every nested
-// field ID, identifier field ID, column default, evolved partition spec,
-// sort order, high-water mark, format version, and compatible table property.
-func TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering(t *testing.T) {
+// TestStageCreateTable_WithSourceMetadata_CommittedSideParity verifies that
+// when a fake REST server stages phase 1 via standard table.NewMetadataWithUUID
+// and replays phase-2 updates on top of the phase-1 staged metadata using
+// standard (non-preserving) table.MetadataBuilderFromBase, local staged
+// metadata and committed server metadata match on every schema ID, nested
+// field ID, identifier ID, partition spec ID/field ID/transform, sort order ID,
+// high-water mark, and compatible table property.
+func TestStageCreateTable_WithSourceMetadata_CommittedSideParity(t *testing.T) {
 	srcLoc := "file://" + t.TempDir() + "/src"
 	dstLoc := "file://" + t.TempDir() + "/dst"
-	sourceMeta := buildSourceTableForRESTTest(t, 2, srcLoc)
+	sourceMeta := buildRESTPreservableSourceTable(t, 2, srcLoc)
 	serverUUID := uuid.New()
 
 	var (
-		phase1Req map[string]any
-		commitReq struct {
+		phase1Req  map[string]any
+		phase1Meta table.Metadata
+		commitReq  struct {
 			Requirements []map[string]any `json:"requirements"`
 			Updates      []map[string]any `json:"updates"`
 		}
@@ -161,15 +176,36 @@ func TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering
 		case "/v1/config":
 			_, _ = w.Write([]byte(`{"overrides":{}}`))
 		case "/v1/namespaces/db/tables":
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&phase1Req))
-			assert.Equal(t, true, phase1Req["stage-create"])
+			var createReq struct {
+				Name          string                        `json:"name"`
+				Schema        *iceberg.Schema               `json:"schema"`
+				PartitionSpec *iceberg.UnboundPartitionSpec `json:"partition-spec"`
+				WriteOrder    *table.SortOrder              `json:"write-order"`
+				StageCreate   bool                          `json:"stage-create"`
+				Properties    iceberg.Properties            `json:"properties"`
+			}
+			var rawBody json.RawMessage
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&rawBody))
+			require.NoError(t, json.Unmarshal(rawBody, &phase1Req))
+			require.NoError(t, json.Unmarshal(rawBody, &createReq))
+			assert.True(t, createReq.StageCreate)
 
-			// Simulate a standard Java/Polaris REST server that renumbers
-			// field IDs via table.NewMetadata in the phase-1 response.
-			renumberedMeta, err := table.NewMetadataWithUUID(
-				sourceMeta.CurrentSchema(),
-				new(sourceMeta.PartitionSpec()),
-				sourceMeta.SortOrder(),
+			var spec *iceberg.PartitionSpec
+			if createReq.PartitionSpec != nil {
+				s := createReq.PartitionSpec.PartitionSpec
+				spec = &s
+			}
+			order := table.UnsortedSortOrder
+			if createReq.WriteOrder != nil {
+				order = *createReq.WriteOrder
+			}
+
+			// Standard REST server phase-1 creation via table.NewMetadataWithUUID.
+			var err error
+			phase1Meta, err = table.NewMetadataWithUUID(
+				createReq.Schema,
+				spec,
+				order,
 				dstLoc,
 				iceberg.Properties{
 					table.PropertyFormatVersion: "2",
@@ -178,7 +214,7 @@ func TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering
 				serverUUID,
 			)
 			require.NoError(t, err)
-			rawMeta, err := json.Marshal(renumberedMeta)
+			rawMeta, err := json.Marshal(phase1Meta)
 			require.NoError(t, err)
 			_, _ = w.Write([]byte(`{"metadata":` + string(rawMeta) + `}`))
 
@@ -186,14 +222,14 @@ func TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering
 			commitCount++
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&commitReq))
 
-			// Replay the received commit updates from empty metadata to confirm
-			// the wire payload builds a valid, unrenumbered table.
+			// Replay phase-2 updates on top of phase1Meta using standard
+			// (non-preserving) MetadataBuilderFromBase!
 			rawUpdates, err := json.Marshal(commitReq.Updates)
 			require.NoError(t, err)
 			var decodedUpdates table.Updates
 			require.NoError(t, json.Unmarshal(rawUpdates, &decodedUpdates))
 
-			bldr, err := table.NewMetadataBuilder(1)
+			bldr, err := table.MetadataBuilderFromBase(phase1Meta, "")
 			require.NoError(t, err)
 			for _, u := range decodedUpdates {
 				require.NoError(t, u.Apply(bldr))
@@ -217,7 +253,7 @@ func TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering
 	staged, commit, err := client.StageCreateTable(
 		t.Context(),
 		table.Identifier{"db", "dst"},
-		nil, // defaults to sourceMeta.CurrentSchema()
+		nil,
 		catalog.WithSourceMetadata(sourceMeta),
 		catalog.WithLocation(dstLoc),
 		catalog.WithProperties(iceberg.Properties{"extra.dst": "yes"}),
@@ -225,7 +261,7 @@ func TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering
 	require.NoError(t, err)
 	assert.Zero(t, commitCount, "StageCreateTable must not commit yet")
 
-	// Phase-1 request must never leak excluded source properties.
+	// Phase-1 request must never leak excluded source properties (including Hadoop fs.* keys).
 	phase1Props, ok := phase1Req["properties"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "2", phase1Props[table.PropertyFormatVersion])
@@ -233,70 +269,72 @@ func TestStageCreateTable_WithSourceMetadata_PreservesIDsAcrossServerRenumbering
 	assert.Equal(t, "zstd", phase1Props[table.ParquetCompressionKey])
 	assert.Equal(t, "preserved", phase1Props["custom.prop"])
 	assert.Equal(t, "yes", phase1Props["extra.dst"])
-	assert.NotContains(t, phase1Props, table.WriteDataPathKey)
-	assert.NotContains(t, phase1Props, table.WriteMetadataPathKey)
-	assert.NotContains(t, phase1Props, "s3.secret-access-key")
-	assert.NotContains(t, phase1Props, "owner")
-	assert.NotContains(t, phase1Props, "maintenance.lock")
+	for _, excluded := range []string{
+		table.WriteDataPathKey, table.WriteMetadataPathKey,
+		"s3.secret-access-key", "fs.s3a.secret.key", "fs.azure.account.key",
+		"owner", "maintenance.lock",
+	} {
+		assert.NotContains(t, phase1Props, excluded)
+	}
 
-	// Verify locally returned staged Table preserved everything with ZERO renumbering.
-	stagedMeta := staged.Metadata()
-	assert.Equal(t, serverUUID, stagedMeta.TableUUID())
-	assert.NotEqual(t, sourceMeta.TableUUID(), stagedMeta.TableUUID())
-	assert.Equal(t, dstLoc, stagedMeta.Location())
-	assert.Equal(t, 2, stagedMeta.FormatVersion())
-
-	assert.Equal(t, sourceMeta.CurrentSchema().ID, stagedMeta.CurrentSchema().ID)
-	assert.True(t, sourceMeta.CurrentSchema().Equals(stagedMeta.CurrentSchema()), "nested field IDs and defaults must not be renumbered")
-	assert.Equal(t, []int{1, 12}, stagedMeta.CurrentSchema().IdentifierFieldIDs())
-	assert.Equal(t, 29, stagedMeta.LastColumnID())
-
-	// Verify multi-spec partition evolution preserved.
-	require.Len(t, stagedMeta.PartitionSpecs(), 2)
-	assert.Equal(t, 1, stagedMeta.DefaultPartitionSpec())
-	assert.True(t, sourceMeta.PartitionSpecByID(0).Equals(*stagedMeta.PartitionSpecByID(0)))
-	assert.True(t, sourceMeta.PartitionSpecByID(1).Equals(*stagedMeta.PartitionSpecByID(1)))
-	require.NotNil(t, stagedMeta.LastPartitionSpecID())
-	assert.Equal(t, 1006, *stagedMeta.LastPartitionSpecID())
-
-	// Verify sort orders preserved.
-	require.Len(t, stagedMeta.SortOrders(), 3)
-	assert.Equal(t, 2, stagedMeta.DefaultSortOrder())
-	assert.True(t, sourceMeta.SortOrder().Equals(stagedMeta.SortOrder()))
-
-	// Verify sequence high-water mark preserved.
-	assert.Equal(t, int64(25), stagedMeta.LastSequenceNumber())
-
-	// Verify compatible props preserved (including server default + source props + caller override).
-	assert.Equal(t, `[{"field-id":1,"names":["id"]}]`, stagedMeta.Properties()[table.DefaultNameMappingKey])
-	assert.Equal(t, "67108864", stagedMeta.Properties()["read.split.target-size"])
-	assert.Equal(t, "yes", stagedMeta.Properties()["extra.dst"])
-	assert.NotContains(t, stagedMeta.Properties(), "s3.secret-access-key")
-	assert.NotContains(t, stagedMeta.Properties(), table.WriteDataPathKey)
-
-	// Commit phase 2 and verify server reconstructed exact nested IDs, specs, sort orders, and last-column-id!
+	// Commit phase 2 and verify BOTH local staged metadata AND committed server metadata match sourceMeta!
 	assert.Equal(t, []table.Requirement{table.AssertCreate()}, commit.Requirements)
 	committedMeta, metaLoc, err := client.CommitTable(t.Context(), commit.Identifier, commit.Requirements, commit.Updates)
 	require.NoError(t, err)
 	assert.Equal(t, 1, commitCount)
 	assert.NotEmpty(t, metaLoc)
 
-	assert.Equal(t, serverUUID, committedMeta.TableUUID())
-	assert.Equal(t, dstLoc, committedMeta.Location())
-	assert.True(t, sourceMeta.CurrentSchema().Equals(committedMeta.CurrentSchema()), "committed schema must have zero renumbering")
-	assert.Equal(t, 29, committedMeta.LastColumnID())
-	require.Len(t, committedMeta.PartitionSpecs(), 2)
-	assert.True(t, sourceMeta.PartitionSpecByID(0).Equals(*committedMeta.PartitionSpecByID(0)))
-	assert.True(t, sourceMeta.PartitionSpecByID(1).Equals(*committedMeta.PartitionSpecByID(1)))
-	assert.Equal(t, 2, committedMeta.DefaultSortOrder())
-	assert.True(t, sourceMeta.SortOrder().Equals(committedMeta.SortOrder()))
+	for name, got := range map[string]table.Metadata{
+		"local_staged": staged.Metadata(),
+		"committed":    committedMeta,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, serverUUID, got.TableUUID())
+			assert.NotEqual(t, sourceMeta.TableUUID(), got.TableUUID())
+			assert.Equal(t, dstLoc, got.Location())
+			assert.Equal(t, 2, got.FormatVersion())
+
+			require.Len(t, got.Schemas(), len(sourceMeta.Schemas()))
+			assert.Equal(t, sourceMeta.CurrentSchema().ID, got.CurrentSchema().ID)
+			assert.True(t, sourceMeta.CurrentSchema().Equals(got.CurrentSchema()), "nested field IDs must not be renumbered")
+			assert.Equal(t, []int{1, 8}, got.CurrentSchema().IdentifierFieldIDs())
+			assert.Equal(t, sourceMeta.LastColumnID(), got.LastColumnID())
+
+			require.Len(t, got.PartitionSpecs(), len(sourceMeta.PartitionSpecs()))
+			assert.Equal(t, sourceMeta.DefaultPartitionSpec(), got.DefaultPartitionSpec())
+			for _, wantSpec := range sourceMeta.PartitionSpecs() {
+				gotSpec := got.PartitionSpecByID(wantSpec.ID())
+				require.NotNil(t, gotSpec)
+				assert.True(t, wantSpec.Equals(*gotSpec))
+			}
+			require.NotNil(t, got.LastPartitionSpecID())
+			assert.Equal(t, *sourceMeta.LastPartitionSpecID(), *got.LastPartitionSpecID())
+
+			require.Len(t, got.SortOrders(), len(sourceMeta.SortOrders()))
+			assert.Equal(t, sourceMeta.DefaultSortOrder(), got.DefaultSortOrder())
+			assert.True(t, sourceMeta.SortOrder().Equals(got.SortOrder()))
+
+			assert.Equal(t, int64(0), got.LastSequenceNumber())
+			assert.Equal(t, `[{"field-id":1,"names":["id"]}]`, got.Properties()[table.DefaultNameMappingKey])
+			assert.Equal(t, "67108864", got.Properties()["read.split.target-size"])
+			assert.Equal(t, "yes", got.Properties()["extra.dst"])
+			assert.NotContains(t, got.Properties(), "s3.secret-access-key")
+			assert.NotContains(t, got.Properties(), "fs.s3a.secret.key")
+			assert.NotContains(t, got.Properties(), table.WriteDataPathKey)
+		})
+	}
 }
 
-func TestStageCreateTable_WithPreserveIDs_IgnoresServerRenumbering(t *testing.T) {
+// TestStageCreateTable_WithPreserveIDs_CommittedSideParity verifies that when
+// the REST server preserves IDs in phase 1 (no renumbering) and replays phase-2
+// updates onto phase-1 metadata via standard MetadataBuilderFromBase, exact
+// nested field IDs, partition field IDs, and sort order IDs round-trip with
+// committed-side parity.
+func TestStageCreateTable_WithPreserveIDs_CommittedSideParity(t *testing.T) {
 	dstLoc := "file://" + t.TempDir() + "/dst"
 	serverUUID := uuid.New()
 
-	schema := iceberg.NewSchemaWithIdentifiers(3, []int{2},
+	schema := iceberg.NewSchemaWithIdentifiers(0, []int{2},
 		iceberg.NestedField{ID: 2, Name: "pk", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{
 			ID:             7,
@@ -319,27 +357,48 @@ func TestStageCreateTable_WithPreserveIDs_IgnoresServerRenumbering(t *testing.T)
 
 	f1004 := 1004
 	spec, err := iceberg.NewPartitionSpecOpts(
-		iceberg.WithSpecID(2),
+		iceberg.WithSpecID(0),
 		iceberg.AddPartitionFieldBySourceID(2, "pk_bucket", iceberg.BucketTransform{NumBuckets: 8}, schema, &f1004),
 	)
 	require.NoError(t, err)
 
-	order, err := table.NewSortOrder(5, []table.SortField{
+	order, err := table.NewSortOrder(1, []table.SortField{
 		{SourceIDs: []int{2}, Transform: iceberg.IdentityTransform{}, Direction: table.SortDESC, NullOrder: table.NullsLast},
 	})
 	require.NoError(t, err)
 
+	var phase1Meta table.Metadata
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/config":
 			_, _ = w.Write([]byte(`{"overrides":{}}`))
 		case "/v1/namespaces/db/tables":
-			// Server renumbers everything in phase-1 response.
-			renumbered, err := table.NewMetadataWithUUID(schema, &spec, order, dstLoc, iceberg.Properties{table.PropertyFormatVersion: "3"}, serverUUID)
+			// Server stages preserving exact IDs in phase 1.
+			var err error
+			phase1Meta, err = table.NewMetadataPreservingIDs(
+				schema, &spec, order, dstLoc,
+				iceberg.Properties{table.PropertyFormatVersion: "3"},
+				table.WithPreservedTableUUID(serverUUID),
+			)
 			require.NoError(t, err)
-			raw, err := json.Marshal(renumbered)
+			raw, err := json.Marshal(phase1Meta)
 			require.NoError(t, err)
 			_, _ = w.Write([]byte(`{"metadata":` + string(raw) + `}`))
+		case "/v1/namespaces/db/tables/dst":
+			var req struct {
+				Updates table.Updates `json:"updates"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			bldr, err := table.MetadataBuilderFromBase(phase1Meta, "")
+			require.NoError(t, err)
+			for _, u := range req.Updates {
+				require.NoError(t, u.Apply(bldr))
+			}
+			committed, err := bldr.Build()
+			require.NoError(t, err)
+			raw, err := json.Marshal(committed)
+			require.NoError(t, err)
+			_, _ = w.Write([]byte(`{"metadata-location":"` + dstLoc + `/metadata/00000.metadata.json","metadata":` + string(raw) + `}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -363,30 +422,210 @@ func TestStageCreateTable_WithPreserveIDs_IgnoresServerRenumbering(t *testing.T)
 	)
 	require.NoError(t, err)
 
-	assert.Equal(t, 3, staged.Metadata().FormatVersion())
-	assert.Equal(t, 3, staged.Schema().ID)
-	assert.True(t, schema.Equals(staged.Schema()))
-	assert.Equal(t, []int{2}, staged.Schema().IdentifierFieldIDs())
-	assert.Equal(t, 22, staged.Metadata().LastColumnID())
-	assert.Equal(t, 2, staged.Metadata().DefaultPartitionSpec())
-	assert.True(t, spec.Equals(staged.Spec()))
-	assert.Equal(t, 5, staged.Metadata().DefaultSortOrder())
-	assert.True(t, order.Equals(staged.SortOrder()))
-	assert.Equal(t, []table.Requirement{table.AssertCreate()}, commit.Requirements)
-
-	// Confirm the commit payload carries exact unrenumbered field IDs.
-	rawUpdates, err := json.Marshal(commit.Updates)
+	committedMeta, _, err := client.CommitTable(t.Context(), commit.Identifier, commit.Requirements, commit.Updates)
 	require.NoError(t, err)
-	assert.Contains(t, string(rawUpdates), `"element-id":16`)
-	assert.Contains(t, string(rawUpdates), `"key-id":21`)
-	assert.Contains(t, string(rawUpdates), `"value-id":22`)
-	assert.Contains(t, string(rawUpdates), `"field-id":1004`)
-	assert.Contains(t, string(rawUpdates), `"last-column-id":22`)
+
+	for _, got := range []table.Metadata{staged.Metadata(), committedMeta} {
+		assert.Equal(t, 3, got.FormatVersion())
+		assert.Equal(t, 0, got.CurrentSchema().ID)
+		assert.True(t, schema.Equals(got.CurrentSchema()))
+		assert.Equal(t, []int{2}, got.CurrentSchema().IdentifierFieldIDs())
+		assert.Equal(t, 22, got.LastColumnID())
+		assert.Equal(t, 0, got.DefaultPartitionSpec())
+		assert.True(t, spec.Equals(got.PartitionSpec()))
+		require.NotNil(t, got.LastPartitionSpecID())
+		assert.Equal(t, 1004, *got.LastPartitionSpecID())
+		assert.Equal(t, 1, got.DefaultSortOrder())
+		assert.True(t, order.Equals(got.SortOrder()))
+	}
 }
 
-func TestStageCreateTable_WithSourceMetadata_RejectsOverlappingLocation(t *testing.T) {
+// TestStageCreateTable_WithPreserveIDs_FailsClosedOnPhase1RenumberingCollision
+// verifies that when a REST server renumbers schema field IDs in phase 1
+// (causing phase-2 add-schema to collide with phase-1 schema ID 0 and shift the
+// unrenumbered schema to ID 1), StageCreateTable fails closed with
+// table.ErrStagedCreatePreservationUnsupported instead of returning local
+// metadata that disagrees with what the REST server would commit.
+func TestStageCreateTable_WithPreserveIDs_FailsClosedOnPhase1RenumberingCollision(t *testing.T) {
+	dstLoc := "file://" + t.TempDir() + "/dst"
+	serverUUID := uuid.New()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 2, Name: "pk", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 7, Name: "note", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/config":
+			_, _ = w.Write([]byte(`{"overrides":{}}`))
+		case "/v1/namespaces/db/tables":
+			// Server renumbers field IDs (2,7 -> 1,2) in phase-1 response.
+			renumbered, err := table.NewMetadataWithUUID(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, dstLoc, nil, serverUUID)
+			require.NoError(t, err)
+			raw, err := json.Marshal(renumbered)
+			require.NoError(t, err)
+			_, _ = w.Write([]byte(`{"metadata":` + string(raw) + `}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
+	require.NoError(t, err)
+
+	_, _, err = client.StageCreateTable(
+		t.Context(),
+		table.Identifier{"db", "dst"},
+		schema,
+		catalog.WithPreserveIDs(),
+	)
+	require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+}
+
+// TestStageCreateTable_WithSourceMetadata_FailsClosedOnUnsupportedPreservation
+// verifies that high-water marks above present fields (last-column-id,
+// last-partition-id, last-sequence-number, v3 next-row-id) and non-sequential
+// schema/spec/sort-order IDs fail closed with ErrStagedCreatePreservationUnsupported
+// BEFORE issuing any Phase-1 HTTP create request.
+func TestStageCreateTable_WithSourceMetadata_FailsClosedOnUnsupportedPreservation(t *testing.T) {
 	srcLoc := "s3://warehouse/db/src"
-	sourceMeta := buildSourceTableForRESTTest(t, 2, srcLoc)
+	dstLoc := "s3://warehouse/db/dst"
+
+	sc0 := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "val", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	f1000 := 1000
+	spec0, err := iceberg.NewPartitionSpecOpts(
+		iceberg.WithSpecID(0),
+		iceberg.AddPartitionFieldBySourceID(1, "id", iceberg.IdentityTransform{}, sc0, &f1000),
+	)
+	require.NoError(t, err)
+	order0 := table.UnsortedSortOrder
+
+	var createCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/config":
+			_, _ = w.Write([]byte(`{"overrides":{}}`))
+		case "/v1/namespaces/db/tables":
+			createCalls++
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name  string
+		build func(t *testing.T) table.Metadata
+	}{
+		{
+			name: "elevated last-column-id",
+			build: func(t *testing.T) table.Metadata {
+				m, err := table.NewMetadataPreservingIDs(sc0, &spec0, order0, srcLoc, nil, table.WithPreservedLastColumnID(10))
+				require.NoError(t, err)
+
+				return m
+			},
+		},
+		{
+			name: "elevated last-partition-id",
+			build: func(t *testing.T) table.Metadata {
+				m, err := table.NewMetadataPreservingIDs(sc0, &spec0, order0, srcLoc, nil, table.WithPreservedLastPartitionID(1006))
+				require.NoError(t, err)
+
+				return m
+			},
+		},
+		{
+			name: "non-zero last-sequence-number",
+			build: func(t *testing.T) table.Metadata {
+				m, err := table.NewMetadataPreservingIDs(sc0, &spec0, order0, srcLoc, nil, table.WithPreservedLastSequenceNumber(25))
+				require.NoError(t, err)
+
+				return m
+			},
+		},
+		{
+			name: "non-zero v3 next-row-id",
+			build: func(t *testing.T) table.Metadata {
+				m, err := table.NewMetadataPreservingIDs(sc0, &spec0, order0, srcLoc, nil,
+					table.WithPreservedFormatVersion(3), table.WithPreservedNextRowID(1200))
+				require.NoError(t, err)
+
+				return m
+			},
+		},
+		{
+			name: "sparse schema IDs",
+			build: func(t *testing.T) table.Metadata {
+				sc2 := iceberg.NewSchema(2, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+				m, err := table.NewMetadataPreservingIDs(sc2, &spec0, order0, srcLoc, nil, table.WithPreservedAdditionalSchemas(sc0))
+				require.NoError(t, err)
+
+				return m
+			},
+		},
+		{
+			name: "sparse partition spec IDs",
+			build: func(t *testing.T) table.Metadata {
+				f1001 := 1001
+				spec3, err := iceberg.NewPartitionSpecOpts(
+					iceberg.WithSpecID(3),
+					iceberg.AddPartitionFieldBySourceID(2, "val", iceberg.IdentityTransform{}, sc0, &f1001),
+				)
+				require.NoError(t, err)
+				m, err := table.NewMetadataPreservingIDs(sc0, &spec3, order0, srcLoc, nil, table.WithPreservedAdditionalPartitionSpecs(spec0))
+				require.NoError(t, err)
+
+				return m
+			},
+		},
+		{
+			name: "sparse sort order IDs",
+			build: func(t *testing.T) table.Metadata {
+				order5, err := table.NewSortOrder(5, []table.SortField{
+					{SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+				})
+				require.NoError(t, err)
+				m, err := table.NewMetadataPreservingIDs(sc0, &spec0, order5, srcLoc, nil, table.WithPreservedAdditionalSortOrders(order0))
+				require.NoError(t, err)
+
+				return m
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := tc.build(t)
+			_, _, err := client.StageCreateTable(
+				t.Context(),
+				table.Identifier{"db", "dst"},
+				nil,
+				catalog.WithSourceMetadata(src),
+				catalog.WithLocation(dstLoc),
+			)
+			require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+		})
+	}
+	assert.Zero(t, createCalls, "unsupported preservation must fail closed before Phase-1 POST")
+}
+
+// TestStageCreateTable_PrePhase1Validation verifies that invalid format-version
+// with WithPreserveIDs, combining WithSourceMetadata with WithPartitionSpec or
+// WithSortOrder, and overlapping locations (including scheme aliases and
+// write.data.path / write.metadata.path) fail BEFORE Phase-1 HTTP POST.
+func TestStageCreateTable_PrePhase1Validation(t *testing.T) {
+	srcLoc := "s3://warehouse/db/src"
+	sourceMeta := buildRESTPreservableSourceTable(t, 2, srcLoc)
 
 	var serverCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -410,18 +649,58 @@ func TestStageCreateTable_WithSourceMetadata_RejectsOverlappingLocation(t *testi
 	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
 	require.NoError(t, err)
 
-	// Explicit overlapping location fails client-side before contacting server.
+	sc0 := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+
+	// 1. Invalid format-version with WithPreserveIDs must fail BEFORE Phase 1.
 	_, _, err = client.StageCreateTable(
-		t.Context(),
-		table.Identifier{"db", "dst"},
-		nil,
+		t.Context(), table.Identifier{"db", "dst"}, sc0,
+		catalog.WithPreserveIDs(),
+		catalog.WithProperties(iceberg.Properties{table.PropertyFormatVersion: "not-a-number"}),
+	)
+	require.ErrorIs(t, err, iceberg.ErrInvalidFormatVersion)
+	assert.Zero(t, serverCalls)
+
+	_, _, err = client.StageCreateTable(
+		t.Context(), table.Identifier{"db", "dst"}, sc0,
+		catalog.WithPreserveIDs(),
+		catalog.WithProperties(iceberg.Properties{table.PropertyFormatVersion: "99"}),
+	)
+	require.ErrorIs(t, err, iceberg.ErrInvalidFormatVersion)
+	assert.Zero(t, serverCalls)
+
+	// 2. Combining WithSourceMetadata with WithPartitionSpec or WithSortOrder must fail BEFORE Phase 1.
+	_, _, err = client.StageCreateTable(
+		t.Context(), table.Identifier{"db", "dst"}, nil,
 		catalog.WithSourceMetadata(sourceMeta),
-		catalog.WithLocation(srcLoc),
+		catalog.WithPartitionSpec(iceberg.UnpartitionedSpec),
+		catalog.WithLocation("s3://warehouse/db/dst"),
 	)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	assert.Zero(t, serverCalls)
 
-	// Server-returned overlapping location is also rejected.
+	_, _, err = client.StageCreateTable(
+		t.Context(), table.Identifier{"db", "dst"}, nil,
+		catalog.WithSourceMetadata(sourceMeta),
+		catalog.WithSortOrder(table.UnsortedSortOrder),
+		catalog.WithLocation("s3://warehouse/db/dst"),
+	)
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	assert.Zero(t, serverCalls)
+
+	// 3. Explicit overlapping location (exact, s3a alias, uppercase bucket, write.data.path, write.metadata.path) fails BEFORE Phase 1.
+	for _, opts := range [][]catalog.CreateTableOpt{
+		{catalog.WithSourceMetadata(sourceMeta), catalog.WithLocation(srcLoc)},
+		{catalog.WithSourceMetadata(sourceMeta), catalog.WithLocation("S3A://Warehouse/db/src")},
+		{catalog.WithSourceMetadata(sourceMeta), catalog.WithLocation("s3a://warehouse/db/src/custom-data")},
+		{catalog.WithSourceMetadata(sourceMeta), catalog.WithLocation("s3://warehouse/db/dst"), catalog.WithProperties(iceberg.Properties{table.WriteDataPathKey: "s3a://warehouse/db/src/data"})},
+		{catalog.WithSourceMetadata(sourceMeta), catalog.WithLocation("s3://warehouse/db/dst"), catalog.WithProperties(iceberg.Properties{table.WriteMetadataPathKey: "s3://warehouse/db/src/custom-meta"})},
+	} {
+		_, _, err = client.StageCreateTable(t.Context(), table.Identifier{"db", "dst"}, nil, opts...)
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	}
+	assert.Zero(t, serverCalls)
+
+	// 4. Server-returned overlapping location is rejected after Phase 1.
 	_, _, err = client.StageCreateTable(
 		t.Context(),
 		table.Identifier{"db", "dst"},
@@ -435,19 +714,38 @@ func TestStageCreateTable_WithSourceMetadata_RejectsOverlappingLocation(t *testi
 func TestCreateTable_WithSourceMetadata_TwoPhaseCommitsPreservedMetadata(t *testing.T) {
 	srcLoc := "file://" + t.TempDir() + "/src"
 	dstLoc := "file://" + t.TempDir() + "/dst"
-	sourceMeta := buildSourceTableForRESTTest(t, 3, srcLoc)
+	sourceMeta := buildRESTPreservableSourceTable(t, 3, srcLoc)
 	serverUUID := uuid.New()
 
-	var stageCalled, commitCalled bool
+	var (
+		stageCalled, commitCalled bool
+		phase1Meta                table.Metadata
+	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/config":
 			_, _ = w.Write([]byte(`{"overrides":{}}`))
 		case "/v1/namespaces/db/tables":
 			stageCalled = true
-			renumbered, err := table.NewMetadataWithUUID(sourceMeta.CurrentSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, dstLoc, iceberg.Properties{table.PropertyFormatVersion: "3"}, serverUUID)
+			var createReq struct {
+				Schema        *iceberg.Schema               `json:"schema"`
+				PartitionSpec *iceberg.UnboundPartitionSpec `json:"partition-spec"`
+				WriteOrder    *table.SortOrder              `json:"write-order"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&createReq))
+			var spec *iceberg.PartitionSpec
+			if createReq.PartitionSpec != nil {
+				s := createReq.PartitionSpec.PartitionSpec
+				spec = &s
+			}
+			order := table.UnsortedSortOrder
+			if createReq.WriteOrder != nil {
+				order = *createReq.WriteOrder
+			}
+			var err error
+			phase1Meta, err = table.NewMetadataWithUUID(createReq.Schema, spec, order, dstLoc, iceberg.Properties{table.PropertyFormatVersion: "3"}, serverUUID)
 			require.NoError(t, err)
-			raw, err := json.Marshal(renumbered)
+			raw, err := json.Marshal(phase1Meta)
 			require.NoError(t, err)
 			_, _ = w.Write([]byte(`{"metadata":` + string(raw) + `}`))
 		case "/v1/namespaces/db/tables/dst":
@@ -456,7 +754,7 @@ func TestCreateTable_WithSourceMetadata_TwoPhaseCommitsPreservedMetadata(t *test
 				Updates table.Updates `json:"updates"`
 			}
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-			bldr, err := table.NewMetadataBuilder(1)
+			bldr, err := table.MetadataBuilderFromBase(phase1Meta, "")
 			require.NoError(t, err)
 			for _, u := range req.Updates {
 				require.NoError(t, u.Apply(bldr))
@@ -487,5 +785,6 @@ func TestCreateTable_WithSourceMetadata_TwoPhaseCommitsPreservedMetadata(t *test
 	assert.True(t, commitCalled)
 	assert.Equal(t, 3, created.Metadata().FormatVersion())
 	assert.True(t, sourceMeta.CurrentSchema().Equals(created.Schema()))
-	assert.Equal(t, 29, created.Metadata().LastColumnID())
+	assert.Equal(t, sourceMeta.LastColumnID(), created.Metadata().LastColumnID())
+	assert.Equal(t, slices.Collect(sourceMeta.EncryptionKeys()), slices.Collect(created.Metadata().EncryptionKeys()))
 }

@@ -1791,26 +1791,26 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 	reqProps := cfg.Properties
 
 	if cfg.SourceMetadata != nil {
+		if cfg.PartitionSpec != nil {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: WithSourceMetadata cannot be combined with WithPartitionSpec", iceberg.ErrInvalidArgument)
+		}
+		if cfg.SortOrderSet {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: WithSourceMetadata cannot be combined with WithSortOrder", iceberg.ErrInvalidArgument)
+		}
+
 		srcSchema := cfg.SourceMetadata.CurrentSchema()
 		if srcSchema == nil {
 			return nil, table.TableCommit{}, fmt.Errorf("%w: source metadata has no current schema", table.ErrInvalidMetadata)
 		}
-		if reqSchema == nil {
-			reqSchema = srcSchema
-		} else if !reqSchema.Equals(srcSchema) {
+		if reqSchema != nil && !reqSchema.Equals(srcSchema) {
 			return nil, table.TableCommit{}, fmt.Errorf("%w: provided schema does not match source metadata current schema", iceberg.ErrInvalidArgument)
 		}
-		if cfg.Location != "" {
-			if err := table.ValidateNonOverlappingLocation(cfg.SourceMetadata.Location(), cfg.Location); err != nil {
-				return nil, table.TableCommit{}, err
-			}
-		}
-		if reqSpec == nil {
-			spec := cfg.SourceMetadata.PartitionSpec()
-			reqSpec = &spec
-		}
-		if !cfg.SortOrderSet {
-			reqOrder = cfg.SourceMetadata.SortOrder()
+
+		if err := table.ValidateNonOverlappingLocations(
+			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
+			cfg.Location, cfg.Properties, false,
+		); err != nil {
+			return nil, table.TableCommit{}, err
 		}
 
 		targetFormatVersion := cfg.SourceMetadata.FormatVersion()
@@ -1830,6 +1830,49 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 			reqProps[k] = v
 		}
 		reqProps[table.PropertyFormatVersion] = strconv.Itoa(targetFormatVersion)
+
+		// Pre-validate preservation constraints before Phase 1 so unsupported
+		// high-water marks or non-sequential IDs fail without staging an orphan table.
+		precheckMeta, err := table.NewStagedMetadataFromSource(
+			cfg.SourceMetadata,
+			"iceberg-staged-precheck://"+uuid.NewString(),
+			table.WithPreservedProperties(cfg.Properties),
+		)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		if err := table.ValidateStagedCreateRESTPreservation(precheckMeta); err != nil {
+			return nil, table.TableCommit{}, err
+		}
+
+		reqSchema, reqSpec, reqOrder = initialPhase1FromSource(cfg.SourceMetadata)
+	} else if cfg.PreserveIDs {
+		if reqSchema == nil {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: schema is nil", iceberg.ErrInvalidArgument)
+		}
+		if verStr, ok := cfg.Properties[table.PropertyFormatVersion]; ok {
+			if _, err := strconv.Atoi(verStr); err != nil {
+				return nil, table.TableCommit{}, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, verStr)
+			}
+		}
+		if reqOrder.Fields() == nil && reqOrder.OrderID() == 0 {
+			reqOrder = table.UnsortedSortOrder
+		}
+		// Pre-validate ID preservation constraints before Phase 1 so invalid
+		// format versions or non-sequential IDs fail without staging an orphan table.
+		precheckMeta, err := table.NewMetadataPreservingIDs(
+			reqSchema,
+			reqSpec,
+			reqOrder,
+			"iceberg-staged-precheck://"+uuid.NewString(),
+			cfg.Properties,
+		)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		if err := table.ValidateStagedCreateRESTPreservation(precheckMeta); err != nil {
+			return nil, table.TableCommit{}, err
+		}
 	}
 
 	if reqOrder.Fields() == nil && reqOrder.OrderID() == 0 {
@@ -1882,19 +1925,20 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 	var updates []table.Update
 	switch {
 	case cfg.SourceMetadata != nil:
-		if err := table.ValidateNonOverlappingLocation(cfg.SourceMetadata.Location(), ret.Metadata.Location()); err != nil {
-			return nil, table.TableCommit{}, err
-		}
 		freshUUID := ret.Metadata.TableUUID()
 		if freshUUID == uuid.Nil || freshUUID == cfg.SourceMetadata.TableUUID() {
 			freshUUID = uuid.New()
 		}
 		mergedProps := table.FilterCompatibleProperties(ret.Metadata.Properties())
 		maps.Copy(mergedProps, table.FilterCompatibleProperties(cfg.SourceMetadata.Properties()))
-		for k, v := range cfg.Properties {
-			mergedProps[k] = v
+		maps.Copy(mergedProps, cfg.Properties)
+		if err := table.ValidateNonOverlappingLocations(
+			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
+			ret.Metadata.Location(), mergedProps, true,
+		); err != nil {
+			return nil, table.TableCommit{}, err
 		}
-		preservedMeta, err = table.NewStagedMetadataFromSource(
+		targetMeta, err := table.NewStagedMetadataFromSource(
 			cfg.SourceMetadata,
 			ret.Metadata.Location(),
 			table.WithPreservedTableUUID(freshUUID),
@@ -1903,7 +1947,13 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		if err != nil {
 			return nil, table.TableCommit{}, err
 		}
-		updates = append(table.StagedCreateUpdatesFromMetadata(preservedMeta), cfg.StagedUpdates...)
+		baseUpdates := table.StagedCreateUpdatesFromMetadata(targetMeta)
+		verifiedMeta, err := table.VerifyStagedCreateRESTParity(ret.Metadata, targetMeta, baseUpdates)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		preservedMeta = verifiedMeta
+		updates = append(baseUpdates, cfg.StagedUpdates...)
 
 	case cfg.PreserveIDs:
 		freshUUID := ret.Metadata.TableUUID()
@@ -1930,7 +1980,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 			}
 			mergedProps[k] = v
 		}
-		preservedMeta, err = table.NewMetadataPreservingIDs(
+		targetMeta, err := table.NewMetadataPreservingIDs(
 			reqSchema,
 			reqSpec,
 			reqOrder,
@@ -1942,7 +1992,13 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		if err != nil {
 			return nil, table.TableCommit{}, err
 		}
-		updates = append(table.StagedCreateUpdatesFromMetadata(preservedMeta), cfg.StagedUpdates...)
+		baseUpdates := table.StagedCreateUpdatesFromMetadata(targetMeta)
+		verifiedMeta, err := table.VerifyStagedCreateRESTParity(ret.Metadata, targetMeta, baseUpdates)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		preservedMeta = verifiedMeta
+		updates = append(baseUpdates, cfg.StagedUpdates...)
 	}
 
 	var commit table.TableCommit
@@ -1999,6 +2055,46 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 	created, err := r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
 
 	return created, commit, err
+}
+
+// initialPhase1FromSource selects the initial (ID-0) schema, partition spec,
+// and sort order from source for the phase-1 stage-create request so that
+// multi-schema/spec/order tables avoid colliding with a phase-1 table staged at
+// ID 0 when phase-2 updates are replayed onto the phase-1 metadata.
+func initialPhase1FromSource(source table.Metadata) (*iceberg.Schema, *iceberg.PartitionSpec, table.SortOrder) {
+	var schema0 *iceberg.Schema
+	for _, s := range source.Schemas() {
+		if s != nil && s.ID == 0 {
+			schema0 = s
+
+			break
+		}
+	}
+	spec0 := source.PartitionSpecByID(0)
+	if schema0 != nil && spec0 != nil {
+		if _, err := spec0.BindToSchema(schema0, nil, nil); err == nil {
+			order0 := table.UnsortedSortOrder
+			hasUnsorted := false
+			var order1 *table.SortOrder
+			for _, o := range source.SortOrders() {
+				if o.OrderID() == table.UnsortedSortOrderID {
+					hasUnsorted = true
+				} else if o.OrderID() == table.UnsortedSortOrderID+1 {
+					oc := o
+					order1 = &oc
+				}
+			}
+			if !hasUnsorted && order1 != nil && order1.CheckCompatibility(schema0) == nil {
+				order0 = *order1
+			}
+
+			return schema0, spec0, order0
+		}
+	}
+
+	spec := source.PartitionSpec()
+
+	return source.CurrentSchema(), &spec, source.SortOrder()
 }
 
 // commitStagedCreate performs the second phase of a staged table

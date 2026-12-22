@@ -204,6 +204,9 @@ func (c *Catalog) LoadTable(ctx context.Context, identifier table.Identifier) (*
 }
 
 func (c *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
+	if err := internal.RejectUnsupportedCreateOpts(opts...); err != nil {
+		return nil, err
+	}
 	database, tableName, err := identifierToTableName(identifier)
 	if err != nil {
 		return nil, err

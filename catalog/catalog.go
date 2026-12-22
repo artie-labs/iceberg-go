@@ -92,17 +92,27 @@ type CreateTableCfg struct {
 	// with an assert-create requirement and all updates atomically.
 	// Non-REST catalogs ignore this field.
 	StagedUpdates []table.Update
-	// PreserveIDs instructs staged table creation to preserve exact schema
-	// field IDs (including nested structs/lists/maps), identifier field IDs,
-	// column defaults, partition spec IDs and field IDs, and sort order IDs
-	// without renumbering when the server normalizes the phase-1 response.
+	// PreserveIDs instructs REST catalog staged table creation to preserve
+	// exact schema field IDs (including nested structs/lists/maps), identifier
+	// field IDs, column defaults, partition spec IDs and field IDs, and sort
+	// order IDs without renumbering. Only supported by REST catalogs; non-REST
+	// catalogs return iceberg.ErrNotImplemented. REST catalogs fail closed with
+	// table.ErrStagedCreatePreservationUnsupported if standard REST CommitTable
+	// updates cannot faithfully preserve the requested IDs or collide with the
+	// server's phase-1 staged metadata.
 	PreserveIDs bool
-	// SourceMetadata, when non-nil, preserves the source table's schemas,
-	// multi-spec partition history, sort orders, high-water marks
-	// (last-column-id, last-partition-id, last-sequence-number, next-row-id),
-	// format version, and compatible properties (excluding location,
+	// SourceMetadata, when non-nil, instructs REST catalog staged table creation
+	// to preserve the source table's schemas, multi-spec partition history, sort
+	// orders, format version, and compatible properties (excluding location,
 	// credential, ownership, and maintenance-private properties) while
 	// allocating a fresh table UUID and non-overlapping destination location.
+	// Only supported by REST catalogs; non-REST catalogs return
+	// iceberg.ErrNotImplemented. REST catalogs fail closed with
+	// table.ErrStagedCreatePreservationUnsupported whenever the source requires
+	// non-sequential IDs, high-water marks above what standard REST updates
+	// produce (last-column-id > max field ID, last-partition-id > max partition
+	// field ID, non-zero last-sequence-number or v3 next-row-id), or collides
+	// with phase-1 server renumbering.
 	SourceMetadata table.Metadata
 }
 
@@ -460,23 +470,38 @@ func WithStagedUpdates(updates ...table.Update) CreateTableOpt {
 	}
 }
 
-// WithPreserveIDs instructs staged table creation to preserve exact schema
-// field IDs (including nested structs/lists/maps), identifier field IDs,
-// column defaults, partition spec IDs and field IDs, and sort order IDs
-// without renumbering.
+// WithPreserveIDs instructs REST catalog staged table creation to preserve
+// exact schema field IDs (including nested structs/lists/maps), identifier
+// field IDs, column defaults, partition spec IDs and field IDs, and sort order
+// IDs without renumbering.
+//
+// This option is supported only by REST catalogs; non-REST catalogs return
+// [iceberg.ErrNotImplemented]. REST catalogs fail closed with
+// [table.ErrStagedCreatePreservationUnsupported] if the requested IDs cannot be
+// faithfully committed through standard Iceberg REST TableUpdates on top of the
+// phase-1 staged table.
 func WithPreserveIDs() CreateTableOpt {
 	return func(cfg *CreateTableCfg) {
 		cfg.PreserveIDs = true
 	}
 }
 
-// WithSourceMetadata configures staged table creation to preserve a source
-// table's exact schemas and nested field IDs, identifier field IDs, defaults,
-// evolved partition spec history, sort orders, ID high-water marks
-// (last-column-id, last-partition-id, last-sequence-number, and v3
-// next-row-id), format version, and compatible table properties (including
-// schema.name-mapping.default), while keeping a fresh table UUID and
-// non-overlapping destination location.
+// WithSourceMetadata configures REST catalog staged table creation to preserve
+// a source table's exact schemas and nested field IDs, identifier field IDs,
+// defaults, evolved partition spec history, sort orders, format version, and
+// compatible table properties (including schema.name-mapping.default), while
+// keeping a fresh table UUID and non-overlapping destination location.
+//
+// This option is supported only by REST catalogs; non-REST catalogs return
+// [iceberg.ErrNotImplemented]. It cannot be combined with [WithPartitionSpec]
+// or [WithSortOrder]. Because standard Iceberg REST CommitTable updates cannot
+// carry arbitrary ID gaps or high-water marks above present fields (nor
+// non-zero last-sequence-number or v3 next-row-id without snapshots), REST
+// catalogs fail closed with [table.ErrStagedCreatePreservationUnsupported]
+// whenever exact committed-side parity cannot be guaranteed. For tables that
+// require preserving dropped-column/partition high-water marks, sparse IDs, or
+// non-zero sequence/row-id cursors, use [table.NewStagedMetadataFromSource]
+// with catalog-side metadata creation.
 func WithSourceMetadata(source table.Metadata) CreateTableOpt {
 	return func(cfg *CreateTableCfg) {
 		cfg.SourceMetadata = source

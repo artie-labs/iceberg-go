@@ -1250,13 +1250,7 @@ func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate
 	}
 	b.updates = append(b.updates, upd)
 	b.lastUpdatedMS = snapshot.TimestampMs
-	if b.formatVersion >= 2 {
-		nextLastSeq := max(lastSeqNum, snapshot.SequenceNumber)
-		b.lastSequenceNumber = &nextLastSeq
-	} else {
-		seq := snapshot.SequenceNumber
-		b.lastSequenceNumber = &seq
-	}
+	b.lastSequenceNumber = &snapshot.SequenceNumber
 	b.ensureSnapshotIndexMutable()
 	b.snapshotList = append(b.snapshotList, *snapshot)
 	b.snapshotIndex.positions[snapshot.SnapshotID] = len(b.snapshotList) - 1
