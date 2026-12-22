@@ -20,6 +20,7 @@ package table
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -107,6 +108,150 @@ func (c DeletionCandidates) snapshotFiles() []string {
 		c.ManifestListFiles,
 		c.StatisticsFiles,
 	)
+}
+
+func (c DeletionCandidates) clone() DeletionCandidates {
+	return DeletionCandidates{
+		ExpiredSnapshotIDs: slices.Clone(c.ExpiredSnapshotIDs),
+		DataFiles:          slices.Clone(c.DataFiles),
+		DeleteFiles:        slices.Clone(c.DeleteFiles),
+		ManifestFiles:      slices.Clone(c.ManifestFiles),
+		ManifestListFiles:  slices.Clone(c.ManifestListFiles),
+		StatisticsFiles:    slices.Clone(c.StatisticsFiles),
+		MetadataFiles:      slices.Clone(c.MetadataFiles),
+	}
+}
+
+// WithMetadataOnly separates logical snapshot expiration from physical file
+// removal. When set on [Transaction.ExpireSnapshots] or
+// [Transaction.ExpireSnapshotsWithContext]:
+//   - Logical snapshot and expired-ref removals commit normally via
+//     RemoveSnapshots / RemoveSnapshotRef updates.
+//   - Zero FileIO.Remove or BulkRemovableIO.DeleteFiles calls are issued for
+//     data files, delete files, manifests, manifest lists, statistics files, or
+//     pruned metadata files (even when write.metadata.delete-after-commit.enabled
+//     is true).
+//   - Expiration is permitted even when gc.enabled is false, because no
+//     physical object deletion is performed.
+//
+// Pair with [WithDeletionCandidateConsumer] to receive the deduplicated,
+// deterministic [DeletionCandidates] after [Transaction.Commit] succeeds.
+// Combining WithMetadataOnly with an explicit WithPostCommit(true) returns an
+// error matching [iceberg.ErrInvalidArgument].
+func WithMetadataOnly() ExpireSnapshotsOpt {
+	return func(cfg *expireSnapshotsCfg) {
+		cfg.metadataOnly = true
+		cfg.postCommit = false
+		if cfg.postCommitExplicit && cfg.postCommitRequested && cfg.validationErr == nil {
+			cfg.validationErr = fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
+		}
+	}
+}
+
+// WithDeletionCandidateConsumer registers a callback that receives the
+// deduplicated, deterministic [DeletionCandidates] computed when
+// [Transaction.Commit] completes.
+//
+// On a no-op expiration (including when a commit retry replans expiration into
+// a no-op), the consumer is invoked with an empty [DeletionCandidates] and
+// table metadata is not modified. If the commit fails or candidate collection
+// returns an error, the consumer is not invoked.
+//
+// A nil consumer is ignored.
+func WithDeletionCandidateConsumer(consumer func(DeletionCandidates)) ExpireSnapshotsOpt {
+	if consumer == nil {
+		return func(*expireSnapshotsCfg) {}
+	}
+
+	return func(cfg *expireSnapshotsCfg) {
+		cfg.candidateConsumers = append(cfg.candidateConsumers, consumer)
+	}
+}
+
+// postCommitRemoveSnapshots coordinates post-commit candidate collection,
+// consumer delivery, and (when enabled) physical file deletion for all
+// removeSnapshotsUpdate operations that landed in a commit.
+func postCommitRemoveSnapshots(
+	ctx context.Context,
+	preTable, postTable *Table,
+	prunedMetadata []string,
+	consumers []func(DeletionCandidates),
+	removals ...*removeSnapshotsUpdate,
+) error {
+	var cleanupRemovals []*removeSnapshotsUpdate
+	var candidateRemovals []*removeSnapshotsUpdate
+
+	for _, u := range removals {
+		if u.postCommit && !u.metadataOnly {
+			cleanupRemovals = append(cleanupRemovals, u)
+		}
+		if len(consumers) > 0 && (u.metadataOnly || u.collectCandidates) {
+			candidateRemovals = append(candidateRemovals, u)
+		}
+	}
+
+	wantCleanup := len(cleanupRemovals) > 0 && postTable != nil && IsGCEnabled(postTable.Properties())
+	wantCandidates := len(consumers) > 0
+
+	if !wantCleanup && !wantCandidates {
+		return nil
+	}
+
+	// Fast path: no physical cleanup needed and no expired snapshot removals to
+	// inspect (e.g. replay turned expiration into a no-op).
+	if !wantCleanup && (len(candidateRemovals) == 0 || postTable == nil) {
+		candidates := DeletionCandidates{
+			MetadataFiles: dedupeAndSortStrings(prunedMetadata),
+		}
+		for _, consumer := range consumers {
+			consumer(candidates.clone())
+		}
+
+		return nil
+	}
+
+	prefs, err := preTable.FS(ctx)
+	if err != nil {
+		return err
+	}
+
+	var (
+		cleanupCandidates  DeletionCandidates
+		reportedCandidates DeletionCandidates
+	)
+
+	if wantCleanup && wantCandidates && slices.Equal(cleanupRemovals, candidateRemovals) {
+		reportedCandidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, prunedMetadata, candidateRemovals...)
+		if err != nil {
+			return err
+		}
+		cleanupCandidates = reportedCandidates
+	} else {
+		if wantCandidates {
+			reportedCandidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, prunedMetadata, candidateRemovals...)
+			if err != nil {
+				return err
+			}
+		}
+		if wantCleanup {
+			cleanupCandidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, nil, cleanupRemovals...)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	if wantCandidates {
+		for _, consumer := range consumers {
+			consumer(reportedCandidates.clone())
+		}
+	}
+
+	if !wantCleanup {
+		return nil
+	}
+
+	return deleteCandidateFiles(ctx, prefs, cleanupCandidates)
 }
 
 // collectDeletionCandidatesWithIO computes the deduplicated, deterministic
@@ -294,6 +439,45 @@ func deleteCandidateFiles(ctx context.Context, prefs io.IO, candidates DeletionC
 	}
 
 	return res
+}
+
+// prunedMetadataFiles returns the deduplicated, sorted metadata file paths that
+// were present in baseMeta's metadata log and removed from newMeta's metadata
+// log (excluding newLoc itself).
+func prunedMetadataFiles(baseMeta, newMeta Metadata, newLoc string) []string {
+	if baseMeta == nil || newMeta == nil {
+		return nil
+	}
+
+	live := make(map[string]struct{})
+	if newLoc != "" {
+		live[newLoc] = struct{}{}
+	}
+	for entry := range newMeta.PreviousFiles() {
+		if entry.MetadataFile != "" {
+			live[entry.MetadataFile] = struct{}{}
+		}
+	}
+
+	seen := make(map[string]struct{})
+	var pruned []string
+	for entry := range baseMeta.PreviousFiles() {
+		path := entry.MetadataFile
+		if path == "" {
+			continue
+		}
+		if _, ok := live[path]; ok {
+			continue
+		}
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		pruned = append(pruned, path)
+	}
+	slices.Sort(pruned)
+
+	return pruned
 }
 
 func sortedInt64Keys(m map[int64]struct{}) []int64 {

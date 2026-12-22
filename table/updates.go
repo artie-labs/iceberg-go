@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
-	"slices"
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
@@ -641,8 +640,10 @@ func (u *removePropertiesUpdate) Apply(builder *MetadataBuilder) error {
 
 type removeSnapshotsUpdate struct {
 	baseUpdate
-	SnapshotIDs []int64 `json:"snapshot-ids"`
-	postCommit  bool
+	SnapshotIDs       []int64 `json:"snapshot-ids"`
+	postCommit        bool
+	metadataOnly      bool
+	collectCandidates bool
 
 	// Includes snapshots and statistics staged before this removal.
 	// Nil falls back to preTable.
@@ -675,29 +676,7 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 
 // Removals can share files. Collect all candidates before deleting any files.
 func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removals ...*removeSnapshotsUpdate) error {
-	cleansUp := func(u *removeSnapshotsUpdate) bool { return u.postCommit }
-	if !slices.ContainsFunc(removals, cleansUp) || postTable == nil || !IsGCEnabled(postTable.Properties()) {
-		return nil
-	}
-
-	var cleanupRemovals []*removeSnapshotsUpdate
-	for _, u := range removals {
-		if u.postCommit {
-			cleanupRemovals = append(cleanupRemovals, u)
-		}
-	}
-
-	prefs, err := preTable.FS(ctx)
-	if err != nil {
-		return err
-	}
-
-	candidates, err := collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, nil, cleanupRemovals...)
-	if err != nil {
-		return err
-	}
-
-	return deleteCandidateFiles(ctx, prefs, candidates)
+	return postCommitRemoveSnapshots(ctx, preTable, postTable, nil, nil, removals...)
 }
 
 // expiredSnapshotsStructured resolves the snapshots removed by u that are no

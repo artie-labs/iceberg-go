@@ -755,11 +755,15 @@ func (t *Transaction) UpdateSchema(caseSensitive bool, allowIncompatibleChanges 
 }
 
 type expireSnapshotsCfg struct {
-	minSnapshotsToKeep *int
-	maxSnapshotAgeMs   *int64
-	postCommit         bool
-	snapshotIDs        []int64
-	validationErr      error
+	minSnapshotsToKeep  *int
+	maxSnapshotAgeMs    *int64
+	postCommit          bool
+	postCommitExplicit  bool
+	postCommitRequested bool
+	metadataOnly        bool
+	candidateConsumers  []func(DeletionCandidates)
+	snapshotIDs         []int64
+	validationErr       error
 }
 
 // Keep calls that staged no updates so retries can replan them.
@@ -811,9 +815,23 @@ func WithOlderThan(t time.Duration) ExpireSnapshotsOpt {
 // data files) are deleted immediately after expiring snapshots. Defaults to true.
 // Set to false to defer file deletion to a separate maintenance job, avoiding
 // conflicts with in-flight queries that may still reference those files.
+//
+// For guaranteed zero-delete logical expiration (including suppressing
+// write.metadata.delete-after-commit.enabled and allowing expiration when
+// gc.enabled is false), use [WithMetadataOnly] instead. Combining
+// WithPostCommit(true) with [WithMetadataOnly] returns an invalid-argument
+// error.
 func WithPostCommit(postCommit bool) ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.postCommit = postCommit
+		cfg.postCommitExplicit = true
+		cfg.postCommitRequested = postCommit
+		if cfg.metadataOnly && postCommit && cfg.validationErr == nil {
+			cfg.validationErr = fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
+		}
+		if cfg.metadataOnly {
+			cfg.postCommit = false
+		}
 	}
 }
 
@@ -861,6 +879,11 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // By default the now-unreferenced manifests, manifest lists, and data files are
 // deleted once the commit lands; pass WithPostCommit(false) to defer that
 // cleanup to a separate maintenance job and avoid racing in-flight readers.
+// Pass [WithMetadataOnly] (optionally paired with
+// [WithDeletionCandidateConsumer]) to separate logical snapshot expiration from
+// all physical file removals — including old metadata file pruning under
+// write.metadata.delete-after-commit.enabled — and to allow logical expiration
+// when gc.enabled is false.
 //
 //	txn := tbl.NewTransaction()
 //	err := txn.ExpireSnapshots(
@@ -927,8 +950,10 @@ func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...Ex
 	if err := t.checkUsable(); err != nil {
 		return err
 	}
-	if err := validateGCEnabledForSnapshotExpiration(meta.props); err != nil {
-		return err
+	if !cfg.metadataOnly {
+		if err := validateGCEnabledForSnapshotExpiration(meta.props); err != nil {
+			return err
+		}
 	}
 	base := t.tbl
 	if base.snapshotHistoryRefsOnly {
@@ -1103,7 +1128,9 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 
 	// Only add the update if there are actually snapshots to delete
 	if len(snapsToDelete) > 0 {
-		removal := NewRemoveSnapshotsUpdate(snapsToDelete, cfg.postCommit)
+		removal := NewRemoveSnapshotsUpdate(snapsToDelete, cfg.postCommit && !cfg.metadataOnly)
+		removal.metadataOnly = cfg.metadataOnly
+		removal.collectCandidates = len(cfg.candidateConsumers) > 0
 		removal.expired = captureExpired(snapsToDelete, lookup, slices.Values(meta.statisticsList), slices.Values(meta.partitionStatsList))
 		updates = append(updates, removal)
 	}
@@ -2943,10 +2970,14 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 		return nil, err
 	}
 
+	metadataOnlyExpiry := t.hasMetadataOnlyExpiration()
+	consumers := t.deletionCandidateConsumers()
+
 	if len(meta.updates) > 0 {
 		reqs := append(transactionRequirements(t.reqs, t.branch, t.tbl.metadata), AssertTableUUID(meta.uuid))
 		replay := newStagedReplay(cmp.Or(t.branch, MainBranch), meta.updates, t.expirations)
-		tbl, err := t.tbl.doCommit(ctx, meta.updates, reqs,
+		var prunedMeta []string
+		commitOptions := []commitOption{
 			withCommitBranch(t.branch),
 			withCommitValidators(t.validators...),
 			withCommitNoReplay(t.noReplay),
@@ -2954,7 +2985,16 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			withCommitResume(t.failedCommits),
 			withCommitMayHaveLanded(t.mayHaveLanded),
 			withCommitReplay(replay),
-		)
+		}
+		if metadataOnlyExpiry {
+			commitOptions = append(commitOptions, withCommitSkipDeleteOldMetadata())
+		}
+		if len(consumers) > 0 {
+			commitOptions = append(commitOptions, withCommitOnPrunedMetadataFiles(func(paths []string) {
+				prunedMeta = paths
+			}))
+		}
+		tbl, err := t.tbl.doCommit(ctx, meta.updates, reqs, commitOptions...)
 		if err != nil {
 			// A failure that committed nothing stays committable, and the next
 			// Commit resumes from a refresh. See ErrTransactionUnusable for
@@ -2999,7 +3039,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 				err = errors.Join(err, perr)
 			}
 		}
-		if perr := deleteExpiredFiles(ctx, t.tbl, tbl, removals...); perr != nil {
+		if perr := postCommitRemoveSnapshots(ctx, t.tbl, tbl, prunedMeta, consumers, removals...); perr != nil {
 			err = errors.Join(err, perr)
 		}
 
@@ -3008,7 +3048,32 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 
 	t.committed = true
 
+	// No-op commit (including no-op snapshot expiration): emit empty candidates
+	// without touching metadata or issuing any FileIO removals.
+	for _, consumer := range consumers {
+		consumer(DeletionCandidates{})
+	}
+
 	return t.tbl, nil
+}
+
+func (t *Transaction) hasMetadataOnlyExpiration() bool {
+	for _, rec := range t.expirations {
+		if rec.cfg.metadataOnly {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (t *Transaction) deletionCandidateConsumers() []func(DeletionCandidates) {
+	var consumers []func(DeletionCandidates)
+	for _, rec := range t.expirations {
+		consumers = append(consumers, rec.cfg.candidateConsumers...)
+	}
+
+	return consumers
 }
 
 // CleanupStagedFiles removes data, delete, manifest, and manifest-list files written by this transaction (via Append,
