@@ -23,6 +23,7 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -134,4 +135,39 @@ func TestGetUpdatedPropsAndUpdateSummary(t *testing.T) {
 			assert.ElementsMatch(t, tt.wantMissing, summary.Missing)
 		})
 	}
+}
+
+func TestRejectUnsupportedCreateOpts(t *testing.T) {
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+
+	assert.NoError(t, RejectUnsupportedCreateOpts())
+	assert.NoError(t, RejectUnsupportedCreateOpts(catalog.WithLocation("s3://bucket/tbl")))
+
+	assert.ErrorIs(t, RejectUnsupportedCreateOpts(catalog.WithPreserveIDs()), iceberg.ErrNotImplemented)
+
+	_, err := CreateStagedTable(
+		t.Context(),
+		iceberg.Properties{"warehouse": "file://" + t.TempDir()},
+		nil,
+		table.Identifier{"db", "tbl"},
+		sc,
+		nil,
+		catalog.WithPreserveIDs(),
+	)
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+
+	srcMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://bucket/src", nil)
+	require.NoError(t, err)
+	assert.ErrorIs(t, RejectUnsupportedCreateOpts(catalog.WithSourceMetadata(srcMeta)), iceberg.ErrNotImplemented)
+
+	_, err = CreateStagedTable(
+		t.Context(),
+		iceberg.Properties{"warehouse": "file://" + t.TempDir()},
+		nil,
+		table.Identifier{"db", "tbl"},
+		sc,
+		nil,
+		catalog.WithSourceMetadata(srcMeta),
+	)
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
 }
