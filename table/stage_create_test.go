@@ -28,6 +28,94 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIsCompatibleTableProperty_HadoopCredentials(t *testing.T) {
+	for _, excluded := range []string{
+		"fs.s3a.secret.key",
+		"fs.s3a.access.key",
+		"fs.s3a.session.token",
+		"fs.azure.account.key.acct.dfs.core.windows.net",
+		"fs.gs.auth.service.account.private.key",
+		"FS.S3A.SECRET.KEY",
+		"hadoop.security.credential.provider.path",
+	} {
+		assert.False(t, table.IsCompatibleTableProperty(excluded), "key %q must be excluded", excluded)
+	}
+	for _, kept := range []string{
+		table.DefaultNameMappingKey,
+		table.ParquetCompressionKey,
+		table.WriteDeleteModeKey,
+		"custom.fs.tag",
+	} {
+		assert.True(t, table.IsCompatibleTableProperty(kept), "key %q should be kept", kept)
+	}
+}
+
+func TestValidateNonOverlappingLocation(t *testing.T) {
+	assert.NoError(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl", "s3://warehouse/db/tbl_clone"))
+	assert.NoError(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl/", "s3://warehouse/db/other"))
+	assert.NoError(t, table.ValidateNonOverlappingLocation("s3a://warehouse/db/tbl", "s3://warehouse/db/tbl2"))
+	assert.NoError(t, table.ValidateNonOverlappingLocation("gs://bucket/db/tbl", "gcs://bucket/db/tbl_clone"))
+
+	// Exact, parent, and child overlaps.
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl", ""), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl", "s3://warehouse/db/tbl"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl/", "s3://warehouse/db/tbl"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl", "s3://warehouse/db/tbl/sub"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl/sub", "s3://warehouse/db/tbl"), iceberg.ErrInvalidArgument)
+
+	// Scheme aliases and scheme/bucket case normalization.
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("s3://warehouse/db/tbl", "s3a://warehouse/db/tbl"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("s3a://warehouse/db/tbl", "s3n://warehouse/db/tbl/sub"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("S3://Warehouse/db/tbl", "s3a://warehouse/db/tbl"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("gs://MyBucket/db/tbl", "GCS://mybucket/db/tbl/data"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("abfs://Container@acct.dfs.core.windows.net/db/tbl", "abfss://container@acct.dfs.core.windows.net/db/tbl"), iceberg.ErrInvalidArgument)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation("file:///tmp/warehouse/tbl", "/tmp/warehouse/tbl/sub"), iceberg.ErrInvalidArgument)
+}
+
+func TestValidateNonOverlappingLocations_DataAndMetadataPaths(t *testing.T) {
+	srcLoc := "s3://warehouse/db/src"
+	srcProps := iceberg.Properties{
+		table.WriteDataPathKey:     "s3://warehouse/shared/src_data",
+		table.WriteMetadataPathKey: "s3a://warehouse/shared/src_meta",
+	}
+
+	// Disjoint destination location and custom data/metadata paths succeed.
+	require.NoError(t, table.ValidateNonOverlappingLocations(
+		srcLoc, srcProps,
+		"s3://warehouse/db/dst",
+		iceberg.Properties{
+			table.WriteDataPathKey:     "s3://warehouse/shared/dst_data",
+			table.WriteMetadataPathKey: "s3://warehouse/shared/dst_meta",
+		},
+		true,
+	))
+
+	// Dest location overlaps source write.data.path (with s3a alias + uppercase bucket).
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocations(
+		srcLoc, srcProps,
+		"S3A://Warehouse/shared/src_data/sub",
+		nil,
+		true,
+	), iceberg.ErrInvalidArgument)
+
+	// Dest write.data.path overlaps source location.
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocations(
+		srcLoc, srcProps,
+		"s3://warehouse/db/dst",
+		iceberg.Properties{table.WriteDataPathKey: "s3a://warehouse/db/src/data"},
+		true,
+	), iceberg.ErrInvalidArgument)
+
+	// Dest write.metadata.path overlaps source write.metadata.path (s3 vs s3a).
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocations(
+		srcLoc, srcProps,
+		"s3://warehouse/db/dst",
+		iceberg.Properties{table.WriteMetadataPathKey: "s3://warehouse/shared/src_meta"},
+		true,
+	), iceberg.ErrInvalidArgument)
+
+}
+
 func TestAddSchemaUpdateWithLastColumnIDRoundTrip(t *testing.T) {
 	sc := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
