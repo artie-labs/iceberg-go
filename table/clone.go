@@ -144,13 +144,15 @@ type CloneSnapshotResult struct {
 }
 
 type cloneGroupKey struct {
-	content iceberg.ManifestContent
-	specID  int
+	content  iceberg.ManifestContent
+	specID   int
+	schemaID int
 }
 
 type cloneLiveEntry struct {
 	content iceberg.ManifestContent
 	specID  int
+	schema  *iceberg.Schema
 	dataSeq int64
 	fileSeq *int64
 	file    iceberg.DataFile
@@ -504,7 +506,7 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 	)
 	ssc.setPartitionSummaryLimit(meta.props.GetInt(WritePartitionSummaryLimitKey, WritePartitionSummaryLimitDefault))
 
-	getWriter := func(key cloneGroupKey) *cloneManifestBatchWriter {
+	getWriter := func(key cloneGroupKey, entrySchema *iceberg.Schema) *cloneManifestBatchWriter {
 		if w, ok := writers[key]; ok {
 			return w
 		}
@@ -516,7 +518,7 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 			commitUUID:      commitUUID,
 			dstSnapshotID:   dstSnapshotID,
 			spec:            specByID[key.specID],
-			schema:          schemaBySpecID[key.specID],
+			schema:          entrySchema,
 			content:         key.content,
 			maxEntries:      cfg.maxEntriesPerManifest,
 			manifestCounter: &manifestCounter,
@@ -591,26 +593,33 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 					eqDeleteCount++
 				}
 
-				key := cloneGroupKey{content: entry.content, specID: entry.specID}
-				if err := getWriter(key).add(entry); err != nil {
+				entrySchema, err := resolveCloneEntrySchema(meta, entry.schema, schemaBySpecID[entry.specID], specByID[entry.specID])
+				if err != nil {
 					return nil, err
 				}
-				if err := ssc.addFile(df, schemaBySpecID[entry.specID], specByID[entry.specID]); err != nil {
+				key := cloneGroupKey{content: entry.content, specID: entry.specID, schemaID: entrySchema.ID}
+				if err := getWriter(key, entrySchema).add(entry); err != nil {
+					return nil, err
+				}
+				if err := ssc.addFile(df, entrySchema, specByID[entry.specID]); err != nil {
 					return nil, err
 				}
 			}
 		}
 	}
 
-	// Flush writers in deterministic order: data manifests first (by spec ID),
-	// then delete manifests (by spec ID).
+	// Flush writers in deterministic order: data manifests first (by spec ID,
+	// then schema ID), then delete manifests (by spec ID, then schema ID).
 	keys := slices.Collect(maps.Keys(writers))
 	slices.SortFunc(keys, func(a, b cloneGroupKey) int {
 		if c := cmp.Compare(a.content, b.content); c != 0 {
 			return c
 		}
+		if c := cmp.Compare(a.specID, b.specID); c != 0 {
+			return c
+		}
 
-		return cmp.Compare(a.specID, b.specID)
+		return cmp.Compare(a.schemaID, b.schemaID)
 	})
 
 	var destManifests []iceberg.ManifestFile
@@ -699,7 +708,8 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 		NewAddSnapshotUpdate(&snap),
 		meta.NewRetainingSnapshotRefUpdate(branch, dstSnapshotID, BranchRef),
 	}
-	if err := t.apply(updates, nil); err != nil {
+	reqs := []Requirement{AssertRefSnapshotID(branch, t.baseRefSnapshotID(branch))}
+	if err := t.applyPinned(updates, reqs, []string{branch}); err != nil {
 		return nil, err
 	}
 
@@ -734,12 +744,33 @@ func readLiveSourceEntries(
 	manifestContent := m.ManifestContent()
 	var entries []cloneLiveEntry
 
-	for entry, err := range m.Entries(ctx, srcFS, true) {
-		if err != nil {
-			return nil, fmt.Errorf("read source manifest %q: %w", m.FilePath(), err)
-		}
+	f, err := srcFS.Open(ctx, m.FilePath())
+	if err != nil {
+		return nil, fmt.Errorf("read source manifest %q: %w", m.FilePath(), err)
+	}
+	defer f.Close()
+
+	rd, err := iceberg.NewManifestReader(m, f)
+	if err != nil {
+		return nil, fmt.Errorf("read source manifest %q: %w", m.FilePath(), err)
+	}
+	defer rd.Close()
+
+	manifestSchema, err := rd.Schema()
+	if err != nil {
+		return nil, fmt.Errorf("read source manifest %q schema: %w", m.FilePath(), err)
+	}
+
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		entry, err := rd.ReadEntry()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read source manifest %q: %w", m.FilePath(), err)
 		}
 		if entry.Status() == iceberg.EntryStatusDELETED {
 			continue
@@ -809,6 +840,7 @@ func readLiveSourceEntries(
 		entries = append(entries, cloneLiveEntry{
 			content: manifestContent,
 			specID:  specID,
+			schema:  manifestSchema,
 			dataSeq: dataSeq,
 			fileSeq: entry.FileSequenceNumber(),
 			file:    df,
@@ -816,6 +848,47 @@ func readLiveSourceEntries(
 	}
 
 	return entries, nil
+}
+
+// resolveCloneEntrySchema selects the destination schema to encode a cloned
+// manifest entry's partition tuple with. When the source manifest's own schema
+// ID exists in destination metadata, it verifies content parity and uses that
+// historical schema so type-promoted partition columns (e.g. int -> long)
+// retain their original Avro partition encoding. Otherwise it falls back to
+// fallbackSchema only if every non-void partition source field has an identical
+// primitive type.
+func resolveCloneEntrySchema(
+	meta *MetadataBuilder,
+	manifestSchema *iceberg.Schema,
+	fallbackSchema *iceberg.Schema,
+	spec iceberg.PartitionSpec,
+) (*iceberg.Schema, error) {
+	if manifestSchema == nil {
+		return fallbackSchema, nil
+	}
+	if dstSchema, err := meta.GetSchemaByID(manifestSchema.ID); err == nil && dstSchema != nil {
+		if !schemasEqualForParity(manifestSchema, dstSchema) {
+			return nil, fmt.Errorf("%w: destination schema %d does not match source manifest schema %d",
+				iceberg.ErrInvalidArgument, dstSchema.ID, manifestSchema.ID)
+		}
+
+		return dstSchema, nil
+	}
+	for _, f := range spec.Fields() {
+		if _, isVoid := f.Transform.(iceberg.VoidTransform); isVoid {
+			continue
+		}
+		for _, sourceID := range f.SourceIDs {
+			srcField, srcOK := manifestSchema.FindFieldByID(sourceID)
+			fbField, fbOK := fallbackSchema.FindFieldByID(sourceID)
+			if !srcOK || !fbOK || !srcField.Type.Equals(fbField.Type) {
+				return nil, fmt.Errorf("%w: destination lacks historical schema %d matching partition source field %d type (%v vs %v)",
+					iceberg.ErrInvalidArgument, manifestSchema.ID, sourceID, srcField.Type, fbField.Type)
+			}
+		}
+	}
+
+	return fallbackSchema, nil
 }
 
 func findSchemaByID(schemas []*iceberg.Schema, id int) *iceberg.Schema {

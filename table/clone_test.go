@@ -1396,3 +1396,103 @@ func TestCloneSnapshot_V2ToV3RejectsNonDVPositionDeletes(t *testing.T) {
 	require.ErrorIs(t, err, table.ErrCloneUnsupported)
 	cio.assertZeroRemovesUnder(t, "mem://warehouse/db/v2_posdel_src/")
 }
+
+func TestCloneSnapshot_RejectsConcurrentCommitOnDestinationBranch(t *testing.T) {
+	cio := newCountingCloneIO()
+	cat := newCloneTestCatalog(cio)
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "val", Type: iceberg.PrimitiveTypes.String},
+	)
+	srcMeta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/race_src", iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+	})
+	require.NoError(t, err)
+	src := cat.newTable(t, table.Identifier{"db", "race_src"}, srcMeta)
+	src = appendJSONRows(t, src, `[{"id": 1, "val": "from-source"}]`)
+
+	// Existing empty destination table (NOT a staged create).
+	dstMeta, err := table.NewStagedMetadataFromSource(src.Metadata(), "mem://warehouse/db/race_dst")
+	require.NoError(t, err)
+	dst := cat.newTable(t, table.Identifier{"db", "race_dst"}, dstMeta)
+
+	// Stage the clone against the empty destination table.
+	cloneTx := dst.NewTransaction()
+	_, err = cloneTx.CloneSnapshot(context.Background(), src)
+	require.NoError(t, err)
+
+	// Before cloneTx commits, another writer concurrently commits to main on dst.
+	concurrentDst := appendJSONRows(t, dst, `[{"id": 99, "val": "concurrent-writer"}]`)
+	concurrentSnapID := concurrentDst.CurrentSnapshot().SnapshotID
+
+	// cloneTx.Commit must fail closed (ErrCommitFailed) instead of overwriting main.
+	_, err = cloneTx.Commit(context.Background())
+	require.ErrorIs(t, err, table.ErrCommitFailed)
+
+	// Verify the concurrent writer's snapshot is still intact on main.
+	latest, err := cat.LoadTable(context.Background(), table.Identifier{"db", "race_dst"})
+	require.NoError(t, err)
+	require.NotNil(t, latest.CurrentSnapshot())
+	assert.Equal(t, concurrentSnapID, latest.CurrentSnapshot().SnapshotID)
+	assert.Equal(t, []string{"99|concurrent-writer"}, readAllRowsSorted(t, latest))
+}
+
+func TestCloneSnapshot_PreservesPromotedPartitionColumnHistoricalManifestType(t *testing.T) {
+	cio := newCountingCloneIO()
+	cat := newCloneTestCatalog(cio)
+
+	// Schema 0: partition column p is int32.
+	schema0 := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "p", Type: iceberg.PrimitiveTypes.Int32},
+	)
+	spec0 := iceberg.NewPartitionSpecID(0,
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "p"},
+	)
+	srcMeta, err := table.NewMetadata(schema0, &spec0, table.UnsortedSortOrder, "mem://warehouse/db/promo_src", iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+	})
+	require.NoError(t, err)
+	src := cat.newTable(t, table.Identifier{"db", "promo_src"}, srcMeta)
+	src = appendJSONRows(t, src, `[{"id": 1, "p": 42}]`)
+
+	// Evolve source schema: promote partition source column p from int32 -> int64.
+	tx := src.NewTransaction()
+	require.NoError(t, tx.UpdateSchema(false, false).UpdateColumn([]string{"p"}, table.ColumnUpdate{
+		FieldType: iceberg.Optional[iceberg.Type]{Valid: true, Val: iceberg.PrimitiveTypes.Int64},
+	}).Commit())
+	src, err = tx.Commit(context.Background())
+	require.NoError(t, err)
+	src = appendJSONRows(t, src, `[{"id": 2, "p": 5000000000}]`)
+
+	// Stage destination from evolved source metadata (preserves both schema 0 and schema 1).
+	dst := cat.stageCloneDestination(t, src, table.Identifier{"db", "promo_dst"}, "mem://warehouse/db/promo_dst")
+
+	cloneTx := dst.NewTransaction()
+	res, err := cloneTx.CloneSnapshot(context.Background(), src)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), res.DataFileCount)
+	assert.Equal(t, 2, res.ManifestCount, "entries from schema 0 (int32) and schema 1 (int64) must stay in separate manifests")
+	cloned, err := cloneTx.Commit(context.Background())
+	require.NoError(t, err)
+
+	// Verify both historical int32 and promoted int64 partition values read back accurately.
+	manifests, err := cloned.CurrentSnapshot().Manifests(context.Background(), cio)
+	require.NoError(t, err)
+	require.Len(t, manifests, 2)
+	var seenSchemaIDs []int
+	for _, mf := range manifests {
+		f, openErr := cio.Open(context.Background(), mf.FilePath())
+		require.NoError(t, openErr)
+		rd, rdErr := iceberg.NewManifestReader(mf, f)
+		require.NoError(t, rdErr)
+		sid, sidErr := rd.SchemaID()
+		require.NoError(t, sidErr)
+		seenSchemaIDs = append(seenSchemaIDs, sid)
+		require.NoError(t, rd.Close())
+		require.NoError(t, f.Close())
+	}
+	assert.ElementsMatch(t, []int{0, 1}, seenSchemaIDs)
+	assert.Equal(t, []string{"1|42", "2|5000000000"}, readAllRowsSorted(t, cloned))
+}
