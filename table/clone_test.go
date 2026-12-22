@@ -667,6 +667,11 @@ func TestCloneSnapshot_PositionDeletesEqualityDeletesAndMetadataPreservation(t *
 
 	cloned, err := cloneTxn.Commit(context.Background())
 	require.NoError(t, err)
+	require.NotNil(t, cloned.CurrentSnapshot().Summary)
+	assert.Equal(t, table.OpOverwrite, cloned.CurrentSnapshot().Summary.Operation)
+	incTasks, err := cloned.NewIncrementalAppendScan().PlanFiles(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, incTasks, "clone containing pos/eq deletes must not be treated as append-only by IncrementalAppendScan")
 
 	// Verify every live entry preserved exact path, data sequence number, metrics,
 	// equality field IDs, and referenced data file!
@@ -837,6 +842,11 @@ func TestCloneSnapshot_V3DeletionVectorsRowLineageAndUnsupportedGuards(t *testin
 
 	cloned, err := cloneTxn.Commit(context.Background())
 	require.NoError(t, err)
+	require.NotNil(t, cloned.CurrentSnapshot().Summary)
+	assert.Equal(t, table.OpOverwrite, cloned.CurrentSnapshot().Summary.Operation)
+	incTasks, err := cloned.NewIncrementalAppendScan().PlanFiles(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, incTasks, "clone containing pos/eq deletes must not be treated as append-only by IncrementalAppendScan")
 
 	// Verify exact rows AND exact v3 row-lineage (_row_id, _last_updated_sequence_number)!
 	assert.Equal(t,
@@ -1104,4 +1114,285 @@ func TestCloneSnapshot_PinnedHistoricalSnapshot(t *testing.T) {
 	dstMissing := cat.stageCloneDestination(t, src, table.Identifier{"db", "pin_missing"}, "mem://warehouse/db/pin_missing")
 	_, err = dstMissing.NewTransaction().CloneSnapshot(context.Background(), src, table.WithCloneSnapshotID(999999))
 	require.ErrorIs(t, err, table.ErrSnapshotNotFound)
+}
+
+// TestCloneSnapshot_OperationAndIncrementalAppendScan verifies that:
+//   - A data-only clone sets Summary.Operation == OpAppend and IncrementalAppendScan
+//     returns its added data files.
+//   - A clone importing deletes (position deletes, equality deletes, or v3 DVs)
+//     sets Summary.Operation == OpOverwrite so IncrementalAppendScan does NOT
+//     treat it as append-only and never leaks deleted rows.
+func TestCloneSnapshot_OperationAndIncrementalAppendScan(t *testing.T) {
+	cio := newCountingCloneIO()
+	cat := newCloneTestCatalog(cio)
+
+	sc := iceberg.NewSchemaWithIdentifiers(0, []int{1},
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "val", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+
+	// 1. Data-only clone -> OpAppend.
+	dataOnlyMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/op_data_src", iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+	})
+	require.NoError(t, err)
+	dataOnlySrc := cat.newTable(t, table.Identifier{"db", "op_data_src"}, dataOnlyMeta)
+	dataOnlySrc = appendJSONRows(t, dataOnlySrc, `[{"id": 1, "val": "a"}, {"id": 2, "val": "b"}]`)
+
+	dataOnlyDst := cat.stageCloneDestination(t, dataOnlySrc, table.Identifier{"db", "op_data_dst"}, "mem://warehouse/db/op_data_dst")
+	dataTxn := dataOnlyDst.NewTransaction()
+	dataRes, err := dataTxn.CloneSnapshot(context.Background(), dataOnlySrc)
+	require.NoError(t, err)
+	assert.Zero(t, dataRes.PositionDeleteCount)
+	assert.Zero(t, dataRes.EqualityDeleteCount)
+	assert.Zero(t, dataRes.DeletionVectorCount)
+	dataOnlyCloned, err := dataTxn.Commit(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, dataOnlyCloned.CurrentSnapshot().Summary)
+	assert.Equal(t, table.OpAppend, dataOnlyCloned.CurrentSnapshot().Summary.Operation)
+
+	appendTasks, err := dataOnlyCloned.NewIncrementalAppendScan().PlanFiles(context.Background())
+	require.NoError(t, err)
+	assert.Len(t, appendTasks, 1, "data-only OpAppend clone should be planned by IncrementalAppendScan")
+
+	// 2. Clone containing position deletes -> OpOverwrite, skipped by IncrementalAppendScan.
+	posDelMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/op_posdel_src", iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+		table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+	})
+	require.NoError(t, err)
+	posDelSrc := cat.newTable(t, table.Identifier{"db", "op_posdel_src"}, posDelMeta)
+	posDelSrc = appendJSONRows(t, posDelSrc, `[{"id": 1, "val": "a"}, {"id": 2, "val": "b"}, {"id": 3, "val": "c"}]`)
+	posDelSrc, err = posDelSrc.Delete(context.Background(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil)
+	require.NoError(t, err)
+
+	posDelDst := cat.stageCloneDestination(t, posDelSrc, table.Identifier{"db", "op_posdel_dst"}, "mem://warehouse/db/op_posdel_dst")
+	posDelTxn := posDelDst.NewTransaction()
+	posDelRes, err := posDelTxn.CloneSnapshot(context.Background(), posDelSrc)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), posDelRes.PositionDeleteCount)
+	posDelCloned, err := posDelTxn.Commit(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, posDelCloned.CurrentSnapshot().Summary)
+	assert.Equal(t, table.OpOverwrite, posDelCloned.CurrentSnapshot().Summary.Operation)
+
+	posDelIncTasks, err := posDelCloned.NewIncrementalAppendScan().PlanFiles(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, posDelIncTasks, "OpOverwrite clone with position deletes must not leak deleted rows via IncrementalAppendScan")
+	assert.Equal(t, []string{"1|a", "3|c"}, readAllRowsSorted(t, posDelCloned))
+
+	// 3. Clone containing v3 deletion vector -> OpOverwrite, skipped by IncrementalAppendScan.
+	dvMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/op_dv_src", iceberg.Properties{
+		table.PropertyFormatVersion: "3",
+		table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+	})
+	require.NoError(t, err)
+	dvSrc := cat.newTable(t, table.Identifier{"db", "op_dv_src"}, dvMeta)
+	dvSrc = appendJSONRows(t, dvSrc, `[{"id": 10, "val": "x"}, {"id": 20, "val": "y"}]`)
+	dvSrc, err = dvSrc.Delete(context.Background(), iceberg.EqualTo(iceberg.Reference("id"), int64(20)), nil)
+	require.NoError(t, err)
+
+	dvDst := cat.stageCloneDestination(t, dvSrc, table.Identifier{"db", "op_dv_dst"}, "mem://warehouse/db/op_dv_dst")
+	dvTxn := dvDst.NewTransaction()
+	dvRes, err := dvTxn.CloneSnapshot(context.Background(), dvSrc)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), dvRes.DeletionVectorCount)
+	dvCloned, err := dvTxn.Commit(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, dvCloned.CurrentSnapshot().Summary)
+	assert.Equal(t, table.OpOverwrite, dvCloned.CurrentSnapshot().Summary.Operation)
+
+	dvIncTasks, err := dvCloned.NewIncrementalAppendScan().PlanFiles(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, dvIncTasks, "OpOverwrite clone with DVs must not leak deleted rows via IncrementalAppendScan")
+	assert.Equal(t, []string{"10|x"}, readAllRowsSorted(t, dvCloned))
+}
+
+// TestCloneSnapshot_RejectsSpecAndSchemaContentMismatch verifies that
+// CloneSnapshot compares full partition spec and schema content (not just
+// numeric IDs) and fails closed BEFORE creating any destination files when a
+// destination has the same spec ID or schema ID with mismatched content.
+func TestCloneSnapshot_RejectsSpecAndSchemaContentMismatch(t *testing.T) {
+	cio := newCountingCloneIO()
+	cat := newCloneTestCatalog(cio)
+
+	srcSchema := iceberg.NewSchemaWithIdentifiers(0, []int{1},
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 5, Name: "region", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	f1000 := 1000
+	srcSpec, err := iceberg.NewPartitionSpecOpts(
+		iceberg.WithSpecID(0),
+		iceberg.AddPartitionFieldBySourceID(5, "region", iceberg.IdentityTransform{}, srcSchema, &f1000),
+	)
+	require.NoError(t, err)
+
+	srcMeta, err := table.NewMetadataPreservingIDs(srcSchema, &srcSpec, table.UnsortedSortOrder, "mem://warehouse/db/mismatch_src", nil,
+		table.WithPreservedFormatVersion(2))
+	require.NoError(t, err)
+	src := cat.newTable(t, table.Identifier{"db", "mismatch_src"}, srcMeta)
+	src = appendJSONRows(t, src, `[{"id": 1, "region": "us"}, {"id": 2, "region": "eu"}]`)
+
+	// Case A: Same spec ID (0), different transform / field ID / source ID.
+	t.Run("mismatched partition spec with same ID", func(t *testing.T) {
+		f1001 := 1001
+		badSpec, err := iceberg.NewPartitionSpecOpts(
+			iceberg.WithSpecID(0),
+			iceberg.AddPartitionFieldBySourceID(5, "region_trunc", iceberg.TruncateTransform{Width: 1}, srcSchema, &f1001),
+		)
+		require.NoError(t, err)
+		dstMeta, err := table.NewMetadataPreservingIDs(srcSchema, &badSpec, table.UnsortedSortOrder, "mem://warehouse/db/mismatch_spec_dst", nil,
+			table.WithPreservedFormatVersion(2))
+		require.NoError(t, err)
+		dst := cat.newTable(t, table.Identifier{"db", "mismatch_spec_dst"}, dstMeta)
+
+		cio.resetTracking()
+		_, err = dst.NewTransaction().CloneSnapshot(context.Background(), src)
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		cio.mu.Lock()
+		created := slices.Clone(cio.createdPaths)
+		cio.mu.Unlock()
+		assert.Empty(t, created, "must fail before writing any destination manifest files")
+	})
+
+	// Case B: Same schema ID (0), renumbered field IDs (id:1, region:2 instead of id:1, region:5).
+	t.Run("mismatched schema field IDs with same schema ID", func(t *testing.T) {
+		renumberedSchema := iceberg.NewSchemaWithIdentifiers(0, []int{1},
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 2, Name: "region", Type: iceberg.PrimitiveTypes.String, Required: false},
+		)
+		renumberedSpec, err := iceberg.NewPartitionSpecOpts(
+			iceberg.WithSpecID(0),
+			iceberg.AddPartitionFieldBySourceID(2, "region", iceberg.IdentityTransform{}, renumberedSchema, &f1000),
+		)
+		require.NoError(t, err)
+		dstMeta, err := table.NewMetadataPreservingIDs(renumberedSchema, &renumberedSpec, table.UnsortedSortOrder, "mem://warehouse/db/mismatch_schema_ids_dst", nil,
+			table.WithPreservedFormatVersion(2))
+		require.NoError(t, err)
+		dst := cat.newTable(t, table.Identifier{"db", "mismatch_schema_ids_dst"}, dstMeta)
+
+		cio.resetTracking()
+		_, err = dst.NewTransaction().CloneSnapshot(context.Background(), src)
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		cio.mu.Lock()
+		created := slices.Clone(cio.createdPaths)
+		cio.mu.Unlock()
+		assert.Empty(t, created, "must fail before writing any destination manifest files")
+	})
+
+	// Case C: Same schema ID (0) and same field IDs, but different column type (Int32 vs Int64).
+	t.Run("mismatched schema column type with same schema ID", func(t *testing.T) {
+		wrongTypeSchema := iceberg.NewSchemaWithIdentifiers(0, []int{1},
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+			iceberg.NestedField{ID: 5, Name: "region", Type: iceberg.PrimitiveTypes.String, Required: false},
+		)
+		dstMeta, err := table.NewMetadataPreservingIDs(wrongTypeSchema, &srcSpec, table.UnsortedSortOrder, "mem://warehouse/db/mismatch_schema_type_dst", nil,
+			table.WithPreservedFormatVersion(2))
+		require.NoError(t, err)
+		dst := cat.newTable(t, table.Identifier{"db", "mismatch_schema_type_dst"}, dstMeta)
+
+		cio.resetTracking()
+		_, err = dst.NewTransaction().CloneSnapshot(context.Background(), src)
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		cio.mu.Lock()
+		created := slices.Clone(cio.createdPaths)
+		cio.mu.Unlock()
+		assert.Empty(t, created, "must fail before writing any destination manifest files")
+	})
+}
+
+// TestCloneSnapshot_DataAndFileSequenceNumbers verifies explicitly that
+// DataSequenceNumber is preserved verbatim from source manifest entries while
+// FileSequenceNumber inherits the new clone snapshot's sequence number on read.
+func TestCloneSnapshot_DataAndFileSequenceNumbers(t *testing.T) {
+	cio := newCountingCloneIO()
+	cat := newCloneTestCatalog(cio)
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "val", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	srcMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/seq_src", iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+		table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+	})
+	require.NoError(t, err)
+	src := cat.newTable(t, table.Identifier{"db", "seq_src"}, srcMeta)
+	src = appendJSONRows(t, src, `[{"id": 1, "val": "a"}, {"id": 2, "val": "b"}]`) // seq 1
+	src = appendJSONRows(t, src, `[{"id": 3, "val": "c"}]`)                        // seq 2
+	src, err = src.Delete(context.Background(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil)
+	require.NoError(t, err) // seq 3
+
+	// Record source data sequence numbers by file path.
+	srcManifests, err := src.CurrentSnapshot().Manifests(context.Background(), cio)
+	require.NoError(t, err)
+	wantDataSeqByPath := make(map[string]int64)
+	for _, m := range srcManifests {
+		for entry, err := range m.Entries(context.Background(), cio, true) {
+			require.NoError(t, err)
+			if entry.Status() == iceberg.EntryStatusDELETED {
+				continue
+			}
+			wantDataSeqByPath[entry.DataFile().FilePath()] = entry.DataSequenceNumber()
+		}
+	}
+	require.Len(t, wantDataSeqByPath, 3)
+
+	dst := cat.stageCloneDestination(t, src, table.Identifier{"db", "seq_dst"}, "mem://warehouse/db/seq_dst")
+	txn := dst.NewTransaction()
+	res, err := txn.CloneSnapshot(context.Background(), src)
+	require.NoError(t, err)
+	cloned, err := txn.Commit(context.Background())
+	require.NoError(t, err)
+	assert.Greater(t, res.ClonedSequenceNumber, int64(3))
+
+	dstManifests, err := cloned.CurrentSnapshot().Manifests(context.Background(), cio)
+	require.NoError(t, err)
+	seen := 0
+	for _, m := range dstManifests {
+		for entry, err := range m.Entries(context.Background(), cio, true) {
+			require.NoError(t, err)
+			path := entry.DataFile().FilePath()
+			wantDataSeq, ok := wantDataSeqByPath[path]
+			require.True(t, ok, "unexpected file path %q", path)
+			assert.Equal(t, wantDataSeq, entry.DataSequenceNumber(), "DataSequenceNumber must be preserved verbatim for %q", path)
+			require.NotNil(t, entry.FileSequenceNumber(), "FileSequenceNumber must be inherited on read for %q", path)
+			assert.Equal(t, res.ClonedSequenceNumber, *entry.FileSequenceNumber(), "FileSequenceNumber must inherit the clone snapshot sequence number for %q", path)
+			seen++
+		}
+	}
+	assert.Equal(t, len(wantDataSeqByPath), seen)
+}
+
+// TestCloneSnapshot_V2ToV3RejectsNonDVPositionDeletes verifies that cloning a
+// v2 source containing live non-DV position deletes into a v3 destination fails
+// closed with ErrCloneUnsupported per the Iceberg v3 specification.
+func TestCloneSnapshot_V2ToV3RejectsNonDVPositionDeletes(t *testing.T) {
+	cio := newCountingCloneIO()
+	cat := newCloneTestCatalog(cio)
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "val", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	srcMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/v2_posdel_src", iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+		table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+	})
+	require.NoError(t, err)
+	src := cat.newTable(t, table.Identifier{"db", "v2_posdel_src"}, srcMeta)
+	src = appendJSONRows(t, src, `[{"id": 1, "val": "a"}, {"id": 2, "val": "b"}]`)
+	src, err = src.Delete(context.Background(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil)
+	require.NoError(t, err)
+
+	// Stage a v3 destination table derived from the v2 source.
+	dstMeta, err := table.NewStagedMetadataFromSource(src.Metadata(), "mem://warehouse/db/v3_posdel_dst",
+		table.WithPreservedFormatVersion(3))
+	require.NoError(t, err)
+	dst := cat.newTable(t, table.Identifier{"db", "v3_posdel_dst"}, dstMeta)
+
+	cio.resetTracking()
+	_, err = dst.NewTransaction().CloneSnapshot(context.Background(), src)
+	require.ErrorIs(t, err, table.ErrCloneUnsupported)
+	cio.assertZeroRemovesUnder(t, "mem://warehouse/db/v2_posdel_src/")
 }

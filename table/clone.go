@@ -193,6 +193,10 @@ func (w *cloneManifestBatchWriter) add(entry cloneLiveEntry) error {
 		seq := entry.dataSeq
 		seqPtr = &seq
 	}
+	// Preserve DataSequenceNumber verbatim from the source entry so relative
+	// data-vs-delete applicability is unchanged. Leave FileSequenceNumber nil
+	// because destination manifests are newly written for the clone snapshot
+	// and entries inherit the new clone snapshot's sequence number on read.
 	me := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &w.dstSnapshotID, seqPtr, nil, entry.file)
 	if err := w.wr.Add(me); err != nil {
 		return err
@@ -286,10 +290,15 @@ func (w *cloneManifestBatchWriter) abort() {
 //
 // It walks the source snapshot's live data and delete manifest entries (across
 // all historical partition specs, including position deletes, equality deletes,
-// and v3 deletion vectors), resolves inherited sequence numbers and v3 row
-// lineage IDs, writes destination-owned manifests and a destination-owned
-// manifest list referencing the original immutable file paths, and stages the
-// initial snapshot and branch ref update on t.
+// and v3 deletion vectors), preserves each entry's DataSequenceNumber verbatim
+// (while FileSequenceNumber inherits the new clone snapshot's sequence number
+// for newly written destination manifests), preserves v3 row lineage IDs,
+// writes destination-owned manifests and a destination-owned manifest list
+// referencing the original immutable file paths, and stages the initial
+// snapshot and branch ref update on t. When any delete files (position deletes,
+// equality deletes, or deletion vectors) are imported, the staged snapshot uses
+// [OpOverwrite] rather than [OpAppend] so incremental append scans never leak
+// deleted rows.
 //
 // When source has no current snapshot and [WithCloneSnapshotID] is not
 // specified, CloneSnapshot is a no-op returning CloneSnapshotResult{Empty: true}.
@@ -311,7 +320,8 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 	if source == nil || source.Metadata() == nil {
 		return nil, fmt.Errorf("%w: source table is nil", iceberg.ErrInvalidArgument)
 	}
-	if err := ValidateNonOverlappingLocation(source.Location(), meta.loc); err != nil {
+	srcMeta := source.Metadata()
+	if err := ValidateNonOverlappingLocations(source.Location(), srcMeta.Properties(), meta.loc, meta.props, true); err != nil {
 		return nil, err
 	}
 	if t.planningSnapshot(meta) != nil {
@@ -319,7 +329,6 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 			ErrInvalidOperation)
 	}
 
-	srcMeta := source.Metadata()
 	if meta.formatVersion < srcMeta.FormatVersion() {
 		return nil, fmt.Errorf("%w: cannot clone v%d source table into v%d destination table",
 			ErrCloneUnsupported, srcMeta.FormatVersion(), meta.formatVersion)
@@ -351,6 +360,35 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 	if srcSnap.KeyID != nil && *srcSnap.KeyID != "" {
 		return nil, fmt.Errorf("%w: encrypted manifest list (key-id %q) is not supported for zero-copy clone",
 			ErrCloneUnsupported, *srcSnap.KeyID)
+	}
+
+	// Verify full schema content parity for the snapshot schema (or current
+	// schema when the snapshot carries no schema-id) before writing any files.
+	var targetSchemaID int
+	if srcSnap.SchemaID != nil {
+		srcSnapSchema := findSchemaByID(srcMeta.Schemas(), *srcSnap.SchemaID)
+		if srcSnapSchema == nil {
+			return nil, fmt.Errorf("%w: source metadata missing schema %d referenced by snapshot %d",
+				ErrInvalidMetadata, *srcSnap.SchemaID, srcSnap.SnapshotID)
+		}
+		dstSnapSchema, err := meta.GetSchemaByID(*srcSnap.SchemaID)
+		if err != nil {
+			return nil, fmt.Errorf("destination metadata missing source schema %d referenced by snapshot %d: %w",
+				*srcSnap.SchemaID, srcSnap.SnapshotID, err)
+		}
+		if !schemasEqualForParity(srcSnapSchema, dstSnapSchema) {
+			return nil, fmt.Errorf("%w: destination schema %d does not match source schema %d content",
+				iceberg.ErrInvalidArgument, dstSnapSchema.ID, srcSnapSchema.ID)
+		}
+		targetSchemaID = *srcSnap.SchemaID
+	} else {
+		srcCurSchema := srcMeta.CurrentSchema()
+		dstCurSchema := meta.CurrentSchema()
+		if srcCurSchema == nil || dstCurSchema == nil || !schemasEqualForParity(srcCurSchema, dstCurSchema) {
+			return nil, fmt.Errorf("%w: destination current schema does not match source current schema",
+				iceberg.ErrInvalidArgument)
+		}
+		targetSchemaID = dstCurSchema.ID
 	}
 
 	srcFS := cfg.sourceFS
@@ -401,13 +439,30 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 		}
 		specID := int(m.PartitionSpecID())
 		if _, ok := specByID[specID]; !ok {
-			spec, err := meta.GetSpecByID(specID)
+			srcSpec := srcMeta.PartitionSpecByID(specID)
+			if srcSpec == nil {
+				return nil, fmt.Errorf("%w: source metadata missing partition spec %d referenced by manifest %q",
+					ErrInvalidMetadata, specID, m.FilePath())
+			}
+			dstSpec, err := meta.GetSpecByID(specID)
 			if err != nil {
 				return nil, fmt.Errorf("destination metadata missing source partition spec %d referenced by manifest %q: %w",
 					specID, m.FilePath(), err)
 			}
-			specByID[specID] = *spec
-			schemaBySpecID[specID] = resolveSchemaForPartitionSpec(meta, *spec)
+			if !srcSpec.Equals(*dstSpec) {
+				return nil, fmt.Errorf("%w: destination partition spec %d does not match source partition spec %d (referenced by manifest %q)",
+					iceberg.ErrInvalidArgument, dstSpec.ID(), srcSpec.ID(), m.FilePath())
+			}
+
+			srcSpecSchema := resolveSchemaForPartitionSpecInList(srcMeta.Schemas(), srcMeta.CurrentSchema(), *srcSpec)
+			dstSpecSchema := resolveSchemaForPartitionSpec(meta, *dstSpec)
+			if srcSpecSchema == nil || dstSpecSchema == nil || !schemasEqualForParity(srcSpecSchema, dstSpecSchema) {
+				return nil, fmt.Errorf("%w: destination schema for partition spec %d does not match source schema",
+					iceberg.ErrInvalidArgument, specID)
+			}
+
+			specByID[specID] = *dstSpec
+			schemaBySpecID[specID] = dstSpecSchema
 		}
 		liveSourceManifests = append(liveSourceManifests, m)
 	}
@@ -606,10 +661,14 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 		return nil, fmt.Errorf("write destination manifest list %q: %w", manifestListPath, err)
 	}
 
+	op := OpAppend
+	if posDeleteCount > 0 || eqDeleteCount > 0 || dvCount > 0 {
+		op = OpOverwrite
+	}
 	delta := ssc.build()
 	maps.Copy(delta, cfg.snapshotProps)
 	summary, err := updateSnapshotSummaries(Summary{
-		Operation:  OpAppend,
+		Operation:  op,
 		Properties: delta,
 	}, nil)
 	if err != nil {
@@ -617,12 +676,7 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 	}
 	maps.Copy(summary.Properties, iceberg.EnvironmentContext())
 
-	schemaID := meta.currentSchemaID
-	if srcSnap.SchemaID != nil {
-		if _, err := meta.GetSchemaByID(*srcSnap.SchemaID); err == nil {
-			schemaID = *srcSnap.SchemaID
-		}
-	}
+	schemaID := targetSchemaID
 
 	nowMs := max(time.Now().UnixMilli(), meta.lastUpdatedMS)
 	snap := Snapshot{
@@ -720,6 +774,9 @@ func readLiveSourceEntries(
 					return nil, fmt.Errorf("%w: deletion vector %q is missing required reference/offset/size metadata",
 						ErrInvalidMetadata, df.FilePath())
 				}
+			} else if dstFormatVersion >= 3 {
+				return nil, fmt.Errorf("%w: non-DV position delete file %q cannot be added to v%d destination manifests (Iceberg v3 requires deletion vectors)",
+					ErrCloneUnsupported, df.FilePath(), dstFormatVersion)
 			}
 		case iceberg.EntryContentEqDeletes:
 			if dstFormatVersion < 2 {
@@ -761,19 +818,32 @@ func readLiveSourceEntries(
 	return entries, nil
 }
 
+func findSchemaByID(schemas []*iceberg.Schema, id int) *iceberg.Schema {
+	for _, s := range schemas {
+		if s != nil && s.ID == id {
+			return s
+		}
+	}
+
+	return nil
+}
+
 // resolveSchemaForPartitionSpec returns a schema from meta that contains every
 // non-void source column referenced by spec, preferring the current schema and
 // otherwise selecting the highest-ID historical schema that matches. This
 // ensures rewritten historical manifests encode partition tuples with their true
 // primitive types rather than nulling dropped-column partition fields.
 func resolveSchemaForPartitionSpec(meta *MetadataBuilder, spec iceberg.PartitionSpec) *iceberg.Schema {
-	cur := meta.CurrentSchema()
+	return resolveSchemaForPartitionSpecInList(meta.schemaList, meta.CurrentSchema(), spec)
+}
+
+func resolveSchemaForPartitionSpecInList(schemas []*iceberg.Schema, cur *iceberg.Schema, spec iceberg.PartitionSpec) *iceberg.Schema {
 	if cur != nil && schemaContainsSpecSources(cur, spec) {
 		return cur
 	}
 
 	var best *iceberg.Schema
-	for _, s := range meta.schemaList {
+	for _, s := range schemas {
 		if s == nil || (cur != nil && s.ID == cur.ID) {
 			continue
 		}

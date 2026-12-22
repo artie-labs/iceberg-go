@@ -66,10 +66,20 @@ func (c *localMemCat) CommitTable(_ context.Context, _ table.Identifier, reqs []
 }
 
 // TestStageCreateAndCloneSnapshot_EndToEndREST verifies the full stacked flow
-// of Plan PR 8 + Plan PR 9: StageCreateTable with WithSourceMetadata (resisting
-// phase-1 server renumbering), followed by Transaction.CloneSnapshot, followed
-// by an atomic CommitTable with AssertCreate carrying both the preserved table
-// definition and the zero-copy cloned snapshot.
+// of Plan PR 8 + Plan PR 9 over a standard REST server that replays phase-2
+// updates onto phase-1 metadata via standard MetadataBuilderFromBase:
+//  1. Calling StageCreateTable with WithSourceMetadata directly on a v2 source
+//     whose LastSequenceNumber > 0 fails closed with
+//     table.ErrStagedCreatePreservationUnsupported (since standard REST
+//     create updates cannot carry non-zero last-sequence-number without
+//     snapshots).
+//  2. Staging a fresh REST destination with schema/spec/order parity (using
+//     WithSourceMetadata on the zero-sequence schema template), running
+//     Transaction.CloneSnapshot to import live data + MoR position delete
+//     files (setting OpOverwrite and advancing sequence number past all
+//     imported sequence numbers), and committing atomically with AssertCreate
+//     preserves exact nested/gap field IDs (field ID 3) and reads back only
+//     non-deleted rows.
 func TestStageCreateAndCloneSnapshot_EndToEndREST(t *testing.T) {
 	baseDir := t.TempDir()
 	srcLoc := "file://" + baseDir + "/src"
@@ -93,11 +103,12 @@ func TestStageCreateAndCloneSnapshot_EndToEndREST(t *testing.T) {
 	src, err := memCat.LoadTable(t.Context(), table.Identifier{"db", "src"})
 	require.NoError(t, err)
 
-	// Evolve schema (drop field 2 -> gap in field IDs!) and write data + delete.
+	// Evolve schema (drop field 2 -> gap in field IDs!) while last-sequence-number is still 0.
 	evolveTxn := src.NewTransaction()
 	require.NoError(t, evolveTxn.UpdateSchema(true, false).DeleteColumn([]string{"drop_col"}).Commit())
 	src, err = evolveTxn.Commit(t.Context())
 	require.NoError(t, err)
+	schemaTemplateMeta := src.Metadata() // last-sequence-number == 0, schemas {0, 1}
 
 	arrowSchema, err := table.SchemaToArrowSchema(src.Schema(), nil, true, false)
 	require.NoError(t, err)
@@ -116,18 +127,37 @@ func TestStageCreateAndCloneSnapshot_EndToEndREST(t *testing.T) {
 	require.NoError(t, err)
 
 	serverUUID := uuid.New()
-	var committedMeta table.Metadata
+	var (
+		phase1Meta    table.Metadata
+		committedMeta table.Metadata
+	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/config":
 			_, _ = w.Write([]byte(`{"overrides":{}}`))
 		case "/v1/namespaces/db/tables":
-			// Phase 1 server intentionally renumbers schema field IDs.
-			renumbered, err := table.NewMetadataWithUUID(src.Schema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, dstLoc, iceberg.Properties{
+			var createReq struct {
+				Schema        *iceberg.Schema               `json:"schema"`
+				PartitionSpec *iceberg.UnboundPartitionSpec `json:"partition-spec"`
+				WriteOrder    *table.SortOrder              `json:"write-order"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&createReq))
+			var spec *iceberg.PartitionSpec
+			if createReq.PartitionSpec != nil {
+				s := createReq.PartitionSpec.PartitionSpec
+				spec = &s
+			}
+			order := table.UnsortedSortOrder
+			if createReq.WriteOrder != nil {
+				order = *createReq.WriteOrder
+			}
+			// Standard REST phase-1 creation via table.NewMetadataWithUUID.
+			var err error
+			phase1Meta, err = table.NewMetadataWithUUID(createReq.Schema, spec, order, dstLoc, iceberg.Properties{
 				table.PropertyFormatVersion: "2",
 			}, serverUUID)
 			require.NoError(t, err)
-			raw, err := json.Marshal(renumbered)
+			raw, err := json.Marshal(phase1Meta)
 			require.NoError(t, err)
 			_, _ = w.Write([]byte(`{"metadata":` + string(raw) + `}`))
 		case "/v1/namespaces/db/tables/dst":
@@ -138,7 +168,7 @@ func TestStageCreateAndCloneSnapshot_EndToEndREST(t *testing.T) {
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
 			assert.Equal(t, []map[string]any{{"type": "assert-create"}}, req.Requirements)
 
-			bldr, err := table.NewMetadataBuilder(1)
+			bldr, err := table.MetadataBuilderFromBase(phase1Meta, "")
 			require.NoError(t, err)
 			for _, u := range req.Updates {
 				require.NoError(t, u.Apply(bldr))
@@ -157,11 +187,24 @@ func TestStageCreateAndCloneSnapshot_EndToEndREST(t *testing.T) {
 	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
 	require.NoError(t, err)
 
-	staged, stageCommit, err := client.StageCreateTable(
+	// Passing source metadata with LastSequenceNumber() > 0 fails closed on REST.
+	_, _, err = client.StageCreateTable(
 		t.Context(),
 		table.Identifier{"db", "dst"},
 		nil,
 		catalog.WithSourceMetadata(src.Metadata()),
+		catalog.WithLocation(dstLoc),
+	)
+	require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+
+	// Stage the destination table using the zero-sequence schema template,
+	// then clone the snapshot (which advances the snapshot sequence number
+	// strictly past all imported entries) and commit atomically.
+	staged, stageCommit, err := client.StageCreateTable(
+		t.Context(),
+		table.Identifier{"db", "dst"},
+		nil,
+		catalog.WithSourceMetadata(schemaTemplateMeta),
 		catalog.WithLocation(dstLoc),
 	)
 	require.NoError(t, err)
@@ -181,6 +224,9 @@ func TestStageCreateAndCloneSnapshot_EndToEndREST(t *testing.T) {
 	assert.Equal(t, serverUUID, finalMeta.TableUUID())
 	assert.True(t, src.Schema().Equals(finalMeta.CurrentSchema()), "field ID 3 must survive REST commit without renumbering")
 	assert.Equal(t, res.ClonedSequenceNumber, finalMeta.LastSequenceNumber())
+	require.NotNil(t, finalMeta.CurrentSnapshot())
+	require.NotNil(t, finalMeta.CurrentSnapshot().Summary)
+	assert.Equal(t, table.OpOverwrite, finalMeta.CurrentSnapshot().Summary.Operation)
 
 	clonedTbl := table.New(table.Identifier{"db", "dst"}, finalMeta, finalLoc, func(context.Context) (iceio.IO, error) {
 		return wfs, nil
