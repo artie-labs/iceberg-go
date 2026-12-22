@@ -28,6 +28,190 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func buildRichNestedSourceSchemas(withDefaults bool) (histSchema, curSchema *iceberg.Schema) {
+	// Schema 0 had column 3 ("legacy_region") which was later dropped before Schema 2.
+	histSchema = iceberg.NewSchemaWithIdentifiers(0, []int{1},
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 3, Name: "legacy_region", Type: iceberg.PrimitiveTypes.String, Required: false},
+		iceberg.NestedField{ID: 5, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+	)
+
+	var statusInit, statusWrite, retriesInit, retriesWrite, qtyInit, qtyWrite any
+	if withDefaults {
+		statusInit = "pending"
+		statusWrite = "active"
+		retriesInit = int64(0)
+		retriesWrite = int64(3)
+		qtyInit = int64(1)
+		qtyWrite = int64(1)
+	}
+
+	// Schema 2 has deliberate gaps in field IDs across top-level fields, nested structs,
+	// lists of structs, and maps of structs, plus initial/write defaults (v3) and identifier IDs.
+	curSchema = iceberg.NewSchemaWithIdentifiers(2, []int{1, 12},
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 5, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+		iceberg.NestedField{
+			ID:             8,
+			Name:           "status",
+			Type:           iceberg.PrimitiveTypes.String,
+			Required:       false,
+			InitialDefault: statusInit,
+			WriteDefault:   statusWrite,
+		},
+		iceberg.NestedField{
+			ID:       10,
+			Name:     "meta",
+			Required: true,
+			Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 12, Name: "tenant_id", Type: iceberg.PrimitiveTypes.String, Required: true},
+				iceberg.NestedField{
+					ID:             14,
+					Name:           "retries",
+					Type:           iceberg.PrimitiveTypes.Int32,
+					Required:       false,
+					InitialDefault: retriesInit,
+					WriteDefault:   retriesWrite,
+				},
+			),
+		},
+		iceberg.NestedField{
+			ID:       16,
+			Name:     "items",
+			Required: false,
+			Type: iceberg.NewListType(17, iceberg.NewStructType(
+				iceberg.NestedField{ID: 19, Name: "sku", Type: iceberg.PrimitiveTypes.String, Required: true},
+				iceberg.NestedField{ID: 21, Name: "qty", Type: iceberg.PrimitiveTypes.Int32, Required: false, InitialDefault: qtyInit, WriteDefault: qtyWrite},
+			), true),
+		},
+		iceberg.NestedField{
+			ID:       22,
+			Name:     "attrs",
+			Required: false,
+			Type: iceberg.NewMapType(23, iceberg.PrimitiveTypes.String, 24, iceberg.NewStructType(
+				iceberg.NestedField{ID: 26, Name: "val", Type: iceberg.PrimitiveTypes.String, Required: false},
+			), false),
+		},
+	)
+
+	return histSchema, curSchema
+}
+
+func TestNewMetadataPreservingIDs_ZeroRenumberingAndRoundTrip(t *testing.T) {
+	_, curSchema := buildRichNestedSourceSchemas(true)
+
+	fieldID1002 := 1002
+	fieldID1005 := 1005
+	spec, err := iceberg.NewPartitionSpecOpts(
+		iceberg.WithSpecID(2),
+		iceberg.AddPartitionFieldBySourceID(1, "id_bucket", iceberg.BucketTransform{NumBuckets: 16}, curSchema, &fieldID1002),
+		iceberg.AddPartitionFieldBySourceID(5, "event_day", iceberg.DayTransform{}, curSchema, &fieldID1005),
+	)
+	require.NoError(t, err)
+
+	order, err := table.NewSortOrder(4, []table.SortField{
+		{SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortDESC, NullOrder: table.NullsLast},
+		{SourceIDs: []int{5}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+	})
+	require.NoError(t, err)
+
+	nameMapping := `[{"field-id":1,"names":["id"]},{"field-id":10,"names":["meta"],"fields":[{"field-id":12,"names":["tenant_id"]}]}]`
+	props := iceberg.Properties{
+		table.DefaultNameMappingKey: nameMapping,
+		table.ParquetCompressionKey: "zstd",
+	}
+
+	// Contrast: standard NewMetadata renumbers field IDs starting at 1.
+	renumbered, err := table.NewMetadata(curSchema, &spec, order, "s3://warehouse/db/renumbered", iceberg.Properties{
+		table.PropertyFormatVersion: "3",
+		table.DefaultNameMappingKey: nameMapping,
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, curSchema.HighestFieldID(), renumbered.CurrentSchema().HighestFieldID(),
+		"standard NewMetadata renumbers gap field IDs")
+
+	// NewMetadataPreservingIDs keeps every nested field ID, spec ID/field ID,
+	// sort order ID, defaults, identifier IDs, and high-water marks intact.
+	preserved, err := table.NewMetadataPreservingIDs(
+		curSchema, &spec, order, "s3://warehouse/db/preserved", props,
+		table.WithPreservedFormatVersion(3),
+		table.WithPreservedLastColumnID(35),
+		table.WithPreservedLastPartitionID(1010),
+		table.WithPreservedLastSequenceNumber(42),
+		table.WithPreservedNextRowID(500),
+	)
+	require.NoError(t, err)
+
+	assert.True(t, curSchema.Equals(preserved.CurrentSchema()), "exact schema including nested field IDs and defaults must match")
+
+	// Full JSON round-trip via ParseMetadataBytes.
+	raw, err := json.Marshal(preserved)
+	require.NoError(t, err)
+	parsed, err := table.ParseMetadataBytes(raw)
+	require.NoError(t, err)
+
+	assert.Equal(t, 3, parsed.FormatVersion())
+	assert.Equal(t, preserved.TableUUID(), parsed.TableUUID())
+	assert.NotEqual(t, uuid.Nil, parsed.TableUUID())
+	assert.Equal(t, "s3://warehouse/db/preserved", parsed.Location())
+	assert.Equal(t, 2, parsed.CurrentSchema().ID)
+	wantSchemaJSON, err := json.Marshal(curSchema)
+	require.NoError(t, err)
+	gotSchemaJSON, err := json.Marshal(parsed.CurrentSchema())
+	require.NoError(t, err)
+	assert.JSONEq(t, string(wantSchemaJSON), string(gotSchemaJSON), "round-tripped schema JSON including nested field IDs and defaults must match exactly")
+	assert.Equal(t, []int{1, 12}, parsed.CurrentSchema().IdentifierFieldIDs())
+
+	// Verify nested struct/list/map field IDs and defaults explicitly.
+	statusField, ok := parsed.CurrentSchema().FindFieldByID(8)
+	require.True(t, ok)
+	assert.Equal(t, "pending", statusField.InitialDefault)
+	assert.Equal(t, "active", statusField.WriteDefault)
+
+	retriesField, ok := parsed.CurrentSchema().FindFieldByID(14)
+	require.True(t, ok)
+	assert.EqualValues(t, 0, retriesField.InitialDefault)
+	assert.EqualValues(t, 3, retriesField.WriteDefault)
+
+	itemsField, ok := parsed.CurrentSchema().FindFieldByID(16)
+	require.True(t, ok)
+	listType, ok := itemsField.Type.(*iceberg.ListType)
+	require.True(t, ok)
+	assert.Equal(t, 17, listType.ElementID())
+	skuField, ok := parsed.CurrentSchema().FindFieldByID(19)
+	require.True(t, ok)
+	assert.Equal(t, "sku", skuField.Name)
+
+	attrsField, ok := parsed.CurrentSchema().FindFieldByID(22)
+	require.True(t, ok)
+	mapType, ok := attrsField.Type.(*iceberg.MapType)
+	require.True(t, ok)
+	assert.Equal(t, 23, mapType.KeyID())
+	assert.Equal(t, 24, mapType.ValueID())
+	valField, ok := parsed.CurrentSchema().FindFieldByID(26)
+	require.True(t, ok)
+	assert.Equal(t, "val", valField.Name)
+
+	// Verify partition spec ID, field IDs, and transforms.
+	assert.Equal(t, 2, parsed.DefaultPartitionSpec())
+	assert.True(t, spec.Equals(parsed.PartitionSpec()))
+	require.NotNil(t, parsed.LastPartitionSpecID())
+	assert.Equal(t, 1010, *parsed.LastPartitionSpecID())
+
+	// Verify sort order ID and fields.
+	assert.Equal(t, 4, parsed.DefaultSortOrder())
+	assert.True(t, order.Equals(parsed.SortOrder()))
+
+	// Verify high-water marks.
+	assert.Equal(t, 35, parsed.LastColumnID())
+	assert.Equal(t, int64(42), parsed.LastSequenceNumber())
+	assert.Equal(t, int64(500), parsed.NextRowID())
+
+	// Verify name mapping property preserved.
+	assert.Equal(t, nameMapping, parsed.Properties()[table.DefaultNameMappingKey])
+	assert.NotNil(t, parsed.NameMapping())
+}
+
 func TestIsCompatibleTableProperty_HadoopCredentials(t *testing.T) {
 	for _, excluded := range []string{
 		"fs.s3a.secret.key",
