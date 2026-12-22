@@ -906,6 +906,7 @@ type snapshotProducer struct {
 	commitUuid              uuid.UUID
 	io                      iceio.WriteFileIO
 	txn                     *Transaction
+	targetBranch            string
 	op                      Operation
 	snapshotID              int64
 	parentSnapshotID        int64
@@ -952,6 +953,7 @@ func createSnapshotProducer(op Operation, txn *Transaction, fs iceio.WriteFileIO
 		commitUuid:         commit,
 		io:                 fs,
 		txn:                txn,
+		targetBranch:       cmp.Or(txn.branch, MainBranch),
 		op:                 op,
 		snapshotID:         txn.meta.newSnapshotID(),
 		parentSnapshotID:   parentSnapshot,
@@ -1902,10 +1904,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 		snapshot.AddedRows = &addedRows
 	}
 
-	branch := sp.txn.branch
-	if branch == "" {
-		branch = MainBranch
-	}
+	branch := cmp.Or(sp.targetBranch, sp.txn.branch, MainBranch)
 
 	// Register this producer's client-side conflict validator on the
 	// transaction. doCommit runs it against the current catalog state
@@ -2072,6 +2071,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 	addSnap.ownManifests = addedContent
 	addSnap.rebuildManifestList = rebuildFn
 	addSnap.written = &sp.written
+	addSnap.targetBranch = branch
 
 	// Build the assertion from the base table's branch head, not the
 	// staged metadata's current snapshot: a staged intermediate snapshot

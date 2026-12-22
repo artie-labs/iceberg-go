@@ -504,6 +504,10 @@ type addSnapshotUpdate struct {
 
 	// written records the manifests the producer wrote for this snapshot.
 	written *writtenManifests
+
+	// targetBranch overrides the transaction's default commit branch during
+	// staged replay when a snapshot targets another branch (e.g. MergeBranch).
+	targetBranch string
 }
 
 // NewAddSnapshotUpdate creates a new update that adds the given snapshot to the table metadata.

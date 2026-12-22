@@ -1320,6 +1320,7 @@ func rebuildStagedSnapshot(ctx context.Context, su *addSnapshotUpdate, meta Meta
 		ownManifests:        su.ownManifests,
 		rebuildManifestList: su.rebuildManifestList,
 		written:             su.written,
+		targetBranch:        su.targetBranch,
 	}, nil
 }
 
