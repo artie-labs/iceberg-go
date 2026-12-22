@@ -18,17 +18,23 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
+	"runtime"
+	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrCloneUnsupported is returned when a source table or snapshot uses a
@@ -278,6 +284,458 @@ func (w *cloneManifestBatchWriter) abort() {
 		_ = w.out.Close()
 		w.out = nil
 	}
+}
+
+// CloneSnapshot performs a zero-copy, metadata-only clone of a pinned snapshot
+// from source into this destination transaction without reading or copying any
+// Parquet data or delete files.
+//
+// It walks the source snapshot's live data and delete manifest entries (across
+// all historical partition specs, including position deletes, equality deletes,
+// and v3 deletion vectors), preserves each entry's DataSequenceNumber verbatim
+// (while FileSequenceNumber inherits the new clone snapshot's sequence number
+// for newly written destination manifests), preserves v3 row lineage IDs,
+// writes destination-owned manifests and a destination-owned manifest list
+// referencing the original immutable file paths, and stages the initial
+// snapshot and branch ref update on t. When any delete files (position deletes,
+// equality deletes, or deletion vectors) are imported, the staged snapshot uses
+// [OpOverwrite] rather than [OpAppend] so incremental append scans never leak
+// deleted rows.
+//
+// When source has no current snapshot and [WithCloneSnapshotID] is not
+// specified, CloneSnapshot is a no-op returning CloneSnapshotResult{Empty: true}.
+//
+// On error or context cancellation, CloneSnapshot removes ONLY destination-owned
+// manifest and manifest-list files written during this call and NEVER deletes
+// any shared source data, delete, or manifest files.
+func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...CloneSnapshotOption) (_ *CloneSnapshotResult, retErr error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := t.checkActive(); err != nil {
+		return nil, err
+	}
+	meta, err := t.txnMeta()
+	if err != nil {
+		return nil, err
+	}
+	if source == nil || source.Metadata() == nil {
+		return nil, fmt.Errorf("%w: source table is nil", iceberg.ErrInvalidArgument)
+	}
+	srcMeta := source.Metadata()
+	if err := ValidateNonOverlappingLocations(source.Location(), srcMeta.Properties(), meta.loc, meta.props, true); err != nil {
+		return nil, err
+	}
+	if t.planningSnapshot(meta) != nil {
+		return nil, fmt.Errorf("%w: destination branch already has a snapshot; snapshot clone requires an empty destination table or branch",
+			ErrInvalidOperation)
+	}
+
+	if meta.formatVersion < srcMeta.FormatVersion() {
+		return nil, fmt.Errorf("%w: cannot clone v%d source table into v%d destination table",
+			ErrCloneUnsupported, srcMeta.FormatVersion(), meta.formatVersion)
+	}
+
+	cfg := cloneSnapshotCfg{
+		maxEntriesPerManifest: defaultCloneMaxEntriesPerManifest,
+		maxConcurrency:        min(max(1, runtime.GOMAXPROCS(0)), defaultCloneMaxConcurrency),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	var srcSnap *Snapshot
+	if cfg.snapshotID != nil {
+		srcSnap = source.SnapshotByID(*cfg.snapshotID)
+		if srcSnap == nil {
+			return nil, fmt.Errorf("%w: source snapshot %d", ErrSnapshotNotFound, *cfg.snapshotID)
+		}
+	} else {
+		srcSnap = source.CurrentSnapshot()
+		if srcSnap == nil {
+			return &CloneSnapshotResult{Empty: true}, nil
+		}
+	}
+
+	if srcSnap.KeyID != nil && *srcSnap.KeyID != "" {
+		return nil, fmt.Errorf("%w: encrypted manifest list (key-id %q) is not supported for zero-copy clone",
+			ErrCloneUnsupported, *srcSnap.KeyID)
+	}
+
+	// Always verify full content parity for the current schema so reads against
+	// the destination's current schema (columns, types, defaults) cannot diverge
+	// from the source even when the snapshot pins an older schema.
+	srcCurSchema := srcMeta.CurrentSchema()
+	dstCurSchema := meta.CurrentSchema()
+	if srcCurSchema == nil || dstCurSchema == nil || !schemasEqualForParity(srcCurSchema, dstCurSchema) {
+		return nil, fmt.Errorf("%w: destination current schema does not match source current schema",
+			iceberg.ErrInvalidArgument)
+	}
+
+	// Verify full schema content parity for the snapshot schema (or current
+	// schema when the snapshot carries no schema-id) before writing any files.
+	var targetSchemaID int
+	if srcSnap.SchemaID != nil {
+		srcSnapSchema := findSchemaByID(srcMeta.Schemas(), *srcSnap.SchemaID)
+		if srcSnapSchema == nil {
+			return nil, fmt.Errorf("%w: source metadata missing schema %d referenced by snapshot %d",
+				ErrInvalidMetadata, *srcSnap.SchemaID, srcSnap.SnapshotID)
+		}
+		dstSnapSchema, err := meta.GetSchemaByID(*srcSnap.SchemaID)
+		if err != nil {
+			return nil, fmt.Errorf("destination metadata missing source schema %d referenced by snapshot %d: %w",
+				*srcSnap.SchemaID, srcSnap.SnapshotID, err)
+		}
+		if !schemasEqualForParity(srcSnapSchema, dstSnapSchema) {
+			return nil, fmt.Errorf("%w: destination schema %d does not match source schema %d content",
+				iceberg.ErrInvalidArgument, dstSnapSchema.ID, srcSnapSchema.ID)
+		}
+		targetSchemaID = *srcSnap.SchemaID
+	} else {
+		targetSchemaID = dstCurSchema.ID
+	}
+
+	srcFS := cfg.sourceFS
+	if srcFS == nil {
+		srcFS, err = source.FS(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolve source file IO: %w", err)
+		}
+	}
+
+	dstFS, err := t.tbl.fsF(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve destination file IO: %w", err)
+	}
+	dstWFS, err := requireWriteFileIO(dstFS)
+	if err != nil {
+		return nil, err
+	}
+
+	dstProvider, err := t.stagedLocationProvider()
+	if err != nil {
+		return nil, err
+	}
+
+	srcManifests, err := srcSnap.Manifests(ctx, srcFS)
+	if err != nil {
+		return nil, fmt.Errorf("read source manifest list for snapshot %d: %w", srcSnap.SnapshotID, err)
+	}
+
+	// Validate manifest-level compatibility before creating any destination files.
+	liveSourceManifests := make([]iceberg.ManifestFile, 0, len(srcManifests))
+	specByID := make(map[int]iceberg.PartitionSpec)
+	schemaBySpecID := make(map[int]*iceberg.Schema)
+	for _, m := range srcManifests {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(m.KeyMetadata()) > 0 {
+			return nil, fmt.Errorf("%w: encrypted manifest %q is not supported for zero-copy clone",
+				ErrCloneUnsupported, m.FilePath())
+		}
+		if m.ManifestContent() == iceberg.ManifestContentDeletes && meta.formatVersion < 2 {
+			return nil, fmt.Errorf("%w: delete manifest %q cannot be cloned into v%d destination table",
+				ErrCloneUnsupported, m.FilePath(), meta.formatVersion)
+		}
+		if !m.HasAddedFiles() && !m.HasExistingFiles() {
+			continue
+		}
+		specID := int(m.PartitionSpecID())
+		if _, ok := specByID[specID]; !ok {
+			srcSpec := srcMeta.PartitionSpecByID(specID)
+			if srcSpec == nil {
+				return nil, fmt.Errorf("%w: source metadata missing partition spec %d referenced by manifest %q",
+					ErrInvalidMetadata, specID, m.FilePath())
+			}
+			dstSpec, err := meta.GetSpecByID(specID)
+			if err != nil {
+				return nil, fmt.Errorf("destination metadata missing source partition spec %d referenced by manifest %q: %w",
+					specID, m.FilePath(), err)
+			}
+			if !srcSpec.Equals(*dstSpec) {
+				return nil, fmt.Errorf("%w: destination partition spec %d does not match source partition spec %d (referenced by manifest %q)",
+					iceberg.ErrInvalidArgument, dstSpec.ID(), srcSpec.ID(), m.FilePath())
+			}
+
+			srcSpecSchema := resolveSchemaForPartitionSpecInList(srcMeta.Schemas(), srcMeta.CurrentSchema(), *srcSpec)
+			dstSpecSchema := resolveSchemaForPartitionSpec(meta, *dstSpec)
+			if srcSpecSchema == nil || dstSpecSchema == nil || !schemasEqualForParity(srcSpecSchema, dstSpecSchema) {
+				return nil, fmt.Errorf("%w: destination schema for partition spec %d does not match source schema",
+					iceberg.ErrInvalidArgument, specID)
+			}
+
+			specByID[specID] = *dstSpec
+			schemaBySpecID[specID] = dstSpecSchema
+		}
+		liveSourceManifests = append(liveSourceManifests, m)
+	}
+
+	// Track ONLY destination-owned files written by this call so error cleanup
+	// can never touch any shared source files.
+	var writtenPaths []string
+	var writtenManifestPaths []string
+	staged := false
+	writers := make(map[cloneGroupKey]*cloneManifestBatchWriter)
+	defer func() {
+		if !staged {
+			for _, w := range writers {
+				w.abort()
+			}
+			if len(writtenPaths) > 0 {
+				_, _ = removeStagedPaths(context.WithoutCancel(ctx), dstWFS, writtenPaths)
+			}
+		}
+	}()
+
+	recordDestManifest := func(path string) {
+		writtenPaths = append(writtenPaths, path)
+		writtenManifestPaths = append(writtenManifestPaths, path)
+	}
+
+	dstSnapshotID := meta.newSnapshotID()
+	commitUUID := uuid.New()
+	var manifestCounter atomic.Int32
+
+	var (
+		ssc                  SnapshotSummaryCollector
+		maxImportedSeq       int64
+		maxImportedNextRowID int64
+		dataFileCount        int64
+		posDeleteCount       int64
+		eqDeleteCount        int64
+		dvCount              int64
+	)
+	ssc.setPartitionSummaryLimit(meta.props.GetInt(WritePartitionSummaryLimitKey, WritePartitionSummaryLimitDefault))
+
+	getWriter := func(key cloneGroupKey, entrySchema *iceberg.Schema) *cloneManifestBatchWriter {
+		if w, ok := writers[key]; ok {
+			return w
+		}
+		w := &cloneManifestBatchWriter{
+			ctx:             ctx,
+			dstVersion:      meta.formatVersion,
+			wfs:             dstWFS,
+			provider:        dstProvider,
+			commitUUID:      commitUUID,
+			dstSnapshotID:   dstSnapshotID,
+			spec:            specByID[key.specID],
+			schema:          entrySchema,
+			content:         key.content,
+			maxEntries:      cfg.maxEntriesPerManifest,
+			manifestCounter: &manifestCounter,
+			recordPath:      recordDestManifest,
+		}
+		writers[key] = w
+
+		return w
+	}
+
+	// Stream source manifests in bounded windows so concurrency and memory stay
+	// bounded while honoring context cancellation cleanly.
+	for window := range slices.Chunk(liveSourceManifests, cfg.maxConcurrency) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		windowEntries := make([][]cloneLiveEntry, len(window))
+		g, gctx := errgroup.WithContext(ctx)
+		for i, m := range window {
+			g.Go(func() error {
+				entries, err := readLiveSourceEntries(gctx, srcFS, m, meta.formatVersion)
+				if err != nil {
+					return err
+				}
+				windowEntries[i] = entries
+
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+
+		for _, entries := range windowEntries {
+			for _, entry := range entries {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+
+				if meta.formatVersion >= 2 {
+					maxImportedSeq = max(maxImportedSeq, entry.dataSeq)
+					if entry.fileSeq != nil {
+						maxImportedSeq = max(maxImportedSeq, *entry.fileSeq)
+					}
+				}
+
+				df := entry.file
+				switch df.ContentType() {
+				case iceberg.EntryContentData:
+					dataFileCount++
+					if meta.formatVersion >= minFormatVersionRowLineage {
+						if firstRowID := df.FirstRowID(); firstRowID != nil {
+							if *firstRowID < 0 || df.Count() < 0 {
+								return nil, fmt.Errorf("%w: data file %q has invalid row lineage (first_row_id=%d, record_count=%d)",
+									ErrInvalidRowLineage, df.FilePath(), *firstRowID, df.Count())
+							}
+							if df.Count() > math.MaxInt64-*firstRowID {
+								return nil, fmt.Errorf("%w: data file %q row lineage overflows int64",
+									ErrInvalidRowLineage, df.FilePath())
+							}
+							maxImportedNextRowID = max(maxImportedNextRowID, *firstRowID+df.Count())
+						}
+					}
+				case iceberg.EntryContentPosDeletes:
+					if IsDeletionVector(df) {
+						dvCount++
+					} else {
+						posDeleteCount++
+					}
+				case iceberg.EntryContentEqDeletes:
+					eqDeleteCount++
+				}
+
+				entrySchema, err := resolveCloneEntrySchema(meta, entry.schema, schemaBySpecID[entry.specID], specByID[entry.specID])
+				if err != nil {
+					return nil, err
+				}
+				key := cloneGroupKey{content: entry.content, specID: entry.specID, schemaID: entrySchema.ID}
+				if err := getWriter(key, entrySchema).add(entry); err != nil {
+					return nil, err
+				}
+				if err := ssc.addFile(df, entrySchema, specByID[entry.specID]); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	// Flush writers in deterministic order: data manifests first (by spec ID,
+	// then schema ID), then delete manifests (by spec ID, then schema ID).
+	keys := slices.Collect(maps.Keys(writers))
+	slices.SortFunc(keys, func(a, b cloneGroupKey) int {
+		if c := cmp.Compare(a.content, b.content); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.specID, b.specID); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(a.schemaID, b.schemaID)
+	})
+
+	var destManifests []iceberg.ManifestFile
+	for _, key := range keys {
+		w := writers[key]
+		if err := w.flush(); err != nil {
+			return nil, err
+		}
+		destManifests = append(destManifests, w.manifests...)
+	}
+
+	var dstSequenceNumber int64
+	if meta.formatVersion >= 2 {
+		seqFloor := max(meta.currentLastSequenceNumber(), maxImportedSeq, srcSnap.SequenceNumber)
+		dstSequenceNumber = seqFloor + 1
+	}
+
+	var dstFirstRowID int64
+	if meta.formatVersion >= minFormatVersionRowLineage {
+		dstFirstRowID = meta.currentNextRowID()
+		if maxImportedNextRowID > dstFirstRowID {
+			return nil, fmt.Errorf("%w: destination next-row-id %d is behind imported v3 row-lineage high-water mark %d",
+				ErrCloneUnsupported, dstFirstRowID, maxImportedNextRowID)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	manifestListName := fmt.Sprintf("snap-%d-0-%s.avro", dstSnapshotID, commitUUID)
+	manifestListPath := dstProvider.NewMetadataLocation(manifestListName)
+	writtenPaths = append(writtenPaths, manifestListPath)
+
+	addedRows, err := writeManifestListFile(
+		ctx,
+		dstWFS,
+		manifestListPath,
+		meta.formatVersion,
+		dstSnapshotID,
+		dstSequenceNumber,
+		dstFirstRowID,
+		nil,
+		destManifests,
+		nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("write destination manifest list %q: %w", manifestListPath, err)
+	}
+
+	op := OpAppend
+	if posDeleteCount > 0 || eqDeleteCount > 0 || dvCount > 0 {
+		op = OpOverwrite
+	}
+	delta := ssc.build()
+	maps.Copy(delta, cfg.snapshotProps)
+	summary, err := updateSnapshotSummaries(Summary{
+		Operation:  op,
+		Properties: delta,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(summary.Properties, iceberg.EnvironmentContext())
+
+	schemaID := targetSchemaID
+
+	nowMs := max(time.Now().UnixMilli(), meta.lastUpdatedMS)
+	snap := Snapshot{
+		SnapshotID:       dstSnapshotID,
+		ParentSnapshotID: nil,
+		SequenceNumber:   dstSequenceNumber,
+		TimestampMs:      nowMs,
+		ManifestList:     manifestListPath,
+		Summary:          &summary,
+		SchemaID:         &schemaID,
+	}
+	if meta.formatVersion >= minFormatVersionRowLineage {
+		firstRowID := dstFirstRowID
+		snap.FirstRowID = &firstRowID
+		snap.AddedRows = &addedRows
+	}
+
+	branch := cmp.Or(t.branch, MainBranch)
+	updates := []Update{
+		NewAddSnapshotUpdate(&snap),
+		meta.NewRetainingSnapshotRefUpdate(branch, dstSnapshotID, BranchRef),
+	}
+	reqs := []Requirement{AssertRefSnapshotID(branch, t.baseRefSnapshotID(branch))}
+	if err := t.applyPinned(updates, reqs, []string{branch}); err != nil {
+		return nil, err
+	}
+
+	staged = true
+	t.recordStagedFiles(writtenPaths)
+
+	srcSnapID := srcSnap.SnapshotID
+	clonedSnapID := dstSnapshotID
+
+	return &CloneSnapshotResult{
+		Empty:                false,
+		SourceSnapshotID:     &srcSnapID,
+		ClonedSnapshotID:     &clonedSnapID,
+		ClonedSequenceNumber: dstSequenceNumber,
+		DataFileCount:        dataFileCount,
+		PositionDeleteCount:  posDeleteCount,
+		EqualityDeleteCount:  eqDeleteCount,
+		DeletionVectorCount:  dvCount,
+		ManifestCount:        len(destManifests),
+		WrittenManifestPaths: writtenManifestPaths,
+		ManifestListPath:     manifestListPath,
+	}, nil
 }
 
 func readLiveSourceEntries(
