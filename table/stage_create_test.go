@@ -429,6 +429,15 @@ func TestNewStagedMetadataFromSource_FormatVersionsEvolvedSpecsAndProps(t *testi
 				assert.Equal(t, *sourceMeta.LastPartitionSpecID()+1, newPartField.FieldID,
 					"new partition field must allocate after preserved last-partition-id")
 			}
+
+			// Verify StagedCreateUpdatesFromMetadata produces valid JSON updates.
+			updates := table.StagedCreateUpdatesFromMetadata(destMeta)
+			require.NotEmpty(t, updates)
+			rawUpdates, err := json.Marshal(updates)
+			require.NoError(t, err)
+			var decoded table.Updates
+			require.NoError(t, json.Unmarshal(rawUpdates, &decoded))
+			assert.Len(t, decoded, len(updates))
 		})
 	}
 }
@@ -586,6 +595,73 @@ func TestAddSchemaUpdateWithLastColumnIDRoundTrip(t *testing.T) {
 	optMeta, err := optBldr.Build()
 	require.NoError(t, err)
 	assert.Equal(t, 12, optMeta.LastColumnID())
+}
+
+func TestApplyStagedUpdates_MinusOneMatchesWireOrder(t *testing.T) {
+	sc0 := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	sc1 := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+		iceberg.NestedField{ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+	)
+	f1000 := 1000
+	spec0 := iceberg.UnpartitionedSpec.Clone()
+	spec1, err := iceberg.NewPartitionSpecOpts(
+		iceberg.WithSpecID(1),
+		iceberg.AddPartitionFieldBySourceID(1, "id_id", iceberg.IdentityTransform{}, sc1, &f1000),
+	)
+	require.NoError(t, err)
+	order0 := table.UnsortedSortOrder
+	order1, err := table.NewSortOrder(1, []table.SortField{
+		{SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+	})
+	require.NoError(t, err)
+
+	// Build base where current/default IDs are 0 while highest IDs are 1!
+	base, err := table.NewMetadataPreservingIDs(
+		sc0, &spec0, order0, "s3://warehouse/db/tbl", nil,
+		table.WithPreservedFormatVersion(2),
+		table.WithPreservedAdditionalSchemas(sc1),
+		table.WithPreservedAdditionalPartitionSpecs(spec1),
+		table.WithPreservedAdditionalSortOrders(order1),
+	)
+	require.NoError(t, err)
+	require.Equal(t, 0, base.CurrentSchema().ID)
+	require.Equal(t, 0, base.DefaultPartitionSpec())
+	require.Equal(t, 0, base.DefaultSortOrder())
+
+	extraUpdates := []table.Update{
+		table.NewSetCurrentSchemaUpdate(-1),
+		table.NewSetDefaultSpecUpdate(-1),
+		table.NewSetDefaultSortOrderUpdate(-1),
+	}
+
+	localApplied, err := table.ApplyStagedUpdates(base, extraUpdates)
+	require.NoError(t, err)
+
+	// Replay the full wire sequence (base updates + extraUpdates) from empty.
+	allWire := append(table.StagedCreateUpdatesFromMetadata(base), extraUpdates...)
+	raw, err := json.Marshal(allWire)
+	require.NoError(t, err)
+	var decoded table.Updates
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	bldr, err := table.NewMetadataBuilder(1)
+	require.NoError(t, err)
+	for _, u := range decoded {
+		require.NoError(t, u.Apply(bldr))
+	}
+	wireApplied, err := bldr.Build()
+	require.NoError(t, err)
+
+	assert.Equal(t, wireApplied.CurrentSchema().ID, localApplied.CurrentSchema().ID)
+	assert.Equal(t, 1, localApplied.CurrentSchema().ID)
+	assert.Equal(t, wireApplied.DefaultPartitionSpec(), localApplied.DefaultPartitionSpec())
+	assert.Equal(t, 1, localApplied.DefaultPartitionSpec())
+	assert.Equal(t, wireApplied.DefaultSortOrder(), localApplied.DefaultSortOrder())
+	assert.Equal(t, 1, localApplied.DefaultSortOrder())
 }
 
 func TestNewStagedMetadataFromSource_RejectsInvalidInputs(t *testing.T) {
