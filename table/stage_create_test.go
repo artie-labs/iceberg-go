@@ -731,28 +731,33 @@ func TestValidateAndVerifyStagedCreateRESTParity(t *testing.T) {
 		m, err := table.NewMetadataPreservingIDs(sc0, iceberg.UnpartitionedSpec, order0, "s3://warehouse/db/dst", nil, table.WithPreservedLastColumnID(10))
 		require.NoError(t, err)
 		assert.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(m), table.ErrStagedCreatePreservationUnsupported)
+		assert.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(m), "last-column-id 10 exceeds")
 	})
 	t.Run("elevated last-partition-id", func(t *testing.T) {
 		m, err := table.NewMetadataPreservingIDs(sc0, &spec0, order0, "s3://warehouse/db/dst", nil, table.WithPreservedLastPartitionID(1005))
 		require.NoError(t, err)
 		assert.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(m), table.ErrStagedCreatePreservationUnsupported)
+		assert.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(m), "last-partition-id 1005 exceeds")
 	})
 	t.Run("non-zero last-sequence-number", func(t *testing.T) {
 		m, err := table.NewMetadataPreservingIDs(sc0, iceberg.UnpartitionedSpec, order0, "s3://warehouse/db/dst", nil, table.WithPreservedLastSequenceNumber(5))
 		require.NoError(t, err)
 		assert.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(m), table.ErrStagedCreatePreservationUnsupported)
+		assert.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(m), "last-sequence-number 5")
 	})
 	t.Run("non-zero v3 next-row-id", func(t *testing.T) {
 		m, err := table.NewMetadataPreservingIDs(sc0, iceberg.UnpartitionedSpec, order0, "s3://warehouse/db/dst", nil,
 			table.WithPreservedFormatVersion(3), table.WithPreservedNextRowID(100))
 		require.NoError(t, err)
 		assert.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(m), table.ErrStagedCreatePreservationUnsupported)
+		assert.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(m), "next-row-id 100")
 	})
 	t.Run("sparse schema IDs", func(t *testing.T) {
 		sc2 := iceberg.NewSchema(2, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
 		m, err := table.NewMetadataPreservingIDs(sc2, iceberg.UnpartitionedSpec, order0, "s3://warehouse/db/dst", nil, table.WithPreservedAdditionalSchemas(sc0))
 		require.NoError(t, err)
 		assert.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(m), table.ErrStagedCreatePreservationUnsupported)
+		assert.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(m), "non-sequential schema ID")
 	})
 	t.Run("sparse partition spec IDs", func(t *testing.T) {
 		spec3, err := iceberg.NewPartitionSpecOpts(
@@ -763,6 +768,7 @@ func TestValidateAndVerifyStagedCreateRESTParity(t *testing.T) {
 		m, err := table.NewMetadataPreservingIDs(sc0, &spec3, order0, "s3://warehouse/db/dst", nil, table.WithPreservedAdditionalPartitionSpecs(spec0))
 		require.NoError(t, err)
 		assert.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(m), table.ErrStagedCreatePreservationUnsupported)
+		assert.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(m), "non-sequential partition spec ID")
 	})
 	t.Run("sparse sort order IDs", func(t *testing.T) {
 		order5, err := table.NewSortOrder(5, []table.SortField{
@@ -772,6 +778,7 @@ func TestValidateAndVerifyStagedCreateRESTParity(t *testing.T) {
 		m, err := table.NewMetadataPreservingIDs(sc0, iceberg.UnpartitionedSpec, order5, "s3://warehouse/db/dst", nil, table.WithPreservedAdditionalSortOrders(order0))
 		require.NoError(t, err)
 		assert.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(m), table.ErrStagedCreatePreservationUnsupported)
+		assert.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(m), "non-sequential sort order ID")
 	})
 }
 

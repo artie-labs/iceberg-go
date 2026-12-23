@@ -18,9 +18,11 @@
 package table_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
@@ -37,36 +39,45 @@ func TestValidateStagedCreateRESTPreservation_RejectsUnreproducible(t *testing.T
 		spec   iceberg.PartitionSpec
 		order  table.SortOrder
 		opts   []table.PreserveMetadataOption
+		want   string
 	}{
 		"equal schemas": {
 			preservedSchema(2, 1), preservedSpec(0), unsorted,
 			[]table.PreserveMetadataOption{table.WithPreservedAdditionalSchemas(preservedSchema(0, 1), preservedSchema(1, 1, 2))},
+			"schemas 0 and 2 are equal",
 		},
 		"equal partition specs": {
 			preservedSchema(0, 1), preservedSpec(2), unsorted,
 			[]table.PreserveMetadataOption{table.WithPreservedAdditionalPartitionSpecs(preservedSpec(0), preservedSpec(1, partition(1, 1000, "id")))},
+			"partition specs 0 and 2",
 		},
 		"partition specs differing only in field ID": {
 			preservedSchema(0, 1), preservedSpec(1, partition(1, 1001, "id")), unsorted,
 			[]table.PreserveMetadataOption{table.WithPreservedAdditionalPartitionSpecs(preservedSpec(0, partition(1, 1000, "id")))},
+			"partition specs 0 and 1",
 		},
 		"equal sort orders": {
 			preservedSchema(0, 1, 2), preservedSpec(0), preservedOrder(t, 3, 1),
 			[]table.PreserveMetadataOption{table.WithPreservedAdditionalSortOrders(preservedOrder(t, 1, 1), preservedOrder(t, 2, 2))},
+			"sort order count mismatch",
 		},
 		"spec on a column in no schema": {
 			preservedSchema(0, 1, 4), preservedSpec(0), unsorted,
 			[]table.PreserveMetadataOption{table.WithPreservedAdditionalPartitionSpecs(preservedSpec(1, partition(3, 1000, "region")))},
+			"cannot find source column",
 		},
 		"sort order on a column in no schema": {
 			preservedSchema(0, 1, 4), preservedSpec(0), unsorted,
 			[]table.PreserveMetadataOption{table.WithPreservedAdditionalSortOrders(preservedOrder(t, 1, 3))},
+			"not compatible",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			meta, err := table.NewMetadataPreservingIDs(tc.schema, &tc.spec, tc.order, preservedLoc, nil, tc.opts...)
 			require.NoError(t, err)
-			require.ErrorIs(t, table.ValidateStagedCreateRESTPreservation(meta), table.ErrStagedCreatePreservationUnsupported)
+			err = table.ValidateStagedCreateRESTPreservation(meta)
+			require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+			require.ErrorContains(t, err, tc.want)
 		})
 	}
 
@@ -77,12 +88,16 @@ func TestValidateStagedCreateRESTPreservation_RejectsUnreproducible(t *testing.T
 			table.WithPreservedFormatVersion(1))
 		require.NoError(t, err)
 		require.NoError(t, table.ValidateStagedCreateRESTPreservation(meta))
+		snapshot := table.Snapshot{SnapshotID: 1, TimestampMs: time.Now().UnixMilli()}
+		_, err = table.VerifyStagedCreateRESTParity(nil, meta,
+			append(table.StagedCreateUpdatesFromMetadata(meta), table.NewAddSnapshotUpdate(&snapshot)))
+		require.ErrorContains(t, err, "1 snapshots")
 		builder, err := table.MetadataBuilderFromBase(meta, "")
 		require.NoError(t, err)
-		require.NoError(t, builder.AddSnapshot(&table.Snapshot{SnapshotID: 1, TimestampMs: time.Now().UnixMilli()}))
+		require.NoError(t, builder.AddSnapshot(&snapshot))
 		meta, err = builder.Build()
 		require.NoError(t, err)
-		require.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(meta), "snapshots")
+		require.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(meta), "1 snapshots")
 	})
 }
 
@@ -124,4 +139,61 @@ func TestVerifyStagedCreateRESTParity_EmptyBaseAndCommitted(t *testing.T) {
 		require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
 		require.ErrorContains(t, err, want)
 	}
+}
+
+func TestValidateStagedCreateRESTPreservation_V1WithoutLastPartitionID(t *testing.T) {
+	spec := preservedSpec(0, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id"})
+	meta, err := table.NewMetadataPreservingIDs(preservedSchema(0, 1), &spec, table.UnsortedSortOrder, preservedLoc, nil,
+		table.WithPreservedFormatVersion(1))
+	require.NoError(t, err)
+	fields := metadataFields(t, meta)
+	delete(fields, "last-partition-id")
+	fields["last-updated-ms"] = 1
+	raw, err := json.Marshal(fields)
+	require.NoError(t, err)
+	parsed, err := table.ParseMetadataBytes(raw)
+	require.NoError(t, err)
+	require.NoError(t, table.ValidateStagedCreateRESTPreservation(parsed))
+}
+
+func TestVerifyCommittedPreservedMetadata_SchemasAndIDs(t *testing.T) {
+	decimal := func(unscaled int64) iceberg.Decimal {
+		return iceberg.Decimal{Val: decimal128.FromI64(unscaled), Scale: 2}
+	}
+	schema := func(id int, identifiers []int, prices ...any) *iceberg.Schema {
+		return iceberg.NewSchemaWithIdentifiers(id, identifiers,
+			iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int32, Required: true, InitialDefault: int32(5)},
+			iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+			iceberg.NestedField{
+				ID: 3, Name: "prices", InitialDefault: prices,
+				Type: iceberg.NewListType(4, iceberg.MustDecimalTypeOf(9, 2), false),
+			})
+	}
+	build := func(schema *iceberg.Schema, specID, orderID int) table.Metadata {
+		spec := preservedSpec(specID, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "a"})
+		meta, err := table.NewMetadataPreservingIDs(schema, &spec, preservedOrder(t, orderID, 1), preservedLoc, nil,
+			table.WithPreservedFormatVersion(3), table.WithPreservedTableUUID([16]byte{1}))
+		require.NoError(t, err)
+
+		return meta
+	}
+	target := build(schema(0, []int{1, 2}, decimal(1420)), 0, 1)
+	require.NoError(t, table.ValidateStagedCreateRESTPreservation(target))
+	// Identifier field IDs are a set, and defaults change Go type when parsed.
+	require.NoError(t, table.VerifyCommittedPreservedMetadata(target, reparse(t, build(schema(0, []int{2, 1}, decimal(1420)), 0, 1))))
+
+	for want, committed := range map[string]table.Metadata{
+		"want ID 0, got ID 3":                                 build(schema(3, []int{1, 2}, decimal(1420)), 0, 1),
+		"schema at index 0":                                   build(schema(0, []int{1, 2}, decimal(99)), 0, 1),
+		"partition spec at index 0":                           build(schema(0, []int{1, 2}, decimal(1420)), 4, 1),
+		"sort order at index 0 mismatch: want ID 1, got ID 7": build(schema(0, []int{1, 2}, decimal(1420)), 0, 7),
+	} {
+		require.ErrorContains(t, table.VerifyCommittedPreservedMetadata(target, committed), want)
+	}
+
+	merged, err := table.NewMetadataPreservingIDs(schema(1, []int{2, 1}, decimal(1420)), iceberg.UnpartitionedSpec, table.UnsortedSortOrder,
+		preservedLoc, nil, table.WithPreservedFormatVersion(3),
+		table.WithPreservedAdditionalSchemas(schema(0, []int{1, 2}, decimal(1420))))
+	require.NoError(t, err)
+	require.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(merged), "schemas 0 and 1 are equal")
 }
