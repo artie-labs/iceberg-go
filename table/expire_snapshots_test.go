@@ -1024,10 +1024,8 @@ func TestExpireSnapshotsMetadataOnlyMultiCommitRollbackAndRetry(t *testing.T) {
 			committed, err := tx.Commit(t.Context())
 			require.NoError(t, err)
 
-			// s1 is not referenced by s2? Actually s2 inherits f1's manifest from s1,
-			// so s1's manifest list expires while f1 stays protected by s2 (tagged)!
-			// s3's manifest list and f3 expire because main moved to s4... wait: s4 inherits f3!
-			// So all data files referenced by s2 or s4 MUST be excluded from DataFiles.
+			// s2 inherits f1 and s4 inherits f3, so expiring s1 and s3 frees only
+			// their manifest lists.
 			assert.Equal(t, sortedIDs(s2, s4), survivors(committed.Metadata()))
 			assert.Equal(t, sortedIDs(s1, s3), got.ExpiredSnapshotIDs)
 			assert.Equal(t, 0, guardIO.totalRemoveCalls())
@@ -1090,6 +1088,106 @@ func TestExpireSnapshotsMetadataOnlyMultiCommitRollbackAndRetry(t *testing.T) {
 		require.ErrorIs(t, err, ErrCommitRejected)
 		assert.False(t, called)
 		assert.Equal(t, 0, guardIO.totalRemoveCalls())
+	})
+}
+
+func TestExpireSnapshotsCandidateFailureStillRunsCleanup(t *testing.T) {
+	const (
+		list1     = "s3://bucket/meta/snap-1.avro"
+		list2     = "s3://bucket/meta/snap-2.avro"
+		list3     = "s3://bucket/meta/snap-3.avro"
+		manifest1 = "s3://bucket/meta/manifest-1.avro"
+		manifest3 = "s3://bucket/meta/manifest-3.avro"
+		data1     = "s3://bucket/data/file-1.parquet"
+		data3     = "s3://bucket/data/file-3.parquet"
+	)
+
+	tio := newTrackingIO()
+	m1 := writeManifest(t, tio, 1, 1, manifest1, data1)
+	m3 := writeManifest(t, tio, 3, 3, manifest3, data3)
+	writeManifestList(t, tio, 1, list1, []iceberg.ManifestFile{m1})
+	writeManifestList(t, tio, 3, list3, []iceberg.ManifestFile{m3})
+	tio.files[data1] = []byte("data")
+
+	// list2 is missing, so collecting candidates for snapshot 2 fails.
+	txn := newThreeSnapshotTxn(t, tio, list1, list2, list3)
+	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+	called := false
+	require.NoError(t, txn.ExpireSnapshots(
+		WithOlderThan(0),
+		WithRetainLast(1),
+		WithMetadataOnly(),
+		WithDeletionCandidateConsumer(func(DeletionCandidates) { called = true }),
+	))
+
+	committed, err := txn.Commit(t.Context())
+	require.Error(t, err)
+	require.NotNil(t, committed)
+	assert.Equal(t, []int64{3}, survivors(committed.Metadata()))
+	assert.False(t, called)
+	for _, path := range []string{list1, manifest1, data1} {
+		assert.NotContains(t, tio.files, path)
+	}
+	assert.Contains(t, tio.files, list3)
+}
+
+// conflictOnceCatalog lands a peer commit and reports a conflict on the first
+// CommitTable call.
+type conflictOnceCatalog struct {
+	*metadataLogCatalog
+	conflicted bool
+}
+
+func (c *conflictOnceCatalog) CommitTable(ctx context.Context, ident Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
+	if !c.conflicted {
+		c.conflicted = true
+		if _, _, err := c.metadataLogCatalog.CommitTable(ctx, ident, nil, []Update{
+			NewSetPropertiesUpdate(iceberg.Properties{"peer": "true"}),
+		}); err != nil {
+			return nil, "", err
+		}
+
+		return nil, "", ErrCommitFailed
+	}
+
+	return c.metadataLogCatalog.CommitTable(ctx, ident, reqs, updates)
+}
+
+func TestCommitRetryDeletesMetadataPrunedFromRefreshedBase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const metaDir = "s3://bucket/table/metadata/"
+
+		base, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{}))
+		require.NoError(t, err)
+		b, err := MetadataBuilderFromBase(base, metaDir+"v0.metadata.json")
+		require.NoError(t, err)
+		require.NoError(t, b.SetProperties(iceberg.Properties{
+			MetadataDeleteAfterCommitEnabledKey: "true",
+			MetadataPreviousVersionsMaxKey:      "1",
+		}))
+		meta, err := b.Build()
+		require.NoError(t, err)
+
+		tio := newTrackingIO()
+		for _, name := range []string{"v0", "v1", "v2"} {
+			tio.files[metaDir+name+".metadata.json"] = []byte("{}")
+		}
+
+		// The peer commit prunes v0 and writes v2, so the retry prunes v1.
+		cat := &conflictOnceCatalog{metadataLogCatalog: &metadataLogCatalog{
+			metadata: meta, metadataLoc: metaDir + "v1.metadata.json", version: 1,
+		}}
+		tbl := New(Identifier{"ns", "tbl"}, meta, cat.metadataLoc, testFSF(tio), cat)
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.SetProperties(iceberg.Properties{"note": "retry"}))
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "true", committed.Properties()["peer"])
+
+		assert.NotContains(t, tio.files, metaDir+"v1.metadata.json")
+		assert.Contains(t, tio.files, metaDir+"v0.metadata.json")
+		assert.Contains(t, tio.files, metaDir+"v2.metadata.json")
 	})
 }
 

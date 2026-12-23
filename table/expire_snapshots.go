@@ -70,7 +70,9 @@ type DeletionCandidates struct {
 	StatisticsFiles []string
 
 	// MetadataFiles lists old table metadata file paths pruned from the
-	// metadata log during the commit.
+	// metadata log during the commit. It is set regardless of
+	// write.metadata.delete-after-commit.enabled, so a collector that honors
+	// that property must check it before deleting these files.
 	MetadataFiles []string
 }
 
@@ -134,6 +136,11 @@ func (c DeletionCandidates) clone() DeletionCandidates {
 //   - Expiration is permitted even when gc.enabled is false, because no
 //     physical object deletion is performed.
 //
+// Metadata pruning happens once per commit, so a single metadata-only
+// expiration, even one that expires nothing, keeps the pruned metadata files of
+// the whole transaction. Commit unrelated changes separately to keep
+// write.metadata.delete-after-commit.enabled in effect for them.
+//
 // Pair with [WithDeletionCandidateConsumer] to receive the deduplicated,
 // deterministic [DeletionCandidates] after [Transaction.Commit] succeeds.
 // Combining WithMetadataOnly with an explicit WithPostCommit(true) returns an
@@ -142,7 +149,7 @@ func WithMetadataOnly() ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.metadataOnly = true
 		cfg.postCommit = false
-		if cfg.postCommitExplicit && cfg.postCommitRequested && cfg.validationErr == nil {
+		if cfg.postCommitRequested && cfg.validationErr == nil {
 			cfg.validationErr = fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
 		}
 	}
@@ -153,9 +160,20 @@ func WithMetadataOnly() ExpireSnapshotsOpt {
 // [Transaction.Commit] completes.
 //
 // On a no-op expiration (including when a commit retry replans expiration into
-// a no-op), the consumer is invoked with an empty [DeletionCandidates] and
-// table metadata is not modified. If the commit fails or candidate collection
-// returns an error, the consumer is not invoked.
+// a no-op), the consumer is invoked with an empty [DeletionCandidates], except
+// that MetadataFiles is still set if other changes in the transaction commit.
+// If the commit or candidate collection fails, the consumer is not invoked. That
+// includes [ErrCommitLanded] and unknown commit outcomes, where the expiration
+// may have landed; use orphan-file cleanup to recover those files. The consumer
+// is also not invoked for [Transaction.TableCommit].
+//
+// Every consumer in a transaction receives the combined candidates of all
+// metadata-only expirations and all expirations that registered a consumer.
+// Without [WithMetadataOnly], the reported files may also be deleted by the
+// commit itself.
+//
+// The consumer runs while Commit holds the transaction's lock, so it must not
+// call methods on the same [Transaction].
 //
 // A nil consumer is ignored.
 func WithDeletionCandidateConsumer(consumer func(DeletionCandidates)) ExpireSnapshotsOpt {
@@ -215,43 +233,35 @@ func postCommitRemoveSnapshots(
 		return err
 	}
 
+	sameRemovals := wantCandidates && slices.Equal(cleanupRemovals, candidateRemovals)
+
 	var (
-		cleanupCandidates  DeletionCandidates
-		reportedCandidates DeletionCandidates
+		candidates DeletionCandidates
+		reportErr  error
 	)
-
-	if wantCleanup && wantCandidates && slices.Equal(cleanupRemovals, candidateRemovals) {
-		reportedCandidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, prunedMetadata, candidateRemovals...)
-		if err != nil {
-			return err
-		}
-		cleanupCandidates = reportedCandidates
-	} else {
-		if wantCandidates {
-			reportedCandidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, prunedMetadata, candidateRemovals...)
-			if err != nil {
-				return err
-			}
-		}
-		if wantCleanup {
-			cleanupCandidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, nil, cleanupRemovals...)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
 	if wantCandidates {
-		for _, consumer := range consumers {
-			consumer(reportedCandidates.clone())
+		candidates, reportErr = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, prunedMetadata, candidateRemovals...)
+		if reportErr == nil {
+			for _, consumer := range consumers {
+				consumer(candidates.clone())
+			}
 		}
 	}
 
-	if !wantCleanup {
-		return nil
+	if !wantCleanup || (sameRemovals && reportErr != nil) {
+		return reportErr
 	}
 
-	return deleteCandidateFiles(ctx, prefs, cleanupCandidates)
+	// The commit has landed, so failing to report candidates must not orphan
+	// the files of expirations that asked for cleanup.
+	if !sameRemovals {
+		candidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, nil, cleanupRemovals...)
+		if err != nil {
+			return errors.Join(reportErr, err)
+		}
+	}
+
+	return errors.Join(reportErr, deleteCandidateFiles(ctx, prefs, candidates))
 }
 
 // collectDeletionCandidatesWithIO computes the deduplicated, deterministic

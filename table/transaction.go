@@ -758,7 +758,6 @@ type expireSnapshotsCfg struct {
 	minSnapshotsToKeep  *int
 	maxSnapshotAgeMs    *int64
 	postCommit          bool
-	postCommitExplicit  bool
 	postCommitRequested bool
 	metadataOnly        bool
 	candidateConsumers  []func(DeletionCandidates)
@@ -824,7 +823,6 @@ func WithOlderThan(t time.Duration) ExpireSnapshotsOpt {
 func WithPostCommit(postCommit bool) ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.postCommit = postCommit
-		cfg.postCommitExplicit = true
 		cfg.postCommitRequested = postCommit
 		if cfg.metadataOnly && postCommit && cfg.validationErr == nil {
 			cfg.validationErr = fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
