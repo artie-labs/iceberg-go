@@ -242,7 +242,9 @@ func addWithRetry(rec arrow.RecordBatch, writerFor func() (*RollingDataWriter, e
 		if err != nil {
 			return err
 		}
-		w.lastUsed.Store(w.factory.useClock.Add(1))
+		if w.factory.maxLive > 0 {
+			w.lastUsed.Store(w.factory.useClock.Add(1))
+		}
 		err = w.Add(rec)
 		if errors.Is(err, ErrWriterClosed) && w.evicted.Load() {
 			continue
