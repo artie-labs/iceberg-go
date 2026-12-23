@@ -113,7 +113,6 @@ func TestValidateNonOverlappingLocations_DataAndMetadataPaths(t *testing.T) {
 		iceberg.Properties{table.WriteMetadataPathKey: "s3://warehouse/shared/src_meta"},
 		true,
 	), iceberg.ErrInvalidArgument)
-
 }
 
 func TestAddSchemaUpdateWithLastColumnIDRoundTrip(t *testing.T) {

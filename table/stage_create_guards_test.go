@@ -18,6 +18,7 @@
 package table_test
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -33,10 +34,7 @@ func TestFilterCompatibleProperties(t *testing.T) {
 		"encryption.key-id":         "k1",
 		"team":                      "data",
 	}
-	in := iceberg.Properties{}
-	for k, v := range kept {
-		in[k] = v
-	}
+	in := maps.Clone(kept)
 	for _, k := range []string{
 		"",
 		// Reserved and exact keys.
