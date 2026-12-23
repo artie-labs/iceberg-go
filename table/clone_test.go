@@ -1031,6 +1031,20 @@ func TestCloneSnapshot_V3RejectsDestinationWithOtherBranchSnapshots(t *testing.T
 	require.ErrorIs(t, err, table.ErrCloneUnsupported)
 	assert.ErrorContains(t, err, "without snapshots")
 
+	// REST catalogs load unreferenced snapshots only when they are needed.
+	bldr, err := table.MetadataBuilderFromBase(dst.Metadata(), "")
+	require.NoError(t, err)
+	require.NoError(t, bldr.RemoveSnapshotRef("other"))
+	unreferenced, err := bldr.Build()
+	require.NoError(t, err)
+	raw, err := json.Marshal(unreferenced)
+	require.NoError(t, err)
+	deferred, err := table.ParseMetadataBytesDeferredSnapshots(raw)
+	require.NoError(t, err)
+	_, err = cat.newTable(t, table.Identifier{"db", "rowid_deferred_dst"}, deferred).NewTransaction().CloneSnapshot(t.Context(), v3Src)
+	require.ErrorIs(t, err, table.ErrCloneUnsupported)
+	assert.ErrorContains(t, err, "without snapshots")
+
 	// A v2 source has no row IDs, so the destination assigns new ones.
 	txn := dst.NewTransaction()
 	_, err = txn.CloneSnapshot(t.Context(), v2Src)
@@ -1040,6 +1054,51 @@ func TestCloneSnapshot_V3RejectsDestinationWithOtherBranchSnapshots(t *testing.T
 	got := readAllRowsSorted(t, dst, table.WithRowLineage())
 	require.Len(t, got, 1)
 	assert.True(t, strings.HasPrefix(got[0], "1|2|"), "expected row ID 2, got %s", got[0])
+}
+
+func TestCloneSnapshot_V3RejectsConcurrentCommitOnOtherBranch(t *testing.T) {
+	cat := newCloneTestCatalog(newCountingCloneIO())
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	srcMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/rowid_race_src",
+		iceberg.Properties{table.PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	src := appendJSONRows(t, cat.newTable(t, table.Identifier{"db", "rowid_race_src"}, srcMeta), `[{"id": 1}]`)
+	arrowSchema, err := table.SchemaToArrowSchema(sc, nil, true, false)
+	require.NoError(t, err)
+	rows := arrowTableFromJSON(t, arrowSchema, `[{"id": 10}]`)
+	defer rows.Release()
+
+	for name, stage := range map[string]func(*table.Transaction) error{
+		"append": func(txn *table.Transaction) error { return txn.AppendTable(t.Context(), rows, 1024, nil) },
+		"clone of the same source": func(txn *table.Transaction) error {
+			_, err := txn.CloneSnapshot(t.Context(), src)
+
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ident := table.Identifier{"db", "rowid_race_dst"}
+			dst := cat.stageCloneDestination(t, src, ident, "mem://warehouse/db/rowid_race_dst")
+			clone := dst.NewTransaction()
+			_, err := clone.CloneSnapshot(t.Context(), src)
+			require.NoError(t, err)
+
+			other, err := dst.NewTransactionOnBranch("other")
+			require.NoError(t, err)
+			require.NoError(t, stage(other))
+			_, err = other.Commit(t.Context())
+			require.NoError(t, err)
+
+			_, err = clone.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			latest, err := cat.LoadTable(t.Context(), ident)
+			require.NoError(t, err)
+			assert.Nil(t, latest.CurrentSnapshot())
+			assert.Len(t, latest.Metadata().Snapshots(), 1)
+		})
+	}
 }
 
 func TestCloneSnapshot_IndependentWritesOnSourceAndClone(t *testing.T) {

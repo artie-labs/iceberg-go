@@ -339,7 +339,7 @@ func (w *cloneManifestBatchWriter) abort() {
 // On error or context cancellation, CloneSnapshot removes ONLY destination-owned
 // manifest and manifest-list files written during this call and NEVER deletes
 // any shared source data, delete, or manifest files.
-func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...CloneSnapshotOption) (_ *CloneSnapshotResult, retErr error) {
+func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...CloneSnapshotOption) (*CloneSnapshotResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -383,10 +383,18 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 	}
 
 	// Cloned v3 files keep the source's row IDs, which can repeat the IDs of
-	// rows on the destination's other branches.
-	if srcMeta.FormatVersion() >= minFormatVersionRowLineage && len(meta.snapshotList) > 0 {
-		return nil, fmt.Errorf("%w: cloning a v%d source requires a destination without snapshots, as row IDs could repeat",
-			ErrCloneUnsupported, srcMeta.FormatVersion())
+	// rows in the destination's other snapshots. If one is committed after this
+	// check, it advances next-row-id, so the clone's first-row-id is behind and
+	// its commit is rejected.
+	if srcMeta.FormatVersion() >= minFormatVersionRowLineage {
+		snapshots, err := meta.snapshotsForFullScan()
+		if err != nil {
+			return nil, err
+		}
+		if len(snapshots) > 0 {
+			return nil, fmt.Errorf("%w: cloning a v%d source requires a destination without snapshots, as row IDs could repeat",
+				ErrCloneUnsupported, srcMeta.FormatVersion())
+		}
 	}
 
 	if srcSnap.KeyID != nil && *srcSnap.KeyID != "" {
