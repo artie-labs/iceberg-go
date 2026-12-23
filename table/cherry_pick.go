@@ -87,11 +87,14 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 			return snapshot
 		}
 		ancestors, complete := AncestorsOfChecked(head.SnapshotID, lookup)
+		applied, err := collectAppliedSnapshots(ancestors, lookup, ErrInvalidOperation)
+		if err != nil {
+			return err
+		}
+		if _, already := applied[snapshotID]; already {
+			return fmt.Errorf("%w: snapshot %d has already been applied to target branch %q", ErrInvalidOperation, snapshotID, t.branch)
+		}
 		for _, ancestor := range ancestors {
-			if ancestor.SnapshotID == snapshotID ||
-				(ancestor.Summary != nil && ancestor.Summary.Properties["source-snapshot-id"] == strconv.FormatInt(snapshotID, 10)) {
-				return fmt.Errorf("%w: snapshot %d has already been applied to target branch %q", ErrInvalidOperation, snapshotID, t.branch)
-			}
 			if wapID != "" && ancestor.Summary != nil &&
 				(ancestor.Summary.Properties["wap.id"] == wapID || ancestor.Summary.Properties["published-wap-id"] == wapID) {
 				return fmt.Errorf("%w: WAP ID %q has already been published", ErrInvalidOperation, wapID)

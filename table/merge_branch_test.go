@@ -891,18 +891,21 @@ func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
 		sourceHead := tbl.SnapshotByName(branchPlanningRef).SnapshotID
 		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
 
-		// First merge succeeds and records source-snapshot-id even if caller attempts to spoof it.
+		// First merge succeeds and records merge provenance even if caller attempts to spoof it.
 		tx := tbl.NewTransaction()
 		_, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, iceberg.Properties{
-			"source-snapshot-id": "999999",
-			"wap.id":             "caller-wap",
+			"merge-source-snapshot-id": "999999",
+			"merge-base-snapshot-id":   "888888",
+			"source-snapshot-id":       "777777",
+			"wap.id":                   "caller-wap",
 		})
 		require.NoError(t, err)
 		tbl, err = tx.Commit(t.Context())
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, table.MainBranch))
 		require.NotNil(t, tbl.CurrentSnapshot().Summary)
-		assert.Equal(t, strconv.FormatInt(sourceHead, 10), tbl.CurrentSnapshot().Summary.Properties["source-snapshot-id"])
+		assert.Equal(t, strconv.FormatInt(sourceHead, 10), tbl.CurrentSnapshot().Summary.Properties["merge-source-snapshot-id"])
+		assert.NotContains(t, tbl.CurrentSnapshot().Summary.Properties, "source-snapshot-id")
 		assert.NotContains(t, tbl.CurrentSnapshot().Summary.Properties, "wap.id")
 
 		// Compact main so the merged source file F is replaced by a fresh compacted file H.
@@ -921,13 +924,13 @@ func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
 		mainBefore := tbl.CurrentSnapshot().SnapshotID
 		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
 		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
-		assert.Contains(t, err.Error(), "already merged")
+		assert.Contains(t, err.Error(), "already applied")
 		assert.Equal(t, mainBefore, tbl.CurrentSnapshot().SnapshotID)
 
 		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 4)
 		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
 		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
-		assert.Contains(t, err.Error(), "already merged")
+		assert.Contains(t, err.Error(), "already applied")
 		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, table.MainBranch))
 	})
 
@@ -953,7 +956,7 @@ func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
 		// Re-merging must fail closed instead of resurrecting deleted row 2.
 		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
 		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
-		assert.Contains(t, err.Error(), "already merged")
+		assert.Contains(t, err.Error(), "already applied")
 		assert.ElementsMatch(t, []int64{1, 3}, idsOnRef(t, tbl, table.MainBranch))
 	})
 
@@ -979,7 +982,7 @@ func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
 		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 4)
 		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
 		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
-		assert.Contains(t, err.Error(), "already merged or cherry-picked")
+		assert.Contains(t, err.Error(), "already applied")
 		assert.ElementsMatch(t, []int64{1, 3}, idsOnRef(t, tbl, table.MainBranch))
 	})
 
@@ -1006,6 +1009,197 @@ func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
 		require.NoError(t, err)
 		_, err = rtx.MergeBranch(t.Context(), branchPlanningRef, table.MainBranch, nil)
 		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
-		assert.Contains(t, err.Error(), "already merged")
+		assert.Contains(t, err.Error(), "already applied")
+	})
+
+	t.Run("sibling branch forked at S1 fails closed after merging feature at S2 and compacting main", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2) // S1
+		s1ID := tbl.SnapshotByName(branchPlanningRef).SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef("feature-2", s1ID, table.BranchRef)
+		})
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 3) // S2
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 4)
+
+		tx := tbl.NewTransaction()
+		_, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Compact main so S1's file is no longer live.
+		ct := tbl.NewTransaction()
+		rdr := idRecordReader(t, tbl, 1, 2, 3, 4)
+		require.NoError(t, ct.Overwrite(t.Context(), rdr, nil))
+		rdr.Release()
+		tbl, err = ct.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Merging sibling feature-2 (at S1) must fail closed instead of duplicating row 2.
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, "feature-2", nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already applied")
+		assert.ElementsMatch(t, []int64{1, 2, 3, 4}, idsOnRef(t, tbl, table.MainBranch))
+	})
+
+	t.Run("commit after intermediate merge (feature -> qa -> main) then compact then merge feature fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef("qa", lcaID, table.BranchRef)
+		})
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2) // S1
+		tbl = appendRowsOnRef(t, tbl, "qa", 3)              // Q1
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 4)  // M0
+
+		// Merge feature -> qa, then append Q2 on qa, then merge qa -> main.
+		qtx, err := tbl.NewTransactionOnBranch("qa")
+		require.NoError(t, err)
+		_, err = qtx.MergeBranch(t.Context(), "qa", branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = qtx.Commit(t.Context())
+		require.NoError(t, err)
+
+		tbl = appendRowsOnRef(t, tbl, "qa", 5) // Q2 after intermediate merge
+		mtx := tbl.NewTransaction()
+		_, err = mtx.MergeBranch(t.Context(), table.MainBranch, "qa", nil)
+		require.NoError(t, err)
+		tbl, err = mtx.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Delete row 2 on main, then attempt merging feature directly into main.
+		dt := tbl.NewTransaction()
+		require.NoError(t, dt.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+		tbl, err = dt.Commit(t.Context())
+		require.NoError(t, err)
+
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already applied")
+		assert.ElementsMatch(t, []int64{1, 3, 4, 5}, idsOnRef(t, tbl, table.MainBranch))
+	})
+
+	t.Run("diamond merge (feature merged into both qa and main) fails closed when merging qa into main after compact", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef("qa", lcaID, table.BranchRef)
+		})
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+		tbl = appendRowsOnRef(t, tbl, "qa", 3)
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 4)
+
+		qtx, err := tbl.NewTransactionOnBranch("qa")
+		require.NoError(t, err)
+		_, err = qtx.MergeBranch(t.Context(), "qa", branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = qtx.Commit(t.Context())
+		require.NoError(t, err)
+
+		mtx := tbl.NewTransaction()
+		_, err = mtx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = mtx.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Compact main so row 2's original file is gone.
+		ct := tbl.NewTransaction()
+		rdr := idRecordReader(t, tbl, 1, 2, 4)
+		require.NoError(t, ct.Overwrite(t.Context(), rdr, nil))
+		rdr.Release()
+		tbl, err = ct.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Merging qa into main must fail closed because both applied feature's snapshot.
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, "qa", nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already applied")
+	})
+
+	t.Run("expired intermediate merge source snapshot fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef("qa", lcaID, table.BranchRef)
+		})
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2) // S1
+		s1ID := tbl.SnapshotByName(branchPlanningRef).SnapshotID
+		tbl = appendRowsOnRef(t, tbl, "qa", 3)
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 4)
+
+		mtx := tbl.NewTransaction()
+		_, err := mtx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = mtx.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Remove feature ref and expire S1 so the merge marker's source snapshot is missing from history.
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.RemoveSnapshotRef(branchPlanningRef)
+		})
+		etx := tbl.NewTransaction()
+		require.NoError(t, etx.ExpireSnapshots(table.WithExpireSnapshotIDs(s1ID), table.WithPostCommit(false)))
+		tbl, err = etx.Commit(t.Context())
+		require.NoError(t, err)
+		require.Nil(t, tbl.SnapshotByID(s1ID))
+
+		// Merging qa into main must fail closed because main's merge provenance cannot be verified.
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, "qa", nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "missing from history")
+	})
+
+	t.Run("cherry-picking a snapshot already applied by MergeBranch fails closed after delete", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2) // S1
+		s1ID := tbl.SnapshotByName(branchPlanningRef).SnapshotID
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 3) // S2
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 4)
+
+		tx := tbl.NewTransaction()
+		_, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Delete row 2 on main so S1's file is no longer live.
+		dt := tbl.NewTransaction()
+		require.NoError(t, dt.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+		tbl, err = dt.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Cherry-picking S1 (not the merge head S2) onto main must fail closed.
+		err = tbl.NewTransaction().CherryPickSnapshot(t.Context(), s1ID, nil)
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		assert.Contains(t, err.Error(), "already been applied")
+	})
+
+	t.Run("cherry-picking S2 does not falsely block merging sibling branch at S1", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2) // S1
+		s1ID := tbl.SnapshotByName(branchPlanningRef).SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef("feature-2", s1ID, table.BranchRef)
+		})
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 3) // S2
+		s2ID := tbl.SnapshotByName(branchPlanningRef).SnapshotID
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 4)
+
+		// Cherry-pick only S2 (row 3) onto main.
+		cp := tbl.NewTransaction()
+		require.NoError(t, cp.CherryPickSnapshot(t.Context(), s2ID, nil))
+		tbl, err := cp.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 3, 4}, idsOnRef(t, tbl, table.MainBranch))
+
+		// Merging feature-2 (at S1, row 2) must still succeed because S1 was never cherry-picked.
+		mtx := tbl.NewTransaction()
+		res, err := mtx.MergeBranch(t.Context(), table.MainBranch, "feature-2", nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.AddedDataFiles)
+		tbl, err = mtx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 3, 4}, idsOnRef(t, tbl, table.MainBranch))
 	})
 }
