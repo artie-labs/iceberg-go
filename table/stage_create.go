@@ -758,12 +758,13 @@ func NewMetadataPreservingIDs(
 // The resulting metadata always receives a fresh table UUID distinct from
 // source.TableUUID(), a validated non-overlapping destination location, and no
 // snapshots, refs, logs, or statistics.
+//
+// The format version is the source's unless opts raise it. As in
+// [NewMetadataPreservingIDs], [WithPreservedFormatVersion] takes precedence over
+// a format-version property.
 func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...PreserveMetadataOption) (Metadata, error) {
 	if source == nil {
 		return nil, fmt.Errorf("%w: source metadata is nil", iceberg.ErrInvalidArgument)
-	}
-	if err := ValidateNonOverlappingLocation(source.Location(), destLocation); err != nil {
-		return nil, err
 	}
 
 	var cfg preserveMetadataCfg
@@ -773,13 +774,24 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 		}
 	}
 
+	props := FilterCompatibleProperties(source.Properties())
+	maps.Copy(props, cfg.extraProps)
+
 	formatVersion := source.FormatVersion()
-	if cfg.formatVersion != nil {
-		if *cfg.formatVersion < formatVersion {
-			return nil, fmt.Errorf("%w: downgrading format version from %d to %d is not allowed",
-				iceberg.ErrInvalidArgument, formatVersion, *cfg.formatVersion)
+	if v, ok := props[PropertyFormatVersion]; ok {
+		ver, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, v)
 		}
+		formatVersion = ver
+		delete(props, PropertyFormatVersion)
+	}
+	if cfg.formatVersion != nil {
 		formatVersion = *cfg.formatVersion
+	}
+	if formatVersion < source.FormatVersion() {
+		return nil, fmt.Errorf("%w: downgrading format version from %d to %d is not allowed",
+			iceberg.ErrInvalidArgument, source.FormatVersion(), formatVersion)
 	}
 
 	tableUUID := cfg.tableUUID
@@ -791,28 +803,14 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 			iceberg.ErrInvalidArgument, source.TableUUID())
 	}
 
-	props := FilterCompatibleProperties(source.Properties())
-	if cfg.extraProps != nil {
-		for k, v := range cfg.extraProps {
-			if k == PropertyFormatVersion {
-				ver, err := strconv.Atoi(v)
-				if err != nil {
-					return nil, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, v)
-				}
-				if ver < formatVersion {
-					return nil, fmt.Errorf("%w: downgrading format version from %d to %d is not allowed",
-						iceberg.ErrInvalidArgument, formatVersion, ver)
-				}
-				formatVersion = ver
-
-				continue
-			}
-			props[k] = v
-		}
-	}
-
 	if err := ValidateNonOverlappingLocations(source.Location(), source.Properties(), destLocation, props, true); err != nil {
 		return nil, err
+	}
+	// Store the location without surrounding spaces and trailing slashes, but
+	// keep the slashes of a root such as "/" or "file:///".
+	destLocation = strings.TrimSpace(destLocation)
+	if trimmed := strings.TrimRight(destLocation, "/"); trimmed != "" && !strings.HasSuffix(trimmed, ":") {
+		destLocation = trimmed
 	}
 
 	lastColumnID := source.LastColumnID()
@@ -895,7 +893,7 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 		curSchema,
 		&defaultSpec,
 		defaultOrder,
-		strings.TrimRight(destLocation, "/"),
+		destLocation,
 		props,
 		preserveOpts...,
 	)
