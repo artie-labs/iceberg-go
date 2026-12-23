@@ -747,3 +747,179 @@ func NewMetadataPreservingIDs(
 
 	return builder.Build()
 }
+
+// NewStagedMetadataFromSource builds fresh staged table metadata derived from
+// source while preserving exact schema/nested field IDs, identifier field IDs,
+// column defaults, multi-spec partition history (spec IDs, field IDs,
+// transforms), sort orders and order IDs, ID high-water marks (last-column-id,
+// last-partition-id, last-sequence-number, and v3 next-row-id), format version,
+// and compatible table properties (including schema.name-mapping.default).
+//
+// The resulting metadata always receives a fresh table UUID distinct from
+// source.TableUUID(), a validated non-overlapping destination location, and no
+// snapshots, refs, logs, or statistics.
+//
+// The format version is the source's unless opts raise it. As in
+// [NewMetadataPreservingIDs], [WithPreservedFormatVersion] takes precedence over
+// a format-version property.
+func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...PreserveMetadataOption) (Metadata, error) {
+	if source == nil {
+		return nil, fmt.Errorf("%w: source metadata is nil", iceberg.ErrInvalidArgument)
+	}
+
+	var cfg preserveMetadataCfg
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	props := FilterCompatibleProperties(source.Properties())
+	maps.Copy(props, cfg.extraProps)
+
+	formatVersion := source.FormatVersion()
+	if v, ok := props[PropertyFormatVersion]; ok {
+		ver, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, v)
+		}
+		formatVersion = ver
+		delete(props, PropertyFormatVersion)
+	}
+	if cfg.formatVersion != nil {
+		formatVersion = *cfg.formatVersion
+	}
+	if formatVersion < source.FormatVersion() {
+		return nil, fmt.Errorf("%w: downgrading format version from %d to %d is not allowed",
+			iceberg.ErrInvalidArgument, source.FormatVersion(), formatVersion)
+	}
+
+	tableUUID := cfg.tableUUID
+	if tableUUID == uuid.Nil {
+		tableUUID = uuid.New()
+	}
+	if source.TableUUID() != uuid.Nil && tableUUID == source.TableUUID() {
+		return nil, fmt.Errorf("%w: destination table UUID must differ from source table UUID %s",
+			iceberg.ErrInvalidArgument, source.TableUUID())
+	}
+
+	if err := ValidateNonOverlappingLocations(source.Location(), source.Properties(), destLocation, props, true); err != nil {
+		return nil, err
+	}
+	// Store the location without surrounding spaces and trailing slashes, but
+	// keep the slashes of a root such as "/" or "file:///".
+	destLocation = strings.TrimSpace(destLocation)
+	if trimmed := strings.TrimRight(destLocation, "/"); trimmed != "" && !strings.HasSuffix(trimmed, ":") {
+		destLocation = trimmed
+	}
+
+	lastColumnID := source.LastColumnID()
+	if cfg.lastColumnID != nil {
+		lastColumnID = max(lastColumnID, *cfg.lastColumnID)
+	}
+
+	var lastPartitionID *int
+	if srcLastPart := source.LastPartitionSpecID(); srcLastPart != nil {
+		v := *srcLastPart
+		lastPartitionID = &v
+	}
+	if cfg.lastPartitionID != nil {
+		v := *cfg.lastPartitionID
+		if lastPartitionID != nil {
+			v = max(*lastPartitionID, v)
+		}
+		lastPartitionID = &v
+	}
+
+	lastSeqNum := int64(0)
+	if formatVersion >= 2 {
+		lastSeqNum = source.LastSequenceNumber()
+	}
+	if cfg.lastSequenceNumber != nil {
+		if formatVersion < 2 && *cfg.lastSequenceNumber != 0 {
+			return nil, fmt.Errorf("%w: format version %d does not support non-zero last-sequence-number %d",
+				iceberg.ErrInvalidArgument, formatVersion, *cfg.lastSequenceNumber)
+		}
+		lastSeqNum = max(lastSeqNum, *cfg.lastSequenceNumber)
+	}
+
+	nextRowID := int64(0)
+	if formatVersion >= minFormatVersionRowLineage {
+		nextRowID = source.NextRowID()
+	}
+	if cfg.nextRowID != nil {
+		if formatVersion < minFormatVersionRowLineage && *cfg.nextRowID != 0 {
+			return nil, fmt.Errorf("%w: format version %d does not support non-zero next-row-id %d",
+				iceberg.ErrInvalidArgument, formatVersion, *cfg.nextRowID)
+		}
+		nextRowID = max(nextRowID, *cfg.nextRowID)
+	}
+
+	curSchema := source.CurrentSchema()
+	if curSchema == nil {
+		return nil, fmt.Errorf("%w: source metadata has no current schema", ErrInvalidMetadata)
+	}
+	defaultSpec := source.PartitionSpec()
+	defaultOrder := source.SortOrder()
+
+	preserveOpts := []PreserveMetadataOption{
+		WithPreservedTableUUID(tableUUID),
+		WithPreservedFormatVersion(formatVersion),
+		WithPreservedLastColumnID(lastColumnID),
+		WithPreservedAdditionalSchemas(source.Schemas()...),
+		WithPreservedAdditionalPartitionSpecs(source.PartitionSpecs()...),
+		WithPreservedAdditionalSortOrders(source.SortOrders()...),
+	}
+	if lastPartitionID != nil {
+		preserveOpts = append(preserveOpts, WithPreservedLastPartitionID(*lastPartitionID))
+	}
+	if formatVersion >= 2 {
+		preserveOpts = append(preserveOpts, WithPreservedLastSequenceNumber(lastSeqNum))
+	}
+	if formatVersion >= minFormatVersionRowLineage {
+		preserveOpts = append(preserveOpts, WithPreservedNextRowID(nextRowID))
+	}
+	if len(cfg.additionalSchemas) > 0 {
+		preserveOpts = append(preserveOpts, WithPreservedAdditionalSchemas(cfg.additionalSchemas...))
+	}
+	if len(cfg.additionalSpecs) > 0 {
+		preserveOpts = append(preserveOpts, WithPreservedAdditionalPartitionSpecs(cfg.additionalSpecs...))
+	}
+	if len(cfg.additionalOrders) > 0 {
+		preserveOpts = append(preserveOpts, WithPreservedAdditionalSortOrders(cfg.additionalOrders...))
+	}
+
+	meta, err := NewMetadataPreservingIDs(
+		curSchema,
+		&defaultSpec,
+		defaultOrder,
+		destLocation,
+		props,
+		preserveOpts...,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Preserve v3 encryption keys if present on the source table.
+	if formatVersion >= 3 {
+		keys := slices.Collect(source.EncryptionKeys())
+		if len(keys) > 0 {
+			bldr, err := MetadataBuilderFromBase(meta, "")
+			if err != nil {
+				return nil, err
+			}
+			for _, key := range keys {
+				if err := bldr.AddEncryptionKey(key); err != nil {
+					return nil, err
+				}
+			}
+			meta, err = bldr.Build()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return meta, nil
+}

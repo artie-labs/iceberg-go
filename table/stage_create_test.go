@@ -212,6 +212,227 @@ func TestNewMetadataPreservingIDs_ZeroRenumberingAndRoundTrip(t *testing.T) {
 	assert.NotNil(t, parsed.NameMapping())
 }
 
+func TestNewStagedMetadataFromSource_FormatVersionsEvolvedSpecsAndProps(t *testing.T) {
+	nameMapping := `[{"field-id":1,"names":["id"]}]`
+
+	for _, formatVersion := range []int{1, 2, 3} {
+		t.Run("v"+string(rune('0'+formatVersion)), func(t *testing.T) {
+			histSchema, curSchema := buildRichNestedSourceSchemas(formatVersion >= 3)
+			srcUUID := uuid.New()
+			bldr, err := table.NewMetadataBuilder(formatVersion)
+			require.NoError(t, err)
+			require.NoError(t, bldr.SetUUID(srcUUID))
+			require.NoError(t, bldr.SetLoc("s3://warehouse/db/source"))
+
+			if formatVersion >= 2 {
+				require.NoError(t, bldr.AddSchema(histSchema))
+				require.NoError(t, bldr.SetCurrentSchemaID(histSchema.ID))
+			}
+
+			// Spec 0: for v1 sequential IDs starting at 1000; for v2/v3 evolved spec on dropped col 3.
+			var spec0, spec1 iceberg.PartitionSpec
+			if formatVersion == 1 {
+				// Column defaults need v3, and v1 needs sequential partition field IDs.
+				v1Schema := iceberg.NewSchemaWithIdentifiers(0, []int{1},
+					iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+					iceberg.NestedField{ID: 5, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+					iceberg.NestedField{
+						ID:       10,
+						Name:     "meta",
+						Required: true,
+						Type: iceberg.NewStructType(
+							iceberg.NestedField{ID: 12, Name: "tenant_id", Type: iceberg.PrimitiveTypes.String, Required: true},
+						),
+					},
+				)
+				require.NoError(t, bldr.AddSchema(v1Schema))
+				require.NoError(t, bldr.SetCurrentSchemaID(v1Schema.ID))
+				require.NoError(t, bldr.SetLastColumnID(20))
+
+				f1000 := 1000
+				f1001 := 1001
+				spec0, err = iceberg.NewPartitionSpecOpts(
+					iceberg.WithSpecID(0),
+					iceberg.AddPartitionFieldBySourceID(1, "id_bucket", iceberg.BucketTransform{NumBuckets: 8}, v1Schema, &f1000),
+				)
+				require.NoError(t, err)
+				spec1, err = iceberg.NewPartitionSpecOpts(
+					iceberg.WithSpecID(1),
+					iceberg.AddPartitionFieldBySourceID(1, "id_bucket", iceberg.VoidTransform{}, v1Schema, &f1000),
+					iceberg.AddPartitionFieldBySourceID(5, "event_day", iceberg.DayTransform{}, v1Schema, &f1001),
+				)
+				require.NoError(t, err)
+				require.NoError(t, bldr.AddPartitionSpecPreservingID(&spec0))
+				require.NoError(t, bldr.AddPartitionSpecPreservingID(&spec1))
+				require.NoError(t, bldr.SetDefaultSpecID(spec1.ID()))
+				require.NoError(t, bldr.SetLastPartitionID(1001))
+			} else {
+				f1000 := 1000
+				spec0, err = iceberg.NewPartitionSpecOpts(
+					iceberg.WithSpecID(0),
+					iceberg.AddPartitionFieldBySourceID(3, "legacy_region", iceberg.IdentityTransform{}, histSchema, &f1000),
+				)
+				require.NoError(t, err)
+				require.NoError(t, bldr.AddPartitionSpecPreservingID(&spec0))
+
+				require.NoError(t, bldr.AddSchemaWithLastColumnID(curSchema, 31))
+				require.NoError(t, bldr.SetCurrentSchemaID(curSchema.ID))
+
+				f1004 := 1004
+				spec1, err = iceberg.NewPartitionSpecOpts(
+					iceberg.WithSpecID(2),
+					iceberg.AddPartitionFieldBySourceID(5, "event_day", iceberg.DayTransform{}, curSchema, &f1004),
+				)
+				require.NoError(t, err)
+				require.NoError(t, bldr.AddPartitionSpecPreservingID(&spec1))
+				require.NoError(t, bldr.SetDefaultSpecID(spec1.ID()))
+				require.NoError(t, bldr.SetLastPartitionID(1008))
+			}
+
+			order0 := table.UnsortedSortOrder
+			order2, err := table.NewSortOrder(2, []table.SortField{
+				{SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortDESC, NullOrder: table.NullsLast},
+			})
+			require.NoError(t, err)
+			require.NoError(t, bldr.AddSortOrderPreservingID(&order0))
+			require.NoError(t, bldr.AddSortOrderPreservingID(&order2))
+			require.NoError(t, bldr.SetDefaultSortOrderID(2))
+
+			if formatVersion >= 2 {
+				require.NoError(t, bldr.SetLastSequenceNumber(17))
+			}
+			if formatVersion >= 3 {
+				require.NoError(t, bldr.SetNextRowID(250))
+				require.NoError(t, bldr.AddEncryptionKey(table.EncryptionKey{
+					KeyID:                "k1",
+					EncryptedKeyMetadata: "a2V5LW1ldGE=",
+				}))
+			}
+
+			require.NoError(t, bldr.SetProperties(iceberg.Properties{
+				// Compatible properties that MUST be preserved:
+				table.DefaultNameMappingKey: nameMapping,
+				table.ParquetCompressionKey: "zstd",
+				table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+				"app.custom.tag":            "keep-me",
+
+				// Incompatible properties that MUST be excluded:
+				table.WriteDataPathKey:         "s3://warehouse/db/source/custom-data",
+				table.WriteMetadataPathKey:     "s3://warehouse/db/source/custom-meta",
+				table.WriteMetadataLocationKey: "s3://warehouse/db/source/meta-loc",
+				"location":                     "s3://warehouse/db/source",
+				"s3.access-key-id":             "AKIASECRET",
+				"s3.secret-access-key":         "super-secret",
+				"fs.s3a.secret.key":            "hadoop-secret",
+				"fs.s3a.access.key":            "hadoop-access",
+				"fs.azure.account.key":         "azure-secret",
+				"fs.gs.auth.service.account":   "gs-secret",
+				"hadoop.security.auth":         "kerberos",
+				"gcs.jsonkey":                  "{}",
+				"adls.token":                   "tok",
+				"token":                        "bearer",
+				"credential":                   "user:pass",
+				"owner":                        "alice",
+				"created-by":                   "etl-bot",
+				"table_type":                   "ICEBERG",
+				"maintenance.last-compaction":  "12345",
+				"artie.maintenance.cursor":     "abc",
+				"compaction.lock":              "locked",
+				"clone.source-uuid":            srcUUID.String(),
+				"internal.state":               "x",
+				"_private.flag":                "1",
+			}))
+
+			sourceMeta, err := bldr.Build()
+			require.NoError(t, err)
+
+			destMeta, err := table.NewStagedMetadataFromSource(sourceMeta, "s3://warehouse/db/source_clone")
+			require.NoError(t, err)
+
+			// Verify fresh UUID & non-overlapping destination location.
+			assert.NotEqual(t, uuid.Nil, destMeta.TableUUID())
+			assert.NotEqual(t, sourceMeta.TableUUID(), destMeta.TableUUID())
+			assert.Equal(t, "s3://warehouse/db/source_clone", destMeta.Location())
+			assert.Equal(t, formatVersion, destMeta.FormatVersion())
+
+			// Verify exact schemas & nested field IDs.
+			require.Len(t, destMeta.Schemas(), len(sourceMeta.Schemas()))
+			assert.Equal(t, sourceMeta.CurrentSchema().ID, destMeta.CurrentSchema().ID)
+			assert.True(t, sourceMeta.CurrentSchema().Equals(destMeta.CurrentSchema()))
+			assert.Equal(t, sourceMeta.LastColumnID(), destMeta.LastColumnID())
+
+			// Verify multi-spec partition history, exact spec IDs, field IDs, transforms, and high-water mark.
+			require.Len(t, destMeta.PartitionSpecs(), len(sourceMeta.PartitionSpecs()))
+			assert.Equal(t, sourceMeta.DefaultPartitionSpec(), destMeta.DefaultPartitionSpec())
+			for _, srcSpec := range sourceMeta.PartitionSpecs() {
+				gotSpec := destMeta.PartitionSpecByID(srcSpec.ID())
+				require.NotNil(t, gotSpec, "missing spec ID %d", srcSpec.ID())
+				assert.True(t, srcSpec.Equals(*gotSpec), "spec ID %d mismatch", srcSpec.ID())
+			}
+			require.NotNil(t, destMeta.LastPartitionSpecID())
+			assert.Equal(t, *sourceMeta.LastPartitionSpecID(), *destMeta.LastPartitionSpecID())
+
+			// Verify sort orders & sort order IDs.
+			require.Len(t, destMeta.SortOrders(), len(sourceMeta.SortOrders()))
+			assert.Equal(t, sourceMeta.DefaultSortOrder(), destMeta.DefaultSortOrder())
+			assert.True(t, sourceMeta.SortOrder().Equals(destMeta.SortOrder()))
+
+			// Verify high-water marks.
+			assert.Equal(t, sourceMeta.LastSequenceNumber(), destMeta.LastSequenceNumber())
+			assert.Equal(t, sourceMeta.NextRowID(), destMeta.NextRowID())
+
+			// Verify properties filtering.
+			gotProps := destMeta.Properties()
+			assert.Equal(t, nameMapping, gotProps[table.DefaultNameMappingKey])
+			assert.Equal(t, "zstd", gotProps[table.ParquetCompressionKey])
+			assert.Equal(t, table.WriteModeMergeOnRead, gotProps[table.WriteDeleteModeKey])
+			assert.Equal(t, "keep-me", gotProps["app.custom.tag"])
+			for _, excluded := range []string{
+				table.WriteDataPathKey, table.WriteMetadataPathKey, table.WriteMetadataLocationKey,
+				"location", "s3.access-key-id", "s3.secret-access-key",
+				"fs.s3a.secret.key", "fs.s3a.access.key", "fs.azure.account.key",
+				"fs.gs.auth.service.account", "hadoop.security.auth",
+				"gcs.jsonkey", "adls.token",
+				"token", "credential", "owner", "created-by", "table_type",
+				"maintenance.last-compaction", "artie.maintenance.cursor", "compaction.lock",
+				"clone.source-uuid", "internal.state", "_private.flag",
+			} {
+				assert.NotContains(t, gotProps, excluded, "excluded property %q leaked into cloned metadata", excluded)
+			}
+
+			// Verify no snapshots, refs, or logs were copied.
+			assert.Empty(t, destMeta.Snapshots())
+			assert.Nil(t, destMeta.CurrentSnapshot())
+
+			// Verify future schema & spec evolutions allocate strictly past preserved high-water marks!
+			dstTable := table.New(table.Identifier{"db", "source_clone"}, destMeta, "", nil, nil)
+			txn := dstTable.NewTransaction()
+			require.NoError(t, txn.UpdateSchema(true, false).AddColumn([]string{"new_col"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+			require.NoError(t, txn.UpdateSpec(true).AddField("id", iceberg.TruncateTransform{Width: 4}, "id_trunc").Commit())
+			staged, err := txn.StagedTable()
+			require.NoError(t, err)
+
+			newCol, ok := staged.Schema().FindFieldByName("new_col")
+			require.True(t, ok)
+			assert.Equal(t, sourceMeta.LastColumnID()+1, newCol.ID, "new column must allocate after preserved last-column-id")
+
+			var newPartField *iceberg.PartitionField
+			stagedSpec := staged.Spec()
+			for _, f := range stagedSpec.Fields() {
+				if f.Name == "id_trunc" {
+					fc := f
+					newPartField = &fc
+				}
+			}
+			require.NotNil(t, newPartField)
+			if formatVersion >= 2 {
+				assert.Equal(t, *sourceMeta.LastPartitionSpecID()+1, newPartField.FieldID,
+					"new partition field must allocate after preserved last-partition-id")
+			}
+		})
+	}
+}
+
 func TestIsCompatibleTableProperty_HadoopCredentials(t *testing.T) {
 	for _, excluded := range []string{
 		"fs.s3a.secret.key",
@@ -297,6 +518,18 @@ func TestValidateNonOverlappingLocations_DataAndMetadataPaths(t *testing.T) {
 		iceberg.Properties{table.WriteMetadataPathKey: "s3://warehouse/shared/src_meta"},
 		true,
 	), iceberg.ErrInvalidArgument)
+
+	// NewStagedMetadataFromSource also enforces path-property non-overlap.
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+	srcMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, srcLoc, srcProps)
+	require.NoError(t, err)
+	_, err = table.NewStagedMetadataFromSource(srcMeta, "s3a://warehouse/shared/src_data")
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	_, err = table.NewStagedMetadataFromSource(
+		srcMeta, "s3://warehouse/db/dst",
+		table.WithPreservedProperties(iceberg.Properties{table.WriteMetadataPathKey: "s3://warehouse/shared/src_meta/v2"}),
+	)
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 }
 
 func TestAddSchemaUpdateWithLastColumnIDRoundTrip(t *testing.T) {
@@ -353,4 +586,22 @@ func TestAddSchemaUpdateWithLastColumnIDRoundTrip(t *testing.T) {
 	optMeta, err := optBldr.Build()
 	require.NoError(t, err)
 	assert.Equal(t, 12, optMeta.LastColumnID())
+}
+
+func TestNewStagedMetadataFromSource_RejectsInvalidInputs(t *testing.T) {
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+	src, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://warehouse/db/src", nil)
+	require.NoError(t, err)
+
+	// Overlapping location rejected.
+	_, err = table.NewStagedMetadataFromSource(src, "s3://warehouse/db/src")
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+
+	// Reusing source UUID rejected.
+	_, err = table.NewStagedMetadataFromSource(src, "s3://warehouse/db/dst", table.WithPreservedTableUUID(src.TableUUID()))
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+
+	// Format version downgrade rejected.
+	_, err = table.NewStagedMetadataFromSource(src, "s3://warehouse/db/dst", table.WithPreservedFormatVersion(1))
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 }
