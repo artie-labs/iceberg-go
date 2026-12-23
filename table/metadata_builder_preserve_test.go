@@ -162,6 +162,52 @@ func TestAddPartitionSpecPreservingID(t *testing.T) {
 		assert.Empty(t, b.specs)
 	})
 
+	t.Run("keeps a spec whose source was renamed and its name reused", func(t *testing.T) {
+		b, err := NewMetadataBuilder(2)
+		require.NoError(t, err)
+		require.NoError(t, b.AddSchema(iceberg.NewSchema(3,
+			iceberg.NestedField{ID: 1, Name: "old_region", Type: iceberg.PrimitiveTypes.String},
+			iceberg.NestedField{ID: 2, Name: "region", Type: iceberg.PrimitiveTypes.String},
+		)))
+		require.NoError(t, b.SetCurrentSchemaID(-1))
+		require.NoError(t, b.AddPartitionSpecPreservingID(preserveSpec(0, 1, 1000, "region", iceberg.IdentityTransform{})))
+	})
+
+	t.Run("keeps a void field without a source next to a dropped column", func(t *testing.T) {
+		b := newPreserveBuilder(t, 2)
+		spec := iceberg.NewPartitionSpecID(4,
+			iceberg.PartitionField{SourceIDs: []int{0}, FieldID: 1000, Name: "void", Transform: iceberg.VoidTransform{}},
+			iceberg.PartitionField{SourceIDs: []int{5}, FieldID: 1001, Name: "gone", Transform: iceberg.IdentityTransform{}},
+		)
+		require.NoError(t, b.AddPartitionSpecPreservingID(&spec))
+		got, err := b.GetSpecByID(4)
+		require.NoError(t, err)
+		assert.True(t, spec.Equals(*got))
+	})
+
+	t.Run("rejects a source ID that metadata cannot hold", func(t *testing.T) {
+		b, err := NewMetadataBuilder(2)
+		require.NoError(t, err)
+		require.NoError(t, b.AddSchema(iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 0, Name: "zero", Type: iceberg.PrimitiveTypes.Int64},
+		)))
+		require.NoError(t, b.SetCurrentSchemaID(-1))
+		require.ErrorContains(t, b.AddPartitionSpecPreservingID(
+			preserveSpec(0, 0, 1000, "zero_part", iceberg.IdentityTransform{})), "could not be read back")
+	})
+
+	t.Run("rejects specs that could not be read back", func(t *testing.T) {
+		b := newPreserveBuilder(t, 2)
+		redundant := iceberg.NewPartitionSpecID(4,
+			iceberg.PartitionField{SourceIDs: []int{5}, FieldID: 1000, Name: "a", Transform: iceberg.IdentityTransform{}},
+			iceberg.PartitionField{SourceIDs: []int{5}, FieldID: 1001, Name: "b", Transform: iceberg.IdentityTransform{}},
+		)
+		require.Error(t, b.AddPartitionSpecPreservingID(&redundant))
+		require.ErrorIs(t, b.AddPartitionSpecPreservingID(preserveSpec(4, 1, -1, "id_part", iceberg.IdentityTransform{})),
+			iceberg.ErrInvalidArgument)
+		assert.Empty(t, b.specs)
+	})
+
 	t.Run("rejects nil spec and missing schema", func(t *testing.T) {
 		b, err := NewMetadataBuilder(2)
 		require.NoError(t, err)
@@ -192,6 +238,14 @@ func TestAddSortOrderPreservingID(t *testing.T) {
 
 	require.ErrorIs(t, b.AddSortOrderPreservingID(order(6, 2)), iceberg.ErrInvalidArgument)
 	require.Error(t, b.AddSortOrderPreservingID(order(7, 99)))
+	// Column 5 was assigned and later dropped.
+	require.NoError(t, b.AddSortOrderPreservingID(order(8, 5)))
+	// Column 1 still exists but does not support the transform.
+	yearOfLong, err := NewSortOrder(9, []SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.YearTransform{}, Direction: SortASC, NullOrder: NullsFirst,
+	}})
+	require.NoError(t, err)
+	require.Error(t, b.AddSortOrderPreservingID(&yearOfLong))
 	require.ErrorIs(t, b.AddSortOrderPreservingID(nil), iceberg.ErrInvalidArgument)
 }
 

@@ -18,14 +18,19 @@
 package table
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal/fileuri"
 	"github.com/artie-labs/iceberg-go/internal/schemes"
+	"github.com/google/uuid"
 )
 
 // incompatiblePropertyExactKeys lists lowercase table property keys that must
@@ -412,4 +417,333 @@ func ValidateNonOverlappingLocations(
 	}
 
 	return nil
+}
+
+type preserveMetadataCfg struct {
+	tableUUID          uuid.UUID
+	formatVersion      *int
+	extraProps         iceberg.Properties
+	lastColumnID       *int
+	lastPartitionID    *int
+	lastSequenceNumber *int64
+	nextRowID          *int64
+	additionalSchemas  []*iceberg.Schema
+	additionalSpecs    []iceberg.PartitionSpec
+	additionalOrders   []SortOrder
+}
+
+// PreserveMetadataOption customizes ID-preserving metadata construction via
+// [NewMetadataPreservingIDs] and [NewStagedMetadataFromSource].
+type PreserveMetadataOption func(*preserveMetadataCfg)
+
+// WithPreservedTableUUID sets the fresh table UUID for the constructed metadata.
+// If unset or uuid.Nil, a new random UUID is generated.
+func WithPreservedTableUUID(id uuid.UUID) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.tableUUID = id
+	}
+}
+
+// WithPreservedFormatVersion overrides the metadata format version (1, 2, or 3).
+// When used with NewStagedMetadataFromSource, downgrading below the source
+// format version is rejected.
+func WithPreservedFormatVersion(version int) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.formatVersion = &version
+	}
+}
+
+// WithPreservedProperties merges additional or override table properties on top
+// of the base properties.
+func WithPreservedProperties(props iceberg.Properties) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		if len(props) == 0 {
+			return
+		}
+		if cfg.extraProps == nil {
+			cfg.extraProps = iceberg.Properties{}
+		}
+		maps.Copy(cfg.extraProps, props)
+	}
+}
+
+// WithPreservedLastColumnID sets the minimum last-column-id high-water mark. A
+// value below the highest field ID in use has no effect.
+func WithPreservedLastColumnID(id int) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.lastColumnID = &id
+	}
+}
+
+// WithPreservedLastPartitionID sets the minimum last-partition-id high-water
+// mark. A value below the highest partition field ID in use has no effect.
+func WithPreservedLastPartitionID(id int) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.lastPartitionID = &id
+	}
+}
+
+// WithPreservedLastSequenceNumber sets the initial last-sequence-number high-water mark.
+func WithPreservedLastSequenceNumber(seq int64) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.lastSequenceNumber = &seq
+	}
+}
+
+// WithPreservedNextRowID sets the initial next-row-id high-water mark (v3+ only).
+func WithPreservedNextRowID(nextRowID int64) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.nextRowID = &nextRowID
+	}
+}
+
+// WithPreservedAdditionalSchemas registers extra historical schemas whose IDs
+// and nested field IDs are preserved alongside the current schema.
+func WithPreservedAdditionalSchemas(schemas ...*iceberg.Schema) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.additionalSchemas = append(cfg.additionalSchemas, schemas...)
+	}
+}
+
+// WithPreservedAdditionalPartitionSpecs registers extra historical partition
+// specs whose spec IDs, field IDs, and transforms are preserved alongside the
+// default partition spec.
+func WithPreservedAdditionalPartitionSpecs(specs ...iceberg.PartitionSpec) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.additionalSpecs = append(cfg.additionalSpecs, specs...)
+	}
+}
+
+// WithPreservedAdditionalSortOrders registers extra historical sort orders
+// whose order IDs are preserved alongside the default sort order.
+func WithPreservedAdditionalSortOrders(orders ...SortOrder) PreserveMetadataOption {
+	return func(cfg *preserveMetadataCfg) {
+		cfg.additionalOrders = append(cfg.additionalOrders, orders...)
+	}
+}
+
+// NewMetadataPreservingIDs creates new table metadata without renumbering any
+// schema field IDs, schema IDs, partition spec IDs, partition field IDs, or
+// sort order IDs. Unlike [NewMetadata], it preserves exact nested struct/list/map
+// field IDs, identifier field IDs, column defaults, historical specs/orders,
+// and ID high-water marks while assigning a fresh table UUID.
+func NewMetadataPreservingIDs(
+	sc *iceberg.Schema,
+	partitions *iceberg.PartitionSpec,
+	sortOrder SortOrder,
+	location string,
+	props iceberg.Properties,
+	opts ...PreserveMetadataOption,
+) (Metadata, error) {
+	if sc == nil {
+		return nil, fmt.Errorf("%w: schema is nil", iceberg.ErrInvalidArgument)
+	}
+
+	var cfg preserveMetadataCfg
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	inputProps := iceberg.Properties{}
+	if props != nil {
+		maps.Copy(inputProps, props)
+	}
+	if cfg.extraProps != nil {
+		maps.Copy(inputProps, cfg.extraProps)
+	}
+
+	formatVersion := DefaultFormatVersion
+	if verStr, ok := inputProps[PropertyFormatVersion]; ok {
+		v, err := strconv.Atoi(verStr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, verStr)
+		}
+		formatVersion = v
+		delete(inputProps, PropertyFormatVersion)
+	}
+	if cfg.formatVersion != nil {
+		formatVersion = *cfg.formatVersion
+	}
+
+	tableUUID := cfg.tableUUID
+	if tableUUID == uuid.Nil {
+		tableUUID = uuid.New()
+	}
+
+	// Collect and sort all schemas by ID without renumbering.
+	schemasByID := make(map[int]*iceberg.Schema, 1+len(cfg.additionalSchemas))
+	for _, s := range cfg.additionalSchemas {
+		if s == nil {
+			return nil, fmt.Errorf("%w: additional schema is nil", iceberg.ErrInvalidArgument)
+		}
+		if err := validateNoReservedFieldIDs(s); err != nil {
+			return nil, err
+		}
+		if err := validateUniqueFieldIDs(s); err != nil {
+			return nil, err
+		}
+		if existing, dup := schemasByID[s.ID]; dup && !existing.Equals(s) {
+			return nil, fmt.Errorf("%w: duplicate schema ID %d", iceberg.ErrInvalidArgument, s.ID)
+		}
+		schemasByID[s.ID] = cloneSchema(s)
+	}
+	if err := validateNoReservedFieldIDs(sc); err != nil {
+		return nil, err
+	}
+	if err := validateUniqueFieldIDs(sc); err != nil {
+		return nil, err
+	}
+	if existing, dup := schemasByID[sc.ID]; dup && !existing.Equals(sc) {
+		return nil, fmt.Errorf("%w: duplicate schema ID %d", iceberg.ErrInvalidArgument, sc.ID)
+	}
+	schemasByID[sc.ID] = cloneSchema(sc)
+
+	sortedSchemas := make([]*iceberg.Schema, 0, len(schemasByID))
+	for _, s := range schemasByID {
+		sortedSchemas = append(sortedSchemas, s)
+	}
+	slices.SortFunc(sortedSchemas, func(a, b *iceberg.Schema) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	// Collect and sort all partition specs by ID.
+	defaultSpec := iceberg.UnpartitionedSpec.Clone()
+	if partitions != nil {
+		defaultSpec = partitions.Clone()
+	}
+	specsByID := make(map[int]iceberg.PartitionSpec, 1+len(cfg.additionalSpecs))
+	for _, sp := range cfg.additionalSpecs {
+		if existing, dup := specsByID[sp.ID()]; dup && !existing.Equals(sp) {
+			return nil, fmt.Errorf("%w: duplicate partition spec ID %d", iceberg.ErrInvalidArgument, sp.ID())
+		}
+		specsByID[sp.ID()] = sp.Clone()
+	}
+	if existing, dup := specsByID[defaultSpec.ID()]; dup && !existing.Equals(defaultSpec) {
+		return nil, fmt.Errorf("%w: duplicate partition spec ID %d", iceberg.ErrInvalidArgument, defaultSpec.ID())
+	}
+	specsByID[defaultSpec.ID()] = defaultSpec
+
+	sortedSpecs := make([]iceberg.PartitionSpec, 0, len(specsByID))
+	for _, sp := range specsByID {
+		sortedSpecs = append(sortedSpecs, sp)
+	}
+	slices.SortFunc(sortedSpecs, func(a, b iceberg.PartitionSpec) int {
+		return cmp.Compare(a.ID(), b.ID())
+	})
+
+	// Collect and sort all sort orders by ID.
+	defaultOrder := sortOrder
+	ordersByID := make(map[int]SortOrder, 1+len(cfg.additionalOrders))
+	for _, o := range cfg.additionalOrders {
+		if existing, dup := ordersByID[o.OrderID()]; dup && !existing.Equals(o) {
+			return nil, fmt.Errorf("%w: duplicate sort order ID %d", iceberg.ErrInvalidArgument, o.OrderID())
+		}
+		ordersByID[o.OrderID()] = cloneSortOrder(o)
+	}
+	if existing, dup := ordersByID[defaultOrder.OrderID()]; dup && !existing.Equals(defaultOrder) {
+		return nil, fmt.Errorf("%w: duplicate sort order ID %d", iceberg.ErrInvalidArgument, defaultOrder.OrderID())
+	}
+	ordersByID[defaultOrder.OrderID()] = cloneSortOrder(defaultOrder)
+
+	sortedOrders := make([]SortOrder, 0, len(ordersByID))
+	for _, o := range ordersByID {
+		sortedOrders = append(sortedOrders, o)
+	}
+	slices.SortFunc(sortedOrders, func(a, b SortOrder) int {
+		return cmp.Compare(a.OrderID(), b.OrderID())
+	})
+
+	builder, err := NewMetadataBuilder(formatVersion)
+	if err != nil {
+		return nil, err
+	}
+	if err := builder.SetUUID(tableUUID); err != nil {
+		return nil, err
+	}
+
+	for _, s := range sortedSchemas {
+		if err := builder.addSchema(s, nil, true); err != nil {
+			return nil, err
+		}
+	}
+	if err := builder.SetCurrentSchemaID(sc.ID); err != nil {
+		return nil, err
+	}
+	// The setters reject negative marks, and marks below the IDs in use, which
+	// are only a minimum here.
+	if id := cfg.lastColumnID; id != nil && (*id < 0 || *id > builder.lastColumnId) {
+		if err := builder.SetLastColumnID(*id); err != nil {
+			return nil, err
+		}
+	}
+
+	// The default spec must fit the current schema, not just a historical one.
+	// Only void fields may outlive their source column.
+	for _, f := range defaultSpec.Fields() {
+		if _, isVoid := f.Transform.(iceberg.VoidTransform); isVoid {
+			continue
+		}
+		if err := checkPartitionFieldFits(f, builder.CurrentSchema()); err != nil {
+			return nil, fmt.Errorf("default partition spec is not compatible with current schema: %w", err)
+		}
+	}
+	for i := range sortedSpecs {
+		sp := sortedSpecs[i]
+		for _, f := range sp.Fields() {
+			// An ID assigned here could be one that a later spec or a dropped
+			// partition field already used.
+			if f.FieldID == 0 {
+				return nil, fmt.Errorf("%w: partition field %q in spec %d has no field ID", iceberg.ErrInvalidArgument, f.Name, sp.ID())
+			}
+		}
+		if err := builder.AddPartitionSpecPreservingID(&sp); err != nil {
+			return nil, err
+		}
+	}
+	if err := builder.SetDefaultSpecID(defaultSpec.ID()); err != nil {
+		return nil, err
+	}
+	if id := cfg.lastPartitionID; id != nil && (*id < 0 || *id > *builder.lastPartitionID) {
+		if err := builder.SetLastPartitionID(*id); err != nil {
+			return nil, err
+		}
+	}
+
+	// Validate default sort order strictly against the current schema.
+	if !defaultOrder.IsUnsorted() {
+		if err := defaultOrder.CheckCompatibility(builder.CurrentSchema()); err != nil {
+			return nil, fmt.Errorf("default sort order %s is not compatible with current schema: %w", defaultOrder, err)
+		}
+	}
+	for i := range sortedOrders {
+		o := sortedOrders[i]
+		if err := builder.AddSortOrderPreservingID(&o); err != nil {
+			return nil, err
+		}
+	}
+	if err := builder.SetDefaultSortOrderID(defaultOrder.OrderID()); err != nil {
+		return nil, err
+	}
+
+	if cfg.lastSequenceNumber != nil {
+		if err := builder.SetLastSequenceNumber(*cfg.lastSequenceNumber); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.nextRowID != nil {
+		if err := builder.SetNextRowID(*cfg.nextRowID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := builder.SetLoc(location); err != nil {
+		return nil, err
+	}
+	if err := builder.SetProperties(inputProps); err != nil {
+		return nil, err
+	}
+
+	return builder.Build()
 }
