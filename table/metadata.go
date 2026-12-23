@@ -810,11 +810,14 @@ func (b *MetadataBuilder) currentSnapshotForRef(ref string) *Snapshot {
 }
 
 func (b *MetadataBuilder) AddSchema(schema *iceberg.Schema) error {
-	return b.addSchema(schema, nil)
+	return b.addSchema(schema, nil, false)
 }
 
 // AddSchemaWithLastColumnID adds schema without renumbering its field IDs and
 // advances the builder's last-column-id high-water mark to at least lastColumnID.
+// Like AddSchema, it may change the schema ID: an equal schema is reused, and an
+// ID that is not above every existing one is reassigned. Replaying the recorded
+// update does not carry lastColumnID.
 func (b *MetadataBuilder) AddSchemaWithLastColumnID(schema *iceberg.Schema, lastColumnID int) error {
 	if schema == nil {
 		return fmt.Errorf("%w: schema is nil", iceberg.ErrInvalidArgument)
@@ -827,10 +830,13 @@ func (b *MetadataBuilder) AddSchemaWithLastColumnID(schema *iceberg.Schema, last
 			iceberg.ErrInvalidArgument, lastColumnID, highest)
 	}
 
-	return b.addSchema(schema, &lastColumnID)
+	return b.addSchema(schema, &lastColumnID, false)
 }
 
-func (b *MetadataBuilder) addSchema(schema *iceberg.Schema, lastColumnID *int) error {
+// addSchema adds schema, reusing or reassigning its ID as reuseOrCreateNewSchemaID
+// does. With preserveID it instead keeps schema.ID exactly, even next to an equal
+// schema, and rejects an ID that another schema already has.
+func (b *MetadataBuilder) addSchema(schema *iceberg.Schema, lastColumnID *int, preserveID bool) error {
 	if schema == nil {
 		return fmt.Errorf("%w: schema is nil", iceberg.ErrInvalidArgument)
 	}
@@ -843,7 +849,14 @@ func (b *MetadataBuilder) addSchema(schema *iceberg.Schema, lastColumnID *int) e
 		return err
 	}
 
-	newSchemaID := b.reuseOrCreateNewSchemaID(schema)
+	newSchemaID := schema.ID
+	if !preserveID {
+		newSchemaID = b.reuseOrCreateNewSchemaID(schema)
+	} else if newSchemaID < 0 {
+		return fmt.Errorf("%w: schema ID must be non-negative: %d", iceberg.ErrInvalidArgument, newSchemaID)
+	} else if existing, err := b.GetSchemaByID(newSchemaID); err == nil && !existing.Equals(schema) {
+		return fmt.Errorf("%w: schema with id %d already exists", iceberg.ErrInvalidArgument, newSchemaID)
+	}
 	newUpdate := func(s *iceberg.Schema) Update {
 		if lastColumnID != nil {
 			return NewAddSchemaUpdateWithLastColumnID(s, *lastColumnID)
@@ -1072,6 +1085,11 @@ func (b *MetadataBuilder) AddPartitionSpecPreservingID(spec *iceberg.PartitionSp
 	if specID < 0 {
 		return fmt.Errorf("%w: partition spec id must be non-negative: %d", iceberg.ErrInvalidArgument, specID)
 	}
+	for _, f := range spec.Fields() {
+		if f.FieldID < 0 {
+			return fmt.Errorf("%w: partition field ID must be non-negative: %d", iceberg.ErrInvalidArgument, f.FieldID)
+		}
+	}
 
 	curSchema := b.CurrentSchema()
 	if curSchema == nil {
@@ -1171,35 +1189,46 @@ func (b *MetadataBuilder) canPreserveAlreadyBoundHistoricalSpec(spec *iceberg.Pa
 	if spec == nil || spec.NumFields() == 0 {
 		return false
 	}
-	seenIDs := make(map[int]struct{}, spec.NumFields())
-	seenNames := make(map[string]struct{}, spec.NumFields())
 	for _, f := range spec.Fields() {
-		if f.FieldID <= 0 || f.Name == "" || f.Transform == nil {
+		if f.FieldID <= 0 || f.Name == "" || f.Transform == nil || !b.bindsOrSourceDropped(f) {
 			return false
 		}
-		if _, dup := seenIDs[f.FieldID]; dup {
-			return false
-		}
-		if _, dup := seenNames[f.Name]; dup {
-			return false
-		}
-		if !b.bindsOrSourceDropped(f) {
-			return false
-		}
-		seenIDs[f.FieldID] = struct{}{}
-		seenNames[f.Name] = struct{}{}
 	}
 
-	return true
+	// The spec skips BindToSchema, so check the rules that reading it back from
+	// metadata applies to the fields as a whole, such as redundant fields.
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return false
+	}
+	var parsed iceberg.PartitionSpec
+
+	return json.Unmarshal(raw, &parsed) == nil
 }
 
 // bindsOrSourceDropped reports whether field is valid against a schema that has
 // all its source columns or, when no schema does, whether every source ID could
 // have been assigned to a column that was later dropped.
 func (b *MetadataBuilder) bindsOrSourceDropped(field iceberg.PartitionField) bool {
+	// A column added after this spec may have taken the field's name, which does
+	// not invalidate the spec, so bind under a name that no column has.
+	field.Name = "\x00"
+	single := iceberg.NewPartitionSpecID(0, field)
+
+	return b.fitsOrSourceDropped(field.SourceIDs, func(s *iceberg.Schema) error {
+		_, err := single.BindToSchema(s, nil, nil)
+
+		return err
+	})
+}
+
+// fitsOrSourceDropped reports whether check passes for a schema that has all of
+// sourceIDs or, when no schema does, whether every source ID could have been
+// assigned to a column that was later dropped.
+func (b *MetadataBuilder) fitsOrSourceDropped(sourceIDs []int, check func(*iceberg.Schema) error) bool {
 	sourcesFound := false
 	for _, s := range b.schemaList {
-		if slices.ContainsFunc(field.SourceIDs, func(id int) bool {
+		if slices.ContainsFunc(sourceIDs, func(id int) bool {
 			_, ok := s.FindFieldByID(id)
 
 			return !ok
@@ -1207,21 +1236,16 @@ func (b *MetadataBuilder) bindsOrSourceDropped(field iceberg.PartitionField) boo
 			continue
 		}
 		sourcesFound = true
-		single := iceberg.NewPartitionSpecID(0, field)
-		if _, err := single.BindToSchema(s, nil, nil); err == nil {
+		if check(s) == nil {
 			return true
 		}
 	}
 	if sourcesFound {
 		return false
 	}
-
-	_, isVoid := field.Transform.(iceberg.VoidTransform)
 	lastColumnID := columnIDFloor(b.lastColumnId, b.schemaList)
 
-	return !slices.ContainsFunc(field.SourceIDs, func(id int) bool {
-		return id > lastColumnID || id < 0 || (id == 0 && !isVoid)
-	})
+	return !slices.ContainsFunc(sourceIDs, func(id int) bool { return id <= 0 || id > lastColumnID })
 }
 
 // equalIgnoringUnassignedFieldIDs reports whether spec equals existing once its
@@ -1503,7 +1527,8 @@ func (b *MetadataBuilder) AddSortOrder(sortOrder *SortOrder) error {
 // AddSortOrderPreservingID adds sortOrder while preserving its exact order ID.
 // Unlike AddSortOrder, it never renumbers sortOrder.OrderID() to a sequential
 // counter and allows historical sort orders to validate against any schema
-// registered on the builder.
+// registered on the builder, or to use columns that were dropped and whose
+// schema was removed.
 //
 // Only the builder's own state keeps the preserved ID. Replaying the recorded
 // updates goes through AddSortOrder, which may renumber it.
@@ -1565,6 +1590,16 @@ func (b *MetadataBuilder) checkSortOrderCompatibleWithAnySchema(sortOrder *SortO
 		if histErr := sortOrder.CheckCompatibility(s); histErr == nil {
 			return nil
 		}
+	}
+
+	// A historical order may use columns whose schema was already removed.
+	if !slices.ContainsFunc(sortOrder.fields, func(f SortField) bool {
+		single := SortOrder{fields: []SortField{f}}
+
+		return f.Transform == nil || validateSortSourceIDs(f.SourceIDs, boundOrder) != nil ||
+			!b.fitsOrSourceDropped(f.SourceIDs, single.CheckCompatibility)
+	}) {
+		return nil
 	}
 
 	return fmt.Errorf("sort order %s is not compatible with any table schema: %w", sortOrder, err)

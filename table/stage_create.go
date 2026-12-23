@@ -431,14 +431,16 @@ func WithPreservedProperties(props iceberg.Properties) PreserveMetadataOption {
 	}
 }
 
-// WithPreservedLastColumnID sets the minimum last-column-id high-water mark.
+// WithPreservedLastColumnID sets the minimum last-column-id high-water mark. A
+// value below the highest field ID in use has no effect.
 func WithPreservedLastColumnID(id int) PreserveMetadataOption {
 	return func(cfg *preserveMetadataCfg) {
 		cfg.lastColumnID = &id
 	}
 }
 
-// WithPreservedLastPartitionID sets the minimum last-partition-id high-water mark.
+// WithPreservedLastPartitionID sets the minimum last-partition-id high-water
+// mark. A value below the highest partition field ID in use has no effect.
 func WithPreservedLastPartitionID(id int) PreserveMetadataOption {
 	return func(cfg *preserveMetadataCfg) {
 		cfg.lastPartitionID = &id
@@ -597,9 +599,6 @@ func NewMetadataPreservingIDs(
 
 	// Collect and sort all sort orders by ID.
 	defaultOrder := sortOrder
-	if defaultOrder.Fields() == nil && defaultOrder.OrderID() == 0 {
-		defaultOrder = UnsortedSortOrder
-	}
 	ordersByID := make(map[int]SortOrder, 1+len(cfg.additionalOrders))
 	for _, o := range cfg.additionalOrders {
 		if existing, dup := ordersByID[o.OrderID()]; dup && !existing.Equals(o) {
@@ -629,15 +628,17 @@ func NewMetadataPreservingIDs(
 	}
 
 	for _, s := range sortedSchemas {
-		if err := builder.AddSchema(s); err != nil {
+		if err := builder.addSchema(s, nil, true); err != nil {
 			return nil, err
 		}
 	}
 	if err := builder.SetCurrentSchemaID(sc.ID); err != nil {
 		return nil, err
 	}
-	if cfg.lastColumnID != nil {
-		if err := builder.SetLastColumnID(*cfg.lastColumnID); err != nil {
+	// The setters reject negative marks, and marks below the IDs in use, which
+	// are only a minimum here.
+	if id := cfg.lastColumnID; id != nil && (*id < 0 || *id > builder.lastColumnId) {
+		if err := builder.SetLastColumnID(*id); err != nil {
 			return nil, err
 		}
 	}
@@ -656,11 +657,9 @@ func NewMetadataPreservingIDs(
 	if err := builder.SetDefaultSpecID(defaultSpec.ID()); err != nil {
 		return nil, err
 	}
-	if cfg.lastPartitionID != nil {
-		if builder.lastPartitionID == nil || *cfg.lastPartitionID > *builder.lastPartitionID {
-			if err := builder.SetLastPartitionID(*cfg.lastPartitionID); err != nil {
-				return nil, err
-			}
+	if id := cfg.lastPartitionID; id != nil && (*id < 0 || *id > *builder.lastPartitionID) {
+		if err := builder.SetLastPartitionID(*id); err != nil {
+			return nil, err
 		}
 	}
 
