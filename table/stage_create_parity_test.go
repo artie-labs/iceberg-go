@@ -315,6 +315,13 @@ func TestStagedCreateParity_EquivalentSchemasTogether(t *testing.T) {
 		require.ErrorContains(t, table.VerifyCommittedPreservedMetadata(target, build(different)), "schema at index 0")
 	}
 
+	// Text in a default is data, even when it looks like a type name.
+	textDefault := func(text string) table.Metadata {
+		return build(schema("0", "[1,2]", "geometry", "geography", `{"type":"`+text+`"}`))
+	}
+	require.ErrorContains(t, table.VerifyCommittedPreservedMetadata(textDefault("geometry"), textDefault("geometry(OGC:CRS84)")),
+		"schema at index 0")
+
 	// Formatting these exponents in full would take minutes.
 	start := time.Now()
 	huge := build(schema("0", "[1,2]", "geometry", "geography", "1e50000000,1e-50000000"))

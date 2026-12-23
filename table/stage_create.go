@@ -1321,7 +1321,7 @@ func schemaContent(s *iceberg.Schema) (string, error) {
 		decoder.UseNumber()
 		var value any
 		if err = decoder.Decode(&value); err == nil {
-			content, err = json.Marshal(normalizeSchemaJSON(value))
+			content, err = json.Marshal(normalizeSchemaJSON(value, false))
 		}
 	}
 	if err != nil {
@@ -1331,19 +1331,21 @@ func schemaContent(s *iceberg.Schema) (string, error) {
 	return string(content), nil
 }
 
-func normalizeSchemaJSON(value any) any {
+// normalizeSchemaJSON normalizes numbers and geo type names in decoded schema
+// JSON. Strings inside a column default are data, so they are left alone.
+func normalizeSchemaJSON(value any, inDefault bool) any {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, element := range v {
-			if name, ok := element.(string); ok && slices.Contains([]string{"type", "element", "key", "value"}, key) {
+			if name, ok := element.(string); ok && !inDefault && slices.Contains([]string{"type", "element", "key", "value"}, key) {
 				v[key] = normalizeGeoTypeName(name)
 			} else {
-				v[key] = normalizeSchemaJSON(element)
+				v[key] = normalizeSchemaJSON(element, inDefault || key == "initial-default" || key == "write-default")
 			}
 		}
 	case []any:
 		for i, element := range v {
-			v[i] = normalizeSchemaJSON(element)
+			v[i] = normalizeSchemaJSON(element, inDefault)
 		}
 	case json.Number:
 		// 256 bits keeps every long distinct, unlike float64. Formatting a huge
