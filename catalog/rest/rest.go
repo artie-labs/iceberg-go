@@ -1845,13 +1845,20 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 			return nil, table.TableCommit{}, err
 		}
 
-		reqSchema, reqSpec, reqOrder = initialPhase1FromSource(cfg.SourceMetadata)
+		reqSchema, reqSpec, reqOrder, err = initialPhase1FromSource(cfg.SourceMetadata)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
 	} else if cfg.PreserveIDs {
 		if reqSchema == nil {
 			return nil, table.TableCommit{}, fmt.Errorf("%w: schema is nil", iceberg.ErrInvalidArgument)
 		}
+		// Without a requested format version the server picks one, so check
+		// against the newest. The version it picks is checked after phase 1.
+		precheckVersion := 3
 		if verStr, ok := cfg.Properties[table.PropertyFormatVersion]; ok {
-			if _, err := strconv.Atoi(verStr); err != nil {
+			var err error
+			if precheckVersion, err = strconv.Atoi(verStr); err != nil {
 				return nil, table.TableCommit{}, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, verStr)
 			}
 		}
@@ -1866,6 +1873,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 			reqOrder,
 			"iceberg-staged-precheck://"+uuid.NewString(),
 			cfg.Properties,
+			table.WithPreservedFormatVersion(precheckVersion),
 		)
 		if err != nil {
 			return nil, table.TableCommit{}, err
@@ -1921,7 +1929,9 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		return nil, table.TableCommit{}, err
 	}
 
-	var preservedMeta table.Metadata
+	// targetMeta is what the updates sent in phase 2 describe. preservedMeta is
+	// the same on top of the phase-1 metadata, which may hold more properties.
+	var targetMeta, preservedMeta table.Metadata
 	var updates []table.Update
 	switch {
 	case cfg.SourceMetadata != nil:
@@ -1929,25 +1939,18 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		if freshUUID == uuid.Nil || freshUUID == cfg.SourceMetadata.TableUUID() {
 			freshUUID = uuid.New()
 		}
-		// Check overlap against both the unfiltered phase-1 server properties
-		// (so server-assigned write.data.path / write.metadata.path cannot bypass
-		// the check) and the merged destination properties.
+		// Check the server's own properties too, since a caller's property can
+		// replace an overlapping write.data.path or write.metadata.path below.
 		if err := table.ValidateNonOverlappingLocations(
 			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
 			ret.Metadata.Location(), ret.Metadata.Properties(), true,
 		); err != nil {
 			return nil, table.TableCommit{}, err
 		}
-		mergedProps := table.FilterCompatibleProperties(ret.Metadata.Properties())
+		mergedProps := unreservedProperties(ret.Metadata)
 		maps.Copy(mergedProps, table.FilterCompatibleProperties(cfg.SourceMetadata.Properties()))
 		maps.Copy(mergedProps, cfg.Properties)
-		if err := table.ValidateNonOverlappingLocations(
-			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
-			ret.Metadata.Location(), mergedProps, true,
-		); err != nil {
-			return nil, table.TableCommit{}, err
-		}
-		targetMeta, err := table.NewStagedMetadataFromSource(
+		targetMeta, err = table.NewStagedMetadataFromSource(
 			cfg.SourceMetadata,
 			ret.Metadata.Location(),
 			table.WithPreservedTableUUID(freshUUID),
@@ -1969,13 +1972,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		if freshUUID == uuid.Nil {
 			freshUUID = uuid.New()
 		}
-		mergedProps := maps.Clone(ret.Metadata.Properties())
-		if mergedProps == nil {
-			mergedProps = iceberg.Properties{}
-		}
-		for _, reserved := range table.ReservedProperties() {
-			delete(mergedProps, reserved)
-		}
+		mergedProps := unreservedProperties(ret.Metadata)
 		formatVersion := ret.Metadata.FormatVersion()
 		for k, v := range cfg.Properties {
 			if k == table.PropertyFormatVersion {
@@ -1989,7 +1986,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 			}
 			mergedProps[k] = v
 		}
-		targetMeta, err := table.NewMetadataPreservingIDs(
+		targetMeta, err = table.NewMetadataPreservingIDs(
 			reqSchema,
 			reqSpec,
 			reqOrder,
@@ -2043,19 +2040,17 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		var meta table.Metadata
 		var metaLoc string
 		if preservedMeta != nil {
-			expectedCommitted := preservedMeta
-			if len(cfg.StagedUpdates) > 0 {
-				expectedCommitted, err = table.ApplyStagedUpdates(preservedMeta, cfg.StagedUpdates)
-				if err != nil {
-					return nil, table.TableCommit{}, err
-				}
+			expectedCommitted, err := table.ApplyStagedUpdates(targetMeta, cfg.StagedUpdates)
+			if err != nil {
+				return nil, table.TableCommit{}, err
 			}
 			meta, metaLoc, err = r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
 			if err != nil {
 				return nil, table.TableCommit{}, err
 			}
 			if err := table.VerifyCommittedPreservedMetadata(expectedCommitted, meta); err != nil {
-				return nil, table.TableCommit{}, err
+				return nil, table.TableCommit{}, fmt.Errorf("table %s was created at %s, but does not match the request: %w",
+					strings.Join(identifier, "."), metaLoc, err)
 			}
 		} else {
 			meta, metaLoc, err = r.commitStagedCreate(ctx, identifier, ret.Metadata, cfg.StagedUpdates)
@@ -2079,11 +2074,23 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 	return created, commit, err
 }
 
+// unreservedProperties returns the properties of meta that an update can set.
+func unreservedProperties(meta table.Metadata) iceberg.Properties {
+	props := iceberg.Properties{}
+	maps.Copy(props, meta.Properties())
+	for _, reserved := range table.ReservedProperties() {
+		delete(props, reserved)
+	}
+
+	return props
+}
+
 // initialPhase1FromSource selects the initial (ID-0) schema, partition spec,
 // and sort order from source for the phase-1 stage-create request so that
 // multi-schema/spec/order tables avoid colliding with a phase-1 table staged at
-// ID 0 when phase-2 updates are replayed onto the phase-1 metadata.
-func initialPhase1FromSource(source table.Metadata) (*iceberg.Schema, *iceberg.PartitionSpec, table.SortOrder) {
+// ID 0 when phase-2 updates are replayed onto the phase-1 metadata. It fails when
+// spec 0 does not fit schema 0, as no phase-1 request can then keep both IDs.
+func initialPhase1FromSource(source table.Metadata) (*iceberg.Schema, *iceberg.PartitionSpec, table.SortOrder, error) {
 	var schema0 *iceberg.Schema
 	for _, s := range source.Schemas() {
 		if s != nil && s.ID == 0 {
@@ -2110,13 +2117,12 @@ func initialPhase1FromSource(source table.Metadata) (*iceberg.Schema, *iceberg.P
 				order0 = *order1
 			}
 
-			return schema0, spec0, order0
+			return schema0, spec0, order0, nil
 		}
 	}
 
-	spec := source.PartitionSpec()
-
-	return source.CurrentSchema(), &spec, source.SortOrder()
+	return nil, nil, table.SortOrder{}, fmt.Errorf("%w: source partition spec 0 does not fit schema 0",
+		table.ErrStagedCreatePreservationUnsupported)
 }
 
 // commitStagedCreate performs the second phase of a staged table

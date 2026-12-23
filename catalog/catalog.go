@@ -508,9 +508,6 @@ func WithPreserveIDs() CreateTableOpt {
 func WithSourceMetadata(source table.Metadata) CreateTableOpt {
 	return func(cfg *CreateTableCfg) {
 		cfg.SourceMetadata = source
-		if source != nil {
-			cfg.PreserveIDs = true
-		}
 	}
 }
 
