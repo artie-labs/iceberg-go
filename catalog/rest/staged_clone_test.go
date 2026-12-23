@@ -224,6 +224,7 @@ func TestStageCreateAndCloneSnapshot_EndToEndREST(t *testing.T) {
 	assert.Equal(t, serverUUID, finalMeta.TableUUID())
 	assert.True(t, src.Schema().Equals(finalMeta.CurrentSchema()), "field ID 3 must survive REST commit without renumbering")
 	assert.Equal(t, res.ClonedSequenceNumber, finalMeta.LastSequenceNumber())
+	assert.Equal(t, "false", finalMeta.Properties()[table.GCEnabledKey])
 	require.NotNil(t, finalMeta.CurrentSnapshot())
 	require.NotNil(t, finalMeta.CurrentSnapshot().Summary)
 	assert.Equal(t, table.OpOverwrite, finalMeta.CurrentSnapshot().Summary.Operation)

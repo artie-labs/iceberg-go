@@ -855,9 +855,13 @@ func TestCloneSnapshot_V3DeletionVectorsRowLineageAndUnsupportedGuards(t *testin
 	)
 
 	// Future write on v3 clone gets non-overlapping _row_id >= cloned.Metadata().NextRowID().
+	clonedRows := readAllRowsSorted(t, cloned, table.WithRowLineage())
+	nextRowID := cloned.Metadata().NextRowID()
 	cloned = appendJSONRows(t, cloned, `[{"id": 5, "val": "five"}]`)
 	rowsWithLineage := readAllRowsSorted(t, cloned, table.WithRowLineage())
 	require.Len(t, rowsWithLineage, 4)
+	assert.Equal(t, clonedRows, rowsWithLineage[:3])
+	assert.True(t, strings.HasPrefix(rowsWithLineage[3], fmt.Sprintf("5|five|%d|", nextRowID)), rowsWithLineage[3])
 
 	// Guard 1: Cloning v3 source into v2 destination must fail explicitly with ErrCloneUnsupported.
 	v2DstMeta, err := table.NewMetadataPreservingIDs(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/v2_dst", iceberg.Properties{
@@ -959,6 +963,83 @@ func TestCloneSnapshot_CloneOfCloneSurvivesAncestorRemoval(t *testing.T) {
 	// C must still be 100% readable because it owns its own manifests & manifest list!
 	assert.NotEmpty(t, resC.WrittenManifestPaths)
 	assert.Equal(t, []string{"1|a", "3|c"}, readAllRowsSorted(t, tblC))
+}
+
+func TestCloneSnapshot_ExpiringCloneKeepsSourceFiles(t *testing.T) {
+	cat := newCloneTestCatalog(newCountingCloneIO())
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	srcMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/gc_src", iceberg.Properties{
+		table.PropertyFormatVersion: "2",
+	})
+	require.NoError(t, err)
+	src := cat.newTable(t, table.Identifier{"db", "gc_src"}, srcMeta)
+	src = appendJSONRows(t, src, `[{"id": 1}, {"id": 2}]`)
+
+	// Even a destination that explicitly enables GC must not keep it on.
+	dst := cat.stageCloneDestination(t, src, table.Identifier{"db", "gc_dst"}, "mem://warehouse/db/gc_dst",
+		table.WithPreservedProperties(iceberg.Properties{table.GCEnabledKey: "true"}))
+	txn := dst.NewTransaction()
+	res, err := txn.CloneSnapshot(t.Context(), src)
+	require.NoError(t, err)
+	dst, err = txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	// Drop the cloned file from the clone, then expire the cloned snapshot.
+	dst, err = dst.Delete(t.Context(), iceberg.AlwaysTrue{}, nil)
+	require.NoError(t, err)
+	expire := dst.NewTransaction()
+	expireErr := expire.ExpireSnapshots(table.WithExpireSnapshotIDs(*res.ClonedSnapshotID))
+	if expireErr == nil {
+		_, err = expire.Commit(t.Context())
+		require.NoError(t, err)
+	}
+
+	assert.Equal(t, []string{"1", "2"}, readAllRowsSorted(t, src))
+	assert.ErrorContains(t, expireErr, "GC is disabled")
+}
+
+func TestCloneSnapshot_V3RejectsDestinationWithOtherBranchSnapshots(t *testing.T) {
+	cat := newCloneTestCatalog(newCountingCloneIO())
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	newTable := func(name, version string) *table.Table {
+		meta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "mem://warehouse/db/"+name,
+			iceberg.Properties{table.PropertyFormatVersion: version})
+		require.NoError(t, err)
+
+		return cat.newTable(t, table.Identifier{"db", name}, meta)
+	}
+	v3Src := appendJSONRows(t, newTable("rowid_src", "3"), `[{"id": 1}]`)
+	v2Src := appendJSONRows(t, newTable("rowid_v2_src", "2"), `[{"id": 1}]`)
+	// main is empty, but another branch already uses row IDs 0 and 1.
+	dst := newTable("rowid_dst", "3")
+	other, err := dst.NewTransactionOnBranch("other")
+	require.NoError(t, err)
+	arrowSchema, err := table.SchemaToArrowSchema(sc, nil, true, false)
+	require.NoError(t, err)
+	rows := arrowTableFromJSON(t, arrowSchema, `[{"id": 10}, {"id": 11}]`)
+	defer rows.Release()
+	require.NoError(t, other.AppendTable(t.Context(), rows, 1024, nil))
+	dst, err = other.Commit(t.Context())
+	require.NoError(t, err)
+	require.Nil(t, dst.CurrentSnapshot())
+
+	_, err = dst.NewTransaction().CloneSnapshot(t.Context(), v3Src)
+	require.ErrorIs(t, err, table.ErrCloneUnsupported)
+	assert.ErrorContains(t, err, "without snapshots")
+
+	// A v2 source has no row IDs, so the destination assigns new ones.
+	txn := dst.NewTransaction()
+	_, err = txn.CloneSnapshot(t.Context(), v2Src)
+	require.NoError(t, err)
+	dst, err = txn.Commit(t.Context())
+	require.NoError(t, err)
+	got := readAllRowsSorted(t, dst, table.WithRowLineage())
+	require.Len(t, got, 1)
+	assert.True(t, strings.HasPrefix(got[0], "1|2|"), "expected row ID 2, got %s", got[0])
 }
 
 func TestCloneSnapshot_IndependentWritesOnSourceAndClone(t *testing.T) {

@@ -98,7 +98,7 @@ func WithCloneSnapshotProperties(props iceberg.Properties) CloneSnapshotOption {
 
 // WithCloneMaxEntriesPerManifest caps the number of live entries written to a
 // single destination manifest before rolling over to a new manifest.
-// Non-positive values use the default (10,000).
+// The default is 10,000; non-positive values are ignored.
 func WithCloneMaxEntriesPerManifest(n int) CloneSnapshotOption {
 	return func(cfg *cloneSnapshotCfg) {
 		if n > 0 {
@@ -108,7 +108,8 @@ func WithCloneMaxEntriesPerManifest(n int) CloneSnapshotOption {
 }
 
 // WithCloneMaxConcurrency bounds concurrent source manifest reads during
-// snapshot cloning. Non-positive values default to min(GOMAXPROCS, 8).
+// snapshot cloning. The default is min(GOMAXPROCS, 8); non-positive values are
+// ignored.
 func WithCloneMaxConcurrency(n int) CloneSnapshotOption {
 	return func(cfg *cloneSnapshotCfg) {
 		if n > 0 {
@@ -324,6 +325,17 @@ func (w *cloneManifestBatchWriter) abort() {
 // When source has no current snapshot and [WithCloneSnapshotID] is not
 // specified, CloneSnapshot is a no-op returning CloneSnapshotResult{Empty: true}.
 //
+// The clone and source share data and delete files, and neither tracks the
+// other's use of them. CloneSnapshot therefore sets [GCEnabledKey] to false on
+// the destination, so that expiring its snapshots or purging it cannot delete
+// source files; re-enable it only once the clone references no source files.
+// The source is not modified: expiring, purging or orphan-cleaning it can still
+// delete files that the clone needs.
+//
+// Cloning a v3 source requires a destination with no snapshots on any branch
+// and a next-row-id at or above every imported row ID, as staged by
+// [NewStagedMetadataFromSource].
+//
 // On error or context cancellation, CloneSnapshot removes ONLY destination-owned
 // manifest and manifest-list files written during this call and NEVER deletes
 // any shared source data, delete, or manifest files.
@@ -368,6 +380,13 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 		if srcSnap == nil {
 			return &CloneSnapshotResult{Empty: true}, nil
 		}
+	}
+
+	// Cloned v3 files keep the source's row IDs, which can repeat the IDs of
+	// rows on the destination's other branches.
+	if srcMeta.FormatVersion() >= minFormatVersionRowLineage && len(meta.snapshotList) > 0 {
+		return nil, fmt.Errorf("%w: cloning a v%d source requires a destination without snapshots, as row IDs could repeat",
+			ErrCloneUnsupported, srcMeta.FormatVersion())
 	}
 
 	if srcSnap.KeyID != nil && *srcSnap.KeyID != "" {
@@ -720,6 +739,9 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 
 	branch := cmp.Or(t.branch, MainBranch)
 	updates := []Update{
+		// The clone does not own the source's files, so expiring its snapshots
+		// or purging it must not delete them.
+		NewSetPropertiesUpdate(iceberg.Properties{GCEnabledKey: "false"}),
 		NewAddSnapshotUpdate(&snap),
 		meta.NewRetainingSnapshotRefUpdate(branch, dstSnapshotID, BranchRef),
 	}
