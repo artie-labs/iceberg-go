@@ -69,7 +69,9 @@ type DeletionCandidates struct {
 	StatisticsFiles []string
 
 	// MetadataFiles lists old table metadata file paths pruned from the
-	// metadata log during the commit.
+	// metadata log during the commit. It is set regardless of
+	// write.metadata.delete-after-commit.enabled, so a collector that honors
+	// that property must check it before deleting these files.
 	MetadataFiles []string
 }
 
@@ -107,6 +109,156 @@ func (c DeletionCandidates) snapshotFiles() []string {
 		c.ManifestListFiles,
 		c.StatisticsFiles,
 	)
+}
+
+func (c DeletionCandidates) clone() DeletionCandidates {
+	return DeletionCandidates{
+		ExpiredSnapshotIDs: slices.Clone(c.ExpiredSnapshotIDs),
+		DataFiles:          slices.Clone(c.DataFiles),
+		DeleteFiles:        slices.Clone(c.DeleteFiles),
+		ManifestFiles:      slices.Clone(c.ManifestFiles),
+		ManifestListFiles:  slices.Clone(c.ManifestListFiles),
+		StatisticsFiles:    slices.Clone(c.StatisticsFiles),
+		MetadataFiles:      slices.Clone(c.MetadataFiles),
+	}
+}
+
+// WithMetadataOnly separates logical snapshot expiration from physical file
+// removal. When set on [Transaction.ExpireSnapshots] or
+// [Transaction.ExpireSnapshotsWithContext]:
+//   - Logical snapshot and expired-ref removals commit normally via
+//     RemoveSnapshots / RemoveSnapshotRef updates.
+//   - Zero FileIO.Remove or BulkRemovableIO.DeleteFiles calls are issued for
+//     expired data files, delete files, manifests, manifest lists, statistics
+//     files, or pruned metadata files (even when
+//     write.metadata.delete-after-commit.enabled is true). A commit retry may
+//     still remove its own uncommitted manifests and manifest lists.
+//   - Expiration is permitted even when gc.enabled is false, because no
+//     physical object deletion is performed.
+//
+// Metadata pruning happens once per commit, so a single metadata-only
+// expiration, even one that expires nothing, keeps the pruned metadata files of
+// the whole transaction. Commit unrelated changes separately to keep
+// write.metadata.delete-after-commit.enabled in effect for them.
+//
+// Pair with [WithDeletionCandidateConsumer] to receive the deduplicated,
+// deterministic [DeletionCandidates] after [Transaction.Commit] succeeds.
+// Combining WithMetadataOnly with an explicit WithPostCommit(true), or with an
+// expiration in the same transaction that deletes files, returns an error
+// matching [iceberg.ErrInvalidArgument]. Expirations that use
+// WithPostCommit(false) can share the transaction.
+func WithMetadataOnly() ExpireSnapshotsOpt {
+	return func(cfg *expireSnapshotsCfg) {
+		cfg.metadataOnly = true
+	}
+}
+
+// WithDeletionCandidateConsumer registers a callback that receives the
+// deduplicated, deterministic [DeletionCandidates] computed when
+// [Transaction.Commit] completes.
+//
+// On a no-op expiration (including when a commit retry replans expiration into
+// a no-op), the consumer is invoked with an empty [DeletionCandidates], except
+// that MetadataFiles is still set if other changes in the transaction commit.
+// If the commit or candidate collection fails, the consumer is not invoked. That
+// includes [ErrCommitLanded] and unknown commit outcomes, where the expiration
+// may have landed; use orphan-file cleanup to recover those files. The consumer
+// is also not invoked for [Transaction.TableCommit].
+//
+// Every consumer in a transaction receives the combined candidates of all
+// metadata-only expirations and all expirations that registered a consumer.
+// Without [WithMetadataOnly], the commit itself may already have deleted the
+// reported files.
+//
+// The consumer runs while Commit holds the transaction's lock, so it must not
+// call methods on the same [Transaction].
+//
+// A nil consumer is ignored.
+func WithDeletionCandidateConsumer(consumer func(DeletionCandidates)) ExpireSnapshotsOpt {
+	if consumer == nil {
+		return func(*expireSnapshotsCfg) {}
+	}
+
+	return func(cfg *expireSnapshotsCfg) {
+		cfg.candidateConsumers = append(cfg.candidateConsumers, consumer)
+	}
+}
+
+// postCommitRemoveSnapshots coordinates post-commit candidate collection,
+// consumer delivery, and (when enabled) physical file deletion for all
+// removeSnapshotsUpdate operations that landed in a commit.
+func postCommitRemoveSnapshots(
+	ctx context.Context,
+	preTable, postTable *Table,
+	prunedMetadata []string,
+	consumers []func(DeletionCandidates),
+	removals ...*removeSnapshotsUpdate,
+) error {
+	var cleanupRemovals []*removeSnapshotsUpdate
+	var candidateRemovals []*removeSnapshotsUpdate
+
+	for _, u := range removals {
+		if u.postCommit && !u.metadataOnly {
+			cleanupRemovals = append(cleanupRemovals, u)
+		}
+		if len(consumers) > 0 && (u.metadataOnly || u.collectCandidates) {
+			candidateRemovals = append(candidateRemovals, u)
+		}
+	}
+
+	wantCleanup := len(cleanupRemovals) > 0 && postTable != nil && IsGCEnabled(postTable.Properties())
+	wantCandidates := len(consumers) > 0
+
+	if !wantCleanup && !wantCandidates {
+		return nil
+	}
+
+	// Fast path: no physical cleanup needed and no expired snapshot removals to
+	// inspect (e.g. replay turned expiration into a no-op).
+	if !wantCleanup && (len(candidateRemovals) == 0 || postTable == nil) {
+		candidates := DeletionCandidates{
+			MetadataFiles: dedupeAndSortStrings(prunedMetadata),
+		}
+		for _, consumer := range consumers {
+			consumer(candidates.clone())
+		}
+
+		return nil
+	}
+
+	prefs, err := preTable.FS(ctx)
+	if err != nil {
+		return err
+	}
+
+	var (
+		candidates            DeletionCandidates
+		reportErr, cleanupErr error
+	)
+	if wantCandidates {
+		candidates, reportErr = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, prunedMetadata, candidateRemovals...)
+	}
+
+	// The commit has landed, so clean up before running consumers and even when
+	// reporting fails. Otherwise the expired files are orphaned.
+	if wantCleanup {
+		cleanup, err := candidates, reportErr
+		if !wantCandidates || !slices.Equal(cleanupRemovals, candidateRemovals) {
+			cleanup, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, nil, cleanupRemovals...)
+			cleanupErr = err
+		}
+		if err == nil {
+			cleanupErr = deleteCandidateFiles(ctx, prefs, cleanup)
+		}
+	}
+
+	if reportErr == nil {
+		for _, consumer := range consumers {
+			consumer(candidates.clone())
+		}
+	}
+
+	return errors.Join(reportErr, cleanupErr)
 }
 
 // collectDeletionCandidatesWithIO computes the deduplicated, deterministic
@@ -294,6 +446,45 @@ func deleteCandidateFiles(ctx context.Context, prefs io.IO, candidates DeletionC
 	}
 
 	return res
+}
+
+// prunedMetadataFiles returns the deduplicated, sorted metadata file paths that
+// were present in baseMeta's metadata log and removed from newMeta's metadata
+// log (excluding newLoc itself).
+func prunedMetadataFiles(baseMeta, newMeta Metadata, newLoc string) []string {
+	if baseMeta == nil || newMeta == nil {
+		return nil
+	}
+
+	live := make(map[string]struct{})
+	if newLoc != "" {
+		live[newLoc] = struct{}{}
+	}
+	for entry := range newMeta.PreviousFiles() {
+		if entry.MetadataFile != "" {
+			live[entry.MetadataFile] = struct{}{}
+		}
+	}
+
+	seen := make(map[string]struct{})
+	var pruned []string
+	for entry := range baseMeta.PreviousFiles() {
+		path := entry.MetadataFile
+		if path == "" {
+			continue
+		}
+		if _, ok := live[path]; ok {
+			continue
+		}
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		pruned = append(pruned, path)
+	}
+	slices.Sort(pruned)
+
+	return pruned
 }
 
 func sortedInt64Keys(m map[int64]struct{}) []int64 {

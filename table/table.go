@@ -694,6 +694,15 @@ type commitOpts struct {
 	mayHaveLanded bool
 
 	replay *stagedReplay
+
+	// skipDeleteOldMetadata suppresses post-commit deletion of pruned metadata
+	// files under write.metadata.delete-after-commit.enabled. Set for
+	// metadata-only snapshot expirations so zero FileIO.Remove calls are issued.
+	skipDeleteOldMetadata bool
+
+	// onPrunedMetadataFiles, when non-nil, receives the deduplicated, sorted
+	// metadata file paths pruned from the metadata log by the landed commit.
+	onPrunedMetadataFiles func([]string)
 }
 
 type commitOption func(*commitOpts)
@@ -732,6 +741,14 @@ func withCommitMayHaveLanded(mayHaveLanded bool) commitOption {
 
 func withCommitReplay(replay *stagedReplay) commitOption {
 	return func(o *commitOpts) { o.replay = replay }
+}
+
+func withCommitSkipDeleteOldMetadata() commitOption {
+	return func(o *commitOpts) { o.skipDeleteOldMetadata = true }
+}
+
+func withCommitOnPrunedMetadataFiles(fn func([]string)) commitOption {
+	return func(o *commitOpts) { o.onPrunedMetadataFiles = fn }
 }
 
 func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requirement, opts ...commitOption) (*Table, error) {
@@ -1092,7 +1109,12 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		return nil, err
 	}
 
-	deleteOldMetadata(fs, t.metadata, newMeta)
+	if co.onPrunedMetadataFiles != nil {
+		co.onPrunedMetadataFiles(prunedMetadataFiles(current, newMeta, newLoc))
+	}
+	if !co.skipDeleteOldMetadata {
+		deleteOldMetadata(fs, current, newMeta, newLoc)
+	}
 
 	// Emit a commit report on success. Prefer the just-committed branch head
 	// over the table's current snapshot so commits to a non-default branch
@@ -1447,32 +1469,20 @@ func (t Table) SnapshotAsOf(timestampMs int64) *Snapshot {
 	return nil
 }
 
-func getFiles(it iter.Seq[MetadataLogEntry]) iter.Seq[string] {
-	return func(yield func(string) bool) {
-		next, stop := iter.Pull(it)
-		defer stop()
-		for {
-			entry, ok := next()
-			if !ok {
-				return
-			}
-			if !yield(entry.MetadataFile) {
-				return
-			}
-		}
-	}
-}
-
-func deleteOldMetadata(fs icebergio.IO, baseMeta, newMeta Metadata) {
+// deleteOldMetadata removes metadata files pruned from the metadata log after
+// a commit when write.metadata.delete-after-commit.enabled is true.
+//
+// Following the Iceberg specification and Java implementation, this path is
+// gated by write.metadata.delete-after-commit.enabled rather than gc.enabled
+// because metadata JSON files are table-private. Metadata-only snapshot
+// expirations suppress this call via commitOpts.skipDeleteOldMetadata so zero
+// FileIO.Remove calls are issued regardless of table properties.
+func deleteOldMetadata(fs icebergio.IO, baseMeta, newMeta Metadata, newLoc string) {
 	deleteAfterCommit := newMeta.Properties().GetBool(MetadataDeleteAfterCommitEnabledKey,
 		MetadataDeleteAfterCommitEnabledDefault)
 
 	if deleteAfterCommit {
-		removedPrevious := slices.Collect(getFiles(baseMeta.PreviousFiles()))
-		currentMetadata := slices.Collect(getFiles(newMeta.PreviousFiles()))
-		toRemove := internal.Difference(removedPrevious, currentMetadata)
-
-		for _, file := range toRemove {
+		for _, file := range prunedMetadataFiles(baseMeta, newMeta, newLoc) {
 			// deleteOldMetadata is best-effort cleanup with no caller context.
 			if err := fs.Remove(context.Background(), file); err != nil {
 				// Log the error instead of raising it when deleting old metadata files, as an external entity like a compactor may have already deleted them
