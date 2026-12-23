@@ -19,6 +19,7 @@ package table_test
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -881,4 +882,130 @@ func TestMergeBranchEmptyNetDeltaIsNoOp(t *testing.T) {
 	committed, err := tx.Commit(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, mainBefore, committed.CurrentSnapshot().SnapshotID)
+}
+
+func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
+	t.Run("merge then compact on target then re-merge fails closed without duplicating rows", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+		sourceHead := tbl.SnapshotByName(branchPlanningRef).SnapshotID
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
+
+		// First merge succeeds and records source-snapshot-id even if caller attempts to spoof it.
+		tx := tbl.NewTransaction()
+		_, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, iceberg.Properties{
+			"source-snapshot-id": "999999",
+			"wap.id":             "caller-wap",
+		})
+		require.NoError(t, err)
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, table.MainBranch))
+		require.NotNil(t, tbl.CurrentSnapshot().Summary)
+		assert.Equal(t, strconv.FormatInt(sourceHead, 10), tbl.CurrentSnapshot().Summary.Properties["source-snapshot-id"])
+		assert.NotContains(t, tbl.CurrentSnapshot().Summary.Properties, "wap.id")
+
+		// Compact main so the merged source file F is replaced by a fresh compacted file H.
+		tasks, err := tbl.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 3)
+		ct := tbl.NewTransaction()
+		rdr := idRecordReader(t, tbl, 1, 2, 3)
+		require.NoError(t, ct.Overwrite(t.Context(), rdr, nil))
+		rdr.Release()
+		tbl, err = ct.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, table.MainBranch))
+
+		// Re-merging source (unchanged or after source advances) must fail closed, never duplicating row 2.
+		mainBefore := tbl.CurrentSnapshot().SnapshotID
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already merged")
+		assert.Equal(t, mainBefore, tbl.CurrentSnapshot().SnapshotID)
+
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 4)
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already merged")
+		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, table.MainBranch))
+	})
+
+	t.Run("merge then delete merged file on target then re-merge fails closed without resurrecting rows", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
+
+		tx := tbl.NewTransaction()
+		_, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, table.MainBranch))
+
+		// Delete row 2 on main so F is no longer live on target.
+		dt := tbl.NewTransaction()
+		require.NoError(t, dt.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+		tbl, err = dt.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 3}, idsOnRef(t, tbl, table.MainBranch))
+
+		// Re-merging must fail closed instead of resurrecting deleted row 2.
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already merged")
+		assert.ElementsMatch(t, []int64{1, 3}, idsOnRef(t, tbl, table.MainBranch))
+	})
+
+	t.Run("cherry-pick then delete on target then merge branch fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+		pickedID := tbl.SnapshotByName(branchPlanningRef).SnapshotID
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
+
+		// Cherry-pick the source snapshot onto main, then delete its row on main.
+		cp := tbl.NewTransaction()
+		require.NoError(t, cp.CherryPickSnapshot(t.Context(), pickedID, nil))
+		tbl, err := cp.Commit(t.Context())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, table.MainBranch))
+
+		dt := tbl.NewTransaction()
+		require.NoError(t, dt.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+		tbl, err = dt.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Advance source and attempt MergeBranch: must fail closed via cherry-pick source-snapshot-id marker.
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 4)
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already merged or cherry-picked")
+		assert.ElementsMatch(t, []int64{1, 3}, idsOnRef(t, tbl, table.MainBranch))
+	})
+
+	t.Run("reverse merge after compaction on source fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
+
+		// Merge feature -> main.
+		tx := tbl.NewTransaction()
+		_, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.NoError(t, err)
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Delete row 2 on feature, then try merging main -> feature.
+		dt, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+		require.NoError(t, err)
+		require.NoError(t, dt.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+		tbl, err = dt.Commit(t.Context())
+		require.NoError(t, err)
+
+		rtx, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+		require.NoError(t, err)
+		_, err = rtx.MergeBranch(t.Context(), branchPlanningRef, table.MainBranch, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "already merged")
+	})
 }
