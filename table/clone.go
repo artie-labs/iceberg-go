@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"runtime"
 	"sync/atomic"
 
 	"github.com/artie-labs/iceberg-go"
@@ -52,6 +53,20 @@ type cloneSnapshotCfg struct {
 // CloneSnapshotOption customizes zero-copy snapshot cloning via
 // [Transaction.CloneSnapshot].
 type CloneSnapshotOption func(*cloneSnapshotCfg)
+
+func newCloneSnapshotCfg(opts []CloneSnapshotOption) cloneSnapshotCfg {
+	cfg := cloneSnapshotCfg{
+		maxEntriesPerManifest: defaultCloneMaxEntriesPerManifest,
+		maxConcurrency:        min(runtime.GOMAXPROCS(0), defaultCloneMaxConcurrency),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	return cfg
+}
 
 // WithCloneSnapshotID pins the exact source snapshot ID to clone.
 // When omitted, the source table's current snapshot is cloned, or the clone
@@ -137,12 +152,6 @@ type CloneSnapshotResult struct {
 	ManifestListPath string
 }
 
-type cloneGroupKey struct {
-	content  iceberg.ManifestContent
-	specID   int
-	schemaID int
-}
-
 type cloneLiveEntry struct {
 	content iceberg.ManifestContent
 	specID  int
@@ -152,6 +161,11 @@ type cloneLiveEntry struct {
 	file    iceberg.DataFile
 }
 
+// cloneManifestBatchWriter writes cloned entries that share a content type,
+// partition spec and schema into destination manifests of at most maxEntries
+// entries each. Call flush after the last add. After any error, call abort and
+// remove every path passed to recordPath, since those files may be incomplete.
+// It is not safe for concurrent use.
 type cloneManifestBatchWriter struct {
 	ctx             context.Context
 	dstVersion      int
