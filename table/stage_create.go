@@ -938,8 +938,12 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 // Standard REST updates do NOT carry high-water marks above present fields
 // (last-column-id above highest schema field ID, last-partition-id above
 // highest partition field ID, non-zero last-sequence-number, or v3
-// next-row-id) nor non-sequential schema/spec/sort-order IDs. Callers targeting
-// a REST catalog should validate parity via [ValidateStagedCreateRESTPreservation]
+// next-row-id) nor non-sequential schema/spec/sort-order IDs. Nor can they
+// recreate equal schemas, specs, or sort orders under different IDs, since
+// a server may reuse the first match, or a spec or sort order whose source column is
+// in no remaining schema. The updates are still returned for such metadata, but
+// replaying them fails or gives different IDs, so callers targeting a REST
+// catalog must validate parity via [ValidateStagedCreateRESTPreservation]
 // and [VerifyStagedCreateRESTParity].
 func StagedCreateUpdatesFromMetadata(meta Metadata) []Update {
 	if meta == nil {
@@ -1088,8 +1092,13 @@ func findCompatibleSchemaIDForSortOrder(order SortOrder, activeSchemaID int, sch
 // spec, and sort-order references to the last-added IDs emitted in wire order
 // by [StagedCreateUpdatesFromMetadata] (i.e. the highest schema, spec, and
 // sort-order IDs in base), ensuring local staged metadata and REST commit
-// replay agree even when the current/default ID is not the highest ID.
+// replay agree even when the current/default ID is not the highest ID. The
+// updates are applied as decoded from JSON, so anything they do not serialize is
+// ignored, as it would be by a server.
 func ApplyStagedUpdates(base Metadata, stagedUpdates []Update) (Metadata, error) {
+	if base == nil {
+		return nil, fmt.Errorf("%w: base metadata is nil", iceberg.ErrInvalidArgument)
+	}
 	if len(stagedUpdates) == 0 {
 		return base, nil
 	}
