@@ -87,12 +87,8 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 			return snapshot
 		}
 		ancestors, complete := AncestorsOfChecked(head.SnapshotID, lookup)
-		applied, err := collectAppliedSnapshots(ancestors, lookup, ErrInvalidOperation)
-		if err != nil {
+		if _, err := checkDisjointApplied(ancestors, []Snapshot{*source}, lookup, ErrInvalidOperation, t.branch, strconv.FormatInt(snapshotID, 10)); err != nil {
 			return err
-		}
-		if _, already := applied[snapshotID]; already {
-			return fmt.Errorf("%w: snapshot %d has already been applied to target branch %q", ErrInvalidOperation, snapshotID, t.branch)
 		}
 		for _, ancestor := range ancestors {
 			if wapID != "" && ancestor.Summary != nil &&
@@ -148,6 +144,9 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 	props := make(iceberg.Properties, len(snapshotProps)+2)
 	maps.Copy(props, snapshotProps)
 	props["source-snapshot-id"] = strconv.FormatInt(snapshotID, 10)
+	if err := setCherryPickAppliedProp(props, source, meta); err != nil {
+		return err
+	}
 	// The cherry-picked snapshot is published, not staged. Never carry a
 	// caller-supplied WAP ID into its summary: a later publish could
 	// mistake it for an unpublished staged snapshot.
