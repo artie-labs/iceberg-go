@@ -18,11 +18,13 @@
 package table
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"path"
 	"path/filepath"
 	"slices"
@@ -1210,6 +1212,17 @@ func VerifyStagedCreateRESTParity(phase1Base, target Metadata, phase2Updates []U
 	if err != nil {
 		return nil, err
 	}
+	// Schema reuse during the replay is stricter than a server's: it depends on
+	// the order of identifier field IDs. Start from the replayed form of schemas
+	// that phase 1 already created with the same content.
+	for i, s := range bldr.schemaList {
+		for _, replayed := range replayFromEmpty.Schemas() {
+			if schemasEqualForParity(replayed, s) {
+				bldr.schemaList[i] = replayed
+			}
+		}
+	}
+	bldr.schemaIndex = buildSchemaIndex(bldr.schemaList)
 	replayOnBase, err := replayWireUpdates(bldr, encoded)
 	if err != nil {
 		return nil, fmt.Errorf("%w: replaying updates onto phase-1 staged metadata failed: %w",
@@ -1218,6 +1231,9 @@ func VerifyStagedCreateRESTParity(phase1Base, target Metadata, phase2Updates []U
 	if err := assertPreservedMetadataParity(target, replayOnBase, false); err != nil {
 		return nil, fmt.Errorf("%w: phase-1 staged metadata parity mismatch: %w",
 			ErrStagedCreatePreservationUnsupported, err)
+	}
+	if err := rejectTableState(replayOnBase); err != nil {
+		return nil, fmt.Errorf("phase-1 staged metadata: %w", err)
 	}
 
 	return replayOnBase, nil
@@ -1293,14 +1309,29 @@ func replayWireUpdates(bldr *MetadataBuilder, encodedUpdates []byte) (Metadata, 
 	return bldr.Build()
 }
 
-// schemaContent returns the JSON form of s without its ID and with its
-// identifier field IDs sorted, since they are a set. Comparing JSON treats a
+// withoutIDAndIdentifierOrder returns s with ID 0 and its identifier field IDs
+// sorted, since they are a set.
+func withoutIDAndIdentifierOrder(s *iceberg.Schema) *iceberg.Schema {
+	identifiers := s.IdentifierFieldIDs()
+	slices.Sort(identifiers)
+
+	return iceberg.NewSchemaWithIdentifiers(0, identifiers, s.Fields()...)
+}
+
+// schemaContent returns a JSON form of s that ignores its ID, the order of its
+// identifier field IDs, and how numbers are written. Comparing JSON treats a
 // default set in Go, such as int32(5), as equal to the same default after
 // decoding, float64(5).
 func schemaContent(s *iceberg.Schema) (string, error) {
-	identifiers := s.IdentifierFieldIDs()
-	slices.Sort(identifiers)
-	content, err := json.Marshal(iceberg.NewSchemaWithIdentifiers(0, identifiers, s.Fields()...))
+	content, err := json.Marshal(withoutIDAndIdentifierOrder(s))
+	if err == nil {
+		decoder := json.NewDecoder(bytes.NewReader(content))
+		decoder.UseNumber()
+		var value any
+		if err = decoder.Decode(&value); err == nil {
+			content, err = json.Marshal(normalizeNumbers(value))
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("%w: encoding schema %d failed: %w", ErrStagedCreatePreservationUnsupported, s.ID, err)
 	}
@@ -1308,9 +1339,36 @@ func schemaContent(s *iceberg.Schema) (string, error) {
 	return string(content), nil
 }
 
+// normalizeNumbers rewrites the numbers in a decoded JSON value so that equal
+// numbers, such as 5 and 5.0, have the same text.
+func normalizeNumbers(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, element := range v {
+			v[key] = normalizeNumbers(element)
+		}
+	case []any:
+		for i, element := range v {
+			v[i] = normalizeNumbers(element)
+		}
+	case json.Number:
+		// 256 bits keeps every long distinct, unlike float64.
+		if f, _, err := big.ParseFloat(v.String(), 10, 256, big.ToNearestEven); err == nil && !f.IsInf() {
+			return json.Number(f.Text('g', -1))
+		}
+	}
+
+	return value
+}
+
 func schemasEqualForParity(a, b *iceberg.Schema) bool {
 	if a.ID != b.ID {
 		return false
+	}
+	// Equals knows types with several JSON forms, such as geometry with an
+	// explicit default CRS.
+	if withoutIDAndIdentifierOrder(a).Equals(withoutIDAndIdentifierOrder(b)) {
+		return true
 	}
 	aContent, errA := schemaContent(a)
 	bContent, errB := schemaContent(b)
@@ -1413,7 +1471,8 @@ func assertPreservedMetadataParity(want, got Metadata, exactProps bool) error {
 	} else {
 		for k, v := range wantProps {
 			if gotV, ok := gotProps[k]; !ok || gotV != v {
-				return fmt.Errorf("table property %q mismatch: want %q, got %q", k, v, gotV)
+				// Leave out the values, which may be credentials.
+				return fmt.Errorf("table property %q mismatch", k)
 			}
 		}
 	}

@@ -19,6 +19,7 @@ package table_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,4 +197,77 @@ func TestVerifyCommittedPreservedMetadata_SchemasAndIDs(t *testing.T) {
 		table.WithPreservedAdditionalSchemas(schema(0, []int{1, 2}, decimal(1420))))
 	require.NoError(t, err)
 	require.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(merged), "schemas 0 and 1 are equal")
+}
+
+func TestVerifyStagedCreateRESTParity_Phase1Base(t *testing.T) {
+	build := func(uuid byte, identifiers ...int) table.Metadata {
+		spec := preservedSpec(0)
+		meta, err := table.NewMetadataPreservingIDs(iceberg.NewSchemaWithIdentifiers(0, identifiers,
+			iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int32, Required: true, InitialDefault: int32(5)},
+			iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		), &spec, table.UnsortedSortOrder, preservedLoc, nil,
+			table.WithPreservedFormatVersion(3), table.WithPreservedTableUUID([16]byte{uuid}))
+		require.NoError(t, err)
+
+		return meta
+	}
+	target := build(1, 1, 2)
+	updates := table.StagedCreateUpdatesFromMetadata(target)
+
+	// A server may return the identifier field IDs in another order.
+	base := reparse(t, build(1, 2, 1))
+	verified, err := table.VerifyStagedCreateRESTParity(base, target, updates)
+	require.NoError(t, err)
+	assert.Len(t, verified.Schemas(), 1)
+	assert.Equal(t, []int{2, 1}, base.CurrentSchema().IdentifierFieldIDs(), "the base must not change")
+
+	builder, err := table.MetadataBuilderFromBase(base, "")
+	require.NoError(t, err)
+	require.NoError(t, builder.SetStatistics(table.StatisticsFile{SnapshotID: 1, StatisticsPath: "s3://b/stats"}))
+	withState, err := builder.Build()
+	require.NoError(t, err)
+	_, err = table.VerifyStagedCreateRESTParity(withState, target, updates)
+	require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+	require.ErrorContains(t, err, "phase-1 staged metadata: ")
+	require.ErrorContains(t, err, "1 statistics files")
+}
+
+func TestVerifyCommittedPreservedMetadata_EquivalentForms(t *testing.T) {
+	build := func(props iceberg.Properties) string {
+		spec := preservedSpec(0)
+		meta, err := table.NewMetadataPreservingIDs(iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "shape", Type: iceberg.GeometryType{}},
+			iceberg.NestedField{
+				ID: 2, Name: "counts", Type: iceberg.NewListType(3, iceberg.PrimitiveTypes.Float64, false),
+				WriteDefault: []any{json.Number("5"), json.Number("9007199254740993")},
+			},
+		), &spec, table.UnsortedSortOrder, preservedLoc, props,
+			table.WithPreservedFormatVersion(3), table.WithPreservedTableUUID([16]byte{1}))
+		require.NoError(t, err)
+		raw, err := json.Marshal(meta)
+		require.NoError(t, err)
+
+		return string(raw)
+	}
+	parse := func(raw string, replacements ...string) table.Metadata {
+		for i := 0; i < len(replacements); i += 2 {
+			require.Contains(t, raw, replacements[i])
+			raw = strings.ReplaceAll(raw, replacements[i], replacements[i+1])
+		}
+		meta, err := table.ParseMetadataBytes([]byte(raw))
+		require.NoError(t, err)
+
+		return meta
+	}
+	raw := build(nil)
+	target := parse(raw)
+
+	require.NoError(t, table.VerifyCommittedPreservedMetadata(target, parse(raw, "[5,", "[5.0,")))
+	require.NoError(t, table.VerifyCommittedPreservedMetadata(target, parse(raw, `"geometry"`, `"geometry(OGC:CRS84)"`)))
+	require.ErrorContains(t, table.VerifyCommittedPreservedMetadata(target, parse(raw, "9007199254740993", "9007199254740992")),
+		"schema at index 0")
+
+	err := table.VerifyCommittedPreservedMetadata(parse(build(iceberg.Properties{"app.key": "hidden-value"})), target)
+	require.ErrorContains(t, err, `"app.key"`)
+	assert.NotContains(t, err.Error(), "hidden-value")
 }
