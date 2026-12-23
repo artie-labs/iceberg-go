@@ -18,10 +18,13 @@
 package table
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"path"
 	"path/filepath"
 	"slices"
@@ -33,6 +36,17 @@ import (
 	"github.com/artie-labs/iceberg-go/internal/schemes"
 	"github.com/google/uuid"
 )
+
+// ErrStagedCreatePreservationUnsupported is returned when requested metadata
+// preservation cannot be faithfully committed through standard Iceberg REST
+// CommitTable updates on top of the phase-1 staged table — for example, when
+// the target metadata requires high-water marks above the highest present
+// column/partition field ID, non-zero last-sequence-number or v3 next-row-id,
+// non-sequential schema/spec/sort-order IDs, or when phase-1 server renumbering
+// collides with the requested IDs. Such tables require catalog-side metadata
+// creation (such as [NewStagedMetadataFromSource]) rather than standard
+// two-phase REST updates.
+var ErrStagedCreatePreservationUnsupported = errors.New("staged create preservation unsupported by standard REST updates")
 
 // incompatiblePropertyExactKeys lists lowercase table property keys that must
 // never be copied from a source table to a cloned or staged destination table.
@@ -940,11 +954,11 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 // highest partition field ID, non-zero last-sequence-number, or v3
 // next-row-id) nor non-sequential schema/spec/sort-order IDs. Nor can they
 // recreate equal schemas, specs, or sort orders under different IDs, since
-// a server may reuse the first match, or a spec or sort order whose source column is
-// in no remaining schema. The updates are still returned for such metadata, but
-// replaying them fails or gives different IDs, so callers targeting a REST
-// catalog must validate parity via [ValidateStagedCreateRESTPreservation]
-// and [VerifyStagedCreateRESTParity].
+// a server may reuse the first match, or a spec or sort order whose source
+// columns are not all in one remaining schema. The updates are still returned
+// for such metadata, but replaying them fails or gives different IDs, so callers
+// targeting a REST catalog must validate parity via
+// [ValidateStagedCreateRESTPreservation] and [VerifyStagedCreateRESTParity].
 func StagedCreateUpdatesFromMetadata(meta Metadata) []Update {
 	if meta == nil {
 		return nil
@@ -1040,6 +1054,455 @@ func StagedCreateUpdatesFromMetadata(meta Metadata) []Update {
 	}
 
 	return updates
+}
+
+// ValidateStagedCreateRESTPreservation validates that target can be faithfully
+// materialized through standard Iceberg REST CommitTable updates without losing
+// high-water marks or renumbering schema, partition spec, or sort order IDs.
+//
+// It returns [ErrStagedCreatePreservationUnsupported] if target requires:
+//   - last-column-id strictly greater than the highest field ID across schemas
+//     (deprecated add-schema.last-column-id is ignored by standard REST servers),
+//   - last-partition-id strictly greater than the highest partition field ID
+//     across specs (or above PartitionDataIDStart-1 for unpartitioned tables),
+//   - non-zero last-sequence-number (v2+) or non-zero next-row-id (v3+),
+//   - non-sequential schema IDs (not 0..N-1), partition spec IDs (not 0..M-1),
+//     or sort order IDs (unsorted != 0 or sorted not 1..K),
+//   - equal schemas, partition specs, or sort orders under different IDs,
+//   - snapshots, refs, or statistics, or
+//   - anything else that replaying [StagedCreateUpdatesFromMetadata] onto empty
+//     metadata does not reproduce, such as a partition spec or sort order whose
+//     source columns are not all in one schema.
+func ValidateStagedCreateRESTPreservation(target Metadata) error {
+	if target == nil {
+		return fmt.Errorf("%w: target metadata is nil", iceberg.ErrInvalidArgument)
+	}
+
+	if err := rejectTableState(target); err != nil {
+		return err
+	}
+
+	schemas := target.Schemas()
+	slices.SortFunc(schemas, func(a, b *iceberg.Schema) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	maxFieldID := 0
+	schemaIDs := make(map[string]int, len(schemas))
+	for i, s := range schemas {
+		if s.ID != i {
+			return fmt.Errorf("%w: non-sequential schema ID %d (expected %d) cannot be preserved via standard REST add-schema updates",
+				ErrStagedCreatePreservationUnsupported, s.ID, i)
+		}
+		content, err := schemaContent(s)
+		if err != nil {
+			return err
+		}
+		if earlier, ok := schemaIDs[content]; ok {
+			return fmt.Errorf("%w: schemas %d and %d are equal, so a server may merge them",
+				ErrStagedCreatePreservationUnsupported, earlier, s.ID)
+		}
+		schemaIDs[content] = s.ID
+		maxFieldID = max(maxFieldID, s.HighestFieldID())
+	}
+	if target.LastColumnID() > maxFieldID {
+		return fmt.Errorf("%w: last-column-id %d exceeds highest schema field ID %d (deprecated add-schema.last-column-id is ignored by standard REST servers)",
+			ErrStagedCreatePreservationUnsupported, target.LastColumnID(), maxFieldID)
+	}
+
+	specs := target.PartitionSpecs()
+	slices.SortFunc(specs, func(a, b iceberg.PartitionSpec) int {
+		return cmp.Compare(a.ID(), b.ID())
+	})
+	maxPartFieldID := iceberg.PartitionDataIDStart - 1
+	for i, sp := range specs {
+		if sp.ID() != i {
+			return fmt.Errorf("%w: non-sequential partition spec ID %d (expected %d) cannot be preserved via standard REST add-spec updates",
+				ErrStagedCreatePreservationUnsupported, sp.ID(), i)
+		}
+		// The replay below keeps such specs apart because it also compares IDs, but
+		// a server may match on the fields alone.
+		for _, earlier := range specs[:i] {
+			if sp.CompatibleWith(&earlier) {
+				return fmt.Errorf("%w: partition specs %d and %d have the same fields, so a server may merge them",
+					ErrStagedCreatePreservationUnsupported, earlier.ID(), sp.ID())
+			}
+		}
+		maxPartFieldID = max(maxPartFieldID, sp.LastAssignedFieldID())
+	}
+	if lastPartID := target.LastPartitionSpecID(); lastPartID != nil && *lastPartID > maxPartFieldID {
+		return fmt.Errorf("%w: last-partition-id %d exceeds highest partition field ID %d across specs",
+			ErrStagedCreatePreservationUnsupported, *lastPartID, maxPartFieldID)
+	}
+
+	orders := target.SortOrders()
+	slices.SortFunc(orders, func(a, b SortOrder) int {
+		return cmp.Compare(a.OrderID(), b.OrderID())
+	})
+	nextSortedID := UnsortedSortOrderID + 1
+	for _, o := range orders {
+		if o.IsUnsorted() {
+			if o.OrderID() != UnsortedSortOrderID {
+				return fmt.Errorf("%w: unsorted sort order ID %d must be %d",
+					ErrStagedCreatePreservationUnsupported, o.OrderID(), UnsortedSortOrderID)
+			}
+
+			continue
+		}
+		if o.OrderID() != nextSortedID {
+			return fmt.Errorf("%w: non-sequential sort order ID %d (expected %d) cannot be preserved via standard REST add-sort-order updates",
+				ErrStagedCreatePreservationUnsupported, o.OrderID(), nextSortedID)
+		}
+		nextSortedID++
+	}
+
+	if target.FormatVersion() >= 2 && target.LastSequenceNumber() > 0 {
+		return fmt.Errorf("%w: non-zero last-sequence-number %d cannot be preserved via standard REST staged-create updates",
+			ErrStagedCreatePreservationUnsupported, target.LastSequenceNumber())
+	}
+	if target.FormatVersion() >= minFormatVersionRowLineage && target.NextRowID() > 0 {
+		return fmt.Errorf("%w: non-zero next-row-id %d cannot be preserved via standard REST staged-create updates",
+			ErrStagedCreatePreservationUnsupported, target.NextRowID())
+	}
+
+	encoded, err := json.Marshal(StagedCreateUpdatesFromMetadata(target))
+	if err != nil {
+		return fmt.Errorf("%w: encoding staged-create updates failed: %w", ErrStagedCreatePreservationUnsupported, err)
+	}
+	_, err = verifyReplayFromEmpty(target, encoded)
+
+	return err
+}
+
+// VerifyStagedCreateRESTParity validates target against standard REST update
+// constraints and replays the JSON-encoded phase2Updates using standard
+// (non-preserving) Iceberg update semantics on BOTH phase1Base (when non-nil,
+// modeling servers that apply assert-create commits onto the phase-1 staged
+// table) and an empty metadata builder (modeling servers that build from empty
+// on assert-create).
+//
+// If any schema (ID, field IDs, nested structure, defaults, identifiers),
+// partition spec (ID, field IDs, source IDs, transforms), sort order (ID,
+// fields), current/default ID, format version, UUID, location, encryption key,
+// high-water mark, or target property differs from target, it fails closed with
+// [ErrStagedCreatePreservationUnsupported]. On success it returns the metadata
+// replayed onto phase1Base, or onto empty metadata when phase1Base is nil.
+//
+// phase2Updates must only recreate target: adding snapshots, refs, or
+// statistics in the same commit is rejected.
+func VerifyStagedCreateRESTParity(phase1Base, target Metadata, phase2Updates []Update) (Metadata, error) {
+	if err := ValidateStagedCreateRESTPreservation(target); err != nil {
+		return nil, err
+	}
+
+	encoded, err := json.Marshal(phase2Updates)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encoding phase-2 updates failed: %w", ErrStagedCreatePreservationUnsupported, err)
+	}
+
+	replayFromEmpty, err := verifyReplayFromEmpty(target, encoded)
+	if err != nil {
+		return nil, err
+	}
+
+	if phase1Base == nil {
+		return replayFromEmpty, nil
+	}
+
+	bldr, err := MetadataBuilderFromBase(phase1Base, "")
+	if err != nil {
+		return nil, err
+	}
+	// Schema reuse during the replay is stricter than a server's: it depends on
+	// the order of identifier field IDs. Start from the replayed form of schemas
+	// that phase 1 already created with the same content.
+	for i, s := range bldr.schemaList {
+		for _, replayed := range replayFromEmpty.Schemas() {
+			if schemasEqualForParity(replayed, s) {
+				bldr.schemaList[i] = replayed
+			}
+		}
+	}
+	bldr.schemaIndex = buildSchemaIndex(bldr.schemaList)
+	replayOnBase, err := replayWireUpdates(bldr, encoded)
+	if err != nil {
+		return nil, fmt.Errorf("%w: replaying updates onto phase-1 staged metadata failed: %w",
+			ErrStagedCreatePreservationUnsupported, err)
+	}
+	if err := assertPreservedMetadataParity(target, replayOnBase, false); err != nil {
+		return nil, fmt.Errorf("%w: phase-1 staged metadata parity mismatch: %w",
+			ErrStagedCreatePreservationUnsupported, err)
+	}
+	if err := rejectTableState(replayOnBase); err != nil {
+		return nil, fmt.Errorf("phase-1 staged metadata: %w", err)
+	}
+
+	return replayOnBase, nil
+}
+
+// VerifyCommittedPreservedMetadata verifies that the table metadata returned by
+// a catalog after phase-2 commit matches the expected preserved target metadata
+// across format version, UUID, location, schemas (IDs and field IDs), partition
+// specs, sort orders, high-water marks, encryption keys, and properties.
+// committed may have extra properties; snapshots and refs are not compared.
+// Callers that commit the staged-create updates themselves should call this on
+// the server's response to detect a catalog that silently renumbered IDs.
+func VerifyCommittedPreservedMetadata(expected, committed Metadata) error {
+	if expected == nil || committed == nil {
+		return fmt.Errorf("%w: expected and committed metadata are required", ErrStagedCreatePreservationUnsupported)
+	}
+	if err := assertPreservedMetadataParity(expected, committed, false); err != nil {
+		return fmt.Errorf("%w: committed metadata parity mismatch: %w",
+			ErrStagedCreatePreservationUnsupported, err)
+	}
+
+	return nil
+}
+
+func verifyReplayFromEmpty(target Metadata, encodedUpdates []byte) (Metadata, error) {
+	bldr, err := NewMetadataBuilder(1)
+	if err != nil {
+		return nil, err
+	}
+	replayed, err := replayWireUpdates(bldr, encodedUpdates)
+	if err != nil {
+		return nil, fmt.Errorf("%w: replaying updates from empty metadata failed: %w",
+			ErrStagedCreatePreservationUnsupported, err)
+	}
+	if err := assertPreservedMetadataParity(target, replayed, true); err != nil {
+		return nil, fmt.Errorf("%w: empty-base replay mismatch: %w",
+			ErrStagedCreatePreservationUnsupported, err)
+	}
+	if err := rejectTableState(replayed); err != nil {
+		return nil, err
+	}
+
+	return replayed, nil
+}
+
+// rejectTableState fails if meta has state beyond the table definition, which
+// staged-create updates do not carry.
+func rejectTableState(meta Metadata) error {
+	refs := 0
+	for range meta.Refs() {
+		refs++
+	}
+	stats := len(slices.Collect(meta.Statistics())) + len(slices.Collect(meta.PartitionStatistics()))
+	if snapshots := len(meta.Snapshots()); snapshots+refs+stats > 0 {
+		return fmt.Errorf("%w: %d snapshots, %d refs, and %d statistics files cannot be part of a staged create",
+			ErrStagedCreatePreservationUnsupported, snapshots, refs, stats)
+	}
+
+	return nil
+}
+
+func replayWireUpdates(bldr *MetadataBuilder, encodedUpdates []byte) (Metadata, error) {
+	var decoded Updates
+	if err := json.Unmarshal(encodedUpdates, &decoded); err != nil {
+		return nil, err
+	}
+	for _, u := range decoded {
+		if err := u.Apply(bldr); err != nil {
+			return nil, err
+		}
+	}
+
+	return bldr.Build()
+}
+
+// schemaContent returns a JSON form of s that is the same for equivalent
+// schemas: it ignores the ID, the order of identifier field IDs, how numbers in
+// defaults are written, and explicit geometry and geography type defaults.
+func schemaContent(s *iceberg.Schema) (string, error) {
+	identifiers := s.IdentifierFieldIDs()
+	slices.Sort(identifiers)
+	content, err := json.Marshal(iceberg.NewSchemaWithIdentifiers(0, identifiers, s.Fields()...))
+	if err == nil {
+		decoder := json.NewDecoder(bytes.NewReader(content))
+		decoder.UseNumber()
+		var value any
+		if err = decoder.Decode(&value); err == nil {
+			content, err = json.Marshal(normalizeSchemaJSON(value, false))
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: encoding schema %d failed: %w", ErrStagedCreatePreservationUnsupported, s.ID, err)
+	}
+
+	return string(content), nil
+}
+
+// normalizeSchemaJSON normalizes numbers and geo type names in decoded schema
+// JSON. Strings inside a column default are data, so they are left alone.
+func normalizeSchemaJSON(value any, inDefault bool) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, element := range v {
+			if name, ok := element.(string); ok && !inDefault && slices.Contains([]string{"type", "element", "key", "value"}, key) {
+				v[key] = normalizeGeoTypeName(name)
+			} else {
+				v[key] = normalizeSchemaJSON(element, inDefault || key == "initial-default" || key == "write-default")
+			}
+		}
+	case []any:
+		for i, element := range v {
+			v[i] = normalizeSchemaJSON(element, inDefault)
+		}
+	case json.Number:
+		// 256 bits keeps every long distinct, unlike float64. Formatting a huge
+		// exponent takes seconds, so keep the text of numbers beyond any double.
+		f, _, err := big.ParseFloat(v.String(), 10, 256, big.ToNearestEven)
+		if err == nil && !f.IsInf() && max(f.MantExp(nil), -f.MantExp(nil)) <= 2048 {
+			return json.Number(f.Text('g', -1))
+		}
+	}
+
+	return value
+}
+
+// normalizeGeoTypeName removes the default algorithm and CRS from the name of a
+// geometry or geography type, such as "geography(OGC:CRS84, spherical)".
+func normalizeGeoTypeName(name string) string {
+	if strings.HasPrefix(name, "geography(") {
+		name = strings.Replace(name, ", spherical)", ")", 1)
+	}
+	switch name {
+	case "geometry(" + iceberg.DefaultGeoCRS + ")":
+		return "geometry"
+	case "geography(" + iceberg.DefaultGeoCRS + ")":
+		return "geography"
+	}
+
+	return name
+}
+
+func schemasEqualForParity(a, b *iceberg.Schema) bool {
+	if a.ID != b.ID {
+		return false
+	}
+	aContent, errA := schemaContent(a)
+	bContent, errB := schemaContent(b)
+
+	return errA == nil && errB == nil && aContent == bContent
+}
+
+func assertPreservedMetadataParity(want, got Metadata, exactProps bool) error {
+	if want.FormatVersion() != got.FormatVersion() {
+		return fmt.Errorf("format-version mismatch: want %d, got %d", want.FormatVersion(), got.FormatVersion())
+	}
+	if want.TableUUID() != got.TableUUID() {
+		return fmt.Errorf("table-uuid mismatch: want %s, got %s", want.TableUUID(), got.TableUUID())
+	}
+	if want.Location() != got.Location() {
+		return fmt.Errorf("location mismatch: want %q, got %q", want.Location(), got.Location())
+	}
+
+	// Schemas parity (exact set, IDs, field IDs, nested types, identifiers, defaults, current ID).
+	wantSchemas := want.Schemas()
+	gotSchemas := got.Schemas()
+	if len(wantSchemas) != len(gotSchemas) {
+		return fmt.Errorf("schema count mismatch: want %d, got %d (fields renumbered or equal schemas merged)",
+			len(wantSchemas), len(gotSchemas))
+	}
+	slices.SortFunc(wantSchemas, func(a, b *iceberg.Schema) int { return cmp.Compare(a.ID, b.ID) })
+	slices.SortFunc(gotSchemas, func(a, b *iceberg.Schema) int { return cmp.Compare(a.ID, b.ID) })
+	for i := range wantSchemas {
+		if !schemasEqualForParity(wantSchemas[i], gotSchemas[i]) {
+			return fmt.Errorf("schema at index %d mismatch: want ID %d, got ID %d",
+				i, wantSchemas[i].ID, gotSchemas[i].ID)
+		}
+	}
+	if want.CurrentSchema().ID != got.CurrentSchema().ID {
+		return fmt.Errorf("current-schema-id mismatch: want %d, got %d", want.CurrentSchema().ID, got.CurrentSchema().ID)
+	}
+
+	// Partition specs parity (exact set, spec IDs, field IDs, source IDs, transforms, default spec ID).
+	wantSpecs := want.PartitionSpecs()
+	gotSpecs := got.PartitionSpecs()
+	if len(wantSpecs) != len(gotSpecs) {
+		return fmt.Errorf("partition spec count mismatch: want %d, got %d", len(wantSpecs), len(gotSpecs))
+	}
+	slices.SortFunc(wantSpecs, func(a, b iceberg.PartitionSpec) int { return cmp.Compare(a.ID(), b.ID()) })
+	slices.SortFunc(gotSpecs, func(a, b iceberg.PartitionSpec) int { return cmp.Compare(a.ID(), b.ID()) })
+	for i := range wantSpecs {
+		if !wantSpecs[i].Equals(gotSpecs[i]) {
+			return fmt.Errorf("partition spec at index %d mismatch: want %s, got %s",
+				i, wantSpecs[i].String(), gotSpecs[i].String())
+		}
+	}
+	if want.DefaultPartitionSpec() != got.DefaultPartitionSpec() {
+		return fmt.Errorf("default-spec-id mismatch: want %d, got %d",
+			want.DefaultPartitionSpec(), got.DefaultPartitionSpec())
+	}
+
+	// Sort orders parity (exact set, order IDs, fields, default sort order ID).
+	wantOrders := want.SortOrders()
+	gotOrders := got.SortOrders()
+	if len(wantOrders) != len(gotOrders) {
+		return fmt.Errorf("sort order count mismatch: want %d, got %d", len(wantOrders), len(gotOrders))
+	}
+	slices.SortFunc(wantOrders, func(a, b SortOrder) int { return cmp.Compare(a.OrderID(), b.OrderID()) })
+	slices.SortFunc(gotOrders, func(a, b SortOrder) int { return cmp.Compare(a.OrderID(), b.OrderID()) })
+	for i := range wantOrders {
+		if !wantOrders[i].Equals(gotOrders[i]) {
+			return fmt.Errorf("sort order at index %d mismatch: want ID %d, got ID %d",
+				i, wantOrders[i].OrderID(), gotOrders[i].OrderID())
+		}
+	}
+	if want.DefaultSortOrder() != got.DefaultSortOrder() {
+		return fmt.Errorf("default-sort-order-id mismatch: want %d, got %d",
+			want.DefaultSortOrder(), got.DefaultSortOrder())
+	}
+
+	// High-water marks parity.
+	if want.LastColumnID() != got.LastColumnID() {
+		return fmt.Errorf("last-column-id mismatch: want %d, got %d", want.LastColumnID(), got.LastColumnID())
+	}
+	wantLP := partitionFieldIDFloor(want.LastPartitionSpecID(), want.PartitionSpecs())
+	gotLP := partitionFieldIDFloor(got.LastPartitionSpecID(), got.PartitionSpecs())
+	if wantLP != gotLP {
+		return fmt.Errorf("last-partition-id mismatch: want %d, got %d", wantLP, gotLP)
+	}
+	if want.LastSequenceNumber() != got.LastSequenceNumber() {
+		return fmt.Errorf("last-sequence-number mismatch: want %d, got %d",
+			want.LastSequenceNumber(), got.LastSequenceNumber())
+	}
+	if want.NextRowID() != got.NextRowID() {
+		return fmt.Errorf("next-row-id mismatch: want %d, got %d", want.NextRowID(), got.NextRowID())
+	}
+
+	// Properties parity.
+	wantProps := want.Properties()
+	gotProps := got.Properties()
+	if exactProps {
+		if !maps.Equal(wantProps, gotProps) {
+			return errors.New("table properties mismatch")
+		}
+	} else {
+		for k, v := range wantProps {
+			if gotV, ok := gotProps[k]; !ok || gotV != v {
+				// Leave out the values, which may be credentials.
+				return fmt.Errorf("table property %q mismatch", k)
+			}
+		}
+	}
+
+	// v3 Encryption keys parity.
+	if want.FormatVersion() >= 3 {
+		wantKeys := slices.Collect(want.EncryptionKeys())
+		gotKeys := slices.Collect(got.EncryptionKeys())
+		if len(wantKeys) != len(gotKeys) {
+			return fmt.Errorf("encryption key count mismatch: want %d, got %d", len(wantKeys), len(gotKeys))
+		}
+		slices.SortFunc(wantKeys, func(a, b EncryptionKey) int { return cmp.Compare(a.KeyID, b.KeyID) })
+		slices.SortFunc(gotKeys, func(a, b EncryptionKey) int { return cmp.Compare(a.KeyID, b.KeyID) })
+		for i := range wantKeys {
+			if !wantKeys[i].Equals(gotKeys[i]) {
+				return fmt.Errorf("encryption key %q mismatch", wantKeys[i].KeyID)
+			}
+		}
+	}
+
+	return nil
 }
 
 func findCompatibleSchemaIDForSpec(spec iceberg.PartitionSpec, activeSchemaID int, schemas []*iceberg.Schema) (int, bool) {
