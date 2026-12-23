@@ -271,3 +271,53 @@ func TestVerifyCommittedPreservedMetadata_EquivalentForms(t *testing.T) {
 	require.ErrorContains(t, err, `"app.key"`)
 	assert.NotContains(t, err.Error(), "hidden-value")
 }
+
+func TestStagedCreateParity_EquivalentSchemasTogether(t *testing.T) {
+	parseSchema := func(raw string) *iceberg.Schema {
+		var schema iceberg.Schema
+		require.NoError(t, json.Unmarshal([]byte(raw), &schema))
+
+		return &schema
+	}
+	schema := func(id, identifiers, geometry, geography, number string) *iceberg.Schema {
+		return parseSchema(`{"type":"struct","schema-id":` + id + `,"identifier-field-ids":` + identifiers + `,"fields":[
+			{"id":1,"name":"a","type":"int","required":true},
+			{"id":2,"name":"b","type":"int","required":true},
+			{"id":3,"name":"shape","type":"` + geometry + `","required":false},
+			{"id":4,"name":"areas","type":{"type":"list","element-id":5,"element":"` + geography + `","element-required":false},"required":false},
+			{"id":6,"name":"counts","type":{"type":"list","element-id":7,"element":"double","element-required":false},"required":false,
+			 "write-default":[` + number + `]}]}`)
+	}
+	build := func(current *iceberg.Schema, others ...*iceberg.Schema) table.Metadata {
+		spec := preservedSpec(0)
+		meta, err := table.NewMetadataPreservingIDs(current, &spec, table.UnsortedSortOrder, preservedLoc, nil,
+			table.WithPreservedFormatVersion(3), table.WithPreservedTableUUID([16]byte{1}),
+			table.WithPreservedAdditionalSchemas(others...))
+		require.NoError(t, err)
+
+		return meta
+	}
+	short := schema("0", "[1,2]", "geometry", "geography", "5")
+	target := build(short)
+
+	// All the differences at once, in committed metadata and in two schemas.
+	require.NoError(t, table.VerifyCommittedPreservedMetadata(target,
+		build(schema("0", "[2,1]", "geometry(OGC:CRS84)", "geography(OGC:CRS84, spherical)", "5.0"))))
+	require.ErrorContains(t, table.ValidateStagedCreateRESTPreservation(
+		build(schema("1", "[2,1]", "geometry(OGC:CRS84)", "geography(OGC:CRS84, spherical)", "5.0"), short)),
+		"schemas 0 and 1 are equal")
+
+	for _, different := range []*iceberg.Schema{
+		schema("0", "[1,2]", "geometry(EPSG:4326)", "geography", "5"),
+		schema("0", "[1,2]", "geometry", "geography(OGC:CRS84, karney)", "5"),
+		schema("0", "[1,2]", "geometry", "geography", "6"),
+	} {
+		require.ErrorContains(t, table.VerifyCommittedPreservedMetadata(target, build(different)), "schema at index 0")
+	}
+
+	// Formatting these exponents in full would take minutes.
+	start := time.Now()
+	huge := build(schema("0", "[1,2]", "geometry", "geography", "1e50000000,1e-50000000"))
+	require.NoError(t, table.ValidateStagedCreateRESTPreservation(huge))
+	assert.Less(t, time.Since(start), 5*time.Second)
+}

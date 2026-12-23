@@ -1309,27 +1309,19 @@ func replayWireUpdates(bldr *MetadataBuilder, encodedUpdates []byte) (Metadata, 
 	return bldr.Build()
 }
 
-// withoutIDAndIdentifierOrder returns s with ID 0 and its identifier field IDs
-// sorted, since they are a set.
-func withoutIDAndIdentifierOrder(s *iceberg.Schema) *iceberg.Schema {
+// schemaContent returns a JSON form of s that is the same for equivalent
+// schemas: it ignores the ID, the order of identifier field IDs, how numbers in
+// defaults are written, and explicit geometry and geography type defaults.
+func schemaContent(s *iceberg.Schema) (string, error) {
 	identifiers := s.IdentifierFieldIDs()
 	slices.Sort(identifiers)
-
-	return iceberg.NewSchemaWithIdentifiers(0, identifiers, s.Fields()...)
-}
-
-// schemaContent returns a JSON form of s that ignores its ID, the order of its
-// identifier field IDs, and how numbers are written. Comparing JSON treats a
-// default set in Go, such as int32(5), as equal to the same default after
-// decoding, float64(5).
-func schemaContent(s *iceberg.Schema) (string, error) {
-	content, err := json.Marshal(withoutIDAndIdentifierOrder(s))
+	content, err := json.Marshal(iceberg.NewSchemaWithIdentifiers(0, identifiers, s.Fields()...))
 	if err == nil {
 		decoder := json.NewDecoder(bytes.NewReader(content))
 		decoder.UseNumber()
 		var value any
 		if err = decoder.Decode(&value); err == nil {
-			content, err = json.Marshal(normalizeNumbers(value))
+			content, err = json.Marshal(normalizeSchemaJSON(value))
 		}
 	}
 	if err != nil {
@@ -1339,21 +1331,25 @@ func schemaContent(s *iceberg.Schema) (string, error) {
 	return string(content), nil
 }
 
-// normalizeNumbers rewrites the numbers in a decoded JSON value so that equal
-// numbers, such as 5 and 5.0, have the same text.
-func normalizeNumbers(value any) any {
+func normalizeSchemaJSON(value any) any {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, element := range v {
-			v[key] = normalizeNumbers(element)
+			if name, ok := element.(string); ok && slices.Contains([]string{"type", "element", "key", "value"}, key) {
+				v[key] = normalizeGeoTypeName(name)
+			} else {
+				v[key] = normalizeSchemaJSON(element)
+			}
 		}
 	case []any:
 		for i, element := range v {
-			v[i] = normalizeNumbers(element)
+			v[i] = normalizeSchemaJSON(element)
 		}
 	case json.Number:
-		// 256 bits keeps every long distinct, unlike float64.
-		if f, _, err := big.ParseFloat(v.String(), 10, 256, big.ToNearestEven); err == nil && !f.IsInf() {
+		// 256 bits keeps every long distinct, unlike float64. Formatting a huge
+		// exponent takes seconds, so keep the text of numbers beyond any double.
+		f, _, err := big.ParseFloat(v.String(), 10, 256, big.ToNearestEven)
+		if err == nil && !f.IsInf() && max(f.MantExp(nil), -f.MantExp(nil)) <= 2048 {
 			return json.Number(f.Text('g', -1))
 		}
 	}
@@ -1361,14 +1357,25 @@ func normalizeNumbers(value any) any {
 	return value
 }
 
+// normalizeGeoTypeName removes the default algorithm and CRS from the name of a
+// geometry or geography type, such as "geography(OGC:CRS84, spherical)".
+func normalizeGeoTypeName(name string) string {
+	if strings.HasPrefix(name, "geography(") {
+		name = strings.Replace(name, ", spherical)", ")", 1)
+	}
+	switch name {
+	case "geometry(" + iceberg.DefaultGeoCRS + ")":
+		return "geometry"
+	case "geography(" + iceberg.DefaultGeoCRS + ")":
+		return "geography"
+	}
+
+	return name
+}
+
 func schemasEqualForParity(a, b *iceberg.Schema) bool {
 	if a.ID != b.ID {
 		return false
-	}
-	// Equals knows types with several JSON forms, such as geometry with an
-	// explicit default CRS.
-	if withoutIDAndIdentifierOrder(a).Equals(withoutIDAndIdentifierOrder(b)) {
-		return true
 	}
 	aContent, errA := schemaContent(a)
 	bContent, errB := schemaContent(b)
