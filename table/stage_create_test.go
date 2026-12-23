@@ -232,7 +232,7 @@ func TestNewStagedMetadataFromSource_FormatVersionsEvolvedSpecsAndProps(t *testi
 			// Spec 0: for v1 sequential IDs starting at 1000; for v2/v3 evolved spec on dropped col 3.
 			var spec0, spec1 iceberg.PartitionSpec
 			if formatVersion == 1 {
-				// v1 keeps current schema (no defaults on v1? wait: check if defaults allowed in v1).
+				// Column defaults need v3, and v1 needs sequential partition field IDs.
 				v1Schema := iceberg.NewSchemaWithIdentifiers(0, []int{1},
 					iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 					iceberg.NestedField{ID: 5, Name: "event_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
