@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,6 +93,7 @@ var incompatiblePropertyPrefixes = []string{
 	"oss.",
 	"client.",
 	"rest.",
+	"signer.",
 	"oauth2.",
 	"header.",
 	"glue.",
@@ -129,6 +131,7 @@ var credentialKeyTerms = []string{
 	"password",
 	"passwd",
 	"passphrase",
+	"pwd",
 	"credential",
 	"token",
 	"accesskey",
@@ -137,6 +140,8 @@ var credentialKeyTerms = []string{
 	"sharedkey",
 	"apikey",
 	"connectionstring",
+	"jsonkey",
+	"azuresas",
 }
 
 var propertyKeySeparators = strings.NewReplacer(".", "", "-", "", "_", "")
@@ -166,7 +171,12 @@ func IsCompatibleTableProperty(key string) bool {
 			return false
 		}
 	}
-	compact := propertyKeySeparators.Replace(lower)
+	setting := lower
+	if strings.HasPrefix(lower, "write.") {
+		// Per-column settings end in a column name, which may be "password".
+		setting, _, _ = strings.Cut(lower, ".column.")
+	}
+	compact := propertyKeySeparators.Replace(setting)
 	for _, term := range credentialKeyTerms {
 		if strings.Contains(compact, term) {
 			return false
@@ -208,30 +218,33 @@ var locationPropertyKeys = []string{
 }
 
 // overlapLocation is a storage location normalized for overlap detection.
+// Local locations have no scheme or authority.
 type overlapLocation struct {
+	scheme, authority string
 	// resolved has ".", ".." and repeated slashes resolved, as file systems do.
 	resolved string
-	// literal keeps them, as object stores treat keys as opaque strings. It
-	// equals resolved for local paths.
+	// literal is the path's other possible reading: object stores treat keys as
+	// opaque strings, and a local //host/share may be a Windows network path.
 	literal string
 }
 
 func (l overlapLocation) isEmpty() bool { return l.resolved == "" }
 
 func (l overlapLocation) overlaps(other overlapLocation) bool {
+	// An empty authority, as in hdfs:///db, means a configured default that may
+	// be the other location's authority.
+	if l.scheme != other.scheme ||
+		(l.authority != other.authority && l.authority != "" && other.authority != "") {
+		return false
+	}
+
 	return pathsOverlap(l.resolved, other.resolved) || pathsOverlap(l.literal, other.literal)
 }
 
 func pathsOverlap(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if a == b {
-		return true
-	}
+	a, b = strings.TrimRight(a, "/")+"/", strings.TrimRight(b, "/")+"/"
 
-	return strings.HasPrefix(b, strings.TrimRight(a, "/")+"/") ||
-		strings.HasPrefix(a, strings.TrimRight(b, "/")+"/")
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
 
 // normalizeLocationForOverlap maps spellings of the same storage location to
@@ -267,11 +280,12 @@ func normalizeLocationForOverlap(raw string) overlapLocation {
 		rest = strings.TrimPrefix(rest, "//")
 	}
 	authority, key, _ := strings.Cut(rest, "/")
-	root := backend + "://" + normalizeAuthority(backend, authority)
 
 	return overlapLocation{
-		resolved: strings.TrimRight(root+path.Clean("/"+key), "/"),
-		literal:  strings.TrimRight(root+"/"+key, "/"),
+		scheme:    backend,
+		authority: normalizeAuthority(backend, authority),
+		resolved:  path.Clean("/" + key),
+		literal:   "/" + key,
 	}
 }
 
@@ -300,24 +314,46 @@ func fileURILocalPath(uri, rest string) string {
 	}
 	host := parsed.Host()
 	if host != "" && !strings.EqualFold(host, "localhost") && !fileuri.IsWindowsDriveHost(host) {
-		return "//" + strings.ToLower(host) + parsed.LocalPath(false)
+		return `\\` + host + parsed.LocalPath(false)
 	}
 
 	return parsed.LocalPath(true)
 }
 
-// normalizeLocalLocation cleans a local path. Windows drive paths are
-// recognized on every host and compared case-insensitively.
+// normalizeLocalLocation makes a local path absolute and cleans it. Windows
+// drive and network paths are recognized on every host and compared
+// case-insensitively.
 func normalizeLocalLocation(p string) overlapLocation {
+	if p == "" {
+		return overlapLocation{}
+	}
 	if fileuri.IsWindowsDriveURIPath(p) {
 		p = p[1:]
 	}
-	if fileuri.HasWindowsDrivePrefix(p) {
-		p = strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	isNetwork := strings.HasPrefix(p, `\\`)
+	if !isNetwork && !strings.HasPrefix(p, "/") && !fileuri.HasWindowsDrivePrefix(p) {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
 	}
-	clean := path.Clean(p)
 
-	return overlapLocation{resolved: clean, literal: clean}
+	windows := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	if fileuri.HasWindowsDrivePrefix(p) {
+		// Clean below the drive, so that ".." cannot remove it.
+		clean := windows[:2] + path.Clean("/"+windows[2:])
+
+		return overlapLocation{resolved: clean, literal: clean}
+	}
+	loc := overlapLocation{resolved: path.Clean(p)}
+	loc.literal = loc.resolved
+	if strings.HasPrefix(windows, "//") {
+		loc.literal = "/" + path.Clean(windows[1:])
+		if isNetwork {
+			loc.resolved = loc.literal
+		}
+	}
+
+	return loc
 }
 
 // ValidateNonOverlappingLocation ensures that sourceLocation and destLocation

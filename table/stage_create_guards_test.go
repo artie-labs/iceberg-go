@@ -19,6 +19,7 @@ package table_test
 
 import (
 	"maps"
+	"os"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
@@ -33,6 +34,7 @@ func TestFilterCompatibleProperties(t *testing.T) {
 		table.ParquetCompressionKey: "zstd",
 		"encryption.key-id":         "k1",
 		"team":                      "data",
+		table.MetricsModeColumnConfPrefix + ".password": "none",
 	}
 	in := maps.Clone(kept)
 	for _, k := range []string{
@@ -46,6 +48,8 @@ func TestFilterCompatibleProperties(t *testing.T) {
 		"spark.hadoop.fs.s3a.secret.key", "spark.hadoop.fs.s3a.endpoint",
 		"spark.sql.catalog.prod.uri", "my.fs.s3a.access.key", "my.fs.azure.account.key.acct",
 		"custom.db_password", "custom.clientSecret", "custom.session-token", "custom.api_key",
+		"my.fs.azure.sas.container.acct", "my.gcs.jsonkey", "custom.pwd",
+		"signer.uri", "signer.endpoint",
 	} {
 		in[k] = "x"
 	}
@@ -73,6 +77,14 @@ func TestValidateNonOverlappingLocation_Spellings(t *testing.T) {
 		{"windows drive", `C:\Warehouse\t`, "file:///c:/warehouse/t/sub"},
 		{"windows drive host", "file://C:/wh/t", "file:C:/wh/t"},
 		{"windows drive root", "C:/", "file:///C:/wh"},
+		{"windows drive parent of root", "C:/../wh/t", "C:/wh/t/sub"},
+		{"windows drive back to root", `C:\x\..`, "C:/wh"},
+		{"windows network path", `\\srv\share\t`, `\\SRV\share\t\sub`},
+		{"windows network file URI", "file://srv/share/t", `\\srv\share\t`},
+		{"slash network path", "//srv/share/t", `\\srv\share\t`},
+		{"repeated leading slash", "//tmp/t", "/tmp/t"},
+		{"relative current directory", ".", "wh/t"},
+		{"default namenode", "hdfs:///db/t", "hdfs://nn/db/t"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.ErrorIs(t, table.ValidateNonOverlappingLocation(tc.src, tc.dst), iceberg.ErrInvalidArgument)
@@ -90,6 +102,9 @@ func TestValidateNonOverlappingLocation_Spellings(t *testing.T) {
 		{"other drive", "C:/wh/t", "D:/wh/t"},
 		{"colon in local path", "/tmp/a:b", "/tmp/a"},
 		{"file host", "file://server/share/t", "/share/t"},
+		{"other file host", "file://server/share/t", "file://other/share/t"},
+		{"other namenode", "hdfs://nn1/db/t", "hdfs://nn2/db/t"},
+		{"windows network share and local path", `\\srv\share\t`, "/srv/share/t"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.NoError(t, table.ValidateNonOverlappingLocation(tc.src, tc.dst))
@@ -98,9 +113,16 @@ func TestValidateNonOverlappingLocation_Spellings(t *testing.T) {
 	}
 }
 
+func TestValidateNonOverlappingLocation_RelativeAndAbsolute(t *testing.T) {
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	assert.ErrorIs(t, table.ValidateNonOverlappingLocation(wd+"/wh/t", "wh/t/sub"), iceberg.ErrInvalidArgument)
+	assert.NoError(t, table.ValidateNonOverlappingLocation(wd+"/wh/t", "wh/u"))
+}
+
 func TestValidateNonOverlappingLocations_EmptyAndPathProperties(t *testing.T) {
 	const src, dst = "s3://b/src", "s3://b/dst"
-	for _, empty := range []string{"", "  "} {
+	for _, empty := range []string{"", "  ", "file://"} {
 		assert.ErrorContains(t, table.ValidateNonOverlappingLocation(empty, dst), "source location")
 		assert.ErrorContains(t, table.ValidateNonOverlappingLocation(src, empty), "destination location")
 		// The destination may be chosen later, but its path properties still count.
