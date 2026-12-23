@@ -159,6 +159,7 @@ func TestRejectUnsupportedCreateOpts(t *testing.T) {
 	srcMeta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://bucket/src", nil)
 	require.NoError(t, err)
 	assert.ErrorIs(t, RejectUnsupportedCreateOpts(catalog.WithSourceMetadata(srcMeta)), iceberg.ErrNotImplemented)
+	assert.NoError(t, RejectUnsupportedCreateOpts(catalog.WithSourceMetadata(srcMeta), catalog.WithSourceMetadata(nil)))
 
 	_, err = CreateStagedTable(
 		t.Context(),

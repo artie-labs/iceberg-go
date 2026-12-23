@@ -161,19 +161,23 @@ func TestReadLiveSourceEntriesFormatAndSequenceResolution(t *testing.T) {
 		assert.Equal(t, int64(0), got[0].dataSeq)
 	})
 
-	t.Run("v2 entry with unresolved data sequence number fails closed with ErrInvalidMetadata", func(t *testing.T) {
+	t.Run("existing entry without a sequence number is not given the manifest's", func(t *testing.T) {
 		memFS := iceio.NewMemFS()
 		snapID := int64(104)
 
+		// v1 manifests hold no sequence numbers, so this entry has none to read.
 		df := mustBuildTestDataFile(t, iceberg.EntryContentData, "mem://src/data/unset-seq.parquet", iceberg.ParquetFile, nil)
-		mf := writeTestCloneManifest(t, memFS, "mem://src/metadata/m-unset-seq.avro", 2, iceberg.ManifestContentData, spec, schema, snapID, -1, []iceberg.ManifestEntry{
-			iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, df),
+		v1 := writeTestCloneManifest(t, memFS, "mem://src/metadata/m-unset-seq.avro", 1, iceberg.ManifestContentData, spec, schema, snapID, 0, []iceberg.ManifestEntry{
+			iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &snapID, nil, nil, df),
 		})
+		mf := iceberg.NewManifestBuilder(2, v1.FilePath(), v1.Length(), int32(spec.ID()), snapID).
+			Content(iceberg.ManifestContentData).
+			SequenceNumber(9, 9).
+			Build()
 
 		_, err := readLiveSourceEntries(ctx, memFS, mf, 2)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrInvalidMetadata)
-		assert.Contains(t, err.Error(), "unresolved data sequence number")
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "unresolved data sequence number")
 	})
 
 	t.Run("canceled context stops manifest entry reading", func(t *testing.T) {
@@ -367,6 +371,22 @@ func TestResolveCloneEntrySchema(t *testing.T) {
 
 		_, err = resolveCloneEntrySchema(mb, nil, nil, partSpec)
 		require.ErrorIs(t, err, ErrInvalidMetadata)
+	})
+
+	t.Run("schema without a partition source column is rejected", func(t *testing.T) {
+		missingSpec := iceberg.NewPartitionSpec(
+			iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "extra", Transform: iceberg.IdentityTransform{}},
+		)
+		_, err := resolveCloneEntrySchema(mb, s0, s2SameTypes, missingSpec)
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		assert.ErrorContains(t, err, "schema 0 lacks a source column of partition spec 0")
+
+		_, err = resolveCloneEntrySchema(mb, nil, s0, missingSpec)
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+	})
+
+	t.Run("resolveSchemaForPartitionSpec reads the builder's schemas", func(t *testing.T) {
+		assert.Equal(t, s0.ID, resolveSchemaForPartitionSpec(mb, partSpec).ID)
 	})
 
 	t.Run("missing manifest schema ID with nil fallbackSchema fails closed without panic", func(t *testing.T) {

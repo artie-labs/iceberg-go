@@ -19,6 +19,7 @@ package rest_test
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -846,6 +847,8 @@ func TestCreateTable_WithSourceMetadata_FailsClosedWhenServerRenumbersOnCommit(t
 	)
 	require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
 	assert.Contains(t, err.Error(), "committed metadata parity mismatch")
+	// The table exists by now, so the error must say so and where.
+	assert.ErrorContains(t, err, "table db.dst was created at "+dstLoc+"/metadata/00000.metadata.json")
 }
 
 func TestStageCreateTable_WithSourceMetadata_RejectsHadoopFileOverlapAndUnfilteredServerPaths(t *testing.T) {
@@ -889,4 +892,192 @@ func TestStageCreateTable_WithSourceMetadata_RejectsHadoopFileOverlapAndUnfilter
 		catalog.WithLocation("file://"+baseDir+"/dst"),
 	)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+}
+
+// newFromUpdatesServer stages a table with the given server properties and
+// commits it from the phase-2 updates alone, without its phase-1 metadata.
+func newFromUpdatesServer(t *testing.T, location, defaultVersion string, serverProps iceberg.Properties) (client *rest.Catalog, stageCalls *int) {
+	t.Helper()
+
+	stageCalls = new(int)
+	writeMeta := func(w http.ResponseWriter, meta table.Metadata, extraProps iceberg.Properties) {
+		raw, err := json.Marshal(meta)
+		require.NoError(t, err)
+		var fields map[string]any
+		require.NoError(t, json.Unmarshal(raw, &fields))
+		props, _ := fields["properties"].(map[string]any)
+		if props == nil {
+			props = map[string]any{}
+		}
+		for k, v := range extraProps {
+			props[k] = v
+		}
+		fields["properties"] = props
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"metadata-location": location + "/metadata/00000.metadata.json", "metadata": fields,
+		}))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/config":
+			_, _ = w.Write([]byte(`{"overrides":{}}`))
+		case "/v1/namespaces/db/tables":
+			*stageCalls++
+			var req struct {
+				Schema        *iceberg.Schema               `json:"schema"`
+				PartitionSpec *iceberg.UnboundPartitionSpec `json:"partition-spec"`
+				WriteOrder    table.SortOrder               `json:"write-order"`
+				Properties    iceberg.Properties            `json:"properties"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			spec := iceberg.UnpartitionedSpec
+			if req.PartitionSpec != nil {
+				spec = &req.PartitionSpec.PartitionSpec
+			}
+			version := defaultVersion
+			if requested, ok := req.Properties[table.PropertyFormatVersion]; ok {
+				version = requested
+			}
+			meta, err := table.NewMetadata(req.Schema, spec, req.WriteOrder, location, iceberg.Properties{table.PropertyFormatVersion: version})
+			require.NoError(t, err)
+			writeMeta(w, meta, serverProps)
+		case "/v1/namespaces/db/tables/dst":
+			var req struct {
+				Updates table.Updates `json:"updates"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			bldr, err := table.NewMetadataBuilder(1)
+			require.NoError(t, err)
+			for _, u := range req.Updates {
+				require.NoError(t, u.Apply(bldr))
+			}
+			meta, err := bldr.Build()
+			require.NoError(t, err)
+			writeMeta(w, meta, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := rest.NewCatalog(t.Context(), "test", server.URL)
+	require.NoError(t, err)
+
+	return client, stageCalls
+}
+
+func TestCreateTable_PreservingIDsKeepsServerProperties(t *testing.T) {
+	srcLoc := "file://" + t.TempDir() + "/src"
+	dstLoc := "file://" + t.TempDir() + "/dst"
+	source := buildRESTPreservableSourceTable(t, 2, srcLoc)
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+	assigned := iceberg.Properties{
+		"owner":                  "server",
+		"polaris.id":             "42",
+		table.WriteDataPathKey:   dstLoc + "/server-data",
+		"write.parquet.row-hint": "1",
+	}
+	// Reserved keys cannot be set by an update, so a server may drop them.
+	returned := iceberg.Properties{table.PropertyFormatVersion: "2", table.PropertyUUID: "ignored"}
+	maps.Copy(returned, assigned)
+
+	for name, tt := range map[string]struct {
+		schema *iceberg.Schema
+		opt    catalog.CreateTableOpt
+	}{
+		"source metadata": {nil, catalog.WithSourceMetadata(source)},
+		"preserve IDs":    {schema, catalog.WithPreserveIDs()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newFromUpdatesServer(t, dstLoc, "2", returned)
+			created, err := client.CreateTable(t.Context(), table.Identifier{"db", "dst"}, tt.schema, tt.opt)
+			require.NoError(t, err)
+			for k, v := range assigned {
+				assert.Equal(t, v, created.Metadata().Properties()[k], k)
+			}
+			assert.NotContains(t, created.Metadata().Properties(), "s3.secret-access-key")
+		})
+	}
+}
+
+func TestStageCreateTable_WithPreserveIDs_UsesServerFormatVersion(t *testing.T) {
+	loc := "file://" + t.TempDir() + "/dst"
+	// Initial defaults need format version 3.
+	schema := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "status", Type: iceberg.PrimitiveTypes.String, Required: true, InitialDefault: "new", WriteDefault: "new",
+	})
+	stage := func(client *rest.Catalog, opts ...catalog.CreateTableOpt) (*table.Table, error) {
+		staged, _, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "dst"}, schema, append(opts, catalog.WithPreserveIDs())...)
+
+		return staged, err
+	}
+
+	client, _ := newFromUpdatesServer(t, loc, "3", nil)
+	staged, err := stage(client)
+	require.NoError(t, err)
+	assert.Equal(t, 3, staged.Metadata().FormatVersion())
+
+	client, stageCalls := newFromUpdatesServer(t, loc, "3", nil)
+	_, err = stage(client, catalog.WithProperties(iceberg.Properties{table.PropertyFormatVersion: "2"}))
+	require.Error(t, err)
+	assert.Zero(t, *stageCalls, "a requested version is checked before phase 1")
+}
+
+func TestStageCreateTable_WithSourceMetadata_RejectsSpecNotFittingFirstSchema(t *testing.T) {
+	id := iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}
+	day := iceberg.NestedField{ID: 2, Name: "day", Type: iceberg.PrimitiveTypes.Date}
+	spec := iceberg.NewPartitionSpecID(0, iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "day", Transform: iceberg.IdentityTransform{}})
+	source, err := table.NewMetadataPreservingIDs(iceberg.NewSchema(1, id, day), &spec, table.UnsortedSortOrder,
+		"file://"+t.TempDir()+"/src", nil, table.WithPreservedAdditionalSchemas(iceberg.NewSchema(0, id)))
+	require.NoError(t, err)
+
+	client, stageCalls := newFromUpdatesServer(t, "file://"+t.TempDir()+"/dst", "2", nil)
+	_, _, err = client.StageCreateTable(t.Context(), table.Identifier{"db", "dst"}, nil, catalog.WithSourceMetadata(source))
+	require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+	assert.ErrorContains(t, err, "source partition spec 0 does not fit schema 0")
+	assert.Zero(t, *stageCalls)
+}
+
+func TestCreateTable_WithSourceMetadata_ChecksStagedUpdates(t *testing.T) {
+	srcLoc := "file://" + t.TempDir() + "/src"
+	dstLoc := "file://" + t.TempDir() + "/dst"
+	source := buildRESTPreservableSourceTable(t, 2, srcLoc)
+	ident := table.Identifier{"db", "dst"}
+
+	for name, update := range map[string]table.Update{
+		"location":      table.NewSetLocationUpdate(srcLoc + "/nested"),
+		"data path":     table.NewSetPropertiesUpdate(iceberg.Properties{table.WriteDataPathKey: srcLoc + "/data"}),
+		"metadata path": table.NewSetPropertiesUpdate(iceberg.Properties{table.WriteMetadataPathKey: srcLoc + "/metadata"}),
+		"table UUID":    table.NewAssignUUIDUpdate(source.TableUUID()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newFromUpdatesServer(t, dstLoc, "2", nil)
+			opts := []catalog.CreateTableOpt{catalog.WithSourceMetadata(source), catalog.WithStagedUpdates(update)}
+			_, _, err := client.StageCreateTable(t.Context(), ident, nil, opts...)
+			require.Error(t, err)
+			_, err = client.CreateTable(t.Context(), ident, nil, opts...)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "was created", "must fail before the commit")
+		})
+	}
+
+	client, _ := newFromUpdatesServer(t, dstLoc, "2", nil)
+	created, err := client.CreateTable(t.Context(), ident, nil, catalog.WithSourceMetadata(source),
+		catalog.WithStagedUpdates(table.NewSetPropertiesUpdate(iceberg.Properties{"extra": "yes"})))
+	require.NoError(t, err)
+	assert.Equal(t, "yes", created.Metadata().Properties()["extra"])
+}
+
+func TestCreateTable_WithSourceMetadata_KeepsServerLocation(t *testing.T) {
+	source := buildRESTPreservableSourceTable(t, 2, "file://"+t.TempDir()+"/src")
+	dstLoc := "file://" + t.TempDir() + "/dst/"
+	client, _ := newFromUpdatesServer(t, dstLoc, "2", nil)
+
+	_, commit, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "dst"}, nil, catalog.WithSourceMetadata(source))
+	require.NoError(t, err)
+	assert.Contains(t, commit.Updates, table.NewSetLocationUpdate(dstLoc))
+
+	created, err := client.CreateTable(t.Context(), table.Identifier{"db", "dst"}, nil, catalog.WithSourceMetadata(source))
+	require.NoError(t, err)
+	assert.Equal(t, dstLoc, created.Metadata().Location())
 }
