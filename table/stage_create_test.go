@@ -724,6 +724,7 @@ func TestValidateAndVerifyStagedCreateRESTParity(t *testing.T) {
 	require.NoError(t, err)
 	_, err = table.VerifyStagedCreateRESTParity(renumberedPhase1, gapTarget, table.StagedCreateUpdatesFromMetadata(gapTarget))
 	require.ErrorIs(t, err, table.ErrStagedCreatePreservationUnsupported)
+	require.ErrorContains(t, err, "phase-1 staged metadata")
 
 	// Fail closed cases in ValidateStagedCreateRESTPreservation.
 	t.Run("elevated last-column-id", func(t *testing.T) {

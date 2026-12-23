@@ -953,11 +953,11 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 // highest partition field ID, non-zero last-sequence-number, or v3
 // next-row-id) nor non-sequential schema/spec/sort-order IDs. Nor can they
 // recreate equal schemas, specs, or sort orders under different IDs, since
-// a server may reuse the first match, or a spec or sort order whose source column is
-// in no remaining schema. The updates are still returned for such metadata, but
-// replaying them fails or gives different IDs, so callers targeting a REST
-// catalog must validate parity via [ValidateStagedCreateRESTPreservation]
-// and [VerifyStagedCreateRESTParity].
+// a server may reuse the first match, or a spec or sort order whose source
+// columns are not all in one remaining schema. The updates are still returned
+// for such metadata, but replaying them fails or gives different IDs, so callers
+// targeting a REST catalog must validate parity via
+// [ValidateStagedCreateRESTPreservation] and [VerifyStagedCreateRESTParity].
 func StagedCreateUpdatesFromMetadata(meta Metadata) []Update {
 	if meta == nil {
 		return nil
@@ -1064,12 +1064,22 @@ func StagedCreateUpdatesFromMetadata(meta Metadata) []Update {
 //     (deprecated add-schema.last-column-id is ignored by standard REST servers),
 //   - last-partition-id strictly greater than the highest partition field ID
 //     across specs (or above PartitionDataIDStart-1 for unpartitioned tables),
-//   - non-zero last-sequence-number (v2+) or non-zero next-row-id (v3+), or
+//   - non-zero last-sequence-number (v2+) or non-zero next-row-id (v3+),
 //   - non-sequential schema IDs (not 0..N-1), partition spec IDs (not 0..M-1),
-//     or sort order IDs (unsorted != 0 or sorted not 1..K).
+//     or sort order IDs (unsorted != 0 or sorted not 1..K),
+//   - equal schemas, partition specs, or sort orders under different IDs,
+//   - snapshots, or
+//   - anything else that replaying [StagedCreateUpdatesFromMetadata] onto empty
+//     metadata does not reproduce, such as a partition spec or sort order whose
+//     source columns are not all in one schema.
 func ValidateStagedCreateRESTPreservation(target Metadata) error {
 	if target == nil {
 		return fmt.Errorf("%w: target metadata is nil", iceberg.ErrInvalidArgument)
+	}
+
+	if n := len(target.Snapshots()); n > 0 {
+		return fmt.Errorf("%w: %d snapshots cannot be preserved via standard REST staged-create updates",
+			ErrStagedCreatePreservationUnsupported, n)
 	}
 
 	schemas := target.Schemas()
@@ -1078,9 +1088,6 @@ func ValidateStagedCreateRESTPreservation(target Metadata) error {
 	})
 	maxFieldID := 0
 	for i, s := range schemas {
-		if s == nil {
-			return fmt.Errorf("%w: schema at index %d is nil", ErrInvalidMetadata, i)
-		}
 		if s.ID != i {
 			return fmt.Errorf("%w: non-sequential schema ID %d (expected %d) cannot be preserved via standard REST add-schema updates",
 				ErrStagedCreatePreservationUnsupported, s.ID, i)
@@ -1101,6 +1108,14 @@ func ValidateStagedCreateRESTPreservation(target Metadata) error {
 		if sp.ID() != i {
 			return fmt.Errorf("%w: non-sequential partition spec ID %d (expected %d) cannot be preserved via standard REST add-spec updates",
 				ErrStagedCreatePreservationUnsupported, sp.ID(), i)
+		}
+		// The replay below keeps such specs apart because it also compares IDs, but
+		// a server may match on the fields alone.
+		for _, earlier := range specs[:i] {
+			if sp.CompatibleWith(&earlier) {
+				return fmt.Errorf("%w: partition specs %d and %d have the same fields, so a server may merge them",
+					ErrStagedCreatePreservationUnsupported, earlier.ID(), sp.ID())
+			}
 		}
 		maxPartFieldID = max(maxPartFieldID, sp.LastAssignedFieldID())
 	}
@@ -1139,7 +1154,13 @@ func ValidateStagedCreateRESTPreservation(target Metadata) error {
 			ErrStagedCreatePreservationUnsupported, target.NextRowID())
 	}
 
-	return nil
+	encoded, err := json.Marshal(StagedCreateUpdatesFromMetadata(target))
+	if err != nil {
+		return fmt.Errorf("failed to encode staged-create updates: %w", err)
+	}
+	_, err = verifyReplayFromEmpty(target, encoded)
+
+	return err
 }
 
 // VerifyStagedCreateRESTParity validates target against standard REST update
@@ -1153,8 +1174,11 @@ func ValidateStagedCreateRESTPreservation(target Metadata) error {
 // partition spec (ID, field IDs, source IDs, transforms), sort order (ID,
 // fields), current/default ID, format version, UUID, location, encryption key,
 // high-water mark, or target property differs from target, it fails closed with
-// [ErrStagedCreatePreservationUnsupported]. On success it returns the replayed
-// metadata matching what a compliant REST server commits.
+// [ErrStagedCreatePreservationUnsupported]. On success it returns the metadata
+// replayed onto phase1Base, or onto empty metadata when phase1Base is nil.
+//
+// phase2Updates must only recreate target: adding snapshots in the same commit
+// is not supported.
 func VerifyStagedCreateRESTParity(phase1Base, target Metadata, phase2Updates []Update) (Metadata, error) {
 	if err := ValidateStagedCreateRESTPreservation(target); err != nil {
 		return nil, err
@@ -1165,21 +1189,20 @@ func VerifyStagedCreateRESTParity(phase1Base, target Metadata, phase2Updates []U
 		return nil, fmt.Errorf("failed to encode phase-2 updates for parity check: %w", err)
 	}
 
-	replayFromEmpty, err := replayWireUpdatesFromEmpty(encoded)
+	replayFromEmpty, err := verifyReplayFromEmpty(target, encoded)
 	if err != nil {
-		return nil, fmt.Errorf("%w: replaying updates from empty metadata failed: %w",
-			ErrStagedCreatePreservationUnsupported, err)
-	}
-	if err := assertPreservedMetadataParity(target, replayFromEmpty, true); err != nil {
-		return nil, fmt.Errorf("%w: empty-base replay mismatch: %w",
-			ErrStagedCreatePreservationUnsupported, err)
+		return nil, err
 	}
 
 	if phase1Base == nil {
 		return replayFromEmpty, nil
 	}
 
-	replayOnBase, err := replayWireUpdatesOnBase(phase1Base, encoded)
+	bldr, err := MetadataBuilderFromBase(phase1Base, "")
+	if err != nil {
+		return nil, err
+	}
+	replayOnBase, err := replayWireUpdates(bldr, encoded)
 	if err != nil {
 		return nil, fmt.Errorf("%w: replaying updates onto phase-1 staged metadata failed: %w",
 			ErrStagedCreatePreservationUnsupported, err)
@@ -1195,10 +1218,10 @@ func VerifyStagedCreateRESTParity(phase1Base, target Metadata, phase2Updates []U
 // VerifyCommittedPreservedMetadata verifies that the table metadata returned by
 // a catalog after phase-2 commit matches the expected preserved target metadata
 // across format version, UUID, location, schemas (IDs and field IDs), partition
-// specs, sort orders, high-water marks, and properties. Callers that use
-// StageCreateTable with WithPreserveIDs or WithSourceMetadata and commit
-// TableCommit.Updates themselves should call this on the server's committed
-// metadata response to fail closed if the catalog silently renumbered IDs.
+// specs, sort orders, high-water marks, encryption keys, and properties.
+// committed may have extra properties; snapshots and refs are not compared.
+// Callers that commit the staged-create updates themselves should call this on
+// the server's response to detect a catalog that silently renumbered IDs.
 func VerifyCommittedPreservedMetadata(expected, committed Metadata) error {
 	if expected == nil || committed == nil {
 		return fmt.Errorf("%w: expected and committed metadata are required", ErrStagedCreatePreservationUnsupported)
@@ -1211,33 +1234,27 @@ func VerifyCommittedPreservedMetadata(expected, committed Metadata) error {
 	return nil
 }
 
-func replayWireUpdatesFromEmpty(encodedUpdates []byte) (Metadata, error) {
-	var decoded Updates
-	if err := json.Unmarshal(encodedUpdates, &decoded); err != nil {
-		return nil, err
-	}
-
+func verifyReplayFromEmpty(target Metadata, encodedUpdates []byte) (Metadata, error) {
 	bldr, err := NewMetadataBuilder(1)
 	if err != nil {
 		return nil, err
 	}
-	for _, u := range decoded {
-		if err := u.Apply(bldr); err != nil {
-			return nil, err
-		}
+	replayed, err := replayWireUpdates(bldr, encodedUpdates)
+	if err != nil {
+		return nil, fmt.Errorf("%w: replaying updates from empty metadata failed: %w",
+			ErrStagedCreatePreservationUnsupported, err)
+	}
+	if err := assertPreservedMetadataParity(target, replayed, true); err != nil {
+		return nil, fmt.Errorf("%w: empty-base replay mismatch: %w",
+			ErrStagedCreatePreservationUnsupported, err)
 	}
 
-	return bldr.Build()
+	return replayed, nil
 }
 
-func replayWireUpdatesOnBase(base Metadata, encodedUpdates []byte) (Metadata, error) {
+func replayWireUpdates(bldr *MetadataBuilder, encodedUpdates []byte) (Metadata, error) {
 	var decoded Updates
 	if err := json.Unmarshal(encodedUpdates, &decoded); err != nil {
-		return nil, err
-	}
-
-	bldr, err := MetadataBuilderFromBase(base, "")
-	if err != nil {
 		return nil, err
 	}
 	for _, u := range decoded {
@@ -1250,9 +1267,6 @@ func replayWireUpdatesOnBase(base Metadata, encodedUpdates []byte) (Metadata, er
 }
 
 func schemasEqualForParity(a, b *iceberg.Schema) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
 	if a.ID != b.ID {
 		return false
 	}
@@ -1280,7 +1294,7 @@ func assertPreservedMetadataParity(want, got Metadata, exactProps bool) error {
 	wantSchemas := want.Schemas()
 	gotSchemas := got.Schemas()
 	if len(wantSchemas) != len(gotSchemas) {
-		return fmt.Errorf("schema count mismatch: want %d, got %d (phase-1 server may have renumbered fields)",
+		return fmt.Errorf("schema count mismatch: want %d, got %d (fields renumbered or equal schemas merged)",
 			len(wantSchemas), len(gotSchemas))
 	}
 	slices.SortFunc(wantSchemas, func(a, b *iceberg.Schema) int { return cmp.Compare(a.ID, b.ID) })
@@ -1291,9 +1305,8 @@ func assertPreservedMetadataParity(want, got Metadata, exactProps bool) error {
 				i, wantSchemas[i].ID, gotSchemas[i].ID)
 		}
 	}
-	if want.CurrentSchema() == nil || got.CurrentSchema() == nil ||
-		!schemasEqualForParity(want.CurrentSchema(), got.CurrentSchema()) {
-		return errors.New("current schema mismatch")
+	if want.CurrentSchema().ID != got.CurrentSchema().ID {
+		return fmt.Errorf("current-schema-id mismatch: want %d, got %d", want.CurrentSchema().ID, got.CurrentSchema().ID)
 	}
 
 	// Partition specs parity (exact set, spec IDs, field IDs, source IDs, transforms, default spec ID).
