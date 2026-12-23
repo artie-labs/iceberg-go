@@ -433,7 +433,7 @@ func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelt
 		if e, removed := otherDelta.removed[deletionVectorBlobKey{path: ref}]; ref != "" && removed && e.file.ContentType() == iceberg.EntryContentData {
 			return fmt.Errorf("%w: %q added position delete %q referencing data file %q removed on %q", ErrBranchMergeConflict, delBranch, df.FilePath(), ref, otherBranch)
 		}
-		if !(checkPeerPos && len(peerAllParts) > 0) && ref != "" {
+		if (!checkPeerPos || len(peerAllParts) == 0) && ref != "" {
 			continue
 		}
 		pk, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
