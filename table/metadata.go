@@ -1117,6 +1117,15 @@ func (b *MetadataBuilder) AddPartitionSpecPreservingID(spec *iceberg.PartitionSp
 	if err != nil {
 		return err
 	}
+	// Reading metadata applies rules that binding does not always check, such as
+	// positive source IDs and, for dropped columns, no redundant fields.
+	raw, err := json.Marshal(freshSpec)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, new(iceberg.PartitionSpec)); err != nil {
+		return fmt.Errorf("partition spec %d could not be read back from metadata: %w", specID, err)
+	}
 
 	maxFieldID := 0
 	fieldCount := 0
@@ -1195,31 +1204,33 @@ func (b *MetadataBuilder) canPreserveAlreadyBoundHistoricalSpec(spec *iceberg.Pa
 		}
 	}
 
-	// The spec skips BindToSchema, so check the rules that reading it back from
-	// metadata applies to the fields as a whole, such as redundant fields.
-	raw, err := json.Marshal(spec)
-	if err != nil {
-		return false
-	}
-	var parsed iceberg.PartitionSpec
-
-	return json.Unmarshal(raw, &parsed) == nil
+	return true
 }
 
 // bindsOrSourceDropped reports whether field is valid against a schema that has
 // all its source columns or, when no schema does, whether every source ID could
 // have been assigned to a column that was later dropped.
 func (b *MetadataBuilder) bindsOrSourceDropped(field iceberg.PartitionField) bool {
-	// A column added after this spec may have taken the field's name, which does
-	// not invalidate the spec, so bind under a name that no column has.
-	field.Name = "\x00"
-	single := iceberg.NewPartitionSpecID(0, field)
+	// A dropped partition field may be stored as void without a source, which
+	// is read as source ID 0.
+	if _, isVoid := field.Transform.(iceberg.VoidTransform); isVoid && slices.Equal(field.SourceIDs, []int{0}) {
+		return true
+	}
 
 	return b.fitsOrSourceDropped(field.SourceIDs, func(s *iceberg.Schema) error {
-		_, err := single.BindToSchema(s, nil, nil)
-
-		return err
+		return checkPartitionFieldFits(field, s)
 	})
+}
+
+// checkPartitionFieldFits checks field's source columns and transform against
+// schema. It ignores the field name, because a column added after the spec may
+// have taken that name, which does not invalidate the spec.
+func checkPartitionFieldFits(field iceberg.PartitionField, schema *iceberg.Schema) error {
+	field.Name = "\x00" // no column has this name
+	single := iceberg.NewPartitionSpecID(0, field)
+	_, err := single.BindToSchema(schema, nil, nil)
+
+	return err
 }
 
 // fitsOrSourceDropped reports whether check passes for a schema that has all of

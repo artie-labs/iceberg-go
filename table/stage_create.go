@@ -679,13 +679,25 @@ func NewMetadataPreservingIDs(
 		}
 	}
 
-	// Validate default spec strictly against the current schema before adding.
-	defaultSpecID := defaultSpec.ID()
-	if _, err := defaultSpec.BindToSchema(builder.CurrentSchema(), nil, &defaultSpecID); err != nil {
-		return nil, err
+	// The default spec must fit the current schema, not just a historical one.
+	// Only void fields may outlive their source column.
+	for _, f := range defaultSpec.Fields() {
+		if _, isVoid := f.Transform.(iceberg.VoidTransform); isVoid {
+			continue
+		}
+		if err := checkPartitionFieldFits(f, builder.CurrentSchema()); err != nil {
+			return nil, fmt.Errorf("default partition spec is not compatible with current schema: %w", err)
+		}
 	}
 	for i := range sortedSpecs {
 		sp := sortedSpecs[i]
+		for _, f := range sp.Fields() {
+			// An ID assigned here could be one that a later spec or a dropped
+			// partition field already used.
+			if f.FieldID == 0 {
+				return nil, fmt.Errorf("%w: partition field %q in spec %d has no field ID", iceberg.ErrInvalidArgument, f.Name, sp.ID())
+			}
+		}
 		if err := builder.AddPartitionSpecPreservingID(&sp); err != nil {
 			return nil, err
 		}

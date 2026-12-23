@@ -152,6 +152,22 @@ func TestNewMetadataPreservingIDs_Defaults(t *testing.T) {
 	assert.Equal(t, 3, meta.FormatVersion())
 }
 
+func TestNewMetadataPreservingIDs_DefaultSpecOnEvolvedSchema(t *testing.T) {
+	// Column 1 was renamed to "id" and column 3 took its old name "region".
+	// Column 4 and the source of the first void field were dropped.
+	spec := iceberg.NewPartitionSpecID(2,
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "region", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{0}, FieldID: 1001, Name: "void", Transform: iceberg.VoidTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{4}, FieldID: 1002, Name: "city_part", Transform: iceberg.VoidTransform{}},
+	)
+	meta, err := table.NewMetadataPreservingIDs(preservedSchema(1, 1, 3), &spec, table.UnsortedSortOrder,
+		preservedLoc, nil, table.WithPreservedLastColumnID(4))
+	require.NoError(t, err)
+
+	got := reparse(t, meta).PartitionSpec()
+	assert.True(t, spec.Equals(got))
+}
+
 func TestNewMetadataPreservingIDs_Rejects(t *testing.T) {
 	sc := preservedSchema(0, 1, 2)
 	spec := preservedSpec(1, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_part"})
@@ -171,6 +187,7 @@ func TestNewMetadataPreservingIDs_Rejects(t *testing.T) {
 		"duplicate schema ID":    {table.WithPreservedAdditionalSchemas(preservedSchema(0, 1)), "duplicate schema ID 0"},
 		"negative schema ID":     {table.WithPreservedAdditionalSchemas(preservedSchema(-1, 1)), "schema ID must be non-negative"},
 		"duplicate spec ID":      {table.WithPreservedAdditionalPartitionSpecs(preservedSpec(1, iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "p"})), "duplicate partition spec ID 1"},
+		"unassigned field ID":    {table.WithPreservedAdditionalPartitionSpecs(preservedSpec(2, iceberg.PartitionField{SourceIDs: []int{2}, Name: "p"})), "has no field ID"},
 		"duplicate order ID":     {table.WithPreservedAdditionalSortOrders(preservedOrder(t, 1, 2)), "duplicate sort order ID 1"},
 		"order on unknown ID":    {table.WithPreservedAdditionalSortOrders(preservedOrder(t, 2, 9)), "not compatible with any table schema"},
 		"negative column mark":   {table.WithPreservedLastColumnID(-1), "last-column-id must be non-negative"},
@@ -186,7 +203,7 @@ func TestNewMetadataPreservingIDs_Rejects(t *testing.T) {
 	current := preservedSchema(1, 2)
 	_, err = table.NewMetadataPreservingIDs(current, &spec, table.UnsortedSortOrder, preservedLoc, nil,
 		table.WithPreservedAdditionalSchemas(sc))
-	require.Error(t, err)
+	require.ErrorContains(t, err, "default partition spec is not compatible with current schema")
 	_, err = table.NewMetadataPreservingIDs(current, nil, order, preservedLoc, nil,
 		table.WithPreservedAdditionalSchemas(sc))
 	require.ErrorContains(t, err, "not compatible with current schema")
