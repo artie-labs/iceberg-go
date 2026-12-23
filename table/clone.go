@@ -22,15 +22,135 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"runtime"
+	"sync/atomic"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
+	"github.com/google/uuid"
 )
 
 // ErrCloneUnsupported is returned when a source table or snapshot uses a
 // format-specific feature or state that cannot be safely zero-copy cloned
 // without risking silent delete loss or row corruption.
 var ErrCloneUnsupported = errors.New("unsupported snapshot clone feature")
+
+const (
+	defaultCloneMaxEntriesPerManifest = 10_000
+	defaultCloneMaxConcurrency        = 8
+)
+
+type cloneSnapshotCfg struct {
+	snapshotID            *int64
+	snapshotProps         iceberg.Properties
+	maxEntriesPerManifest int
+	maxConcurrency        int
+	sourceFS              iceio.IO
+}
+
+// CloneSnapshotOption customizes zero-copy snapshot cloning via
+// [Transaction.CloneSnapshot].
+type CloneSnapshotOption func(*cloneSnapshotCfg)
+
+func newCloneSnapshotCfg(opts []CloneSnapshotOption) cloneSnapshotCfg {
+	cfg := cloneSnapshotCfg{
+		maxEntriesPerManifest: defaultCloneMaxEntriesPerManifest,
+		maxConcurrency:        min(runtime.GOMAXPROCS(0), defaultCloneMaxConcurrency),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	return cfg
+}
+
+// WithCloneSnapshotID pins the exact source snapshot ID to clone.
+// When omitted, the source table's current snapshot is cloned, or the clone
+// succeeds as a no-op if the source table is empty (has no current snapshot).
+func WithCloneSnapshotID(snapshotID int64) CloneSnapshotOption {
+	return func(cfg *cloneSnapshotCfg) {
+		cfg.snapshotID = &snapshotID
+	}
+}
+
+// WithCloneSnapshotProperties adds custom properties to the cloned snapshot's
+// summary metadata.
+func WithCloneSnapshotProperties(props iceberg.Properties) CloneSnapshotOption {
+	return func(cfg *cloneSnapshotCfg) {
+		if len(props) == 0 {
+			return
+		}
+		if cfg.snapshotProps == nil {
+			cfg.snapshotProps = iceberg.Properties{}
+		}
+		maps.Copy(cfg.snapshotProps, props)
+	}
+}
+
+// WithCloneMaxEntriesPerManifest caps the number of live entries written to a
+// single destination manifest before rolling over to a new manifest.
+// Non-positive values use the default (10,000).
+func WithCloneMaxEntriesPerManifest(n int) CloneSnapshotOption {
+	return func(cfg *cloneSnapshotCfg) {
+		if n > 0 {
+			cfg.maxEntriesPerManifest = n
+		}
+	}
+}
+
+// WithCloneMaxConcurrency bounds concurrent source manifest reads during
+// snapshot cloning. Non-positive values default to min(GOMAXPROCS, 8).
+func WithCloneMaxConcurrency(n int) CloneSnapshotOption {
+	return func(cfg *cloneSnapshotCfg) {
+		if n > 0 {
+			cfg.maxConcurrency = n
+		}
+	}
+}
+
+// WithCloneSourceFS overrides the FileIO used to read source manifest lists
+// and manifests. When unset, source.FS(ctx) is used.
+func WithCloneSourceFS(fs iceio.IO) CloneSnapshotOption {
+	return func(cfg *cloneSnapshotCfg) {
+		cfg.sourceFS = fs
+	}
+}
+
+// CloneSnapshotResult describes the metadata-only clone staged into a
+// destination transaction.
+type CloneSnapshotResult struct {
+	// Empty is true when the source table had no current snapshot and no
+	// explicit snapshot ID was requested, leaving the destination table empty.
+	Empty bool
+	// SourceSnapshotID is the pinned source snapshot ID, or nil when Empty.
+	SourceSnapshotID *int64
+	// ClonedSnapshotID is the new destination snapshot ID, or nil when Empty.
+	ClonedSnapshotID *int64
+	// ClonedSequenceNumber is the sequence number assigned to the cloned
+	// snapshot (0 for v1 tables or when Empty).
+	ClonedSequenceNumber int64
+	// DataFileCount is the number of live data files referenced by the clone.
+	DataFileCount int64
+	// PositionDeleteCount is the number of live Parquet/ORC/Avro position
+	// delete files referenced by the clone (excluding deletion vectors).
+	PositionDeleteCount int64
+	// EqualityDeleteCount is the number of live equality delete files
+	// referenced by the clone.
+	EqualityDeleteCount int64
+	// DeletionVectorCount is the number of live v3 deletion vectors referenced
+	// by the clone.
+	DeletionVectorCount int64
+	// ManifestCount is the number of destination-owned manifests written.
+	ManifestCount int
+	// WrittenManifestPaths lists every destination-owned manifest file written.
+	WrittenManifestPaths []string
+	// ManifestListPath is the destination-owned manifest list file written.
+	ManifestListPath string
+}
 
 type cloneLiveEntry struct {
 	content iceberg.ManifestContent
@@ -39,6 +159,139 @@ type cloneLiveEntry struct {
 	dataSeq int64
 	fileSeq *int64
 	file    iceberg.DataFile
+}
+
+// cloneManifestBatchWriter writes cloned entries that share a content type,
+// partition spec and schema into destination manifests of at most maxEntries
+// entries each. Call flush after the last add. After any error, call abort and
+// remove every path passed to recordPath, since those files may be incomplete.
+// It is not safe for concurrent use.
+type cloneManifestBatchWriter struct {
+	ctx             context.Context
+	dstVersion      int
+	wfs             iceio.WriteFileIO
+	provider        LocationProvider
+	commitUUID      uuid.UUID
+	dstSnapshotID   int64
+	spec            iceberg.PartitionSpec
+	schema          *iceberg.Schema
+	content         iceberg.ManifestContent
+	maxEntries      int
+	manifestCounter *atomic.Int32
+	recordPath      func(string)
+
+	wr        *iceberg.ManifestWriter
+	out       io.WriteCloser
+	counter   *internal.CountingWriter
+	path      string
+	entries   int
+	manifests []iceberg.ManifestFile
+}
+
+func (w *cloneManifestBatchWriter) add(entry cloneLiveEntry) error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	if w.wr == nil {
+		if err := w.open(); err != nil {
+			return err
+		}
+	}
+
+	var seqPtr *int64
+	if w.dstVersion >= 2 {
+		seq := entry.dataSeq
+		seqPtr = &seq
+	}
+	// Preserve DataSequenceNumber verbatim from the source entry so relative
+	// data-vs-delete applicability is unchanged. Leave FileSequenceNumber nil
+	// because destination manifests are newly written for the clone snapshot
+	// and entries inherit the new clone snapshot's sequence number on read.
+	me := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &w.dstSnapshotID, seqPtr, nil, entry.file)
+	if err := w.wr.Add(me); err != nil {
+		return err
+	}
+	w.entries++
+
+	if w.entries >= w.maxEntries {
+		return w.flush()
+	}
+
+	return nil
+}
+
+func (w *cloneManifestBatchWriter) open() error {
+	fname := newManifestFileName(int(w.manifestCounter.Add(1)), w.commitUUID)
+	path := w.provider.NewMetadataLocation(fname)
+
+	out, err := w.wfs.Create(w.ctx, path)
+	if err != nil {
+		return fmt.Errorf("create destination manifest %q: %w", path, err)
+	}
+	w.recordPath(path)
+
+	counter := &internal.CountingWriter{W: out}
+	wr, err := iceberg.NewManifestWriter(
+		w.dstVersion,
+		counter,
+		w.spec,
+		w.schema,
+		w.dstSnapshotID,
+		iceberg.WithManifestWriterContent(w.content),
+	)
+	if err != nil {
+		return errors.Join(err, out.Close())
+	}
+
+	w.wr = wr
+	w.out = out
+	w.counter = counter
+	w.path = path
+	w.entries = 0
+
+	return nil
+}
+
+func (w *cloneManifestBatchWriter) flush() error {
+	if w.wr == nil {
+		return nil
+	}
+
+	wr := w.wr
+	out := w.out
+	counter := w.counter
+	path := w.path
+
+	w.wr = nil
+	w.out = nil
+	w.counter = nil
+	w.path = ""
+	w.entries = 0
+
+	closeErr := wr.Close()
+	outCloseErr := out.Close()
+	if err := errors.Join(closeErr, outCloseErr); err != nil {
+		return err
+	}
+
+	mf, err := wr.ToManifestFile(path, counter.Count, iceberg.WithManifestFileContent(w.content))
+	if err != nil {
+		return err
+	}
+	w.manifests = append(w.manifests, mf)
+
+	return nil
+}
+
+func (w *cloneManifestBatchWriter) abort() {
+	if w.wr != nil {
+		_ = w.wr.Close()
+		w.wr = nil
+	}
+	if w.out != nil {
+		_ = w.out.Close()
+		w.out = nil
+	}
 }
 
 func readLiveSourceEntries(
