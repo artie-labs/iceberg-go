@@ -191,6 +191,12 @@ const (
 	WriteEqualityDeleteAutoPositionKey     = "write.equality-delete.auto-position-deletes"
 	WriteEqualityDeleteAutoPositionDefault = false
 
+	// MetadataDeleteAfterCommitEnabledKey controls whether old metadata JSON
+	// files pruned from metadata-log are deleted immediately after a commit.
+	// It operates independently of gc.enabled (metadata files are table-private),
+	// except that metadata-only snapshot expiration ([WithMetadataOnly]) always
+	// suppresses post-commit deletion of pruned metadata files and reports them
+	// via [DeletionCandidates.MetadataFiles].
 	MetadataDeleteAfterCommitEnabledKey     = "write.metadata.delete-after-commit.enabled"
 	MetadataDeleteAfterCommitEnabledDefault = false
 
