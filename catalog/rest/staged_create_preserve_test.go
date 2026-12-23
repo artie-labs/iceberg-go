@@ -1037,3 +1037,47 @@ func TestStageCreateTable_WithSourceMetadata_RejectsSpecNotFittingFirstSchema(t 
 	assert.ErrorContains(t, err, "source partition spec 0 does not fit schema 0")
 	assert.Zero(t, *stageCalls)
 }
+
+func TestCreateTable_WithSourceMetadata_ChecksStagedUpdates(t *testing.T) {
+	srcLoc := "file://" + t.TempDir() + "/src"
+	dstLoc := "file://" + t.TempDir() + "/dst"
+	source := buildRESTPreservableSourceTable(t, 2, srcLoc)
+	ident := table.Identifier{"db", "dst"}
+
+	for name, update := range map[string]table.Update{
+		"location":      table.NewSetLocationUpdate(srcLoc + "/nested"),
+		"data path":     table.NewSetPropertiesUpdate(iceberg.Properties{table.WriteDataPathKey: srcLoc + "/data"}),
+		"metadata path": table.NewSetPropertiesUpdate(iceberg.Properties{table.WriteMetadataPathKey: srcLoc + "/metadata"}),
+		"table UUID":    table.NewAssignUUIDUpdate(source.TableUUID()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newFromUpdatesServer(t, dstLoc, "2", nil)
+			opts := []catalog.CreateTableOpt{catalog.WithSourceMetadata(source), catalog.WithStagedUpdates(update)}
+			_, _, err := client.StageCreateTable(t.Context(), ident, nil, opts...)
+			require.Error(t, err)
+			_, err = client.CreateTable(t.Context(), ident, nil, opts...)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "was created", "must fail before the commit")
+		})
+	}
+
+	client, _ := newFromUpdatesServer(t, dstLoc, "2", nil)
+	created, err := client.CreateTable(t.Context(), ident, nil, catalog.WithSourceMetadata(source),
+		catalog.WithStagedUpdates(table.NewSetPropertiesUpdate(iceberg.Properties{"extra": "yes"})))
+	require.NoError(t, err)
+	assert.Equal(t, "yes", created.Metadata().Properties()["extra"])
+}
+
+func TestCreateTable_WithSourceMetadata_KeepsServerLocation(t *testing.T) {
+	source := buildRESTPreservableSourceTable(t, 2, "file://"+t.TempDir()+"/src")
+	dstLoc := "file://" + t.TempDir() + "/dst/"
+	client, _ := newFromUpdatesServer(t, dstLoc, "2", nil)
+
+	_, commit, err := client.StageCreateTable(t.Context(), table.Identifier{"db", "dst"}, nil, catalog.WithSourceMetadata(source))
+	require.NoError(t, err)
+	assert.Contains(t, commit.Updates, table.NewSetLocationUpdate(dstLoc))
+
+	created, err := client.CreateTable(t.Context(), table.Identifier{"db", "dst"}, nil, catalog.WithSourceMetadata(source))
+	require.NoError(t, err)
+	assert.Equal(t, dstLoc, created.Metadata().Location())
+}

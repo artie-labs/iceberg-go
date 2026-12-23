@@ -1959,6 +1959,11 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		if err != nil {
 			return nil, table.TableCommit{}, err
 		}
+		// Keep the server's spelling of the location, such as a trailing slash.
+		targetMeta, err = table.ApplyStagedUpdates(targetMeta, []table.Update{table.NewSetLocationUpdate(ret.Metadata.Location())})
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
 		baseUpdates := table.StagedCreateUpdatesFromMetadata(targetMeta)
 		verifiedMeta, err := table.VerifyStagedCreateRESTParity(ret.Metadata, targetMeta, baseUpdates)
 		if err != nil {
@@ -2007,6 +2012,26 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		updates = append(baseUpdates, cfg.StagedUpdates...)
 	}
 
+	var expectedCommitted table.Metadata
+	if targetMeta != nil {
+		expectedCommitted, err = table.ApplyStagedUpdates(targetMeta, cfg.StagedUpdates)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+	}
+	if cfg.SourceMetadata != nil {
+		// Staged updates can change the location, paths and UUID checked above.
+		if err := table.ValidateNonOverlappingLocations(
+			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
+			expectedCommitted.Location(), expectedCommitted.Properties(), true,
+		); err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		if expectedCommitted.TableUUID() == cfg.SourceMetadata.TableUUID() {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: staged updates set the source table's UUID", iceberg.ErrInvalidArgument)
+		}
+	}
+
 	var commit table.TableCommit
 	if stageOnly {
 		if preservedMeta != nil {
@@ -2040,10 +2065,6 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		var meta table.Metadata
 		var metaLoc string
 		if preservedMeta != nil {
-			expectedCommitted, err := table.ApplyStagedUpdates(targetMeta, cfg.StagedUpdates)
-			if err != nil {
-				return nil, table.TableCommit{}, err
-			}
 			meta, metaLoc, err = r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
 			if err != nil {
 				return nil, table.TableCommit{}, err
