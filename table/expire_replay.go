@@ -82,7 +82,9 @@ func (r *stagedReplay) replan(b *MetadataBuilder, rec expirationRecord) ([]Updat
 		return nil, nil, err
 	}
 	// A no-op expiry must not block other updates solely because GC is disabled.
-	if len(updates) > 0 {
+	// Metadata-only expirations perform no physical file removals, so gc.enabled=false
+	// does not block them either.
+	if len(updates) > 0 && !rec.cfg.metadataOnly {
 		if err := validateGCEnabledForSnapshotExpiration(b.props); err != nil {
 			return nil, nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, err)
 		}

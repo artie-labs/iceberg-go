@@ -27,6 +27,8 @@ import (
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/fileuri"
+	"github.com/artie-labs/iceberg-go/internal/schemes"
 	"github.com/google/uuid"
 )
 
@@ -101,6 +103,9 @@ var incompatiblePropertyPrefixes = []string{
 	"io.",
 	"fs.",
 	"hadoop.",
+	"spark.hadoop.",
+	"spark.sql.catalog.",
+	"flink.hadoop.",
 
 	// Maintenance-private, clone-private, and internal bookkeeping properties.
 	"maintenance.",
@@ -113,6 +118,28 @@ var incompatiblePropertyPrefixes = []string{
 	"private.",
 	"_",
 }
+
+// credentialKeyTerms lists terms that mark a property as a credential wherever
+// they appear in the key, so that engine-namespaced forms such as
+// spark.hadoop.fs.s3a.secret.key are caught too. Keys are compared lowercase
+// with separators removed. Dropping a harmless property that happens to match
+// is preferred over copying a secret to another table.
+var credentialKeyTerms = []string{
+	"secret",
+	"password",
+	"passwd",
+	"passphrase",
+	"credential",
+	"token",
+	"accesskey",
+	"accountkey",
+	"privatekey",
+	"sharedkey",
+	"apikey",
+	"connectionstring",
+}
+
+var propertyKeySeparators = strings.NewReplacer(".", "", "-", "", "_", "")
 
 // IsCompatibleTableProperty reports whether a table property key is safe to
 // copy from a source table to a newly staged or cloned destination table.
@@ -136,6 +163,12 @@ func IsCompatibleTableProperty(key string) bool {
 	}
 	for _, prefix := range incompatiblePropertyPrefixes {
 		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	compact := propertyKeySeparators.Replace(lower)
+	for _, term := range credentialKeyTerms {
+		if strings.Contains(compact, term) {
 			return false
 		}
 	}
@@ -174,123 +207,133 @@ var locationPropertyKeys = []string{
 	"write.object-storage.path",
 }
 
-// normalizeLocationForOverlap normalizes a table or storage path for overlap
-// detection: it trims whitespace, lowercases the URI scheme and host/bucket,
-// collapses common cloud scheme aliases (s3a/s3n -> s3, gcs -> gs,
-// abfss -> abfs, wasbs -> wasb), treats file:///abs/path identically to
-// /abs/path, cleans path segments, and removes trailing slashes.
-func normalizeLocationForOverlap(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-
-	if rawScheme, rest, ok := strings.Cut(trimmed, "://"); ok {
-		scheme := strings.ToLower(rawScheme)
-		switch scheme {
-		case "s3a", "s3n":
-			scheme = "s3"
-		case "gcs":
-			scheme = "gs"
-		case "abfss":
-			scheme = "abfs"
-		case "wasbs":
-			scheme = "wasb"
-		}
-
-		if scheme == "file" {
-			if strings.HasPrefix(strings.ToLower(rest), "localhost/") {
-				rest = rest[len("localhost"):]
-			}
-			if strings.HasPrefix(rest, "/") {
-				clean := path.Clean(rest)
-				if clean == "/" {
-					return "/"
-				}
-
-				return strings.TrimRight(clean, "/")
-			}
-		}
-
-		var authority, p string
-		if auth, suffix, hasSlash := strings.Cut(rest, "/"); hasSlash {
-			authority = strings.ToLower(auth)
-			p = "/" + suffix
-		} else {
-			authority = strings.ToLower(rest)
-		}
-
-		if p == "" || p == "/" {
-			return scheme + "://" + authority
-		}
-
-		clean := strings.TrimRight(path.Clean(p), "/")
-		if clean == "" || clean == "/" {
-			return scheme + "://" + authority
-		}
-
-		return scheme + "://" + authority + clean
-	}
-
-	// Normalize Hadoop-style single-slash local file URIs (file:/tmp/wh/src)
-	// identically to file:///tmp/wh/src and /tmp/wh/src.
-	if len(trimmed) > len("file:/") && strings.EqualFold(trimmed[:len("file:/")], "file:/") {
-		trimmed = trimmed[len("file:"):]
-	}
-
-	clean := path.Clean(trimmed)
-	if clean == "/" {
-		return "/"
-	}
-
-	return strings.TrimRight(clean, "/")
+// overlapLocation is a storage location normalized for overlap detection.
+type overlapLocation struct {
+	// resolved has ".", ".." and repeated slashes resolved, as file systems do.
+	resolved string
+	// literal keeps them, as object stores treat keys as opaque strings. It
+	// equals resolved for local paths.
+	literal string
 }
 
-func normalizedLocationsOverlap(normA, normB string) bool {
-	if normA == "" || normB == "" {
+func (l overlapLocation) isEmpty() bool { return l.resolved == "" }
+
+func (l overlapLocation) overlaps(other overlapLocation) bool {
+	return pathsOverlap(l.resolved, other.resolved) || pathsOverlap(l.literal, other.literal)
+}
+
+func pathsOverlap(a, b string) bool {
+	if a == "" || b == "" {
 		return false
 	}
-	if normA == normB {
+	if a == b {
 		return true
 	}
-	if normA == "/" {
-		return strings.HasPrefix(normB, "/")
-	}
-	if normB == "/" {
-		return strings.HasPrefix(normA, "/")
-	}
 
-	return strings.HasPrefix(normB, normA+"/") || strings.HasPrefix(normA, normB+"/")
+	return strings.HasPrefix(b, strings.TrimRight(a, "/")+"/") ||
+		strings.HasPrefix(a, strings.TrimRight(b, "/")+"/")
 }
 
-// ValidateNonOverlappingLocation ensures destLocation is non-empty and does not
-// overlap sourceLocation (neither identical nor a parent/child path prefix),
-// accounting for scheme aliases (s3/s3a/s3n, gs/gcs, abfs/abfss), scheme and
-// bucket/host case differences, and trailing slashes.
+// normalizeLocationForOverlap maps spellings of the same storage location to
+// one form. Schemes served by the same storage backend are equal, as are all
+// local path and file URI forms. Where spellings are ambiguous it errs towards
+// reporting an overlap, since a missed one lets two tables share files.
+func normalizeLocationForOverlap(raw string) overlapLocation {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return overlapLocation{}
+	}
+
+	scheme, rest, ok := strings.Cut(trimmed, ":")
+	scheme = strings.ToLower(scheme)
+	switch {
+	case ok && scheme == "file":
+		return normalizeLocalLocation(fileURILocalPath(trimmed, rest))
+	case !ok || len(scheme) < 2 || strings.ContainsAny(scheme, `/\`) || !strings.HasPrefix(rest, "/"):
+		// No scheme, a Windows drive, or a colon inside a local path.
+		return normalizeLocalLocation(trimmed)
+	}
+
+	backend := schemes.BackendFor(scheme)
+	if scheme == "gcs" {
+		backend = "gcs"
+	}
+	if backend != "" {
+		// Object store URIs always name a bucket, so s3a:/bucket/key can only
+		// mean s3a://bucket/key.
+		rest = strings.TrimLeft(rest, "/")
+	} else {
+		backend = scheme
+		rest = strings.TrimPrefix(rest, "//")
+	}
+	authority, key, _ := strings.Cut(rest, "/")
+	root := backend + "://" + normalizeAuthority(backend, authority)
+
+	return overlapLocation{
+		resolved: strings.TrimRight(root+path.Clean("/"+key), "/"),
+		literal:  strings.TrimRight(root+"/"+key, "/"),
+	}
+}
+
+// normalizeAuthority lowercases a URI authority and drops its port. For Azure
+// it also reduces container@account.dfs.core.windows.net to container@account,
+// because the dfs and blob endpoints serve the same data.
+func normalizeAuthority(backend, authority string) string {
+	authority = strings.ToLower(authority)
+	if i := strings.LastIndexByte(authority, ':'); i >= 0 && strings.Trim(authority[i+1:], "0123456789") == "" {
+		authority = authority[:i]
+	}
+	if container, host, ok := strings.Cut(authority, "@"); ok && backend == "azure" {
+		account, _, _ := strings.Cut(host, ".")
+		authority = container + "@" + account
+	}
+
+	return authority
+}
+
+// fileURILocalPath decodes a file URI as local file IO does.
+func fileURILocalPath(uri, rest string) string {
+	parsed, err := fileuri.Parse(uri)
+	if err != nil {
+		// Local IO rejects this URI too; compare its undecoded path.
+		return "/" + strings.TrimLeft(rest, "/")
+	}
+	host := parsed.Host()
+	if host != "" && !strings.EqualFold(host, "localhost") && !fileuri.IsWindowsDriveHost(host) {
+		return "//" + strings.ToLower(host) + parsed.LocalPath(false)
+	}
+
+	return parsed.LocalPath(true)
+}
+
+// normalizeLocalLocation cleans a local path. Windows drive paths are
+// recognized on every host and compared case-insensitively.
+func normalizeLocalLocation(p string) overlapLocation {
+	if fileuri.IsWindowsDriveURIPath(p) {
+		p = p[1:]
+	}
+	if fileuri.HasWindowsDrivePrefix(p) {
+		p = strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	}
+	clean := path.Clean(p)
+
+	return overlapLocation{resolved: clean, literal: clean}
+}
+
+// ValidateNonOverlappingLocation ensures that sourceLocation and destLocation
+// are both non-empty and do not overlap: neither identical nor one a parent of
+// the other. Different spellings of one location (scheme aliases such as
+// s3/s3a, host case, trailing slashes, file URIs) count as the same location.
 func ValidateNonOverlappingLocation(sourceLocation, destLocation string) error {
-	dst := normalizeLocationForOverlap(destLocation)
-	if dst == "" {
-		return fmt.Errorf("%w: destination location must be non-empty", iceberg.ErrInvalidArgument)
-	}
-
-	src := normalizeLocationForOverlap(sourceLocation)
-	if src == "" {
-		return nil
-	}
-
-	if normalizedLocationsOverlap(src, dst) {
-		return fmt.Errorf("%w: destination location %q overlaps source location %q",
-			iceberg.ErrInvalidArgument, destLocation, sourceLocation)
-	}
-
-	return nil
+	return ValidateNonOverlappingLocations(sourceLocation, nil, destLocation, nil, true)
 }
 
 // ValidateNonOverlappingLocations ensures that none of the destination storage
 // paths (destLocation plus any write.data.path / write.metadata.path /
 // storage-path properties in destProps) overlap any of the source storage paths
 // (sourceLocation plus any storage-path properties in sourceProps).
-// When requireDestLocation is true, destLocation must be non-empty.
+// sourceLocation must be non-empty, as an overlap cannot be ruled out without
+// it. When requireDestLocation is true, destLocation must be non-empty too.
 func ValidateNonOverlappingLocations(
 	sourceLocation string,
 	sourceProps iceberg.Properties,
@@ -298,23 +341,26 @@ func ValidateNonOverlappingLocations(
 	destProps iceberg.Properties,
 	requireDestLocation bool,
 ) error {
-	if requireDestLocation && normalizeLocationForOverlap(destLocation) == "" {
+	if normalizeLocationForOverlap(sourceLocation).isEmpty() {
+		return fmt.Errorf("%w: source location must be non-empty", iceberg.ErrInvalidArgument)
+	}
+	if requireDestLocation && normalizeLocationForOverlap(destLocation).isEmpty() {
 		return fmt.Errorf("%w: destination location must be non-empty", iceberg.ErrInvalidArgument)
 	}
 
 	type labeledPath struct {
 		label string
 		raw   string
-		norm  string
+		norm  overlapLocation
 	}
 	collect := func(baseLabel, base string, props iceberg.Properties) []labeledPath {
 		paths := make([]labeledPath, 0, 1+len(locationPropertyKeys))
-		if norm := normalizeLocationForOverlap(base); norm != "" {
+		if norm := normalizeLocationForOverlap(base); !norm.isEmpty() {
 			paths = append(paths, labeledPath{label: baseLabel, raw: base, norm: norm})
 		}
 		for _, k := range locationPropertyKeys {
 			if v := props[k]; v != "" {
-				if norm := normalizeLocationForOverlap(v); norm != "" {
+				if norm := normalizeLocationForOverlap(v); !norm.isEmpty() {
 					paths = append(paths, labeledPath{label: k, raw: v, norm: norm})
 				}
 			}
@@ -327,7 +373,7 @@ func ValidateNonOverlappingLocations(
 	dstPaths := collect("destination location", destLocation, destProps)
 	for _, s := range srcPaths {
 		for _, d := range dstPaths {
-			if normalizedLocationsOverlap(s.norm, d.norm) {
+			if s.norm.overlaps(d.norm) {
 				return fmt.Errorf("%w: %s %q overlaps %s %q",
 					iceberg.ErrInvalidArgument, d.label, d.raw, s.label, s.raw)
 			}
