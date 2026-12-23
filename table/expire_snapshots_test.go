@@ -784,7 +784,10 @@ func TestExpireSnapshotsDefaultPreservesPhysicalDeletionBehavior(t *testing.T) {
 			var got DeletionCandidates
 			opts := []ExpireSnapshotsOpt{WithOlderThan(0), WithRetainLast(1)}
 			if withConsumer {
-				opts = append(opts, WithDeletionCandidateConsumer(func(c DeletionCandidates) { got = c }))
+				opts = append(opts, WithDeletionCandidateConsumer(func(c DeletionCandidates) {
+					got = c
+					assert.NotContains(t, tio.files, data1, "cleanup must run before consumers")
+				}))
 			}
 
 			tx := tbl.NewTransaction()
@@ -1116,7 +1119,7 @@ func TestExpireSnapshotsCandidateFailureStillRunsCleanup(t *testing.T) {
 	require.NoError(t, txn.ExpireSnapshots(
 		WithOlderThan(0),
 		WithRetainLast(1),
-		WithMetadataOnly(),
+		WithPostCommit(false),
 		WithDeletionCandidateConsumer(func(DeletionCandidates) { called = true }),
 	))
 
@@ -1200,6 +1203,24 @@ func TestExpireSnapshotsMetadataOnlyOptionValidationAndHelpers(t *testing.T) {
 		txn2 := newTransactionWithSnapshotRefs(t)
 		err = txn2.ExpireSnapshots(WithPostCommit(true), WithMetadataOnly())
 		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+
+		// The last WithPostCommit wins, wherever WithMetadataOnly appears.
+		txn3 := newTransactionWithSnapshotRefs(t)
+		require.NoError(t, txn3.ExpireSnapshots(WithMetadataOnly(), WithPostCommit(true), WithPostCommit(false)))
+	})
+
+	t.Run("WithMetadataOnly conflicts with a deleting expiration in the same transaction", func(t *testing.T) {
+		for _, opts := range [][2][]ExpireSnapshotsOpt{
+			{nil, {WithMetadataOnly()}},
+			{{WithMetadataOnly()}, nil},
+		} {
+			txn := newTransactionWithSnapshotRefs(t)
+			require.NoError(t, txn.ExpireSnapshots(opts[0]...))
+			staged := len(txn.meta.updates)
+			require.ErrorIs(t, txn.ExpireSnapshots(opts[1]...), iceberg.ErrInvalidArgument)
+			assert.Len(t, txn.meta.updates, staged)
+			require.NoError(t, txn.ExpireSnapshots(WithPostCommit(false)))
+		}
 	})
 
 	t.Run("WithMetadataOnly with WithPostCommit(false) and without consumer skips manifest reads", func(t *testing.T) {

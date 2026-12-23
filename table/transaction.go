@@ -824,12 +824,6 @@ func WithPostCommit(postCommit bool) ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.postCommit = postCommit
 		cfg.postCommitRequested = postCommit
-		if cfg.metadataOnly && postCommit && cfg.validationErr == nil {
-			cfg.validationErr = fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
-		}
-		if cfg.metadataOnly {
-			cfg.postCommit = false
-		}
 	}
 }
 
@@ -935,6 +929,12 @@ func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...Ex
 	if cfg.validationErr != nil {
 		return cfg.validationErr
 	}
+	if cfg.metadataOnly {
+		if cfg.postCommitRequested {
+			return fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
+		}
+		cfg.postCommit = false
+	}
 	if err := t.checkNotNil(); err != nil {
 		return err
 	}
@@ -947,6 +947,13 @@ func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...Ex
 	}
 	if err := t.checkUsable(); err != nil {
 		return err
+	}
+	// Expired snapshots can share files, so cleanup for one expiration could
+	// delete files that a metadata-only expiration must keep.
+	for _, rec := range t.expirations {
+		if (cfg.metadataOnly && rec.cfg.postCommit) || (cfg.postCommit && rec.cfg.metadataOnly) {
+			return fmt.Errorf("%w: cannot combine metadata-only snapshot expiration with one that deletes files in the same transaction", iceberg.ErrInvalidArgument)
+		}
 	}
 	if !cfg.metadataOnly {
 		if err := validateGCEnabledForSnapshotExpiration(meta.props); err != nil {

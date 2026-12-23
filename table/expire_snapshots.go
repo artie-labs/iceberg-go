@@ -20,7 +20,6 @@ package table
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 
@@ -130,9 +129,10 @@ func (c DeletionCandidates) clone() DeletionCandidates {
 //   - Logical snapshot and expired-ref removals commit normally via
 //     RemoveSnapshots / RemoveSnapshotRef updates.
 //   - Zero FileIO.Remove or BulkRemovableIO.DeleteFiles calls are issued for
-//     data files, delete files, manifests, manifest lists, statistics files, or
-//     pruned metadata files (even when write.metadata.delete-after-commit.enabled
-//     is true).
+//     expired data files, delete files, manifests, manifest lists, statistics
+//     files, or pruned metadata files (even when
+//     write.metadata.delete-after-commit.enabled is true). A commit retry may
+//     still remove its own uncommitted manifests and manifest lists.
 //   - Expiration is permitted even when gc.enabled is false, because no
 //     physical object deletion is performed.
 //
@@ -143,15 +143,13 @@ func (c DeletionCandidates) clone() DeletionCandidates {
 //
 // Pair with [WithDeletionCandidateConsumer] to receive the deduplicated,
 // deterministic [DeletionCandidates] after [Transaction.Commit] succeeds.
-// Combining WithMetadataOnly with an explicit WithPostCommit(true) returns an
-// error matching [iceberg.ErrInvalidArgument].
+// Combining WithMetadataOnly with an explicit WithPostCommit(true), or with an
+// expiration in the same transaction that deletes files, returns an error
+// matching [iceberg.ErrInvalidArgument]. Expirations that use
+// WithPostCommit(false) can share the transaction.
 func WithMetadataOnly() ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.metadataOnly = true
-		cfg.postCommit = false
-		if cfg.postCommitRequested && cfg.validationErr == nil {
-			cfg.validationErr = fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
-		}
 	}
 }
 
@@ -169,8 +167,8 @@ func WithMetadataOnly() ExpireSnapshotsOpt {
 //
 // Every consumer in a transaction receives the combined candidates of all
 // metadata-only expirations and all expirations that registered a consumer.
-// Without [WithMetadataOnly], the reported files may also be deleted by the
-// commit itself.
+// Without [WithMetadataOnly], the commit itself may already have deleted the
+// reported files.
 //
 // The consumer runs while Commit holds the transaction's lock, so it must not
 // call methods on the same [Transaction].
@@ -233,35 +231,34 @@ func postCommitRemoveSnapshots(
 		return err
 	}
 
-	sameRemovals := wantCandidates && slices.Equal(cleanupRemovals, candidateRemovals)
-
 	var (
-		candidates DeletionCandidates
-		reportErr  error
+		candidates            DeletionCandidates
+		reportErr, cleanupErr error
 	)
 	if wantCandidates {
 		candidates, reportErr = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, prunedMetadata, candidateRemovals...)
-		if reportErr == nil {
-			for _, consumer := range consumers {
-				consumer(candidates.clone())
-			}
+	}
+
+	// The commit has landed, so clean up before running consumers and even when
+	// reporting fails. Otherwise the expired files are orphaned.
+	if wantCleanup {
+		cleanup, err := candidates, reportErr
+		if !wantCandidates || !slices.Equal(cleanupRemovals, candidateRemovals) {
+			cleanup, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, nil, cleanupRemovals...)
+			cleanupErr = err
+		}
+		if err == nil {
+			cleanupErr = deleteCandidateFiles(ctx, prefs, cleanup)
 		}
 	}
 
-	if !wantCleanup || (sameRemovals && reportErr != nil) {
-		return reportErr
-	}
-
-	// The commit has landed, so failing to report candidates must not orphan
-	// the files of expirations that asked for cleanup.
-	if !sameRemovals {
-		candidates, err = collectDeletionCandidatesWithIO(ctx, prefs, preTable, postTable, nil, cleanupRemovals...)
-		if err != nil {
-			return errors.Join(reportErr, err)
+	if reportErr == nil {
+		for _, consumer := range consumers {
+			consumer(candidates.clone())
 		}
 	}
 
-	return errors.Join(reportErr, deleteCandidateFiles(ctx, prefs, candidates))
+	return errors.Join(reportErr, cleanupErr)
 }
 
 // collectDeletionCandidatesWithIO computes the deduplicated, deterministic
