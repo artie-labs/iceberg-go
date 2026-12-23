@@ -59,6 +59,20 @@ type cloneSnapshotCfg struct {
 // [Transaction.CloneSnapshot].
 type CloneSnapshotOption func(*cloneSnapshotCfg)
 
+func newCloneSnapshotCfg(opts []CloneSnapshotOption) cloneSnapshotCfg {
+	cfg := cloneSnapshotCfg{
+		maxEntriesPerManifest: defaultCloneMaxEntriesPerManifest,
+		maxConcurrency:        min(runtime.GOMAXPROCS(0), defaultCloneMaxConcurrency),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	return cfg
+}
+
 // WithCloneSnapshotID pins the exact source snapshot ID to clone.
 // When omitted, the source table's current snapshot is cloned, or the clone
 // succeeds as a no-op if the source table is empty (has no current snapshot).
@@ -158,6 +172,11 @@ type cloneLiveEntry struct {
 	file    iceberg.DataFile
 }
 
+// cloneManifestBatchWriter writes cloned entries that share a content type,
+// partition spec and schema into destination manifests of at most maxEntries
+// entries each. Call flush after the last add. After any error, call abort and
+// remove every path passed to recordPath, since those files may be incomplete.
+// It is not safe for concurrent use.
 type cloneManifestBatchWriter struct {
 	ctx             context.Context
 	dstVersion      int
@@ -336,15 +355,7 @@ func (t *Transaction) CloneSnapshot(ctx context.Context, source *Table, opts ...
 			ErrCloneUnsupported, srcMeta.FormatVersion(), meta.formatVersion)
 	}
 
-	cfg := cloneSnapshotCfg{
-		maxEntriesPerManifest: defaultCloneMaxEntriesPerManifest,
-		maxConcurrency:        min(max(1, runtime.GOMAXPROCS(0)), defaultCloneMaxConcurrency),
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := newCloneSnapshotCfg(opts)
 
 	var srcSnap *Snapshot
 	if cfg.snapshotID != nil {
@@ -861,7 +872,8 @@ func readLiveSourceEntries(
 // historical schema so type-promoted partition columns (e.g. int -> long)
 // retain their original Avro partition encoding. Otherwise it falls back to
 // fallbackSchema only if every non-void partition source field has an identical
-// primitive type.
+// primitive type. A schema without a non-void source column is always rejected,
+// because its partition value would be written as null.
 func resolveCloneEntrySchema(
 	meta *MetadataBuilder,
 	manifestSchema *iceberg.Schema,
@@ -869,8 +881,8 @@ func resolveCloneEntrySchema(
 	spec iceberg.PartitionSpec,
 ) (*iceberg.Schema, error) {
 	if manifestSchema == nil {
-		if fallbackSchema == nil {
-			return nil, fmt.Errorf("%w: missing manifest schema and fallback schema for partition spec %d",
+		if !schemaContainsSpecSources(fallbackSchema, spec) {
+			return nil, fmt.Errorf("%w: missing manifest schema, and no fallback schema has the source columns of partition spec %d",
 				ErrInvalidMetadata, spec.ID())
 		}
 
@@ -881,6 +893,10 @@ func resolveCloneEntrySchema(
 			if !schemasEqualForParity(manifestSchema, dstSchema) {
 				return nil, fmt.Errorf("%w: destination schema %d does not match source manifest schema %d",
 					iceberg.ErrInvalidArgument, dstSchema.ID, manifestSchema.ID)
+			}
+			if !schemaContainsSpecSources(dstSchema, spec) {
+				return nil, fmt.Errorf("%w: schema %d lacks a source column of partition spec %d",
+					iceberg.ErrInvalidArgument, dstSchema.ID, spec.ID())
 			}
 
 			return dstSchema, nil
