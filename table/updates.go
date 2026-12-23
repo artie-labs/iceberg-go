@@ -720,9 +720,6 @@ func (u *removeSnapshotsUpdate) expiredSnapshotsStructured(
 		if postTable.Metadata().SnapshotByID(id) != nil {
 			continue
 		}
-		if _, seen := expiredIDs[id]; seen {
-			continue
-		}
 		snap, ok := planned[id]
 		if !ok {
 			return nil, fmt.Errorf("missing snapshot %d", id)
