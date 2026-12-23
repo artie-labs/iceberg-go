@@ -19,6 +19,7 @@ package table
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"path"
@@ -922,4 +923,226 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 	}
 
 	return meta, nil
+}
+
+// StagedCreateUpdatesFromMetadata constructs the ordered Iceberg REST commit
+// updates required to materialize meta under an assert-create requirement.
+//
+// Standard Iceberg REST CommitTable updates can faithfully preserve exact
+// nested schema field IDs, identifier field IDs, column defaults, sequential
+// schema IDs (0..N-1), sequential partition spec IDs (0..M-1) with their exact
+// partition field IDs and transforms, sequential sort order IDs (0 for
+// unsorted, 1..K for sorted), format version, table UUID, location, encryption
+// keys (v3+), and table properties.
+//
+// Standard REST updates do NOT carry high-water marks above present fields
+// (last-column-id above highest schema field ID, last-partition-id above
+// highest partition field ID, non-zero last-sequence-number, or v3
+// next-row-id) nor non-sequential schema/spec/sort-order IDs. Nor can they
+// recreate equal schemas, specs, or sort orders under different IDs, since
+// a server may reuse the first match, or a spec or sort order whose source column is
+// in no remaining schema. The updates are still returned for such metadata, but
+// replaying them fails or gives different IDs, so callers targeting a REST
+// catalog must validate parity via [ValidateStagedCreateRESTPreservation]
+// and [VerifyStagedCreateRESTParity].
+func StagedCreateUpdatesFromMetadata(meta Metadata) []Update {
+	if meta == nil {
+		return nil
+	}
+
+	schemas := meta.Schemas()
+	slices.SortFunc(schemas, func(a, b *iceberg.Schema) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	specs := meta.PartitionSpecs()
+	slices.SortFunc(specs, func(a, b iceberg.PartitionSpec) int {
+		return cmp.Compare(a.ID(), b.ID())
+	})
+	orders := meta.SortOrders()
+	slices.SortFunc(orders, func(a, b SortOrder) int {
+		return cmp.Compare(a.OrderID(), b.OrderID())
+	})
+
+	updates := make([]Update, 0, len(schemas)+len(specs)+len(orders)+8)
+	updates = append(updates,
+		NewAssignUUIDUpdate(meta.TableUUID()),
+		NewUpgradeFormatVersionUpdate(meta.FormatVersion()),
+	)
+
+	curSchema := meta.CurrentSchema()
+	for _, s := range schemas {
+		updates = append(updates, NewAddSchemaUpdate(s))
+	}
+	activeSchemaID := -1
+	if curSchema != nil {
+		if len(schemas) > 0 && schemas[len(schemas)-1].ID == curSchema.ID {
+			updates = append(updates, NewSetCurrentSchemaUpdate(-1))
+		} else {
+			updates = append(updates, NewSetCurrentSchemaUpdate(curSchema.ID))
+		}
+		activeSchemaID = curSchema.ID
+	}
+
+	// Emit partition specs in ID order. If a historical spec references a column
+	// only present in an older schema, temporarily switch current-schema-id to
+	// that schema so strict REST servers can bind the spec cleanly.
+	for i := range specs {
+		sp := specs[i]
+		if targetSchemaID, ok := findCompatibleSchemaIDForSpec(sp, activeSchemaID, schemas); ok && targetSchemaID != activeSchemaID {
+			updates = append(updates, NewSetCurrentSchemaUpdate(targetSchemaID))
+			activeSchemaID = targetSchemaID
+		}
+		updates = append(updates, NewAddPartitionSpecUpdate(&sp, i == 0))
+	}
+	if curSchema != nil && activeSchemaID != curSchema.ID {
+		updates = append(updates, NewSetCurrentSchemaUpdate(curSchema.ID))
+		activeSchemaID = curSchema.ID
+	}
+	defaultSpecID := meta.DefaultPartitionSpec()
+	if len(specs) > 0 && specs[len(specs)-1].ID() == defaultSpecID {
+		updates = append(updates, NewSetDefaultSpecUpdate(-1))
+	} else {
+		updates = append(updates, NewSetDefaultSpecUpdate(defaultSpecID))
+	}
+
+	// Emit sort orders in ID order, temporarily switching schema if needed for
+	// historical sort orders that reference dropped columns.
+	for i := range orders {
+		o := orders[i]
+		if !o.IsUnsorted() {
+			if targetSchemaID, ok := findCompatibleSchemaIDForSortOrder(o, activeSchemaID, schemas); ok && targetSchemaID != activeSchemaID {
+				updates = append(updates, NewSetCurrentSchemaUpdate(targetSchemaID))
+				activeSchemaID = targetSchemaID
+			}
+		}
+		updates = append(updates, NewAddSortOrderUpdate(&o))
+	}
+	if curSchema != nil && activeSchemaID != curSchema.ID {
+		updates = append(updates, NewSetCurrentSchemaUpdate(curSchema.ID))
+	}
+	defaultOrderID := meta.DefaultSortOrder()
+	if len(orders) > 0 && orders[len(orders)-1].OrderID() == defaultOrderID {
+		updates = append(updates, NewSetDefaultSortOrderUpdate(-1))
+	} else {
+		updates = append(updates, NewSetDefaultSortOrderUpdate(defaultOrderID))
+	}
+
+	if loc := meta.Location(); loc != "" {
+		updates = append(updates, NewSetLocationUpdate(loc))
+	}
+	if props := meta.Properties(); len(props) > 0 {
+		updates = append(updates, NewSetPropertiesUpdate(props))
+	}
+	if meta.FormatVersion() >= 3 {
+		for key := range meta.EncryptionKeys() {
+			updates = append(updates, NewAddEncryptionKeyUpdate(key))
+		}
+	}
+
+	return updates
+}
+
+func findCompatibleSchemaIDForSpec(spec iceberg.PartitionSpec, activeSchemaID int, schemas []*iceberg.Schema) (int, bool) {
+	specID := spec.ID()
+	for _, s := range schemas {
+		if s != nil && s.ID == activeSchemaID {
+			if _, err := spec.BindToSchema(s, nil, &specID); err == nil {
+				return s.ID, true
+			}
+
+			break
+		}
+	}
+	for _, s := range schemas {
+		if s == nil || s.ID == activeSchemaID {
+			continue
+		}
+		if _, err := spec.BindToSchema(s, nil, &specID); err == nil {
+			return s.ID, true
+		}
+	}
+
+	return 0, false
+}
+
+func findCompatibleSchemaIDForSortOrder(order SortOrder, activeSchemaID int, schemas []*iceberg.Schema) (int, bool) {
+	for _, s := range schemas {
+		if s != nil && s.ID == activeSchemaID {
+			if err := order.CheckCompatibility(s); err == nil {
+				return s.ID, true
+			}
+
+			break
+		}
+	}
+	for _, s := range schemas {
+		if s == nil || s.ID == activeSchemaID {
+			continue
+		}
+		if err := order.CheckCompatibility(s); err == nil {
+			return s.ID, true
+		}
+	}
+
+	return 0, false
+}
+
+// ApplyStagedUpdates applies additional staged updates onto base metadata
+// without mutating the caller's Update values and while resolving -1 schema,
+// spec, and sort-order references to the last-added IDs emitted in wire order
+// by [StagedCreateUpdatesFromMetadata] (i.e. the highest schema, spec, and
+// sort-order IDs in base), ensuring local staged metadata and REST commit
+// replay agree even when the current/default ID is not the highest ID. The
+// updates are applied as decoded from JSON, so anything they do not serialize is
+// ignored, as it would be by a server.
+func ApplyStagedUpdates(base Metadata, stagedUpdates []Update) (Metadata, error) {
+	if base == nil {
+		return nil, fmt.Errorf("%w: base metadata is nil", iceberg.ErrInvalidArgument)
+	}
+	if len(stagedUpdates) == 0 {
+		return base, nil
+	}
+
+	encoded, err := json.Marshal(stagedUpdates)
+	if err != nil {
+		return nil, err
+	}
+	var localUpdates Updates
+	if err := json.Unmarshal(encoded, &localUpdates); err != nil {
+		return nil, err
+	}
+
+	bldr, err := MetadataBuilderFromBase(base, "")
+	if err != nil {
+		return nil, err
+	}
+	if schemas := base.Schemas(); len(schemas) > 0 {
+		lastSchemaID := schemas[0].ID
+		for _, s := range schemas[1:] {
+			lastSchemaID = max(lastSchemaID, s.ID)
+		}
+		bldr.lastAddedSchemaID = &lastSchemaID
+	}
+	if specs := base.PartitionSpecs(); len(specs) > 0 {
+		lastSpecID := specs[0].ID()
+		for _, sp := range specs[1:] {
+			lastSpecID = max(lastSpecID, sp.ID())
+		}
+		bldr.lastAddedPartitionID = &lastSpecID
+	}
+	if orders := base.SortOrders(); len(orders) > 0 {
+		lastOrderID := orders[0].OrderID()
+		for _, o := range orders[1:] {
+			lastOrderID = max(lastOrderID, o.OrderID())
+		}
+		bldr.lastAddedSortOrderID = &lastOrderID
+	}
+
+	for _, u := range localUpdates {
+		if err := u.Apply(bldr); err != nil {
+			return nil, err
+		}
+	}
+
+	return bldr.Build()
 }
