@@ -421,6 +421,75 @@ func TestRemoveSnapshotsPostCommitKeepsStatisticsOfSnapshotStillInPostTable(t *t
 	assert.Contains(t, tio.files, partStatsPath)
 }
 
+func TestRemoveSnapshotsPostCommitKeepsManifestListSharedWithRetainedSnapshot(t *testing.T) {
+	const (
+		dataPath     = "s3://bucket/data/file-1.parquet"
+		manifestPath = "s3://bucket/meta/manifest-1.avro"
+		manifestList = "s3://bucket/meta/snap-shared.avro"
+	)
+
+	tio := newTrackingIO()
+	mf := writeManifest(t, tio, 1, 1, manifestPath, dataPath)
+	writeManifestList(t, tio, 1, manifestList, []iceberg.ManifestFile{mf})
+	tio.files[dataPath] = []byte("data")
+
+	retained := fmt.Sprintf(`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`, manifestList)
+	pre, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{
+		snapshots: fmt.Sprintf(`{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":%q},`, manifestList) + retained,
+	}))
+	require.NoError(t, err)
+	post, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{snapshots: retained}))
+	require.NoError(t, err)
+
+	fsF := testFSF(tio)
+	preTable := New(Identifier{"ns", "tbl"}, pre, "metadata.json", fsF, nil)
+	postTable := New(Identifier{"ns", "tbl"}, post, "metadata.json", fsF, nil)
+
+	update := NewRemoveSnapshotsUpdate([]int64{1}, true)
+	require.NoError(t, update.PostCommit(context.Background(), preTable, postTable))
+
+	assert.Contains(t, tio.files, manifestList)
+	assert.Contains(t, tio.files, manifestPath)
+	assert.Contains(t, tio.files, dataPath)
+}
+
+func TestDeleteExpiredFilesCollectsStatisticsFromEveryRemovalOfSnapshot(t *testing.T) {
+	// A snapshot can be removed, re-added, and removed again in one commit,
+	// with different statistics staged before each removal.
+	const (
+		firstStats  = "s3://bucket/stats/first.puffin"
+		secondStats = "s3://bucket/stats/second.puffin"
+	)
+
+	meta, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{}))
+	require.NoError(t, err)
+
+	tio := newTrackingCallsIO()
+	removal := func(statsPath string) *removeSnapshotsUpdate {
+		tio.files[statsPath] = []byte("puffin")
+		u := NewRemoveSnapshotsUpdate([]int64{1}, true)
+		u.expired = map[int64]*expiredSnapshot{
+			1: {Snapshot: Snapshot{SnapshotID: 1}, statisticsPaths: []string{statsPath}},
+		}
+
+		return u
+	}
+
+	tbl := New(Identifier{"ns", "tbl"}, meta, "metadata.json", testFSF(tio), nil)
+	first, second := removal(firstStats), removal(secondStats)
+
+	candidates, err := collectDeletionCandidatesWithIO(t.Context(), tio, tbl, tbl, nil, first, second)
+	require.NoError(t, err)
+	assert.Equal(t, DeletionCandidates{
+		ExpiredSnapshotIDs: []int64{1},
+		StatisticsFiles:    []string{firstStats, secondStats},
+	}, candidates)
+
+	require.NoError(t, deleteExpiredFiles(t.Context(), tbl, tbl, first, second))
+	assert.Equal(t, 1, tio.removeCount[firstStats])
+	assert.Equal(t, 1, tio.removeCount[secondStats])
+}
+
 func TestRemoveSnapshotsPostCommitSharedManifestExpiredOnce(t *testing.T) {
 	// Manifest M is referenced by two expired snapshots (1 and 2) and no
 	// retained snapshot. PostCommit must delete M and its data file, and
