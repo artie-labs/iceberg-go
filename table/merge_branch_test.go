@@ -692,6 +692,94 @@ func TestMergeBranchConflicts(t *testing.T) {
 		_, err = tx.Commit(t.Context())
 		require.NoError(t, err)
 	})
+
+	t.Run("source equality-delete upsert vs target position delete fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		paths, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+		require.Len(t, paths, 1)
+		baseFile := paths[0]
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+
+		// Source commits eq-delete then data (upsert); target adds position delete on baseFile.
+		tbl = commitRowDeltaDeletes(t, tbl, branchPlanningRef,
+			buildEqDeleteFile(t, tbl.Location()+"/data/src-eq-upsert.parquet", []int{1}))
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 10)
+		tbl = commitRowDeltaDeletes(t, tbl, table.MainBranch,
+			buildFileScopedPosDelete(t, tbl.Location()+"/data/tgt-pos-del.parquet", baseFile))
+
+		_, err := tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "equality delete")
+	})
+
+	t.Run("target equality-delete upsert vs source position delete fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		paths, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+		require.Len(t, paths, 1)
+		baseFile := paths[0]
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+
+		// Target commits eq-delete then data (upsert); source adds position delete on baseFile.
+		tbl = commitRowDeltaDeletes(t, tbl, table.MainBranch,
+			buildEqDeleteFile(t, tbl.Location()+"/data/tgt-eq-upsert.parquet", []int{1}))
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 10)
+		tbl = commitRowDeltaDeletes(t, tbl, branchPlanningRef,
+			buildFileScopedPosDelete(t, tbl.Location()+"/data/src-pos-del.parquet", baseFile))
+
+		_, err := tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "equality delete")
+	})
+
+	t.Run("source equality-delete upsert vs target removed data file fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+
+		// Source commits eq-delete then data (upsert); target removes the base data file.
+		tbl = commitRowDeltaDeletes(t, tbl, branchPlanningRef,
+			buildEqDeleteFile(t, tbl.Location()+"/data/src-eq-rm.parquet", []int{1}))
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 10)
+		dt := tbl.NewTransaction()
+		require.NoError(t, dt.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil))
+		var err error
+		tbl, err = dt.Commit(t.Context())
+		require.NoError(t, err)
+
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "equality delete")
+	})
+
+	t.Run("target equality-delete upsert vs source removed data file fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+
+		// Target commits eq-delete then data (upsert); source removes the base data file.
+		tbl = commitRowDeltaDeletes(t, tbl, table.MainBranch,
+			buildEqDeleteFile(t, tbl.Location()+"/data/tgt-eq-rm.parquet", []int{1}))
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 10)
+		dt, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+		require.NoError(t, err)
+		require.NoError(t, dt.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil))
+		tbl, err = dt.Commit(t.Context())
+		require.NoError(t, err)
+
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "equality delete")
+	})
 }
 
 func TestMergeBranchConcurrentRefMovesPinned(t *testing.T) {

@@ -383,20 +383,20 @@ func checkMergeBranchConflicts(target, source string, formatVersion int, lcaSeqN
 			}
 		}
 	}
-	if err := cmp.Or(checkDeletesAgainstDelta(source, target, sourceDelta, targetDelta, targetHasData, sourceHasData || targetHasData),
-		checkDeletesAgainstDelta(target, source, targetDelta, sourceDelta, sourceHasData, false)); err != nil {
-		return err
-	}
 	for _, key := range sortedDeltaKeys(sourceDelta.added) {
 		if eq := sourceDelta.added[key]; minDataSeq >= 0 && eq.file.ContentType() == iceberg.EntryContentEqDeletes && eq.dataSequenceNumber > minDataSeq {
 			return fmt.Errorf("%w: %q added equality delete %q after data file (seq %d); cannot preserve delete sequence ordering", ErrBranchMergeConflict, source, eq.file.FilePath(), minDataSeq)
 		}
 	}
+	if err := cmp.Or(checkDeletesAgainstDelta(source, target, sourceDelta, targetDelta, sourceHasData, targetHasData, sourceHasData || targetHasData),
+		checkDeletesAgainstDelta(target, source, targetDelta, sourceDelta, targetHasData, sourceHasData, false)); err != nil {
+		return err
+	}
 
 	return nil
 }
 
-func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelta mergeFileDelta, otherHasData, checkPeerPos bool) error {
+func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelta mergeFileDelta, delHasData, otherHasData, checkPeerPos bool) error {
 	removedParts, peerRefs, peerAllParts, peerPartScoped := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, e := range otherDelta.removed {
 		if e.file.ContentType() == iceberg.EntryContentData {
@@ -408,7 +408,7 @@ func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelt
 		}
 	}
 	for _, e := range otherDelta.added {
-		if df := e.file; checkPeerPos && df.ContentType() == iceberg.EntryContentPosDeletes {
+		if df := e.file; df.ContentType() == iceberg.EntryContentPosDeletes {
 			pk, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
 			if err != nil {
 				return err
@@ -423,8 +423,8 @@ func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelt
 	}
 	for _, key := range sortedDeltaKeys(delDelta.added) {
 		df := delDelta.added[key].file
-		if df.ContentType() == iceberg.EntryContentEqDeletes && otherHasData {
-			return fmt.Errorf("%w: %q added equality delete %q while %q added or replaced data files", ErrBranchMergeConflict, delBranch, df.FilePath(), otherBranch)
+		if df.ContentType() == iceberg.EntryContentEqDeletes && (otherHasData || (delHasData && (len(peerAllParts) > 0 || len(removedParts) > 0))) {
+			return fmt.Errorf("%w: %q added equality delete %q conflicting with %q changes", ErrBranchMergeConflict, delBranch, df.FilePath(), otherBranch)
 		}
 		if df.ContentType() != iceberg.EntryContentPosDeletes {
 			continue
@@ -433,14 +433,14 @@ func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelt
 		if e, removed := otherDelta.removed[deletionVectorBlobKey{path: ref}]; ref != "" && removed && e.file.ContentType() == iceberg.EntryContentData {
 			return fmt.Errorf("%w: %q added position delete %q referencing data file %q removed on %q", ErrBranchMergeConflict, delBranch, df.FilePath(), ref, otherBranch)
 		}
-		if len(peerAllParts) == 0 && ref != "" {
+		if !(checkPeerPos && len(peerAllParts) > 0) && ref != "" {
 			continue
 		}
 		pk, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
 		if err != nil {
 			return fmt.Errorf("building partition conflict key for position delete %q (spec %d): %w", df.FilePath(), df.SpecID(), err)
 		}
-		if (ref != "" && (peerRefs[ref] || peerPartScoped[pk])) || (ref == "" && peerAllParts[pk]) {
+		if checkPeerPos && ((ref != "" && (peerRefs[ref] || peerPartScoped[pk])) || (ref == "" && peerAllParts[pk])) {
 			return fmt.Errorf("%w: %q position delete %q overlaps %q position delete alongside new data", ErrBranchMergeConflict, delBranch, df.FilePath(), otherBranch)
 		}
 		if ref == "" && removedParts[pk] {
