@@ -36,6 +36,10 @@ import (
 )
 
 func (c *Catalog) CreateTable(ctx context.Context, ident table.Identifier, sc *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
+	if err := internal.RejectUnsupportedCreateOpts(opts...); err != nil {
+		return nil, err
+	}
+
 	var cfg catalog.CreateTableCfg
 	for _, opt := range opts {
 		opt(&cfg)
