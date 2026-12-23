@@ -50,19 +50,20 @@ type MergeBranchResult struct {
 	RemovedDeleteFiles int
 }
 
-// MergeBranch merges changes from source into target at the file level without
-// reading any data or delete file rows. Source is never modified.
+// MergeBranch merges source into target at the file level from manifests only
+// (zero row reads); source is never modified. Tags, missing branches, and
+// self-merges return iceberg.ErrInvalidArgument. If source is an ancestor of
+// target, or diverged source has an empty net file delta, no snapshot is staged
+// and both refs are pinned. If target is uninitialized (main) or an ancestor of
+// source, target fast-forwards via [Transaction.FastForwardBranch]. Otherwise
+// conflicts fail closed with [ErrBranchMergeConflict] and disjoint deltas stage
+// onto target (OpAppend for pure additions, OpOverwrite otherwise).
 //
-// Both refs must be branches (an uninitialized main branch may fast-forward to
-// source). Tags, missing branches, and self-merges return
-// iceberg.ErrInvalidArgument. If source is already an ancestor of target, no
-// snapshot is staged and both refs are pinned. If target has no snapshot yet or
-// is an ancestor of source, target is fast-forwarded via
-// [Transaction.FastForwardBranch]. Otherwise, file-level deltas from the lowest
-// common ancestor are computed from manifests only, conflicts fail closed with
-// [ErrBranchMergeConflict], and disjoint deltas are staged onto target
-// (OpAppend for pure additions, OpOverwrite otherwise) with both refs pinned.
-// For non-main targets, prefer [Table.NewTransactionOnBranch].
+// Diverged v3 tables fail closed (wrapped with iceberg.ErrNotImplemented) to
+// protect row lineage; v3 fast-forward succeeds. Diverged merges write a
+// single-parent snapshot so re-merging the same source fails closed unless
+// source is re-branched or fast-forwarded. For non-main targets, prefer
+// [Table.NewTransactionOnBranch] so commit validation runs on target.
 func (t *Transaction) MergeBranch(ctx context.Context, target, source string, snapshotProps iceberg.Properties) (*MergeBranchResult, error) {
 	if err := t.checkActive(); err != nil {
 		return nil, err
@@ -96,7 +97,11 @@ func (t *Transaction) MergeBranch(ctx context.Context, target, source string, sn
 		return &MergeBranchResult{FastForwarded: true, SourceSnapshotID: sourceSnap.SnapshotID, TargetSnapshotID: sourceSnap.SnapshotID}, nil
 	}
 
-	lookup := func(id int64) *Snapshot { s, _ := meta.SnapshotByID(id); return s }
+	lookup := func(id int64) *Snapshot {
+		s, _ := meta.SnapshotByID(id)
+
+		return s
+	}
 	reqs := []Requirement{
 		assertBranchRefSnapshotID(target, t.baseRefSnapshotID(target)),
 		AssertRefSnapshotID(source, t.baseRefSnapshotID(source)),
@@ -152,13 +157,20 @@ func (t *Transaction) MergeBranch(ctx context.Context, target, source string, sn
 	}
 
 	// Step 4: fail-closed conflict checks.
-	if err := checkMergeBranchConflicts(target, source, sourceDelta, targetDelta); err != nil {
+	if err := checkMergeBranchConflicts(target, source, meta.formatVersion, lca.SequenceNumber, sourceDelta, targetDelta); err != nil {
 		return nil, err
 	}
 
-	// Step 5: apply disjoint source delta onto target.
+	// Step 5: apply disjoint source delta onto target (or no-op if net file change is empty).
 	addedData, removedData := sortedMergeFiles(sourceDelta.addedData), sortedMergeFiles(sourceDelta.removedData)
 	addedDeletes, removedDeletes := sortedMergeFiles(sourceDelta.addedDeletes), sortedMergeFiles(sourceDelta.removedDeletes)
+	if len(addedData) == 0 && len(removedData) == 0 && len(addedDeletes) == 0 && len(removedDeletes) == 0 {
+		if err := t.applyPinned(nil, reqs, pins); err != nil {
+			return nil, err
+		}
+
+		return &MergeBranchResult{BaseSnapshotID: lca.SnapshotID, SourceSnapshotID: sourceSnap.SnapshotID, TargetSnapshotID: targetSnap.SnapshotID}, nil
+	}
 	producer := t.buildMergeProducer(meta, wfs, target, targetSnap.SnapshotID, maps.Clone(snapshotProps), addedData, removedData, addedDeletes, removedDeletes)
 	updates, _, err := producer.commit(ctx)
 	if err != nil {
@@ -216,11 +228,7 @@ func (t *Transaction) buildMergeProducer(
 		producer.appendDeleteFile(df)
 	}
 	for _, df := range removedDeletes {
-		if IsDeletionVector(df) {
-			producer.removeDeletionVector(df)
-		} else {
-			producer.removeDeleteFile(df)
-		}
+		producer.removeDeleteFile(df)
 	}
 
 	return producer
@@ -347,49 +355,38 @@ func mergeLiveManifestEntries(ctx context.Context, fs iceio.IO, manifests []iceb
 	return files, ctx.Err()
 }
 
-func checkMergeBranchConflicts(target, source string, sourceDelta, targetDelta mergeFileDelta) error {
-	for _, key := range sortedDeltaKeys(sourceDelta.removedData) {
-		if _, ok := targetDelta.removedData[key]; ok {
-			return fmt.Errorf("%w: data file %q was removed by both %q and %q", ErrBranchMergeConflict, key.path, target, source)
-		}
-	}
-	for _, key := range sortedDeltaKeys(sourceDelta.removedDeletes) {
-		if _, ok := targetDelta.removedDeletes[key]; ok {
-			return fmt.Errorf("%w: delete file %q was removed by both %q and %q", ErrBranchMergeConflict, key.path, target, source)
+func checkMergeBranchConflicts(target, source string, formatVersion int, lcaSeqNum int64, sourceDelta, targetDelta mergeFileDelta) error {
+	for _, pair := range []struct {
+		kind           string
+		srcRem, tgtRem map[deletionVectorBlobKey]mergeFileEntry
+	}{
+		{"data", sourceDelta.removedData, targetDelta.removedData},
+		{"delete", sourceDelta.removedDeletes, targetDelta.removedDeletes},
+	} {
+		for _, key := range sortedDeltaKeys(pair.srcRem) {
+			if _, ok := pair.tgtRem[key]; ok {
+				return fmt.Errorf("%w: %s file %q was removed by both %q and %q", ErrBranchMergeConflict, pair.kind, key.path, target, source)
+			}
 		}
 	}
 
-	targetPaths := make(map[string]bool, len(targetDelta.addedData)+len(targetDelta.addedDeletes))
-	targetDVRefs := make(map[string]string)
-	for key := range targetDelta.addedData {
-		targetPaths[key.path] = false
-	}
-	for key, entry := range targetDelta.addedDeletes {
-		isDV := IsDeletionVector(entry.file)
-		if _, seen := targetPaths[key.path]; !isDV || !seen {
-			targetPaths[key.path] = isDV
-		}
-		if ref := explicitReferencedDataFile(entry.file); isDV && ref != "" {
-			targetDVRefs[ref] = entry.file.FilePath()
+	targetPaths := make(map[string]struct{}, len(targetDelta.addedData)+len(targetDelta.addedDeletes))
+	for _, m := range []map[deletionVectorBlobKey]mergeFileEntry{targetDelta.addedData, targetDelta.addedDeletes} {
+		for key := range m {
+			targetPaths[key.path] = struct{}{}
 		}
 	}
-	for _, key := range sortedDeltaKeys(sourceDelta.addedData) {
-		if _, dup := targetPaths[key.path]; dup {
-			return fmt.Errorf("%w: file path %q was added by both %q and %q", ErrBranchMergeConflict, key.path, target, source)
-		}
-	}
-	for _, key := range sortedDeltaKeys(sourceDelta.addedDeletes) {
-		entry := sourceDelta.addedDeletes[key]
-		isDV := IsDeletionVector(entry.file)
-		if _, dup := targetDelta.addedDeletes[key]; dup {
-			return fmt.Errorf("%w: delete file %q was added by both %q and %q", ErrBranchMergeConflict, key.path, target, source)
-		}
-		if dvOnly, exists := targetPaths[key.path]; exists && (!isDV || !dvOnly) {
-			return fmt.Errorf("%w: file path %q was added by both %q and %q", ErrBranchMergeConflict, key.path, target, source)
-		}
-		if ref := explicitReferencedDataFile(entry.file); isDV && ref != "" && targetDVRefs[ref] != "" {
-			return fmt.Errorf("%w: both %q (%q) and %q (%q) added deletion vectors for data file %q",
-				ErrBranchMergeConflict, target, targetDVRefs[ref], source, entry.file.FilePath(), ref)
+	for _, m := range []map[deletionVectorBlobKey]mergeFileEntry{sourceDelta.addedData, sourceDelta.addedDeletes} {
+		for _, key := range sortedDeltaKeys(m) {
+			if _, dup := targetPaths[key.path]; dup {
+				return fmt.Errorf("%w: file path %q was added by both %q and %q", ErrBranchMergeConflict, key.path, target, source)
+			}
+			if formatVersion >= 2 {
+				if entry := m[key]; entry.dataSequenceNumber <= lcaSeqNum {
+					return fmt.Errorf("%w: %q added file %q with preserved sequence number %d <= common ancestor sequence %d; merging into a single snapshot cannot preserve historical sequence ordering",
+						ErrBranchMergeConflict, source, entry.file.FilePath(), entry.dataSequenceNumber, lcaSeqNum)
+				}
+			}
 		}
 	}
 	if err := checkDeletesAgainstDelta(source, target, sourceDelta, targetDelta); err != nil {
@@ -399,7 +396,7 @@ func checkMergeBranchConflicts(target, source string, sourceDelta, targetDelta m
 		return err
 	}
 
-	// Single merge snapshot assigns one sequence number to all added files;
+	// Single merge snapshot assigns one new sequence number to all added files;
 	// reject if source added an equality delete after an added data file.
 	for _, key := range sortedDeltaKeys(sourceDelta.addedDeletes) {
 		if eq := sourceDelta.addedDeletes[key]; eq.file.ContentType() == iceberg.EntryContentEqDeletes && eq.dataSequenceNumber >= 0 {
@@ -424,6 +421,7 @@ func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelt
 				return fmt.Errorf("%w: %q added equality delete %q while %q added or replaced data files",
 					ErrBranchMergeConflict, delBranch, df.FilePath(), otherBranch)
 			}
+
 			continue
 		}
 		if df.ContentType() != iceberg.EntryContentPosDeletes || len(otherDelta.removedData) == 0 {
@@ -434,6 +432,7 @@ func checkDeletesAgainstDelta(delBranch, otherBranch string, delDelta, otherDelt
 				return fmt.Errorf("%w: %q added position delete %q referencing data file %q removed on %q",
 					ErrBranchMergeConflict, delBranch, df.FilePath(), ref, otherBranch)
 			}
+
 			continue
 		}
 		if removedPartitions == nil {

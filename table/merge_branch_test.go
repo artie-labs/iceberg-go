@@ -729,3 +729,156 @@ func TestMergeBranchV3RowLineageGuard(t *testing.T) {
 		assert.ElementsMatch(t, []int64{1, 3}, idsOnRef(t, tbl, table.MainBranch))
 	})
 }
+
+func TestMergeBranchRejectsPreservedHistoricalSequenceNumber(t *testing.T) {
+	t.Run("rewritten equality delete preserving pre-LCA sequence fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		origEqDel := buildEqDeleteFile(t, tbl.Location()+"/data/eq-del-orig.parquet", []int{1})
+		tbl = commitRowDeltaDeletes(t, tbl, table.MainBranch, origEqDel)
+		eqSeq := tbl.CurrentSnapshot().SequenceNumber
+
+		// Ancestor adds another data file B at seq > eqSeq; LCA is at B's snapshot.
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 2)
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+
+		// Fork source from LCA; target advances with an independent delete.
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+		mtx := tbl.NewTransaction()
+		require.NoError(t, mtx.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+		var err error
+		tbl, err = mtx.Commit(t.Context())
+		require.NoError(t, err)
+
+		// Source rewrites the ancestor equality delete while preserving its old seq <= lca.SequenceNumber.
+		rewrittenEqDel := buildEqDeleteFile(t, tbl.Location()+"/data/eq-del-rewritten.parquet", []int{1})
+		stx, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+		require.NoError(t, err)
+		require.NoError(t, stx.NewRewrite(nil).
+			DeleteFile(origEqDel).
+			AddDeleteFileWithDataSequenceNumber(rewrittenEqDel, eqSeq).
+			Commit(t.Context()))
+		tbl, err = stx.Commit(t.Context())
+		require.NoError(t, err)
+
+		mainBefore := tbl.CurrentSnapshot().SnapshotID
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "preserved sequence number")
+		assert.Equal(t, mainBefore, tbl.CurrentSnapshot().SnapshotID)
+	})
+
+	t.Run("rewritten data file preserving pre-LCA sequence fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		origSnap := tbl.CurrentSnapshot()
+		origSeq := origSnap.SequenceNumber
+		tasks, err := tbl.Scan(table.WithSnapshotID(origSnap.SnapshotID)).PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		origData := tasks[0].File
+
+		// Advance LCA past origSeq.
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 2)
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+
+		// Fork source from LCA and advance target independently.
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
+
+		// Source rewrites origData while preserving origSeq <= lca.SequenceNumber.
+		rewrittenBuilder, err := iceberg.NewDataFileBuilder(
+			*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			tbl.Location()+"/data/rewritten-old-seq.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 256)
+		require.NoError(t, err)
+		rewrittenData := rewrittenBuilder.Build()
+		stx, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+		require.NoError(t, err)
+		require.NoError(t, stx.NewRewrite(nil).
+			DataSequenceNumber(origSeq).
+			DeleteFile(origData).
+			AddDataFile(rewrittenData).
+			Commit(t.Context()))
+		tbl, err = stx.Commit(t.Context())
+		require.NoError(t, err)
+
+		mainBefore := tbl.CurrentSnapshot().SnapshotID
+		_, err = tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "preserved sequence number")
+		assert.Equal(t, mainBefore, tbl.CurrentSnapshot().SnapshotID)
+	})
+}
+
+func TestMergeBranchDefaultTransactionReplaysOntoTargetBranch(t *testing.T) {
+	// Default (main) transaction merges feature -> qa while main advances concurrently,
+	// forcing a refresh-and-replay through staged_replay.go and verifying the merged
+	// snapshot still parents on qa's head rather than main's head.
+	tbl := appendRowsOnRef(t, newBranchPlanningTable(t, cherryPickRetryProps()), table.MainBranch, 1)
+	lcaID := tbl.CurrentSnapshot().SnapshotID
+	tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+		if err := b.SetSnapshotRef("qa", lcaID, table.BranchRef); err != nil {
+			return err
+		}
+
+		return b.SetSnapshotRef("feature", lcaID, table.BranchRef)
+	})
+	tbl = appendRowsOnRef(t, tbl, "qa", 2)
+	tbl = appendRowsOnRef(t, tbl, "feature", 3)
+	qaBefore := tbl.SnapshotByName("qa").SnapshotID
+
+	// Stage MergeBranch("qa", "feature") on a default (main) transaction.
+	tx := tbl.NewTransaction()
+	res, err := tx.MergeBranch(t.Context(), "qa", "feature", nil)
+	require.NoError(t, err)
+	assert.False(t, res.FastForwarded)
+
+	// Advance main concurrently so tx.Commit hits ErrCommitFailed and replays addSnapshotUpdate.
+	tbl = appendRowsOnRef(t, tbl, table.MainBranch, 99)
+	mainAfterConcurrent := tbl.CurrentSnapshot().SnapshotID
+
+	merged, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	qaSnap := merged.SnapshotByName("qa")
+	require.NotNil(t, qaSnap)
+	require.NotNil(t, qaSnap.ParentSnapshotID)
+	assert.Equal(t, qaBefore, *qaSnap.ParentSnapshotID)
+	assert.Equal(t, mainAfterConcurrent, merged.CurrentSnapshot().SnapshotID)
+	assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, merged, "qa"))
+	assert.ElementsMatch(t, []int64{1, 99}, idsOnRef(t, merged, table.MainBranch))
+}
+
+func TestMergeBranchEmptyNetDeltaIsNoOp(t *testing.T) {
+	tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+	lcaID := tbl.CurrentSnapshot().SnapshotID
+	tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+		return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+	})
+	tbl = appendRowsOnRef(t, tbl, table.MainBranch, 2)
+
+	// Commit a metadata-only manifest rewrite on source so branches diverge with empty net file delta.
+	stx, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+	require.NoError(t, err)
+	_, err = stx.RewriteManifests(t.Context())
+	require.NoError(t, err)
+	tbl, err = stx.Commit(t.Context())
+	require.NoError(t, err)
+
+	mainBefore := tbl.CurrentSnapshot().SnapshotID
+	tx := tbl.NewTransaction()
+	res, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+	require.NoError(t, err)
+	assert.False(t, res.FastForwarded)
+	assert.Equal(t, lcaID, res.BaseSnapshotID)
+	assert.Equal(t, mainBefore, res.TargetSnapshotID)
+	assert.Zero(t, res.AddedDataFiles)
+	assert.Zero(t, res.RemovedDataFiles)
+	assert.Zero(t, res.AddedDeleteFiles)
+	assert.Zero(t, res.RemovedDeleteFiles)
+
+	committed, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, mainBefore, committed.CurrentSnapshot().SnapshotID)
+}
