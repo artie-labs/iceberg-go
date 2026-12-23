@@ -631,6 +631,67 @@ func TestMergeBranchConflicts(t *testing.T) {
 		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
 		assert.Contains(t, err.Error(), "no common ancestor")
 	})
+
+	t.Run("overlapping file-scoped position deletes with new data (MoR update vs update/delete) fail closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		paths, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+		require.Len(t, paths, 1)
+		baseFile := paths[0]
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+
+		// Target MoR update: pos-delete on baseFile + new data file.
+		tbl = commitRowDeltaDeletes(t, tbl, table.MainBranch, buildFileScopedPosDelete(t, tbl.Location()+"/data/tgt-pos.parquet", baseFile))
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 10)
+		// Source MoR delete (or update) on same baseFile: must fail closed so target version doesn't silently survive/duplicate.
+		tbl = commitRowDeltaDeletes(t, tbl, branchPlanningRef, buildFileScopedPosDelete(t, tbl.Location()+"/data/src-pos.parquet", baseFile))
+
+		_, err := tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "position delete")
+	})
+
+	t.Run("overlapping partition-scoped position delete with peer position delete and new data fails closed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		paths, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+		require.Len(t, paths, 1)
+		baseFile := paths[0]
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+
+		tbl = commitRowDeltaDeletes(t, tbl, table.MainBranch, buildFileScopedPosDelete(t, tbl.Location()+"/data/tgt-pos2.parquet", baseFile))
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 20)
+		tbl = commitRowDeltaDeletes(t, tbl, branchPlanningRef, buildPartitionScopedPosDelete(t, tbl.Location()+"/data/src-part-pos.parquet"))
+
+		_, err := tbl.NewTransaction().MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.ErrorIs(t, err, table.ErrBranchMergeConflict)
+		assert.Contains(t, err.Error(), "position delete")
+	})
+
+	t.Run("pure position deletes on both branches without added data succeed", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, nil), table.MainBranch, 1)
+		paths, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+		require.Len(t, paths, 1)
+		baseFile := paths[0]
+		lcaID := tbl.CurrentSnapshot().SnapshotID
+		tbl = updateTableMetadata(t, tbl, func(b *table.MetadataBuilder) error {
+			return b.SetSnapshotRef(branchPlanningRef, lcaID, table.BranchRef)
+		})
+
+		tbl = commitRowDeltaDeletes(t, tbl, table.MainBranch, buildFileScopedPosDelete(t, tbl.Location()+"/data/tgt-del-only.parquet", baseFile))
+		tbl = commitRowDeltaDeletes(t, tbl, branchPlanningRef, buildFileScopedPosDelete(t, tbl.Location()+"/data/src-del-only.parquet", baseFile))
+
+		tx := tbl.NewTransaction()
+		res, err := tx.MergeBranch(t.Context(), table.MainBranch, branchPlanningRef, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.AddedDeleteFiles)
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+	})
 }
 
 func TestMergeBranchConcurrentRefMovesPinned(t *testing.T) {
