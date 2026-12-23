@@ -164,7 +164,8 @@ func readLiveSourceEntries(
 // historical schema so type-promoted partition columns (e.g. int -> long)
 // retain their original Avro partition encoding. Otherwise it falls back to
 // fallbackSchema only if every non-void partition source field has an identical
-// primitive type.
+// primitive type. A schema without a non-void source column is always rejected,
+// because its partition value would be written as null.
 func resolveCloneEntrySchema(
 	meta *MetadataBuilder,
 	manifestSchema *iceberg.Schema,
@@ -172,8 +173,8 @@ func resolveCloneEntrySchema(
 	spec iceberg.PartitionSpec,
 ) (*iceberg.Schema, error) {
 	if manifestSchema == nil {
-		if fallbackSchema == nil {
-			return nil, fmt.Errorf("%w: missing manifest schema and fallback schema for partition spec %d",
+		if !schemaContainsSpecSources(fallbackSchema, spec) {
+			return nil, fmt.Errorf("%w: missing manifest schema, and no fallback schema has the source columns of partition spec %d",
 				ErrInvalidMetadata, spec.ID())
 		}
 
@@ -184,6 +185,10 @@ func resolveCloneEntrySchema(
 			if !schemasEqualForParity(manifestSchema, dstSchema) {
 				return nil, fmt.Errorf("%w: destination schema %d does not match source manifest schema %d",
 					iceberg.ErrInvalidArgument, dstSchema.ID, manifestSchema.ID)
+			}
+			if !schemaContainsSpecSources(dstSchema, spec) {
+				return nil, fmt.Errorf("%w: schema %d lacks a source column of partition spec %d",
+					iceberg.ErrInvalidArgument, dstSchema.ID, spec.ID())
 			}
 
 			return dstSchema, nil
