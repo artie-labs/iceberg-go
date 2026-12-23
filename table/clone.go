@@ -89,12 +89,10 @@ func readLiveSourceEntries(
 		}
 
 		// Validate content compatibility with destination format version.
+		// ReadEntry already enforces manifest-content vs file-content alignment.
 		switch df.ContentType() {
 		case iceberg.EntryContentData:
-			if manifestContent != iceberg.ManifestContentData {
-				return nil, fmt.Errorf("%w: data file %q found in delete manifest %q",
-					ErrInvalidMetadata, df.FilePath(), m.FilePath())
-			}
+			// Supported across all format versions.
 		case iceberg.EntryContentPosDeletes:
 			if dstFormatVersion < 2 {
 				return nil, fmt.Errorf("%w: position delete file %q requires format version >= 2 (destination is v%d)",
@@ -131,15 +129,18 @@ func readLiveSourceEntries(
 		}
 
 		dataSeq := entry.DataSequenceNumber()
+		var fileSeq *int64
 		if dstFormatVersion >= 2 {
+			// manifestEntry.inherit already populates SequenceNumber for ADDED
+			// entries and initial-sequence manifests. A remaining negative value
+			// indicates an EXISTING entry with an unset sequence number; assigning
+			// the manifest's sequence number would make the file look newer than
+			// earlier deletes and risk silent delete loss.
 			if dataSeq < 0 {
-				if m.SequenceNumber() >= 0 {
-					dataSeq = m.SequenceNumber()
-				} else {
-					return nil, fmt.Errorf("%w: live entry %q in manifest %q has unresolved data sequence number",
-						ErrInvalidMetadata, df.FilePath(), m.FilePath())
-				}
+				return nil, fmt.Errorf("%w: live entry %q in manifest %q has unresolved data sequence number",
+					ErrInvalidMetadata, df.FilePath(), m.FilePath())
 			}
+			fileSeq = entry.FileSequenceNumber()
 		} else {
 			dataSeq = 0
 		}
@@ -149,7 +150,7 @@ func readLiveSourceEntries(
 			specID:  specID,
 			schema:  manifestSchema,
 			dataSeq: dataSeq,
-			fileSeq: entry.FileSequenceNumber(),
+			fileSeq: fileSeq,
 			file:    df,
 		})
 	}
@@ -171,18 +172,29 @@ func resolveCloneEntrySchema(
 	spec iceberg.PartitionSpec,
 ) (*iceberg.Schema, error) {
 	if manifestSchema == nil {
-		return fallbackSchema, nil
-	}
-	if dstSchema, err := meta.GetSchemaByID(manifestSchema.ID); err == nil && dstSchema != nil {
-		if !schemasEqualForParity(manifestSchema, dstSchema) {
-			return nil, fmt.Errorf("%w: destination schema %d does not match source manifest schema %d",
-				iceberg.ErrInvalidArgument, dstSchema.ID, manifestSchema.ID)
+		if fallbackSchema == nil {
+			return nil, fmt.Errorf("%w: missing manifest schema and fallback schema for partition spec %d",
+				ErrInvalidMetadata, spec.ID())
 		}
 
-		return dstSchema, nil
+		return fallbackSchema, nil
+	}
+	if meta != nil {
+		if dstSchema, err := meta.GetSchemaByID(manifestSchema.ID); err == nil && dstSchema != nil {
+			if !schemasEqualForParity(manifestSchema, dstSchema) {
+				return nil, fmt.Errorf("%w: destination schema %d does not match source manifest schema %d",
+					iceberg.ErrInvalidArgument, dstSchema.ID, manifestSchema.ID)
+			}
+
+			return dstSchema, nil
+		}
+	}
+	if fallbackSchema == nil {
+		return nil, fmt.Errorf("%w: destination lacks historical schema %d and has no fallback schema for partition spec %d",
+			iceberg.ErrInvalidArgument, manifestSchema.ID, spec.ID())
 	}
 	for _, f := range spec.Fields() {
-		if _, isVoid := f.Transform.(iceberg.VoidTransform); isVoid {
+		if isVoidPartitionTransform(f.Transform) {
 			continue
 		}
 		for _, sourceID := range f.SourceIDs {
@@ -210,9 +222,10 @@ func findSchemaByID(schemas []*iceberg.Schema, id int) *iceberg.Schema {
 
 // resolveSchemaForPartitionSpec returns a schema from meta that contains every
 // non-void source column referenced by spec, preferring the current schema and
-// otherwise selecting the highest-ID historical schema that matches. This
-// ensures rewritten historical manifests encode partition tuples with their true
-// primitive types rather than nulling dropped-column partition fields.
+// otherwise selecting the highest-ID historical schema that matches. If no
+// retained schema contains all non-void sources, it falls back to the current
+// schema (and resolveCloneEntrySchema rejects any live entry whose partition
+// source fields cannot be matched).
 func resolveSchemaForPartitionSpec(meta *MetadataBuilder, spec iceberg.PartitionSpec) *iceberg.Schema {
 	return resolveSchemaForPartitionSpecInList(meta.schemaList, meta.CurrentSchema(), spec)
 }
@@ -239,8 +252,11 @@ func resolveSchemaForPartitionSpecInList(schemas []*iceberg.Schema, cur *iceberg
 }
 
 func schemaContainsSpecSources(schema *iceberg.Schema, spec iceberg.PartitionSpec) bool {
+	if schema == nil {
+		return false
+	}
 	for _, f := range spec.Fields() {
-		if _, isVoid := f.Transform.(iceberg.VoidTransform); isVoid {
+		if isVoidPartitionTransform(f.Transform) {
 			continue
 		}
 		for _, sourceID := range f.SourceIDs {
@@ -251,4 +267,13 @@ func schemaContainsSpecSources(schema *iceberg.Schema, spec iceberg.PartitionSpe
 	}
 
 	return true
+}
+
+func isVoidPartitionTransform(t iceberg.Transform) bool {
+	switch t.(type) {
+	case iceberg.VoidTransform, *iceberg.VoidTransform:
+		return true
+	default:
+		return false
+	}
 }
