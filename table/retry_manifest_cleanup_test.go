@@ -836,31 +836,122 @@ func TestConflictedCommitThatLandedKeepsItsFiles(t *testing.T) {
 	}
 
 	// Two peers commit on top of the landed snapshot and it is expired, so the
-	// refreshed table no longer shows that it landed, but the head still uses
-	// its manifest. The next attempt then succeeds.
-	t.Run("landed then expired, next attempt succeeds", func(t *testing.T) {
-		tx, cat, wfs := setup(t, "2", rewriteManifests)
-		var peerHead int64
-		cat.afterLanding = func(meta Metadata) Metadata {
-			landed := meta.CurrentSnapshot().SnapshotID
-			tbl := newOCCTable(t, meta, wfs, &sequentialCatalog{metadata: meta})
-			tbl = appendRetryCleanupFiles(t, tbl, "f6")
-			between := tbl.CurrentSnapshot().SnapshotID
-			tbl = appendRetryCleanupFiles(t, tbl, "f7")
-			peerHead = tbl.CurrentSnapshot().SnapshotID
-			b, err := MetadataBuilderFromBase(tbl.Metadata(), "")
-			require.NoError(t, err)
-			require.NoError(t, b.RemoveSnapshots([]int64{landed, between}, false))
-			out, err := b.Build()
-			require.NoError(t, err)
+	// refreshed table no longer shows that it landed, but the last peer still
+	// uses its manifest. The next attempt then succeeds.
+	for _, rollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("landed then expired, next attempt succeeds, rollback=%t", rollback), func(t *testing.T) {
+			tx, cat, wfs := setup(t, "2", rewriteManifests)
+			var peerHead int64
+			cat.afterLanding = func(meta Metadata) Metadata {
+				var out Metadata
+				out, peerHead = expireUnderPeers(t, meta, wfs, rollback)
 
-			return out
-		}
+				return out
+			}
+
+			_, err := tx.Commit(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, 3, cat.commits)
+			require.NotNil(t, cat.current.SnapshotByID(peerHead))
+			assertSnapshotsReadable(t, cat.current, wfs)
+		})
+	}
+
+	// landsFirst makes the next commit the one that lands.
+	landsFirst := func(t *testing.T, stage func(*testing.T, *Transaction)) (*Transaction, *conflictThenLandedCatalog, *memIO) {
+		tx, cat, wfs := setup(t, "0", stage)
+		cat.commits = 1
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+
+		return tx, cat, wfs
+	}
+
+	for _, p := range producers {
+		t.Run(p.name+"/CleanupStagedFiles without retries", func(t *testing.T) {
+			tx, cat, wfs := landsFirst(t, p.stage)
+			before := slices.Sorted(maps.Keys(wfs.files))
+
+			cat.loadErrAfter = 1
+			require.ErrorContains(t, tx.CleanupStagedFiles(t.Context()), "simulated refresh failure")
+			assert.Equal(t, before, slices.Sorted(maps.Keys(wfs.files)))
+
+			cat.loadErrAfter = 0
+			require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+			assert.Equal(t, before, slices.Sorted(maps.Keys(wfs.files)))
+			assertSnapshotsReadable(t, cat.current, wfs)
+		})
+	}
+
+	t.Run("CleanupStagedFiles when the table can't tell", func(t *testing.T) {
+		tx, cat, wfs := landsFirst(t, rewriteManifests)
+		cat.current, _ = expireUnderPeers(t, cat.current, wfs, false)
+		before := slices.Sorted(maps.Keys(wfs.files))
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assert.Equal(t, before, slices.Sorted(maps.Keys(wfs.files)))
+	})
+
+	t.Run("CleanupStagedFiles after a genuine conflict", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "0", nil)
+		tx := newOCCTable(t, f.h1, f.wfs, &conflictThenLandedCatalog{current: f.h1, peer: f.h2}).NewTransaction()
+		rewriteManifests(t, tx)
+		require.NotEmpty(t, f.newFiles())
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+		assert.Empty(t, f.newFiles())
+	})
+
+	t.Run("changes staged after the failure are reported", func(t *testing.T) {
+		tx, _, _ := landsFirst(t, rewriteManifests)
+		require.NoError(t, tx.SetProperties(iceberg.Properties{"k": "v"}))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.ErrorContains(t, err, "without the changes staged after it failed")
+	})
+
+	t.Run("refs-only refresh loads the full history", func(t *testing.T) {
+		tx, cat, wfs := landsFirst(t, rewriteManifests)
+		full := &landedThenThrottledFullHistoryCatalog{landedThenThrottledCatalog: &landedThenThrottledCatalog{refsOnly: true}}
+		tbl := newOCCTable(t, cat.current, wfs, &sequentialCatalog{metadata: cat.current})
+		tbl = appendRetryCleanupFiles(t, tbl, "f6")
+		full.metadata = appendRetryCleanupFiles(t, tbl, "f7").Metadata()
+		tx.tbl.cat = full
 
 		_, err := tx.Commit(t.Context())
-		require.NoError(t, err)
-		require.Equal(t, 3, cat.commits)
-		require.NotNil(t, cat.current.SnapshotByID(peerHead))
-		assertSnapshotsReadable(t, cat.current, wfs)
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.Equal(t, 1, full.fullLoads)
+		assertSnapshotsReadable(t, full.metadata, wfs)
 	})
+}
+
+// expireUnderPeers commits two peers on top of meta's head and expires that
+// head and the first peer. With rollback, a tag keeps the last peer and main
+// goes back to the head's parent. It returns the last peer's snapshot ID.
+func expireUnderPeers(t *testing.T, meta Metadata, fs *memIO, rollback bool) (Metadata, int64) {
+	t.Helper()
+	landed := meta.CurrentSnapshot()
+	tbl := newOCCTable(t, meta, fs, &sequentialCatalog{metadata: meta})
+	tbl = appendRetryCleanupFiles(t, tbl, "f6")
+	between := tbl.CurrentSnapshot().SnapshotID
+	tbl = appendRetryCleanupFiles(t, tbl, "f7")
+	peerHead := tbl.CurrentSnapshot().SnapshotID
+	b, err := MetadataBuilderFromBase(tbl.Metadata(), "")
+	require.NoError(t, err)
+	if rollback {
+		require.NoError(t, b.SetSnapshotRef("keep", peerHead, TagRef))
+		require.NoError(t, b.SetSnapshotRef(MainBranch, *landed.ParentSnapshotID, BranchRef))
+	}
+	require.NoError(t, b.RemoveSnapshots([]int64{landed.SnapshotID, between}, false))
+	out, err := b.Build()
+	require.NoError(t, err)
+
+	return out, peerHead
+}
+
+func TestConflictedCommitLandedV1IsUnknown(t *testing.T) {
+	meta := newRetryCleanupFixture(t, "0", nil).h1
+	landed, known := conflictedCommitLanded(meta, []Update{NewAddSnapshotUpdate(&Snapshot{SnapshotID: 1})})
+	assert.False(t, landed)
+	assert.False(t, known, "without a sequence number, absence proves nothing")
 }

@@ -992,6 +992,15 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 				return result, err
 			}
 
+			// The batch may have landed anyway, and then the table uses its
+			// outputs.
+			landingErr := groupTxn.checkNotLanded(ctx)
+			if errors.Is(landingErr, ErrCommitLanded) {
+				t.committed = true
+
+				return result, landingErr
+			}
+
 			failedCommits++
 			for _, gr := range batchResults {
 				result.FailedGroups = append(result.FailedGroups, CompactionGroupFailure{
@@ -999,7 +1008,9 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 					Err:          err,
 				})
 			}
-			if cleanupErr := cleanupCompactionOutputs(fs, batchResults); cleanupErr != nil {
+			if landingErr != nil {
+				slog.Warn("Keeping the outputs of a failed partial rewrite batch", "error", landingErr)
+			} else if cleanupErr := cleanupCompactionOutputs(fs, batchResults); cleanupErr != nil {
 				return result, errors.Join(err, fmt.Errorf("clean up failed partial rewrite batch outputs: %w", cleanupErr))
 			}
 			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
