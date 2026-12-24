@@ -47,9 +47,15 @@ type partialProgressCatalog struct {
 	// landOn applies that commit and still reports a conflict.
 	landOn int
 	calls  int
+	// loadErr fails LoadTable.
+	loadErr error
 }
 
 func (c *partialProgressCatalog) LoadTable(_ context.Context, ident table.Identifier) (*table.Table, error) {
+	if c.loadErr != nil {
+		return nil, c.loadErr
+	}
+
 	return table.New(ident, c.metadata, c.metadata.Location()+"/metadata/current.metadata.json",
 		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
 }
@@ -743,6 +749,23 @@ func TestRewriteDataFiles_PartialProgressKeepsOutputsOfLandedConflict(t *testing
 	require.NotEqual(t, tbl.CurrentSnapshot().SnapshotID, head.CurrentSnapshot().SnapshotID, "the rewrite must have landed")
 	assertRowCount(t, head, 2)
 	require.ErrorIs(t, err, table.ErrCommitLanded)
+
+	// If the check can't load the table, the group's error says so.
+	tasks, err = head.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	cat.landOn = cat.calls + 1
+	cat.loadErr = errors.New("simulated load failure")
+	result, err := head.NewTransaction().RewriteDataFiles(t.Context(),
+		[]table.CompactionTaskGroup{{PartitionKey: "unknown", Tasks: tasks, TotalSizeBytes: 1}},
+		table.RewriteDataFilesOptions{PartialProgress: true, MaxCommits: 1})
+	require.NoError(t, err)
+	require.Len(t, result.FailedGroups, 1)
+	require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+	require.ErrorIs(t, result.FailedGroups[0].Err, cat.loadErr)
+	cat.loadErr = nil
+	head, err = cat.LoadTable(t.Context(), tbl.Identifier())
+	require.NoError(t, err)
+	assertRowCount(t, head, 2)
 }
 
 func TestRewriteDataFiles_PartialProgressRetainsSharedPositionDeleteAfterFailure(t *testing.T) {

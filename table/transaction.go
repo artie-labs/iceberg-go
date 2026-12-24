@@ -124,11 +124,9 @@ type Transaction struct {
 	// have applied. CleanupStagedFiles then keeps the staged files.
 	mayHaveLanded bool
 
-	// unchecked holds the updates of each submission that ended in
-	// ErrCommitFailed and that no refresh has shown did not land.
-	// failedUpdates is how many updates the last failed Commit had staged.
-	unchecked     [][]Update
-	failedUpdates int
+	// unchecked holds the submissions that may have landed despite their
+	// ErrCommitFailed.
+	unchecked []uncheckedCommit
 
 	// landingUnknown is set when a resume could not tell whether a throttled
 	// commit landed.
@@ -3018,8 +3016,8 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			switch {
 			case errors.Is(err, ErrCommitLanded):
 				t.committed = true
-				if t.failedCommits > 0 && len(meta.updates) > t.failedUpdates {
-					err = fmt.Errorf("%w, without the changes staged after it failed: stage only those again", err)
+				if landed, ok := errors.AsType[*landedConflictError](err); ok {
+					err = landed.missingChanges(err, len(meta.updates))
 				}
 			case errors.Is(err, ErrTransactionUnusable):
 				t.unusable = true
@@ -3032,7 +3030,6 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			default:
 				t.failedCommits++
 			}
-			t.failedUpdates = len(meta.updates)
 
 			return tbl, err
 		}

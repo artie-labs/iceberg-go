@@ -63,7 +63,8 @@ import (
 _, err := txn.Commit(context.Background())
 switch {
 case errors.Is(err, table.ErrCommitLanded):
-    // a throttled commit already landed: the work is done, do not rebuild it
+    // a commit that returned an error had landed: do not rebuild it. If you
+    // staged changes after that error, the message says if they are missing
 case errors.Is(err, table.ErrCommitThrottled) && errors.Is(err, table.ErrTransactionUnusable):
     // the commit may have landed: check the table before you rebuild it
 case errors.Is(err, table.ErrDuplicateDataFiles):
@@ -85,6 +86,15 @@ A commit can also fail with `table.ErrCommitRejected`, which means the catalog
 rejected it before writing anything, for example an update the catalog can't
 apply or a REST 400, 401, 403 or 404. The commit is not retried, and the
 transaction can still be committed.
+
+A catalog can apply a commit and still report a conflict. If a later refresh
+finds that commit in the table, `Commit` fails with `table.ErrCommitLanded`.
+Until a refresh shows that a conflicted commit did not land, its files are not
+deleted. If you staged more changes after the conflict and the landed commit
+lacks them, or may lack them, the error says so. Stage only those again. With
+`commit.retry.num-retries` set to 0, or for a commit that can't be replayed,
+`Commit` returns `table.ErrCommitFailed` without this check, so look for the
+change in the table before you rebuild it.
 
 A REST 429 fails with `table.ErrCommitThrottled`. The catalog may still have
 applied the commit. Calling `Commit` again resumes it, and fails with

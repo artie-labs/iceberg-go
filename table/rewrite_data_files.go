@@ -1000,6 +1000,9 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 
 				return result, landingErr
 			}
+			if landingErr != nil {
+				err = errors.Join(err, landingErr)
+			}
 
 			failedCommits++
 			for _, gr := range batchResults {

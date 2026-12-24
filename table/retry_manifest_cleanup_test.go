@@ -910,6 +910,49 @@ func TestConflictedCommitThatLandedKeepsItsFiles(t *testing.T) {
 		assert.ErrorContains(t, err, "without the changes staged after it failed")
 	})
 
+	t.Run("changes staged after the failure are reported after a failed resume", func(t *testing.T) {
+		tx, cat, _ := landsFirst(t, rewriteManifests)
+		require.NoError(t, tx.SetProperties(iceberg.Properties{"k": "v"}))
+		cat.loadErrAfter = 1
+		_, err := tx.Commit(t.Context())
+		require.ErrorContains(t, err, "simulated refresh failure")
+
+		cat.loadErrAfter = 0
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.NotContains(t, cat.current.Properties(), "k")
+		assert.ErrorContains(t, err, "without the changes staged after it failed")
+	})
+
+	t.Run("changes that landed are not reported as missing", func(t *testing.T) {
+		tx, cat, _ := setup(t, "0", rewriteManifests)
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.NoError(t, tx.SetProperties(iceberg.Properties{"k": "v"}))
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assert.Equal(t, "v", cat.current.Properties()["k"])
+		assert.NotContains(t, err.Error(), "staged after")
+	})
+
+	t.Run("failed full history load does not stop the retry", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		peer := newOCCTable(t, f.h2, f.wfs, &sequentialCatalog{metadata: f.h2})
+		cat := &failedFullHistoryCatalog{conflictThenLandedCatalog{
+			current: f.h1, peer: appendRetryCleanupFiles(t, peer, "f6").Metadata(),
+		}}
+		tx := newOCCTable(t, f.h1, f.wfs, cat).NewTransaction()
+		rewriteManifests(t, tx)
+		before := f.newFiles()
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitLanded)
+		require.Equal(t, 2, cat.commits, "the retry must be submitted")
+		assert.Subset(t, f.newFiles(), before)
+		assertSnapshotsReadable(t, cat.current, f.wfs)
+	})
+
 	t.Run("refs-only refresh loads the full history", func(t *testing.T) {
 		tx, cat, wfs := landsFirst(t, rewriteManifests)
 		full := &landedThenThrottledFullHistoryCatalog{landedThenThrottledCatalog: &landedThenThrottledCatalog{refsOnly: true}}
@@ -923,6 +966,17 @@ func TestConflictedCommitThatLandedKeepsItsFiles(t *testing.T) {
 		assert.Equal(t, 1, full.fullLoads)
 		assertSnapshotsReadable(t, full.metadata, wfs)
 	})
+}
+
+// failedFullHistoryCatalog loads only refs and can't load the full history.
+type failedFullHistoryCatalog struct{ conflictThenLandedCatalog }
+
+func (c *failedFullHistoryCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	return loadRefsOnly(ident, c.current, nil, c)
+}
+
+func (c *failedFullHistoryCatalog) LoadTableWithFullSnapshotHistory(context.Context, Identifier) (*Table, error) {
+	return nil, errors.New("simulated full history failure")
 }
 
 // expireUnderPeers commits two peers on top of meta's head and expires that
@@ -947,6 +1001,49 @@ func expireUnderPeers(t *testing.T, meta Metadata, fs *memIO, rollback bool) (Me
 	require.NoError(t, err)
 
 	return out, peerHead
+}
+
+func TestConflictedCommitLandedWithOneSnapshotExpired(t *testing.T) {
+	f := newRetryCleanupFixture(t, "0", nil)
+	var updates []Update
+	for _, s := range f.h2.Snapshots()[1:] {
+		updates = append(updates, NewAddSnapshotUpdate(&s))
+	}
+	b, err := MetadataBuilderFromBase(f.h2, "")
+	require.NoError(t, err)
+	require.NoError(t, b.RemoveSnapshots([]int64{f.h1.CurrentSnapshot().SnapshotID}, false))
+	meta, err := b.Build()
+	require.NoError(t, err)
+
+	landed, known := conflictedCommitLanded(meta, updates)
+	assert.True(t, landed, "a commit is atomic, so one of its snapshots proves it landed")
+	assert.True(t, known)
+}
+
+func TestLandedConflictMissingChanges(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		staged []int
+		want   string
+	}{
+		{"all submissions had the changes", []int{3, 3}, ""},
+		{"no submission had the changes", []int{2, 2}, "without the changes staged after it failed"},
+		{"can't tell which submission landed", []int{2, 3}, "may lack the changes"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			landed := &landedConflictError{}
+			for _, n := range tt.staged {
+				landed.commits = append(landed.commits, uncheckedCommit{staged: n})
+			}
+			err := landed.missingChanges(landed, 3)
+			require.ErrorIs(t, err, ErrCommitLanded)
+			if tt.want == "" {
+				assert.Equal(t, landed.Error(), err.Error())
+			} else {
+				assert.ErrorContains(t, err, tt.want)
+			}
+		})
+	}
 }
 
 func TestConflictedCommitLandedV1IsUnknown(t *testing.T) {
