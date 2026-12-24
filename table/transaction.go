@@ -2957,7 +2957,9 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 // fast-forward can resume through the same ordered replay path. The staged
 // files are kept until a commit lands, so an abandoned transaction
 // leaves them, and for a rewrite the manifests later attempts merged, for
-// orphan file removal. TableCommit refuses a transaction whose commit failed,
+// orphan file removal. So are the files of an attempt that ended in
+// ErrCommitFailed when no refresh shows that it did not land. If a refresh
+// shows that it did, Commit returns ErrCommitLanded. TableCommit refuses a transaction whose commit failed,
 // since it does not refresh.
 func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 	if err := t.checkNotNil(); err != nil {

@@ -711,3 +711,156 @@ func TestMergedOverwriteRetryKeepsEntries(t *testing.T) {
 		})
 	}
 }
+
+// conflictThenLandedCatalog loses the first commit to peer, applies the second
+// and still reports a conflict, then applies every later one. afterLanding,
+// if set, replaces the table once the second commit has landed.
+type conflictThenLandedCatalog struct {
+	current, peer Metadata
+	commits       int
+	loadErrAfter  int
+	afterLanding  func(Metadata) Metadata
+}
+
+func (c *conflictThenLandedCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
+	if c.loadErrAfter > 0 && c.commits >= c.loadErrAfter {
+		return nil, errors.New("simulated refresh failure")
+	}
+
+	return New(ident, c.current, "", nil, c), nil
+}
+
+func (c *conflictThenLandedCatalog) CommitTable(_ context.Context, _ Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
+	c.commits++
+	if c.commits == 1 {
+		c.current = c.peer
+
+		return nil, "", ErrCommitFailed
+	}
+	for _, r := range reqs {
+		if err := r.Validate(c.current); err != nil {
+			return nil, "", fmt.Errorf("%w: %w", ErrCommitFailed, err)
+		}
+	}
+	meta, err := UpdateTableMetadata(c.current, updates, "")
+	if err != nil {
+		return nil, "", err
+	}
+	c.current = meta
+	if c.commits == 2 {
+		if c.afterLanding != nil {
+			c.current = c.afterLanding(meta)
+		}
+
+		return nil, "", ErrCommitFailed
+	}
+
+	return meta, "", nil
+}
+
+// assertSnapshotsReadable checks that the manifest list and manifests of every
+// snapshot in meta exist.
+func assertSnapshotsReadable(t *testing.T, meta Metadata, fs *memIO) {
+	t.Helper()
+	for _, s := range meta.Snapshots() {
+		if !assert.Contains(t, slices.Collect(maps.Keys(fs.files)), s.ManifestList, "manifest list of snapshot %d was deleted", s.SnapshotID) {
+			continue
+		}
+		manifests, err := s.Manifests(t.Context(), fs)
+		require.NoError(t, err)
+		for _, m := range manifests {
+			assert.Contains(t, slices.Collect(maps.Keys(fs.files)), m.FilePath(), "manifest of snapshot %d was deleted", s.SnapshotID)
+		}
+	}
+}
+
+func TestConflictedCommitThatLandedKeepsItsFiles(t *testing.T) {
+	rewriteManifests := func(t *testing.T, tx *Transaction) {
+		_, err := tx.RewriteManifests(t.Context())
+		require.NoError(t, err)
+	}
+	producers := []struct {
+		name  string
+		stage func(*testing.T, *Transaction)
+	}{
+		{name: "rewrite", stage: func(t *testing.T, tx *Transaction) {
+			require.NoError(t, tx.NewRewrite(nil).DeleteFile(retryCleanupFile(t, "f1")).
+				AddDataFile(retryCleanupFile(t, "f4")).Commit(t.Context()))
+		}},
+		{name: "manifest rewrite", stage: rewriteManifests},
+	}
+	// Two manifests, so that a manifest rewrite has work to do.
+	setup := func(t *testing.T, retries string, stage func(*testing.T, *Transaction)) (*Transaction, *conflictThenLandedCatalog, *memIO) {
+		f := newRetryCleanupFixture(t, retries, nil)
+		cat := &conflictThenLandedCatalog{current: f.h1, peer: f.h2}
+		tx := newOCCTable(t, f.h1, f.wfs, cat).NewTransaction()
+		stage(t, tx)
+
+		return tx, cat, f.wfs
+	}
+
+	for _, p := range producers {
+		for _, run := range []struct{ name, retries string }{{"retried", "2"}, {"last attempt", "1"}} {
+			t.Run(p.name+"/"+run.name, func(t *testing.T) {
+				tx, cat, wfs := setup(t, run.retries, p.stage)
+
+				_, err := tx.Commit(t.Context())
+				assertSnapshotsReadable(t, cat.current, wfs)
+				require.ErrorIs(t, err, ErrCommitLanded)
+				assert.NotErrorIs(t, err, ErrCommitFailed)
+				assert.NotErrorIs(t, err, ErrTransactionUnusable)
+				assert.Equal(t, 2, cat.commits, "a landed commit must not be submitted again")
+
+				require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+				assertSnapshotsReadable(t, cat.current, wfs)
+			})
+		}
+
+		t.Run(p.name+"/refresh fails", func(t *testing.T) {
+			for _, retries := range []string{"2", "1"} {
+				tx, cat, wfs := setup(t, retries, p.stage)
+				cat.loadErrAfter = 2
+
+				for range 2 {
+					_, err := tx.Commit(t.Context())
+					require.Error(t, err)
+					assertSnapshotsReadable(t, cat.current, wfs)
+				}
+
+				cat.loadErrAfter = 0
+				_, err := tx.Commit(t.Context())
+				require.ErrorIs(t, err, ErrCommitLanded)
+				assertSnapshotsReadable(t, cat.current, wfs)
+			}
+		})
+	}
+
+	// Two peers commit on top of the landed snapshot and it is expired, so the
+	// refreshed table no longer shows that it landed, but the head still uses
+	// its manifest. The next attempt then succeeds.
+	t.Run("landed then expired, next attempt succeeds", func(t *testing.T) {
+		tx, cat, wfs := setup(t, "2", rewriteManifests)
+		var peerHead int64
+		cat.afterLanding = func(meta Metadata) Metadata {
+			landed := meta.CurrentSnapshot().SnapshotID
+			tbl := newOCCTable(t, meta, wfs, &sequentialCatalog{metadata: meta})
+			tbl = appendRetryCleanupFiles(t, tbl, "f6")
+			between := tbl.CurrentSnapshot().SnapshotID
+			tbl = appendRetryCleanupFiles(t, tbl, "f7")
+			peerHead = tbl.CurrentSnapshot().SnapshotID
+			b, err := MetadataBuilderFromBase(tbl.Metadata(), "")
+			require.NoError(t, err)
+			require.NoError(t, b.RemoveSnapshots([]int64{landed, between}, false))
+			out, err := b.Build()
+			require.NoError(t, err)
+
+			return out
+		}
+
+		_, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, 3, cat.commits)
+		require.NotNil(t, cat.current.SnapshotByID(peerHead))
+		assertSnapshotsReadable(t, cat.current, wfs)
+	})
+}

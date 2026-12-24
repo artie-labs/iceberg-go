@@ -783,10 +783,10 @@ func (c *cancelAfterCommitCatalog) CommitTable(ctx context.Context, ident Identi
 }
 
 // TestDoCommit_OrphanCleanedOnCancellation verifies that orphan cleanup does
-// not inherit the caller's cancellation: when doCommit exits because ctx was
-// canceled, an IO that honors ctx on Remove must still remove the manifest
-// lists its rebuilds wrote, while the caller's staged list is kept for a
-// re-commit.
+// not inherit the caller's cancellation: when ctx is canceled during a commit
+// the catalog rejects, an IO that honors ctx on Remove must still remove the
+// manifest lists the rebuilds wrote, while the caller's staged list is kept
+// for a re-commit.
 func TestDoCommit_OrphanCleanedOnCancellation(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	mem, meta := newMemIOWithRetryMeta(t, spec)
@@ -804,14 +804,14 @@ func TestDoCommit_OrphanCleanedOnCancellation(t *testing.T) {
 	filesBefore := slices.Sorted(maps.Keys(mem.files))
 
 	// The first failure triggers a rebuild that writes a new manifest list;
-	// the context is canceled during the second attempt, so doCommit exits
-	// on the cancellation with orphan cleanup still enabled.
+	// the context is canceled during the second attempt, which the catalog
+	// rejects, so orphan cleanup stays enabled.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cat := &cancelAfterCommitCatalog{
 		sequentialCatalog: &sequentialCatalog{
 			metadata: meta,
-			errs:     []error{ErrCommitFailed, ErrCommitFailed},
+			errs:     []error{ErrCommitFailed, ErrCommitRejected},
 		},
 		cancelAfter: 2,
 		cancel:      cancel,
@@ -819,7 +819,8 @@ func TestDoCommit_OrphanCleanedOnCancellation(t *testing.T) {
 	tbl = newOCCTable(t, meta, wfs, cat)
 
 	_, err = tbl.doCommit(ctx, updates, reqs, withCommitBranch(MainBranch))
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ErrCommitRejected)
+	require.Error(t, ctx.Err())
 
 	assert.Equal(t, filesBefore, slices.Sorted(maps.Keys(mem.files)),
 		"rebuilt manifest lists must be removed even when the commit ends on cancellation, and the staged list kept")
@@ -1424,7 +1425,10 @@ func TestTransactionCommit_CommittableAfterTransientFailureFollowingRebuild(t *t
 			require.EqualError(t, err, tt.message)
 			require.NotErrorIs(t, err, ErrTransactionUnusable)
 			require.Equal(t, int32(2), cat.commitTableCalls.Load(), "the failure must follow a rebuilt attempt")
-			assertOnlyManifestList(t, wfs, staged)
+			// No refresh checked whether the rebuilt attempt landed.
+			unchecked := cat.observedManifestLists[1]
+			require.NotEqual(t, staged, unchecked)
+			assertOnlyManifestList(t, wfs, staged, unchecked)
 
 			committed, err := tx.Commit(t.Context())
 			require.NoError(t, err)

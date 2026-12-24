@@ -99,12 +99,15 @@ var ErrCommitRejected = errors.New("commit rejected")
 // history and look for the snapshot ID of Transaction.StagedTable first.
 var ErrCommitThrottled = errors.New("commit throttled")
 
-// ErrCommitLanded means a throttled commit had already landed: the refreshed
-// table holds the snapshot this transaction staged. The transaction is
+// ErrCommitLanded means a commit that was throttled, or that the catalog
+// reported as ErrCommitFailed, had already landed: the refreshed table holds
+// the snapshot this transaction staged. The transaction is
 // committed, so a later Commit fails and CleanupStagedFiles deletes nothing.
 // Do not rebuild the operation, which would apply it twice. It does not match
 // ErrTransactionUnusable.
 var ErrCommitLanded = errors.New("commit already landed")
+
+var errConflictedCommitLanded = fmt.Errorf("%w: a commit reported as failed is in the refreshed table", ErrCommitLanded)
 
 var errThrottledCommitLandingUnknown = errors.New(
 	"cannot tell from the refreshed snapshot history whether the throttled commit landed: do not rebuild it")
@@ -802,6 +805,9 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	// cleanupOrphans is false when CommitTable fails in an unknown state,
 	// since the catalog may have accepted a snapshot that references them.
 	cleanupOrphans := true
+	// conflicted is set while an earlier submission, by this call or the one
+	// it resumes, may have landed despite its error and no refresh has checked.
+	conflicted := co.resumes > 0
 	committed := false
 	staged := stagedManifestLists(updates)
 	rebuiltLists := make(map[string]struct{}) // manifest lists this call's rebuilds wrote
@@ -811,7 +817,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			landed = newMeta
 		}
 		primeCommittedManifestLists(t.manifestCache, landed, updates)
-		if !cleanupOrphans || (!committed && co.mayHaveLanded) {
+		if !cleanupOrphans || conflicted || (!committed && co.mayHaveLanded) {
 			return
 		}
 		remove := slices.Collect(maps.Keys(rebuiltLists))
@@ -937,6 +943,14 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 						errThrottledCommitLandingUnknown)
 				}
 			}
+			landed, known := conflictedCommitLanded(fresh.metadata, fresh.snapshotHistoryRefsOnly, co.branch, updates)
+			if landed {
+				return nil, errConflictedCommitLanded
+			}
+			// Later refreshes only check later submissions, so keep every file
+			// once one submission can't be ruled out.
+			cleanupOrphans = cleanupOrphans && known
+			conflicted = false
 			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
 				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForExpiration)
 			}
@@ -1095,6 +1109,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 
 			return nil, &commitStateUnknownError{err: err}
 		}
+		conflicted = true
 
 		// Non-replayable commits fail on the first CAS conflict instead
 		// of replaying (see commitOpts.noReplay). The annotation
@@ -1106,6 +1121,19 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	}
 
 	if err != nil {
+		// The last attempt may have landed too. Refresh once more before
+		// deleting what the rebuilds wrote.
+		if len(rebuiltLists) > 0 {
+			fresh, refreshErr := t.cat.LoadTable(retryCtx, slices.Clone(t.identifier))
+			if refreshErr == nil && fresh.metadata.TableUUID() == t.metadata.TableUUID() {
+				landed, known := conflictedCommitLanded(fresh.metadata, fresh.snapshotHistoryRefsOnly, co.branch, updates)
+				if landed {
+					return nil, errConflictedCommitLanded
+				}
+				conflicted = !known
+			}
+		}
+
 		return nil, err
 	}
 
@@ -2035,6 +2063,36 @@ func throttledCommitLanded(meta Metadata, refsOnly bool, branch string, updates 
 	}
 
 	return false, base == nil
+}
+
+// conflictedCommitLanded reports whether a commit of updates that ended in
+// ErrCommitFailed is in meta anyway. known is false when meta can't tell. It is
+// stricter than throttledCommitLanded: a full history no longer lists a landed
+// snapshot that a peer expired, but later snapshots can still use its
+// manifests, so each branch must also lead back to the commit's base.
+func conflictedCommitLanded(meta Metadata, refsOnly bool, branch string, updates []Update) (landed, known bool) {
+	landed, known = throttledCommitLanded(meta, refsOnly, branch, updates)
+	if landed || !known {
+		return landed, known
+	}
+	walked := make(map[string]struct{})
+	for _, u := range updates {
+		su, ok := u.(*addSnapshotUpdate)
+		if !ok {
+			continue
+		}
+		target := cmp.Or(su.targetBranch, branch, MainBranch)
+		if _, ok := walked[target]; ok {
+			continue
+		}
+		walked[target] = struct{}{}
+		// The first snapshot added to a branch is the one built on its old head.
+		if landed, known = throttledCommitLanded(meta, true, target, []Update{su}); landed || !known {
+			return landed, known
+		}
+	}
+
+	return false, true
 }
 
 // sameCommitManifestList reports whether two manifest lists
