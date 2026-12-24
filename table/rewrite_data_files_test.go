@@ -44,11 +44,20 @@ type partialProgressCatalog struct {
 	metadata  table.Metadata
 	failOn    int
 	unknownOn int
-	calls     int
+	// landOn applies that commit and still reports a conflict.
+	landOn int
+	calls  int
+	// loadErr fails LoadTable.
+	loadErr error
 }
 
-func (c *partialProgressCatalog) LoadTable(context.Context, table.Identifier) (*table.Table, error) {
-	return nil, nil
+func (c *partialProgressCatalog) LoadTable(_ context.Context, ident table.Identifier) (*table.Table, error) {
+	if c.loadErr != nil {
+		return nil, c.loadErr
+	}
+
+	return table.New(ident, c.metadata, c.metadata.Location()+"/metadata/current.metadata.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c), nil
 }
 
 func (c *partialProgressCatalog) CommitTable(_ context.Context, _ table.Identifier, _ []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
@@ -64,6 +73,9 @@ func (c *partialProgressCatalog) CommitTable(_ context.Context, _ table.Identifi
 	c.metadata = meta
 	if c.unknownOn > 0 && c.calls == c.unknownOn {
 		return meta, "", errors.New("injected unknown commit state")
+	}
+	if c.landOn > 0 && c.calls == c.landOn {
+		return nil, "", table.ErrCommitFailed
 	}
 
 	return meta, "", nil
@@ -709,10 +721,57 @@ func TestRewriteDataFiles_PartialProgressStopsOnUnknownCommitState(t *testing.T)
 	assert.Error(t, commitErr, "the parent transaction must remain terminal after an unknown commit")
 }
 
+// A batch that landed but was reported as a conflict must keep its data files.
+func TestRewriteDataFiles_PartialProgressKeepsOutputsOfLandedConflict(t *testing.T) {
+	tbl, cat := newPartialProgressTestTable(t)
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+	dataPath := tbl.Location() + "/data/landed.parquet"
+	writeParquetFile(t, dataPath, arrowSc, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}]`)
+	tx = tbl.NewTransaction()
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+
+	cat.landOn = cat.calls + 1
+	_, err = tbl.NewTransaction().RewriteDataFiles(t.Context(),
+		[]table.CompactionTaskGroup{{PartitionKey: "landed", Tasks: tasks, TotalSizeBytes: 1}},
+		table.RewriteDataFilesOptions{PartialProgress: true, MaxCommits: 1})
+
+	head, loadErr := cat.LoadTable(t.Context(), tbl.Identifier())
+	require.NoError(t, loadErr)
+	require.NotEqual(t, tbl.CurrentSnapshot().SnapshotID, head.CurrentSnapshot().SnapshotID, "the rewrite must have landed")
+	assertRowCount(t, head, 2)
+	require.ErrorIs(t, err, table.ErrCommitLanded)
+
+	// If the check can't load the table, the group's error says so.
+	tasks, err = head.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	cat.landOn = cat.calls + 1
+	cat.loadErr = errors.New("simulated load failure")
+	result, err := head.NewTransaction().RewriteDataFiles(t.Context(),
+		[]table.CompactionTaskGroup{{PartitionKey: "unknown", Tasks: tasks, TotalSizeBytes: 1}},
+		table.RewriteDataFilesOptions{PartialProgress: true, MaxCommits: 1})
+	require.NoError(t, err)
+	require.Len(t, result.FailedGroups, 1)
+	require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+	require.ErrorIs(t, result.FailedGroups[0].Err, cat.loadErr)
+	cat.loadErr = nil
+	head, err = cat.LoadTable(t.Context(), tbl.Identifier())
+	require.NoError(t, err)
+	assertRowCount(t, head, 2)
+}
+
 func TestRewriteDataFiles_PartialProgressRetainsSharedPositionDeleteAfterFailure(t *testing.T) {
 	tbl, cat := newPartialProgressTestTable(t)
 	// The second batch keeps the shared delete, so its commit is replayable.
-	// Keep the injected failure terminal: the stub catalog cannot reload.
+	// Disable retries so that the injected failure is terminal.
 	tx := tbl.NewTransaction()
 	require.NoError(t, tx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
 	tbl, err := tx.Commit(t.Context())

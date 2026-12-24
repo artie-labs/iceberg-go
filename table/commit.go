@@ -66,7 +66,8 @@ func (c TableCommit) AppendUpdates(extra ...Update) TableCommit {
 // responsible for either calling Commit (single-table) or submitting the
 // returned TableCommit via CommitTransaction (multi-table). After a
 // successful multi-table commit the caller should call MarkCommitted to
-// prevent accidental reuse.
+// prevent accidental reuse, and after one that failed with ErrCommitFailed,
+// MarkConflicted.
 //
 // PostCommit hooks are NOT executed by this method. Because the multi-table
 // commit endpoint returns 204 No Content (no metadata), callers must
@@ -114,6 +115,21 @@ func (t *Transaction) TableCommit() (TableCommit, error) {
 		Requirements: reqs,
 		Updates:      updates,
 	}, nil
+}
+
+// MarkConflicted records that a multi-table commit of submitted, which
+// [Transaction.TableCommit] returned, failed with [ErrCommitFailed]. It may have
+// landed anyway, so CleanupStagedFiles then checks the table before it deletes
+// anything. [catalog.MultiTableTransaction] calls it for you.
+func (t *Transaction) MarkConflicted(submitted TableCommit) {
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	if commitAddedSnapshot(submitted.Updates) {
+		// AppendUpdates can add updates that this transaction never staged.
+		staged := min(len(submitted.Updates), len(t.meta.updates))
+		t.unchecked = append(t.unchecked, uncheckedCommit{updates: submitted.Updates, staged: staged})
+	}
 }
 
 // MarkCommitted marks the transaction as committed, preventing further use.

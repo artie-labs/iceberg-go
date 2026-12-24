@@ -124,6 +124,10 @@ type Transaction struct {
 	// have applied. CleanupStagedFiles then keeps the staged files.
 	mayHaveLanded bool
 
+	// unchecked holds the submissions that may have landed despite their
+	// ErrCommitFailed.
+	unchecked []uncheckedCommit
+
 	// landingUnknown is set when a resume could not tell whether a throttled
 	// commit landed.
 	landingUnknown bool
@@ -2957,7 +2961,9 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 // fast-forward can resume through the same ordered replay path. The staged
 // files are kept until a commit lands, so an abandoned transaction
 // leaves them, and for a rewrite the manifests later attempts merged, for
-// orphan file removal. TableCommit refuses a transaction whose commit failed,
+// orphan file removal. So are the files of an attempt that ended in
+// ErrCommitFailed when no refresh shows that it did not land. If a refresh
+// shows that it did, Commit returns ErrCommitLanded. TableCommit refuses a transaction whose commit failed,
 // since it does not refresh.
 func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 	if err := t.checkNotNil(); err != nil {
@@ -2989,6 +2995,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			withCommitPinnedRefs(t.pinnedRefs),
 			withCommitResume(t.failedCommits),
 			withCommitMayHaveLanded(t.mayHaveLanded),
+			withCommitUnchecked(&t.unchecked),
 			withCommitReplay(replay),
 		}
 		if metadataOnlyExpiry {
@@ -3009,6 +3016,9 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			switch {
 			case errors.Is(err, ErrCommitLanded):
 				t.committed = true
+				if landed, ok := errors.AsType[*landedConflictError](err); ok {
+					err = landed.missingChanges(err, len(meta.updates))
+				}
 			case errors.Is(err, ErrTransactionUnusable):
 				t.unusable = true
 				t.landingUnknown = errors.Is(err, ErrCommitThrottled)
@@ -3089,6 +3099,10 @@ func (t *Transaction) deletionCandidateConsumers() []func(DeletionCandidates) {
 // removing a subset of files fails, the unremoved paths remain tracked so a retry with a fresh context can complete
 // cleanup. After a commit failed with ErrCommitThrottled, it deletes nothing and does not abort the transaction,
 // since that commit may have landed: a later Commit still resumes, or returns ErrCommitLanded.
+//
+// If a commit failed with ErrCommitFailed and no refresh has shown that it did not land, CleanupStagedFiles loads the
+// table first. It deletes nothing if the commit landed or the table can't tell, and returns an error if the load fails.
+// Calling it again does not help if the table was dropped or replaced: only orphan file removal deletes the files then.
 func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
@@ -3105,7 +3119,20 @@ func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 		return nil
 	}
 	t.aborted = true
+	landingErr := t.checkNotLanded(ctx)
+	t.committed = errors.Is(landingErr, ErrCommitLanded)
 	t.mx.Unlock()
+	if errors.Is(landingErr, ErrCommitLanded) {
+		return nil
+	}
+	if errors.Is(landingErr, errConflictedCommitUnknown) {
+		slog.Warn("Keeping the staged files of a failed commit", "error", landingErr)
+
+		return nil
+	}
+	if landingErr != nil {
+		return fmt.Errorf("check whether a failed commit landed before deleting its files: %w", landingErr)
+	}
 
 	t.stagedMu.Lock()
 	paths := t.stagedFiles
@@ -3133,6 +3160,23 @@ func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 	t.recordStagedFiles(remaining)
 
 	return removeErr
+}
+
+// checkNotLanded returns nil only if no commit of this transaction that ended
+// in ErrCommitFailed can have landed, so its files are safe to delete. The
+// caller must hold t.mx.
+func (t *Transaction) checkNotLanded(ctx context.Context) error {
+	if len(t.unchecked) == 0 {
+		return nil
+	}
+	if err := t.tbl.refreshUnchecked(ctx, &t.unchecked); err != nil {
+		return err
+	}
+	if len(t.unchecked) > 0 {
+		return errConflictedCommitUnknown
+	}
+
+	return nil
 }
 
 func removeDataFiles(ctx context.Context, wfs io.WriteFileIO, files []iceberg.DataFile) ([]string, error) {
