@@ -126,7 +126,9 @@ func (t *Transaction) MarkConflicted(submitted TableCommit) {
 	defer t.mx.Unlock()
 
 	if commitAddedSnapshot(submitted.Updates) {
-		t.unchecked = append(t.unchecked, uncheckedCommit{updates: submitted.Updates, staged: len(submitted.Updates)})
+		// AppendUpdates can add updates that this transaction never staged.
+		staged := min(len(submitted.Updates), len(t.meta.updates))
+		t.unchecked = append(t.unchecked, uncheckedCommit{updates: submitted.Updates, staged: staged})
 	}
 }
 

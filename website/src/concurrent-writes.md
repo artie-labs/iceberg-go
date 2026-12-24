@@ -91,7 +91,9 @@ A catalog can apply a commit and still report a conflict. If a later refresh
 finds that commit in the table, `Commit` fails with `table.ErrCommitLanded`.
 Until a refresh shows that a conflicted commit did not land, its files are not
 deleted. If you staged more changes after the conflict and the landed commit
-lacks them, or may lack them, the error says so. Stage only those again. With
+lacks them, or may lack them, the error says so. Stage only those again. If
+the last check can't tell, the `table.ErrCommitFailed` error says so: look for
+the change in the table before you rebuild it. With
 `commit.retry.num-retries` set to 0, or for a commit that can't be replayed,
 `Commit` returns `table.ErrCommitFailed` without this check, so look for the
 change in the table before you rebuild it.

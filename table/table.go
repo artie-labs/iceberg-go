@@ -1135,10 +1135,16 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// reporting a conflict, which tells callers to rebuild. A first call
 		// without retries never refreshes: that is left to the caller.
 		if totalAttempts > 1 || co.resumes > 0 {
-			if checkErr := t.refreshUnchecked(retryCtx, co.unchecked); errors.Is(checkErr, ErrCommitLanded) {
+			checkErr := t.refreshUnchecked(retryCtx, co.unchecked)
+			if errors.Is(checkErr, ErrCommitLanded) {
 				return nil, checkErr
-			} else if checkErr != nil {
-				log.Printf("Warning: keeping the files of a failed commit, could not check whether it landed: %v", checkErr)
+			}
+			// Don't wrap checkErr: callers must not act on its sentinels.
+			if checkErr != nil {
+				return nil, fmt.Errorf("%w: %w: %v", err, errConflictedCommitUnknown, checkErr)
+			}
+			if len(*co.unchecked) > 0 {
+				return nil, fmt.Errorf("%w: %w", err, errConflictedCommitUnknown)
 			}
 		}
 
@@ -2186,16 +2192,19 @@ func holdsManifestList(meta Metadata, updates []Update) bool {
 // conflictedCommitLanded reports whether a commit of updates that ended in
 // ErrCommitFailed is in meta anyway. known is false when meta can't tell. The
 // snapshot may be missing because a peer expired it, while others still use its
-// manifests, so absence proves nothing. Its sequence number does: no two
-// snapshots share one, so the commit did not land if the table never reached
-// that number or another snapshot has it. V1 tables have no sequence numbers.
+// manifests, so absence proves nothing. Its sequence number does: the commit
+// did not land if the table never reached that number. It did not land either
+// if another snapshot has it, but only if both have a parent, since a table
+// accepts a snapshot without one at a number already in use. V1 tables have no
+// sequence numbers.
 func conflictedCommitLanded(meta Metadata, updates []Update) (landed, known bool) {
 	added := make(map[int64]string)
 	var seq int64
+	var hasParent bool
 	for _, u := range updates {
 		if su, ok := u.(*addSnapshotUpdate); ok {
 			if len(added) == 0 {
-				seq = su.Snapshot.SequenceNumber
+				seq, hasParent = su.Snapshot.SequenceNumber, su.Snapshot.ParentSnapshotID != nil
 			}
 			added[su.Snapshot.SnapshotID] = su.Snapshot.ManifestList
 		}
@@ -2212,8 +2221,8 @@ func conflictedCommitLanded(meta Metadata, updates []Update) (landed, known bool
 			if _, ok := added[*s.ParentSnapshotID]; ok {
 				return true, true
 			}
+			known = known || (seq > 0 && hasParent && s.SequenceNumber == seq)
 		}
-		known = known || (seq > 0 && s.SequenceNumber == seq)
 	}
 
 	return false, known

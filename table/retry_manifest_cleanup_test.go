@@ -902,6 +902,25 @@ func TestConflictedCommitThatLandedKeepsItsFiles(t *testing.T) {
 		assert.Empty(t, f.newFiles())
 	})
 
+	t.Run("Commit says when it can't tell", func(t *testing.T) {
+		tx, cat, _ := setup(t, "1", rewriteManifests)
+		cat.loadErrAfter = 2
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.ErrorIs(t, err, errConflictedCommitUnknown)
+		assert.ErrorContains(t, err, "simulated refresh failure")
+
+		tx, cat, wfs := setup(t, "1", rewriteManifests)
+		cat.afterLanding = func(meta Metadata) Metadata {
+			out, _ := expireUnderPeers(t, meta, wfs, false)
+
+			return out
+		}
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.ErrorIs(t, err, errConflictedCommitUnknown)
+	})
+
 	t.Run("last attempt landed without a rebuild", func(t *testing.T) {
 		f := newRetryCleanupFixture(t, "1", nil)
 		cat := &conflictThenLandedCatalog{current: f.h1, peer: f.h1}
@@ -1055,6 +1074,45 @@ func TestLandedConflictMissingChanges(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConflictedCommitLandedSharedSequenceNumber(t *testing.T) {
+	meta := newRetryCleanupFixture(t, "0", nil).h1
+	first, second := meta.Snapshots()[0], meta.Snapshots()[1]
+	require.Nil(t, first.ParentSnapshotID)
+	require.NotNil(t, second.ParentSnapshotID)
+	parent := int64(1)
+	for _, tt := range []struct {
+		name   string
+		seq    int64
+		parent *int64
+		known  bool
+	}{
+		{"both have a parent", second.SequenceNumber, &parent, true},
+		{"ours has no parent", second.SequenceNumber, nil, false},
+		{"theirs has no parent", first.SequenceNumber, &parent, false},
+		{"never reached", meta.LastSequenceNumber() + 1, nil, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			landed, known := conflictedCommitLanded(meta, []Update{NewAddSnapshotUpdate(
+				&Snapshot{SnapshotID: 2, SequenceNumber: tt.seq, ParentSnapshotID: tt.parent})})
+			assert.False(t, landed)
+			assert.Equal(t, tt.known, known)
+		})
+	}
+}
+
+func TestMarkConflictedIgnoresAppendedUpdates(t *testing.T) {
+	f := newRetryCleanupFixture(t, "0", nil)
+	tx := newOCCTable(t, f.h1, f.wfs, nil).NewTransaction()
+	_, err := tx.RewriteManifests(t.Context())
+	require.NoError(t, err)
+	tc, err := tx.TableCommit()
+	require.NoError(t, err)
+
+	tx.MarkConflicted(tc.AppendUpdates(NewSetPropertiesUpdate(iceberg.Properties{"extra": "v"})))
+	require.Len(t, tx.unchecked, 1)
+	assert.Equal(t, len(tc.Updates), tx.unchecked[0].staged)
 }
 
 func TestConflictedCommitLandedV1IsUnknown(t *testing.T) {
