@@ -1132,8 +1132,9 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 
 	if err != nil {
 		// The last attempt may have landed too. Refresh once more before
-		// deleting what the rebuilds wrote.
-		if len(rebuiltLists) > 0 {
+		// reporting a conflict, which tells callers to rebuild. A first call
+		// without retries never refreshes: that is left to the caller.
+		if totalAttempts > 1 || co.resumes > 0 {
 			if checkErr := t.refreshUnchecked(retryCtx, co.unchecked); errors.Is(checkErr, ErrCommitLanded) {
 				return nil, checkErr
 			} else if checkErr != nil {

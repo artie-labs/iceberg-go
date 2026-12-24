@@ -136,6 +136,12 @@ can't resume after `ErrCommitThrottled`. Use `NewTransaction` and
 `ErrCommitThrottled`, reload the table and check whether the change landed
 before you run it again.
 
+If `MultiTableTransaction.Commit` fails with `table.ErrCommitFailed`,
+`CleanupStagedFiles` on each transaction checks its table before it deletes
+anything. If you call `CommitTransaction` yourself, call `MarkConflicted` on each
+transaction after that error to get the same check. `Commit` itself does not
+check, so look for the changes in the tables before you rebuild them.
+
 A throttled `MultiTableTransaction.Commit` does not resume. It marks its
 transactions committed, so calling `Commit` again on them fails. Reload the
 tables and check whether the commit landed before you build new transactions.

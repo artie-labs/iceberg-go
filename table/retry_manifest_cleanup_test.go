@@ -902,6 +902,17 @@ func TestConflictedCommitThatLandedKeepsItsFiles(t *testing.T) {
 		assert.Empty(t, f.newFiles())
 	})
 
+	t.Run("last attempt landed without a rebuild", func(t *testing.T) {
+		f := newRetryCleanupFixture(t, "1", nil)
+		cat := &conflictThenLandedCatalog{current: f.h1, peer: f.h1}
+		tx := newOCCTable(t, f.h1, f.wfs, cat).NewTransaction()
+		producers[0].stage(t, tx)
+		_, err := tx.Commit(t.Context())
+		require.Equal(t, 2, cat.commits)
+		require.ErrorIs(t, err, ErrCommitLanded)
+		assertSnapshotsReadable(t, cat.current, f.wfs)
+	})
+
 	t.Run("changes staged after the failure are reported", func(t *testing.T) {
 		tx, _, _ := landsFirst(t, rewriteManifests)
 		require.NoError(t, tx.SetProperties(iceberg.Properties{"k": "v"}))

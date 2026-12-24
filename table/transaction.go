@@ -3102,6 +3102,7 @@ func (t *Transaction) deletionCandidateConsumers() []func(DeletionCandidates) {
 //
 // If a commit failed with ErrCommitFailed and no refresh has shown that it did not land, CleanupStagedFiles loads the
 // table first. It deletes nothing if the commit landed or the table can't tell, and returns an error if the load fails.
+// Calling it again does not help if the table was dropped or replaced: only orphan file removal deletes the files then.
 func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
@@ -3121,7 +3122,12 @@ func (t *Transaction) CleanupStagedFiles(ctx context.Context) error {
 	landingErr := t.checkNotLanded(ctx)
 	t.committed = errors.Is(landingErr, ErrCommitLanded)
 	t.mx.Unlock()
-	if errors.Is(landingErr, ErrCommitLanded) || errors.Is(landingErr, errConflictedCommitUnknown) {
+	if errors.Is(landingErr, ErrCommitLanded) {
+		return nil
+	}
+	if errors.Is(landingErr, errConflictedCommitUnknown) {
+		slog.Warn("Keeping the staged files of a failed commit", "error", landingErr)
+
 		return nil
 	}
 	if landingErr != nil {
