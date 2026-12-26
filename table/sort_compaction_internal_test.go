@@ -722,3 +722,32 @@ func TestSortedRun_LargeRow(t *testing.T) {
 	}
 	assert.Equal(t, 1, read)
 }
+
+func TestWithCompactionSortRunBytes(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	order, err := NewSortOrder(1, []SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: SortASC, NullOrder: NullsFirst,
+	}})
+	require.NoError(t, err)
+	meta, err := NewMetadata(schema, iceberg.UnpartitionedSpec, order, "file:///tmp/t", nil)
+	require.NoError(t, err)
+	tbl := New(Identifier{"db", "t"}, meta, "", nil, nil)
+
+	runBytes := func(opts ...CompactionGroupOption) int64 {
+		cfg := compactionGroupConfig{}
+		WithCompactionSortOrder(order)(&cfg)
+		for _, opt := range opts {
+			opt(&cfg)
+		}
+		strategy, err := cfg.rewriteStrategy(tbl)
+		require.NoError(t, err)
+
+		return strategy.(sortStrategy).runBytes
+	}
+
+	assert.Equal(t, int64(256<<20), runBytes(WithCompactionSortRunBytes(256<<20)))
+	// Off by default, and a value that is not positive is ignored.
+	assert.Zero(t, runBytes())
+	assert.Zero(t, runBytes(WithCompactionSortRunBytes(0)))
+	assert.Zero(t, runBytes(WithCompactionSortRunBytes(-1)))
+}
