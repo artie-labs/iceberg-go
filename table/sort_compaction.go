@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -34,22 +35,25 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 )
 
 // sortStrategy writes a compaction group's rows sorted by order. Groups
 // whose files are already sorted by order are merged; others are sorted
-// in memory.
+// in memory, in compressed runs of runBytes when that is set.
 type sortStrategy struct {
 	order     SortOrder
 	meta      Metadata
 	spec      iceberg.PartitionSpec
 	schema    *iceberg.Schema
 	batchRows int64
+	// runBytes is the decoded size of a run, or 0 to sort the group whole.
+	runBytes int64
 }
 
-func newSortStrategy(tbl *Table, order SortOrder, batchRows int64) (sortStrategy, error) {
+func newSortStrategy(tbl *Table, order SortOrder, batchRows, runBytes int64) (sortStrategy, error) {
 	if order.IsUnsorted() {
 		return sortStrategy{}, fmt.Errorf("%w: sort compaction requires a sort order with at least one field", ErrInvalidOperation)
 	}
@@ -63,6 +67,7 @@ func newSortStrategy(tbl *Table, order SortOrder, batchRows int64) (sortStrategy
 		spec:      tbl.Spec(),
 		schema:    tbl.Schema(),
 		batchRows: batchRows,
+		runBytes:  runBytes,
 	}, nil
 }
 
@@ -71,9 +76,17 @@ func (s sortStrategy) records(ctx context.Context, scan *Scan, tasks []FileScanT
 		return mergedCompactionRecords(ctx, scan, s.schema, s.order, s.batchRows, parts)
 	}
 
+	if s.runBytes > 0 {
+		// Runs do not need the files in order, and keeping order can hold
+		// whole decoded files while an earlier one is read.
+		scan.unordered = true
+	}
 	sc, records, err := scan.ReadTasks(ctx, tasks)
 	if err != nil {
 		return nil, nil, err
+	}
+	if s.runBytes > 0 {
+		return sc, sortedRunCompactionRecords(ctx, s.spec, s.schema, s.order, s.batchRows, s.runBytes, records), nil
 	}
 
 	return sc, sortedCompactionRecords(ctx, s.spec, s.schema, s.order, s.batchRows, records), nil
@@ -435,6 +448,183 @@ func sortedCompactionRecords(
 			}
 			releaseCompactionPartitions(parts[i : i+1])
 			parts[i].batches = nil
+		}
+	}
+}
+
+// sortRunBatchBytes is the target decoded size of one batch of a compressed
+// run. The merge holds about one per run.
+const sortRunBatchBytes = 4 << 20
+
+// sortedRunCompactionRecords is sortedCompactionRecords for input too large
+// to hold decoded. It sorts records runBytes decoded bytes at a time into
+// runs that stay compressed in memory until they are merged.
+func sortedRunCompactionRecords(
+	ctx context.Context,
+	spec iceberg.PartitionSpec,
+	schema *iceberg.Schema,
+	order SortOrder,
+	batchRows int64,
+	runBytes int64,
+	records iter.Seq2[arrow.RecordBatch, error],
+) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		next, stop := iter.Pull2(records)
+		defer stop()
+
+		more := true
+		// runInput yields batches until they reach runBytes, and clears more
+		// at the end of the input.
+		runInput := func(yield func(arrow.RecordBatch, error) bool) {
+			for held := int64(0); held < runBytes; {
+				rec, err, ok := next()
+				if !ok {
+					more = false
+
+					return
+				}
+				if err == nil {
+					held += recordNBytes(rec)
+				}
+				if !yield(rec, err) {
+					return
+				}
+			}
+		}
+
+		var (
+			parts []sortedRunPartition
+			rows  rowComparator
+		)
+		for more {
+			chunk, chunkRows, err := collectCompactionPartitions(ctx, spec, schema, order, runInput)
+			if err != nil {
+				releaseCompactionPartitions(chunk)
+				yield(nil, err)
+
+				return
+			}
+			if len(chunk) == 0 {
+				continue
+			}
+			rows = chunkRows
+			if parts, err = appendSortedRuns(ctx, parts, chunk, rows, batchRows); err != nil {
+				yield(nil, err)
+
+				return
+			}
+		}
+
+		for i := range parts {
+			runs := parts[i].runs
+			parts[i].runs = nil
+			names := make([]string, len(runs))
+			streams := make([]iter.Seq2[arrow.RecordBatch, error], len(runs))
+			for r, run := range runs {
+				names[r] = fmt.Sprintf("sorted run %d", r)
+				streams[r] = sortedRunRecords(ctx, run)
+			}
+			if !mergeSortedStreams(ctx, rows, names, streams, batchRows, yield) {
+				return
+			}
+		}
+	}
+}
+
+// sortedRunPartition is the sorted runs of one partition, in input order.
+type sortedRunPartition struct {
+	rec  partitionRecord
+	runs []net.Buffers
+}
+
+// appendSortedRuns adds each partition of chunk to parts as one sorted run
+// and releases chunk.
+func appendSortedRuns(
+	ctx context.Context,
+	parts []sortedRunPartition,
+	chunk []compactionPartition,
+	rows rowComparator,
+	batchRows int64,
+) ([]sortedRunPartition, error) {
+	defer releaseCompactionPartitions(chunk)
+	for _, c := range chunk {
+		run, err := encodeSortedRun(ctx, c.batches, rows, batchRows)
+		if err != nil {
+			return parts, err
+		}
+		idx := slices.IndexFunc(parts, func(p sortedRunPartition) bool {
+			return partitionRecordsEqual(p.rec, c.rec)
+		})
+		if idx < 0 {
+			parts = append(parts, sortedRunPartition{rec: c.rec})
+			idx = len(parts) - 1
+		}
+		parts[idx].runs = append(parts[idx].runs, run)
+	}
+
+	return parts, nil
+}
+
+// encodeSortedRun sorts batches as one table and returns the rows as a
+// compressed Arrow IPC stream, one buffer per batch so that reading the
+// stream frees it progressively.
+func encodeSortedRun(ctx context.Context, batches []arrow.RecordBatch, rows rowComparator, batchRows int64) (net.Buffers, error) {
+	var size, total int64
+	for _, b := range batches {
+		size += recordNBytes(b)
+		total += b.NumRows()
+	}
+	batchRows = max(1, min(batchRows, total*sortRunBatchBytes/max(size, 1)))
+
+	var (
+		run net.Buffers
+		buf bytes.Buffer
+		err error
+	)
+	w := ipc.NewWriter(&buf, ipc.WithSchema(batches[0].Schema()), ipc.WithZstdLevel(1))
+	yieldSortedPartition(ctx, batches, rows, batchRows, func(rec arrow.RecordBatch, recErr error) bool {
+		if recErr != nil {
+			err = recErr
+
+			return false
+		}
+		err = w.Write(rec)
+		rec.Release()
+		run = append(run, bytes.Clone(buf.Bytes()))
+		buf.Reset()
+
+		return err == nil
+	})
+	if err = errors.Join(err, w.Close()); err != nil {
+		return nil, fmt.Errorf("sort compaction: compress sorted run: %w", err)
+	}
+
+	return append(run, bytes.Clone(buf.Bytes())), nil
+}
+
+// sortedRunRecords reads back a run written by encodeSortedRun once. It
+// drops each buffer of run after reading it.
+func sortedRunRecords(ctx context.Context, run net.Buffers) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		// The stream is our own, so lift the reader's 256 MiB limit on a
+		// batch: a few very large rows can exceed it.
+		r, err := ipc.NewReader(&run, ipc.WithAllocator(compute.GetAllocator(ctx)), ipc.WithBodySizeLimit(0))
+		if err != nil {
+			yield(nil, fmt.Errorf("sort compaction: read sorted run: %w", err))
+
+			return
+		}
+		defer r.Release()
+
+		for r.Next() {
+			rec := r.RecordBatch()
+			rec.Retain()
+			if !yield(rec, nil) {
+				return
+			}
+		}
+		if err := r.Err(); err != nil {
+			yield(nil, fmt.Errorf("sort compaction: read sorted run: %w", err))
 		}
 	}
 }
@@ -835,9 +1025,9 @@ func mergedCompactionRecords(
 		return nil, nil, err
 	}
 
-	paths := make([]string, len(tasks))
+	names := make([]string, len(tasks))
 	for i, task := range tasks {
-		paths[i] = task.File.FilePath()
+		names[i] = "data file " + task.File.FilePath()
 	}
 
 	records := func(yield func(arrow.RecordBatch, error) bool) {
@@ -845,7 +1035,7 @@ func mergedCompactionRecords(
 		start := 0
 		for _, part := range parts {
 			end := start + len(part)
-			if !mergeSortedStreams(ctx, rows, paths[start:end], streams[start:end], batchRows, yield) {
+			if !mergeSortedStreams(ctx, rows, names[start:end], streams[start:end], batchRows, yield) {
 				return
 			}
 			start = end
@@ -858,7 +1048,7 @@ func mergedCompactionRecords(
 // mergeCursor walks one sorted stream of a k-way merge.
 type mergeCursor struct {
 	idx  int
-	path string
+	name string
 	next func() (arrow.RecordBatch, error, bool)
 	stop func()
 	rec  arrow.RecordBatch
@@ -895,7 +1085,7 @@ func (c *mergeCursor) load(rows rowComparator) (bool, error) {
 		c.releaseBatch()
 		c.rec, c.row, c.held = rec, 0, -1
 		if !sorted {
-			return false, fmt.Errorf("sort compaction: data file %s records the sort order being merged but is not sorted by it", c.path)
+			return false, fmt.Errorf("sort compaction: %s is not sorted by the sort order being merged", c.name)
 		}
 
 		return true, nil
@@ -952,7 +1142,7 @@ type mergeRun struct{ batch, start, end int }
 func mergeSortedStreams(
 	ctx context.Context,
 	rows rowComparator,
-	paths []string,
+	names []string,
 	streams []iter.Seq2[arrow.RecordBatch, error],
 	batchRows int64,
 	yield func(arrow.RecordBatch, error) bool,
@@ -983,7 +1173,7 @@ func mergeSortedStreams(
 
 	for i, stream := range streams {
 		next, stop := iter.Pull2(stream)
-		c := &mergeCursor{idx: i, path: paths[i], next: next, stop: stop, held: -1}
+		c := &mergeCursor{idx: i, name: names[i], next: next, stop: stop, held: -1}
 		cursors = append(cursors, c)
 		ok, err := c.load(rows)
 		if err != nil {
