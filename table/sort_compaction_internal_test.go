@@ -18,10 +18,12 @@
 package table
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"iter"
 	"math"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"testing"
@@ -643,4 +645,36 @@ func TestSortedRun_KeepsEveryType(t *testing.T) {
 		}
 		assert.Equal(t, 1, read)
 	}
+}
+
+// TestSortedRun_LargeRow reads back a row that stays over 256 MiB when
+// compressed, which is more than an Arrow IPC reader accepts by default.
+func TestSortedRun_LargeRow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("holds a few copies of a 257 MiB value")
+	}
+
+	value := make([]byte, 257<<20)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(value)
+	sc := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "value", Type: arrow.BinaryTypes.Binary},
+	}, nil)
+	bldr := array.NewRecordBuilder(memory.DefaultAllocator, sc)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).Append(1)
+	bldr.Field(1).(*array.BinaryBuilder).Append(value)
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+
+	run, err := encodeSortedRun(t.Context(), []arrow.RecordBatch{rec}, mergeTestComparator(t, SortASC, NullsFirst), 1)
+	require.NoError(t, err)
+	read := 0
+	for got, err := range sortedRunRecords(t.Context(), run) {
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(value, got.Column(1).(*array.Binary).Value(0)))
+		got.Release()
+		read++
+	}
+	assert.Equal(t, 1, read)
 }

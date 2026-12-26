@@ -601,7 +601,9 @@ func encodeSortedRun(ctx context.Context, batches []arrow.RecordBatch, rows rowC
 // drops each buffer of run after reading it.
 func sortedRunRecords(ctx context.Context, run net.Buffers) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
-		r, err := ipc.NewReader(&run, ipc.WithAllocator(compute.GetAllocator(ctx)))
+		// The stream is our own, so lift the reader's 256 MiB limit on a
+		// batch: a few very large rows can exceed it.
+		r, err := ipc.NewReader(&run, ipc.WithAllocator(compute.GetAllocator(ctx)), ipc.WithBodySizeLimit(0))
 		if err != nil {
 			yield(nil, fmt.Errorf("sort compaction: read sorted run: %w", err))
 
