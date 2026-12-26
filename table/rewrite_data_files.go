@@ -250,6 +250,7 @@ type compactionGroupConfig struct {
 	recordBatchBufferSize int
 	parquetRowGroupLimit  int
 	sortOrder             *SortOrder
+	sortRunBytes          int64
 	hilbert               *hilbertSpec
 }
 
@@ -356,23 +357,40 @@ func WithCompactionParquetRowGroupLimit(n int) CompactionGroupOption {
 // default), the files of each partition are read as concurrent streams
 // and merged. Memory then holds up to about five batches per file being
 // merged rather than the whole group. A file whose rows turn out not to
-// be sorted fails the group. Otherwise the group's files are read in any
-// order, so rows that tie on the sort key may be written in any order. A
-// group of up to 256 MiB decoded is sorted in memory as a whole. A larger
-// one is sorted 256 MiB at a time into runs that are held compressed and
-// then merged, so memory grows with the group's compressed size, not its
-// decoded size.
+// be sorted fails the group. Otherwise the whole group is held in memory
+// decoded until its files are written; with the batches queued for the
+// writer, that can reach about twice the group's decoded size. Set
+// [WithCompactionSortRunBytes] to hold less.
 //
 // Rows are ordered only within a group, so files of different groups
 // overlap on the sort key. Plan groups with
 // [compaction.Config.MaxGroupSizeBytes] large enough to cover a
-// partition, and small enough that its compressed rows fit in memory when
-// its files are not already sorted.
+// partition, and small enough to fit in memory when its files are not
+// already sorted.
 // [WithCompactionArrowBatchSize] sets the rows per batch read and handed
 // to the writer. An unsorted order is rejected by [ExecuteCompactionGroup].
 func WithCompactionSortOrder(order SortOrder) CompactionGroupOption {
 	return func(c *compactionGroupConfig) {
 		c.sortOrder = &order
+	}
+}
+
+// WithCompactionSortRunBytes lowers the memory of a [WithCompactionSortOrder]
+// rewrite whose files are not already sorted. The group is sorted n decoded
+// bytes at a time into runs that are held compressed and then merged, so
+// memory grows with the group's compressed size instead of its decoded size,
+// at the cost of more CPU time. Rows are still sorted across the whole group,
+// but its files are read in any order, so rows that tie on the sort key may
+// be written in any order.
+//
+// 256 MiB is a reasonable n: a smaller one makes more runs, and the merge
+// holds a few decoded MiB of each. A non-positive value is ignored, which
+// sorts the group as a whole. Without a sort order this has no effect.
+func WithCompactionSortRunBytes(n int64) CompactionGroupOption {
+	return func(c *compactionGroupConfig) {
+		if n > 0 {
+			c.sortRunBytes = n
+		}
 	}
 }
 
@@ -448,7 +466,7 @@ func (c compactionGroupConfig) rewriteStrategy(tbl *Table) (rewriteStrategy, err
 		return newHilbertStrategy(tbl, c.hilbert.column, c.hilbert.opts, max(batchRows, 1))
 	}
 
-	return newSortStrategy(tbl, *c.sortOrder, max(batchRows, 1))
+	return newSortStrategy(tbl, *c.sortOrder, max(batchRows, 1), c.sortRunBytes)
 }
 
 // binPackStrategy writes the group's rows in the order they are read.

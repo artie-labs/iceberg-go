@@ -306,3 +306,25 @@ func TestExecuteCompactionGroup_MergesSortedFiles(t *testing.T) {
 	}
 	assert.Equal(t, []int64{1, 3, 5, 6, 7, 8, 9, 10, 12}, all)
 }
+
+// TestExecuteCompactionGroup_SortRunBytes rewrites unsorted files through
+// one compressed run per batch, and through a single run.
+func TestExecuteCompactionGroup_SortRunBytes(t *testing.T) {
+	tbl := newSortCompactionTestTable(t, iceberg.UnpartitionedSpec)
+	tbl = addSortTestFile(t, tbl, "f0", "x", 7, 3, 11, 13)
+	tbl = addSortTestFile(t, tbl, "f1", "y", 2, 9, 5)
+	tbl = addSortTestFile(t, tbl, "f2", "z", 12, 1, 8, 4, 10, 6)
+
+	for _, runBytes := range []int64{1, 1 << 20} {
+		res, err := table.ExecuteCompactionGroup(t.Context(), tbl, sortTestGroup(t, tbl),
+			table.WithCompactionSortOrder(tbl.SortOrder()),
+			table.WithCompactionSortRunBytes(runBytes),
+			table.WithCompactionArrowBatchSize(2))
+		require.NoError(t, err)
+		require.Len(t, res.NewDataFiles, 1)
+		out := res.NewDataFiles[0]
+		assert.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, readInt64Column(t, out.FilePath(), "id"))
+		require.NotNil(t, out.SortOrderID())
+		assert.Equal(t, tbl.SortOrder().OrderID(), *out.SortOrderID())
+	}
+}

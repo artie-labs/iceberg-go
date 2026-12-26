@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"math"
 	"math/rand/v2"
@@ -84,7 +85,7 @@ func TestSortedCompactionRecords_NestedAndNulls(t *testing.T) {
 	ctx := t.Context()
 	var got []map[string]any
 	var sizes []int64
-	for rec, err := range sortedCompactionRecords(ctx, *iceberg.UnpartitionedSpec, schema, order, 4, sortRunBytes, records) {
+	for rec, err := range sortedCompactionRecords(ctx, *iceberg.UnpartitionedSpec, schema, order, 4, records) {
 		require.NoError(t, err)
 		sizes = append(sizes, rec.NumRows())
 		b, err := rec.MarshalJSON()
@@ -166,7 +167,7 @@ func TestSortedCompactionRecords_FloatOrder(t *testing.T) {
 			require.NoError(t, err)
 
 			var got []string
-			for rec, err := range sortedCompactionRecords(t.Context(), *iceberg.UnpartitionedSpec, schema, order, 100, sortRunBytes, records) {
+			for rec, err := range sortedCompactionRecords(t.Context(), *iceberg.UnpartitionedSpec, schema, order, 100, records) {
 				require.NoError(t, err)
 				col := rec.Column(0).(*array.Float64)
 				for i := range col.Len() {
@@ -509,10 +510,10 @@ func sortRunsTestInput(t *testing.T, mem memory.Allocator) (iceberg.PartitionSpe
 	return spec, schema, order, records
 }
 
-// TestSortedCompactionRecords_Runs checks that sorting in runs yields the
+// TestSortedRunCompactionRecords checks that sorting in runs yields the
 // rows a whole sort does, ties in input order, for runs of one batch, of
 // several batches and with a last run left over.
-func TestSortedCompactionRecords_Runs(t *testing.T) {
+func TestSortedRunCompactionRecords(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
 
@@ -524,8 +525,8 @@ func TestSortedCompactionRecords_Runs(t *testing.T) {
 
 		break
 	}
-	sorted := func(runBytes int64) (rows []string) {
-		for rec, err := range sortedCompactionRecords(t.Context(), spec, schema, order, 64, runBytes, records) {
+	read := func(sorted iter.Seq2[arrow.RecordBatch, error]) (rows []string) {
+		for rec, err := range sorted {
 			require.NoError(t, err)
 			assert.LessOrEqual(t, rec.NumRows(), int64(64))
 			for r := range int(rec.NumRows()) {
@@ -537,23 +538,29 @@ func TestSortedCompactionRecords_Runs(t *testing.T) {
 		return rows
 	}
 
-	want := sorted(math.MaxInt64)
+	inRuns := func(runBytes int64) []string {
+		return read(sortedRunCompactionRecords(t.Context(), spec, schema, order, 64, runBytes, records))
+	}
+
+	want := read(sortedCompactionRecords(t.Context(), spec, schema, order, 64, records))
 	require.Len(t, want, 350)
-	assert.Equal(t, want, sorted(1))
-	assert.Equal(t, want, sorted(batchBytes+1))
-	assert.Equal(t, want, sorted(6*batchBytes))
+	assert.Equal(t, want, inRuns(1))
+	assert.Equal(t, want, inRuns(batchBytes+1))
+	assert.Equal(t, want, inRuns(6*batchBytes))
 	// The input ends exactly at the end of a run.
-	assert.Equal(t, want, sorted(7*batchBytes))
+	assert.Equal(t, want, inRuns(7*batchBytes))
+	// One run holds everything.
+	assert.Equal(t, want, inRuns(math.MaxInt64))
 }
 
-func TestSortedCompactionRecords_RunsStopEarly(t *testing.T) {
+func TestSortedRunCompactionRecords_StopEarly(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
 
 	spec, schema, order, records := sortRunsTestInput(t, mem)
 	{
 		// The consumer stops during the merge.
-		for rec, err := range sortedCompactionRecords(t.Context(), spec, schema, order, 8, 1, records) {
+		for rec, err := range sortedRunCompactionRecords(t.Context(), spec, schema, order, 8, 1, records) {
 			require.NoError(t, err)
 			rec.Release()
 
@@ -578,34 +585,55 @@ func TestSortedCompactionRecords_RunsStopEarly(t *testing.T) {
 			}
 		}
 		var got error
-		for _, err := range sortedCompactionRecords(t.Context(), spec, schema, order, 8, 1, failing) {
+		for _, err := range sortedRunCompactionRecords(t.Context(), spec, schema, order, 8, 1, failing) {
 			got = err
 		}
 		assert.ErrorIs(t, got, errRead)
 	}
 }
 
-// TestSortedRun_KeepsEveryType checks that a compressed run reads back with
-// the scan's own schema and values for every Iceberg type.
+// TestSortedRun_KeepsEveryType checks that rows of every Iceberg type,
+// spread unsorted over several batches, read back from a compressed run
+// sorted, with the scan's own schema and the values of their row.
 func TestSortedRun_KeepsEveryType(t *testing.T) {
-	types := []iceberg.Type{
-		iceberg.PrimitiveTypes.Bool, iceberg.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Int64,
-		iceberg.PrimitiveTypes.Float32, iceberg.PrimitiveTypes.Float64, iceberg.PrimitiveTypes.Date,
-		iceberg.PrimitiveTypes.Time, iceberg.PrimitiveTypes.Timestamp, iceberg.PrimitiveTypes.TimestampTz,
-		iceberg.PrimitiveTypes.TimestampNs, iceberg.PrimitiveTypes.TimestampTzNs,
-		iceberg.PrimitiveTypes.String, iceberg.PrimitiveTypes.Binary, iceberg.PrimitiveTypes.UUID,
-		iceberg.UnknownType{},
-		iceberg.VariantType{},
-		iceberg.GeometryType{},
-		iceberg.GeographyType{},
-		iceberg.MustFixedTypeOf(5), iceberg.MustDecimalTypeOf(38, 6),
-		iceberg.NewListType(100, iceberg.PrimitiveTypes.String, false),
-		iceberg.NewMapType(101, iceberg.PrimitiveTypes.String, 102, iceberg.PrimitiveTypes.Int64, false),
-		iceberg.NewStructType(iceberg.NestedField{ID: 103, Name: "x", Type: iceberg.PrimitiveTypes.UUID}),
+	// value is the JSON value of a row, distinct for each n from 0 to 9.
+	columns := []struct {
+		typ   iceberg.Type
+		value func(n int) string
+	}{
+		{iceberg.PrimitiveTypes.Bool, func(n int) string { return strconv.FormatBool(n%2 == 0) }},
+		{iceberg.PrimitiveTypes.Int32, strconv.Itoa},
+		{iceberg.PrimitiveTypes.Int64, strconv.Itoa},
+		{iceberg.PrimitiveTypes.Float32, func(n int) string { return fmt.Sprintf("%d.5", n) }},
+		{iceberg.PrimitiveTypes.Float64, func(n int) string { return fmt.Sprintf("%d.25", n) }},
+		{iceberg.PrimitiveTypes.Date, func(n int) string { return fmt.Sprintf(`"2026-01-1%d"`, n) }},
+		{iceberg.PrimitiveTypes.Time, func(n int) string { return fmt.Sprintf(`"01:02:0%d.000001"`, n) }},
+		{iceberg.PrimitiveTypes.Timestamp, func(n int) string { return fmt.Sprintf(`"2026-01-01T00:00:0%d.000001"`, n) }},
+		{iceberg.PrimitiveTypes.TimestampTz, func(n int) string { return fmt.Sprintf(`"2026-01-01T00:00:0%d.000001Z"`, n) }},
+		{iceberg.PrimitiveTypes.TimestampNs, func(n int) string { return fmt.Sprintf(`"2026-01-01T00:00:0%d.000000001"`, n) }},
+		{iceberg.PrimitiveTypes.TimestampTzNs, func(n int) string { return fmt.Sprintf(`"2026-01-01T00:00:0%d.000000001Z"`, n) }},
+		{iceberg.PrimitiveTypes.String, func(n int) string { return strconv.Quote(strings.Repeat("s", n)) }},
+		{iceberg.PrimitiveTypes.Binary, func(n int) string { return fmt.Sprintf(`"AAA%d"`, n) }},
+		{iceberg.PrimitiveTypes.UUID, func(n int) string { return fmt.Sprintf(`"00000000-0000-0000-0000-00000000000%d"`, n) }},
+		{iceberg.UnknownType{}, func(int) string { return "null" }},
+		{iceberg.VariantType{}, func(n int) string { return fmt.Sprintf(`{"k": [%d, "v"]}`, n) }},
+		{iceberg.GeometryType{}, func(n int) string { return fmt.Sprintf(`"AAA%d"`, n) }},
+		{iceberg.GeographyType{}, func(n int) string { return fmt.Sprintf(`"AAA%d"`, n) }},
+		{iceberg.MustFixedTypeOf(3), func(n int) string { return fmt.Sprintf(`"AAA%d"`, n) }},
+		{iceberg.MustDecimalTypeOf(38, 6), func(n int) string { return fmt.Sprintf(`"%d.000001"`, n) }},
+		{iceberg.NewListType(100, iceberg.PrimitiveTypes.String, false), func(n int) string {
+			return "[" + strings.TrimSuffix(strings.Repeat(`"e",`, n), ",") + "]"
+		}},
+		{iceberg.NewMapType(101, iceberg.PrimitiveTypes.String, 102, iceberg.PrimitiveTypes.Int64, false), func(n int) string {
+			return fmt.Sprintf(`[{"key": "k%d", "value": %d}]`, n, n)
+		}},
+		{iceberg.NewStructType(iceberg.NestedField{ID: 103, Name: "x", Type: iceberg.PrimitiveTypes.String}), func(n int) string {
+			return fmt.Sprintf(`{"x": "x%d"}`, n)
+		}},
 	}
 	fields := []iceberg.NestedField{{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}}
-	for i, typ := range types {
-		fields = append(fields, iceberg.NestedField{ID: i + 2, Name: "c" + strconv.Itoa(i), Type: typ})
+	for i, c := range columns {
+		fields = append(fields, iceberg.NestedField{ID: i + 2, Name: "c" + strconv.Itoa(i), Type: c.typ})
 	}
 	schema := iceberg.NewSchema(0, fields...)
 	order, err := NewSortOrder(1, []SortField{{
@@ -616,34 +644,50 @@ func TestSortedRun_KeepsEveryType(t *testing.T) {
 	for _, largeTypes := range []bool{false, true} {
 		sc, err := SchemaToArrowSchema(schema, nil, true, largeTypes)
 		require.NoError(t, err)
-		bldr := array.NewRecordBuilder(memory.DefaultAllocator, sc)
-		defer bldr.Release()
-		for r := range 3 {
-			bldr.Field(0).(*array.Int64Builder).Append(int64(r))
-			for _, f := range bldr.Fields()[1:] {
-				if r == 1 {
-					f.AppendNull()
-				} else {
-					f.AppendEmptyValue()
+		// Row 4 is null in every column but id.
+		batch := func(ids ...int) arrow.RecordBatch {
+			rows := make([]string, len(ids))
+			for i, id := range ids {
+				row := []string{fmt.Sprintf(`"id": %d`, id)}
+				for c, column := range columns {
+					if id != 4 {
+						row = append(row, fmt.Sprintf(`"c%d": %s`, c, column.value(id)))
+					}
 				}
+				rows[i] = "{" + strings.Join(row, ", ") + "}"
 			}
+			rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc, strings.NewReader("["+strings.Join(rows, ",")+"]"))
+			require.NoError(t, err)
+
+			return rec
 		}
-		rec := bldr.NewRecordBatch()
-		defer rec.Release()
+		want := batch(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+		defer want.Release()
+		input := []arrow.RecordBatch{batch(7, 2, 9), batch(4, 0), batch(5, 8, 1, 6, 3)}
+		defer func() {
+			for _, rec := range input {
+				rec.Release()
+			}
+		}()
 
 		rows, err := newRowComparator(order, schema, sc)
 		require.NoError(t, err)
-		run, err := encodeSortedRun(t.Context(), []arrow.RecordBatch{rec}, rows, 3)
+		run, err := encodeSortedRun(t.Context(), input, rows, 4)
 		require.NoError(t, err)
-		read := 0
+		var read int64
 		for got, err := range sortedRunRecords(t.Context(), run) {
 			require.NoError(t, err)
 			assert.True(t, sc.Equal(got.Schema()), "want %s, got %s", sc, got.Schema())
-			assert.True(t, array.RecordEqual(rec, got))
+			wantRows := want.NewSlice(read, read+got.NumRows())
+			for c := range int(got.NumCols()) {
+				assert.True(t, array.Equal(wantRows.Column(c), got.Column(c)), "%s: want %s, got %s",
+					sc.Field(c), wantRows.Column(c), got.Column(c))
+			}
+			read += got.NumRows()
+			wantRows.Release()
 			got.Release()
-			read++
 		}
-		assert.Equal(t, 1, read)
+		assert.Equal(t, want.NumRows(), read)
 	}
 }
 
