@@ -19,8 +19,10 @@ package table
 
 import (
 	"encoding/json"
+	"errors"
 	"iter"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -80,7 +82,7 @@ func TestSortedCompactionRecords_NestedAndNulls(t *testing.T) {
 	ctx := t.Context()
 	var got []map[string]any
 	var sizes []int64
-	for rec, err := range sortedCompactionRecords(ctx, *iceberg.UnpartitionedSpec, schema, order, 4, records) {
+	for rec, err := range sortedCompactionRecords(ctx, *iceberg.UnpartitionedSpec, schema, order, 4, sortRunBytes, records) {
 		require.NoError(t, err)
 		sizes = append(sizes, rec.NumRows())
 		b, err := rec.MarshalJSON()
@@ -162,7 +164,7 @@ func TestSortedCompactionRecords_FloatOrder(t *testing.T) {
 			require.NoError(t, err)
 
 			var got []string
-			for rec, err := range sortedCompactionRecords(t.Context(), *iceberg.UnpartitionedSpec, schema, order, 100, records) {
+			for rec, err := range sortedCompactionRecords(t.Context(), *iceberg.UnpartitionedSpec, schema, order, 100, sortRunBytes, records) {
 				require.NoError(t, err)
 				col := rec.Column(0).(*array.Float64)
 				for i := range col.Len() {
@@ -457,4 +459,188 @@ func TestMergeSortedStreams_EarlyStopReleases(t *testing.T) {
 		})
 	assert.False(t, ok)
 	assert.Equal(t, 1, batches)
+}
+
+// sortRunsTestInput returns a schema partitioned by "p" and sorted by "id",
+// and batches whose rows repeat ids and interleave two partitions. "src"
+// numbers the rows in input order.
+func sortRunsTestInput(t *testing.T, mem memory.Allocator) (iceberg.PartitionSpec, *iceberg.Schema, SortOrder, iter.Seq2[arrow.RecordBatch, error]) {
+	t.Helper()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "p", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "src", Type: iceberg.PrimitiveTypes.Int64},
+	)
+	sc, err := SchemaToArrowSchema(schema, nil, true, false)
+	require.NoError(t, err)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "p", Transform: iceberg.IdentityTransform{},
+	})
+	order, err := NewSortOrder(1, []SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: SortASC, NullOrder: NullsFirst,
+	}})
+	require.NoError(t, err)
+
+	records := func(yield func(arrow.RecordBatch, error) bool) {
+		src := 0
+		for range 7 {
+			bldr := array.NewRecordBuilder(mem, sc)
+			for range 50 {
+				if src%11 == 0 {
+					bldr.Field(0).AppendNull()
+				} else {
+					bldr.Field(0).(*array.Int64Builder).Append(int64(src * 37 % 23))
+				}
+				bldr.Field(1).(*array.StringBuilder).Append([]string{"a", "b", "b"}[src%3])
+				bldr.Field(2).(*array.Int64Builder).Append(int64(src))
+				src++
+			}
+			rec := bldr.NewRecordBatch()
+			bldr.Release()
+			if !yield(rec, nil) {
+				return
+			}
+		}
+	}
+
+	return spec, schema, order, records
+}
+
+// TestSortedCompactionRecords_Runs checks that sorting in runs yields the
+// rows a whole sort does, ties in input order, for runs of one batch, of
+// several batches and with a last run left over.
+func TestSortedCompactionRecords_Runs(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	spec, schema, order, records := sortRunsTestInput(t, mem)
+	var batchBytes int64
+	for rec := range records {
+		batchBytes = recordNBytes(rec)
+		rec.Release()
+
+		break
+	}
+	sorted := func(runBytes int64) (rows []string) {
+		for rec, err := range sortedCompactionRecords(t.Context(), spec, schema, order, 64, runBytes, records) {
+			require.NoError(t, err)
+			assert.LessOrEqual(t, rec.NumRows(), int64(64))
+			for r := range int(rec.NumRows()) {
+				rows = append(rows, rec.Column(1).ValueStr(r)+"/"+rec.Column(0).ValueStr(r)+"/"+rec.Column(2).ValueStr(r))
+			}
+			rec.Release()
+		}
+
+		return rows
+	}
+
+	want := sorted(math.MaxInt64)
+	require.Len(t, want, 350)
+	assert.Equal(t, want, sorted(1))
+	assert.Equal(t, want, sorted(batchBytes+1))
+	assert.Equal(t, want, sorted(6*batchBytes))
+	// The input ends exactly at the end of a run.
+	assert.Equal(t, want, sorted(7*batchBytes))
+}
+
+func TestSortedCompactionRecords_RunsStopEarly(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	spec, schema, order, records := sortRunsTestInput(t, mem)
+	{
+		// The consumer stops during the merge.
+		for rec, err := range sortedCompactionRecords(t.Context(), spec, schema, order, 8, 1, records) {
+			require.NoError(t, err)
+			rec.Release()
+
+			break
+		}
+	}
+	{
+		// The input fails after some runs are already compressed.
+		errRead := errors.New("read failed")
+		failing := func(yield func(arrow.RecordBatch, error) bool) {
+			n := 0
+			for rec := range records {
+				if n++; n == 4 {
+					rec.Release()
+					yield(nil, errRead)
+
+					return
+				}
+				if !yield(rec, nil) {
+					return
+				}
+			}
+		}
+		var got error
+		for _, err := range sortedCompactionRecords(t.Context(), spec, schema, order, 8, 1, failing) {
+			got = err
+		}
+		assert.ErrorIs(t, got, errRead)
+	}
+}
+
+// TestSortedRun_KeepsEveryType checks that a compressed run reads back with
+// the scan's own schema and values for every Iceberg type.
+func TestSortedRun_KeepsEveryType(t *testing.T) {
+	types := []iceberg.Type{
+		iceberg.PrimitiveTypes.Bool, iceberg.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Int64,
+		iceberg.PrimitiveTypes.Float32, iceberg.PrimitiveTypes.Float64, iceberg.PrimitiveTypes.Date,
+		iceberg.PrimitiveTypes.Time, iceberg.PrimitiveTypes.Timestamp, iceberg.PrimitiveTypes.TimestampTz,
+		iceberg.PrimitiveTypes.TimestampNs, iceberg.PrimitiveTypes.TimestampTzNs,
+		iceberg.PrimitiveTypes.String, iceberg.PrimitiveTypes.Binary, iceberg.PrimitiveTypes.UUID,
+		iceberg.UnknownType{},
+		iceberg.VariantType{},
+		iceberg.GeometryType{},
+		iceberg.GeographyType{},
+		iceberg.MustFixedTypeOf(5), iceberg.MustDecimalTypeOf(38, 6),
+		iceberg.NewListType(100, iceberg.PrimitiveTypes.String, false),
+		iceberg.NewMapType(101, iceberg.PrimitiveTypes.String, 102, iceberg.PrimitiveTypes.Int64, false),
+		iceberg.NewStructType(iceberg.NestedField{ID: 103, Name: "x", Type: iceberg.PrimitiveTypes.UUID}),
+	}
+	fields := []iceberg.NestedField{{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}}
+	for i, typ := range types {
+		fields = append(fields, iceberg.NestedField{ID: i + 2, Name: "c" + strconv.Itoa(i), Type: typ})
+	}
+	schema := iceberg.NewSchema(0, fields...)
+	order, err := NewSortOrder(1, []SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: SortASC, NullOrder: NullsFirst,
+	}})
+	require.NoError(t, err)
+
+	for _, largeTypes := range []bool{false, true} {
+		sc, err := SchemaToArrowSchema(schema, nil, true, largeTypes)
+		require.NoError(t, err)
+		bldr := array.NewRecordBuilder(memory.DefaultAllocator, sc)
+		defer bldr.Release()
+		for r := range 3 {
+			bldr.Field(0).(*array.Int64Builder).Append(int64(r))
+			for _, f := range bldr.Fields()[1:] {
+				if r == 1 {
+					f.AppendNull()
+				} else {
+					f.AppendEmptyValue()
+				}
+			}
+		}
+		rec := bldr.NewRecordBatch()
+		defer rec.Release()
+
+		rows, err := newRowComparator(order, schema, sc)
+		require.NoError(t, err)
+		run, err := encodeSortedRun(t.Context(), []arrow.RecordBatch{rec}, rows, 3)
+		require.NoError(t, err)
+		read := 0
+		for got, err := range sortedRunRecords(t.Context(), run) {
+			require.NoError(t, err)
+			assert.True(t, sc.Equal(got.Schema()), "want %s, got %s", sc, got.Schema())
+			assert.True(t, array.RecordEqual(rec, got))
+			got.Release()
+			read++
+		}
+		assert.Equal(t, 1, read)
+	}
 }

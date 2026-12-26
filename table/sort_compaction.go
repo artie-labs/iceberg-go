@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -34,13 +35,14 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 )
 
 // sortStrategy writes a compaction group's rows sorted by order. Groups
 // whose files are already sorted by order are merged; others are sorted
-// in memory.
+// in memory, in compressed runs when they are large.
 type sortStrategy struct {
 	order     SortOrder
 	meta      Metadata
@@ -71,12 +73,15 @@ func (s sortStrategy) records(ctx context.Context, scan *Scan, tasks []FileScanT
 		return mergedCompactionRecords(ctx, scan, s.schema, s.order, s.batchRows, parts)
 	}
 
+	// The sort does not need the files in order, and keeping order can hold
+	// whole decoded files while an earlier one is read.
+	scan.unordered = true
 	sc, records, err := scan.ReadTasks(ctx, tasks)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	return sc, sortedCompactionRecords(ctx, s.spec, s.schema, s.order, s.batchRows, records), nil
+	return sc, sortedCompactionRecords(ctx, s.spec, s.schema, s.order, s.batchRows, sortRunBytes, records), nil
 }
 
 func (s sortStrategy) writeOptions() []WriteRecordOption {
@@ -404,37 +409,215 @@ func releaseCompactionPartitions(parts []compactionPartition) {
 	}
 }
 
-// sortedCompactionRecords materializes every batch of records, splits the
-// rows by the table's current partition spec and yields each partition's
-// rows globally sorted by order, one partition after another, in batches
-// of at most batchRows rows. Partitions are emitted in order of first
-// appearance, so the output stays clustered for the clustered writer even
-// when the group's files were written under an older spec.
+const (
+	// sortRunBytes is how much decoded input a sort holds before it sorts
+	// those rows and keeps them compressed instead.
+	sortRunBytes = 256 << 20
+	// sortRunBatchBytes is the target decoded size of one batch of a
+	// compressed run. The merge holds about one per run.
+	sortRunBatchBytes = 4 << 20
+)
+
+// sortedCompactionRecords splits the rows of records by the table's current
+// partition spec and yields each partition's rows globally sorted by order,
+// one partition after another, in batches of at most batchRows rows.
+// Partitions are emitted in order of first appearance, so the output stays
+// clustered for the clustered writer even when the group's files were
+// written under an older spec.
 //
-// The whole input is held in memory until the last partition is emitted.
+// Input of up to runBytes decoded bytes is sorted as a whole. Larger input
+// is sorted runBytes at a time into runs that stay compressed in memory
+// until they are merged, so the decoded rows held do not grow with the input.
 func sortedCompactionRecords(
 	ctx context.Context,
 	spec iceberg.PartitionSpec,
 	schema *iceberg.Schema,
 	order SortOrder,
 	batchRows int64,
+	runBytes int64,
 	records iter.Seq2[arrow.RecordBatch, error],
 ) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
-		parts, rows, err := collectCompactionPartitions(ctx, spec, schema, order, records)
-		defer func() { releaseCompactionPartitions(parts) }()
-		if err != nil {
-			yield(nil, err)
+		next, stop := iter.Pull2(records)
+		defer stop()
 
-			return
+		var (
+			parts []sortedRunPartition
+			rows  rowComparator
+		)
+		for more := true; more; {
+			// Yields batches until they reach runBytes and records whether
+			// any input may be left.
+			batches := func(yield func(arrow.RecordBatch, error) bool) {
+				for held := int64(0); held < runBytes; {
+					rec, err, ok := next()
+					if !ok {
+						more = false
+
+						return
+					}
+					if err == nil {
+						held += recordNBytes(rec)
+					}
+					if !yield(rec, err) {
+						return
+					}
+				}
+			}
+			chunk, chunkRows, err := collectCompactionPartitions(ctx, spec, schema, order, batches)
+			if err != nil {
+				releaseCompactionPartitions(chunk)
+				yield(nil, err)
+
+				return
+			}
+			if chunkRows != nil {
+				rows = chunkRows
+			}
+
+			if !more && len(parts) == 0 {
+				yieldSortedPartitions(ctx, chunk, rows, batchRows, yield)
+
+				return
+			}
+			parts, err = appendSortedRuns(ctx, parts, chunk, rows, batchRows)
+			if err != nil {
+				yield(nil, err)
+
+				return
+			}
 		}
 
 		for i := range parts {
-			if !yieldSortedPartition(ctx, parts[i].batches, rows, batchRows, yield) {
+			runs := parts[i].runs
+			parts[i].runs = nil
+			names := make([]string, len(runs))
+			streams := make([]iter.Seq2[arrow.RecordBatch, error], len(runs))
+			for r, run := range runs {
+				names[r] = fmt.Sprintf("sorted run %d", r)
+				streams[r] = sortedRunRecords(ctx, run)
+			}
+			// The streams own the runs now and free them as they are read.
+			clear(runs)
+			if !mergeSortedStreams(ctx, rows, names, streams, batchRows, yield) {
 				return
 			}
-			releaseCompactionPartitions(parts[i : i+1])
-			parts[i].batches = nil
+		}
+	}
+}
+
+// yieldSortedPartitions yields the sorted rows of each partition of parts
+// and releases it.
+func yieldSortedPartitions(
+	ctx context.Context,
+	parts []compactionPartition,
+	rows rowComparator,
+	batchRows int64,
+	yield func(arrow.RecordBatch, error) bool,
+) {
+	defer func() { releaseCompactionPartitions(parts) }()
+	for len(parts) > 0 {
+		if !yieldSortedPartition(ctx, parts[0].batches, rows, batchRows, yield) {
+			return
+		}
+		releaseCompactionPartitions(parts[:1])
+		parts[0].batches = nil
+		parts = parts[1:]
+	}
+}
+
+// sortedRunPartition is the sorted runs of one partition, in input order.
+type sortedRunPartition struct {
+	rec  partitionRecord
+	runs []net.Buffers
+}
+
+// appendSortedRuns adds each partition of chunk to parts as one sorted run
+// and releases chunk.
+func appendSortedRuns(
+	ctx context.Context,
+	parts []sortedRunPartition,
+	chunk []compactionPartition,
+	rows rowComparator,
+	batchRows int64,
+) ([]sortedRunPartition, error) {
+	defer releaseCompactionPartitions(chunk)
+	for _, c := range chunk {
+		run, err := encodeSortedRun(ctx, c.batches, rows, batchRows)
+		if err != nil {
+			return parts, err
+		}
+		idx := slices.IndexFunc(parts, func(p sortedRunPartition) bool {
+			return partitionRecordsEqual(p.rec, c.rec)
+		})
+		if idx < 0 {
+			parts = append(parts, sortedRunPartition{rec: c.rec})
+			idx = len(parts) - 1
+		}
+		parts[idx].runs = append(parts[idx].runs, run)
+	}
+
+	return parts, nil
+}
+
+// encodeSortedRun sorts batches as one table and returns the rows as a
+// compressed Arrow IPC stream, one buffer per batch so that reading the
+// stream frees it progressively.
+func encodeSortedRun(ctx context.Context, batches []arrow.RecordBatch, rows rowComparator, batchRows int64) (net.Buffers, error) {
+	var size, total int64
+	for _, b := range batches {
+		size += recordNBytes(b)
+		total += b.NumRows()
+	}
+	batchRows = max(1, min(batchRows, total*sortRunBatchBytes/max(size, 1)))
+
+	var (
+		run net.Buffers
+		buf bytes.Buffer
+		err error
+	)
+	w := ipc.NewWriter(&buf, ipc.WithSchema(batches[0].Schema()), ipc.WithZstdLevel(1))
+	yieldSortedPartition(ctx, batches, rows, batchRows, func(rec arrow.RecordBatch, recErr error) bool {
+		if recErr != nil {
+			err = recErr
+
+			return false
+		}
+		err = w.Write(rec)
+		rec.Release()
+		run = append(run, bytes.Clone(buf.Bytes()))
+		buf.Reset()
+
+		return err == nil
+	})
+	if err = errors.Join(err, w.Close()); err != nil {
+		return nil, fmt.Errorf("sort compaction: compress sorted run: %w", err)
+	}
+
+	return append(run, buf.Bytes()), nil
+}
+
+// sortedRunRecords reads back a run written by encodeSortedRun once. It
+// drops each buffer of run after reading it.
+func sortedRunRecords(ctx context.Context, run net.Buffers) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		r, err := ipc.NewReader(&run, ipc.WithAllocator(compute.GetAllocator(ctx)))
+		if err != nil {
+			yield(nil, fmt.Errorf("sort compaction: read sorted run: %w", err))
+
+			return
+		}
+		defer r.Release()
+
+		for r.Next() {
+			rec := r.RecordBatch()
+			rec.Retain()
+			if !yield(rec, nil) {
+				return
+			}
+		}
+		if err := r.Err(); err != nil {
+			yield(nil, fmt.Errorf("sort compaction: read sorted run: %w", err))
 		}
 	}
 }
