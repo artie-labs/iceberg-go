@@ -328,3 +328,57 @@ func TestExecuteCompactionGroup_SortRunBytes(t *testing.T) {
 		assert.Equal(t, tbl.SortOrder().OrderID(), *out.SortOrderID())
 	}
 }
+
+// TestRewriteDataFiles_SortRunBytesDeletesAndLineage rewrites v3 files that
+// have a deletion vector and an equality delete through one compressed run
+// per row. Deleted rows must stay gone and the others keep their _row_id.
+func TestRewriteDataFiles_SortRunBytesDeletesAndLineage(t *testing.T) {
+	// Rows 1,2 and 3,4 in two files, with row 1 deleted by a deletion vector.
+	tbl, _ := seedV3TableWithDV(t)
+
+	delSc, err := table.SchemaToArrowSchema(
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}),
+		nil, true, false)
+	require.NoError(t, err)
+	eqDelPath := tbl.Location() + "/data/eq-del.parquet"
+	writeParquetFile(t, eqDelPath, delSc, `[{"id": 3}]`)
+	eqDel, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+		eqDelPath, iceberg.ParquetFile, nil, nil, nil, 1, 1)
+	require.NoError(t, err)
+	tx := tbl.NewTransaction()
+	delta := tx.NewRowDelta(nil)
+	delta.AddDeletes(eqDel.EqualityFieldIDs([]int{1}).Build())
+	require.NoError(t, delta.Commit(t.Context()))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	want := map[int64]int64{2: 1, 4: 3}
+	require.Equal(t, want, rowIDByID(t, tbl))
+	group := sortTestGroup(t, tbl)
+	var dvs, eqDeletes int
+	for _, task := range group.Tasks {
+		dvs += len(task.DeletionVectorFiles)
+		eqDeletes += len(task.EqualityDeleteFiles)
+	}
+	require.Positive(t, dvs)
+	require.Positive(t, eqDeletes)
+
+	// Descending, so the rows have to move.
+	order, err := table.NewSortOrder(1, []table.SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortDESC, NullOrder: table.NullsLast,
+	}})
+	require.NoError(t, err)
+	res, err := tbl.RewriteDataFiles(t.Context(), []table.CompactionTaskGroup{group}, table.RewriteDataFilesOptions{
+		GroupOptions: []table.CompactionGroupOption{
+			table.WithCompactionSortOrder(order),
+			table.WithCompactionSortRunBytes(1),
+			table.WithCompactionArrowBatchSize(1),
+		},
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, want, rowIDByID(t, res.Table))
+	rewritten := sortTestGroup(t, res.Table)
+	require.Len(t, rewritten.Tasks, 1)
+	assert.Equal(t, []int64{4, 2}, readInt64Column(t, rewritten.Tasks[0].File.FilePath(), "id"))
+}
