@@ -1325,12 +1325,11 @@ func (c *rewriteDropCheck) statsProveDrop(ctx context.Context, task FileScanTask
 	if err != nil {
 		return false, err
 	}
-	plan, err := compileFileFilterPlan(fileSchema, filters.rowFilter, c.caseSensitive, true, false)
-	if err != nil {
-		return false, err
-	}
+	plan, planErr := compileFileFilterPlan(fileSchema, filters.rowFilter, c.caseSensitive, true, false)
 	parquetReader, ok := rdr.(interface{ ParquetReader() *file.Reader })
-	if !ok || plan.strictFilter == nil {
+	if planErr != nil || !ok || plan.strictFilter == nil {
+		// The filter may not compile against the file's own types, but the row check can still work,
+		// because it first converts the rows to the table's types.
 		return false, nil
 	}
 

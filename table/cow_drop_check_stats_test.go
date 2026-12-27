@@ -20,6 +20,7 @@ package table
 import (
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/require"
@@ -71,6 +72,43 @@ func TestRewriteDropCheckUsesFooterStatistics(t *testing.T) {
 			drops, err := check.dropsRows(t.Context(), task)
 			require.NoError(t, err)
 			require.Equal(t, tc.drops, drops, "drops rows")
+		})
+	}
+}
+
+// The file stores a string column as plain binary, which has no starts_with function.
+// The rows are converted to the table's types before the check reads them, so it must still answer.
+func TestRewriteDropCheckWithFilterThatDoesNotFitTheFile(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "s", Type: iceberg.PrimitiveTypes.String},
+	)
+	fieldID := func(id string) arrow.Metadata {
+		return arrow.NewMetadata([]string{ArrowParquetFieldIDKey}, []string{id})
+	}
+	base := writeAllMatchParquet(t, arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Metadata: fieldID("1")},
+		{Name: "s", Type: arrow.BinaryTypes.Binary, Nullable: true, Metadata: fieldID("2")},
+	}, nil), `[{"id": 0, "s": "YWE="}, {"id": 1, "s": "Ymk="}]`)
+	dataBuilder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		base.FilePath(), iceberg.ParquetFile, nil, nil, nil, base.Count(), base.FileSizeBytes())
+	require.NoError(t, err)
+	data := dataBuilder.FirstRowID(0).Build()
+	metadata, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, t.TempDir(),
+		iceberg.Properties{PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	builder, err := MetadataBuilderFromBase(metadata, "")
+	require.NoError(t, err)
+
+	for prefix, want := range map[string]bool{"a": true, "z": false} {
+		t.Run("prefix "+prefix, func(t *testing.T) {
+			keep, err := isNotTrueExpr(iceberg.StartsWith(iceberg.Reference("s"), prefix))
+			require.NoError(t, err)
+			check, err := newRewriteDropCheck(iceio.LocalFS{}, metadata, builder, keep, true, 1)
+			require.NoError(t, err)
+			drops, err := check.dropsRows(t.Context(), FileScanTask{File: data})
+			require.NoError(t, err)
+			require.Equal(t, want, drops)
 		})
 	}
 }
