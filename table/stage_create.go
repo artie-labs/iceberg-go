@@ -452,7 +452,7 @@ type preserveMetadataCfg struct {
 type PreserveMetadataOption func(*preserveMetadataCfg)
 
 // WithPreservedTableUUID sets the fresh table UUID for the constructed metadata.
-// If unset or zero, a new random UUID is generated.
+// If unset or the zero UUID, a new random UUID is generated.
 func WithPreservedTableUUID(id uuid.UUID) PreserveMetadataOption {
 	return func(cfg *preserveMetadataCfg) {
 		cfg.tableUUID = id

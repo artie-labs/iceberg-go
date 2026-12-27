@@ -604,7 +604,8 @@ func TestMergeBranchConflicts(t *testing.T) {
 
 		// Expire the LCA snapshot so ancestry cannot prove a complete diff.
 		expireTx := tbl.NewTransaction()
-		require.NoError(t, expireTx.ExpireSnapshots(t.Context(),
+		require.NoError(t, expireTx.ExpireSnapshots(
+			t.Context(),
 			table.WithExpireSnapshotIDs(lcaID),
 			table.WithPostCommit(false),
 		))

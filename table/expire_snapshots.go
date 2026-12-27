@@ -35,8 +35,9 @@ import (
 // output. Any file still referenced by any retained snapshot across all
 // branches, tags, and surviving unreferenced snapshots is strictly excluded.
 //
-// When [WithMetadataOnly] is used on [Transaction.ExpireSnapshots], no physical
-// file removals are issued for any of these paths (including pruned metadata files when
+// When [WithMetadataOnly] is used on [Transaction.ExpireSnapshots] or
+// [Transaction.ExpireSnapshots], no physical file removals are
+// issued for any of these paths (including pruned metadata files when
 // write.metadata.delete-after-commit.enabled is true). Callers can pass these
 // candidates to an external or reference-aware garbage collector.
 type DeletionCandidates struct {
@@ -123,7 +124,8 @@ func (c DeletionCandidates) clone() DeletionCandidates {
 }
 
 // WithMetadataOnly separates logical snapshot expiration from physical file
-// removal. When set on [Transaction.ExpireSnapshots]:
+// removal. When set on [Transaction.ExpireSnapshots] or
+// [Transaction.ExpireSnapshots]:
 //   - Logical snapshot and expired-ref removals commit normally via
 //     RemoveSnapshots / RemoveSnapshotRef updates.
 //   - Zero FileIO.Remove or BulkRemovableIO.DeleteFiles calls are issued for

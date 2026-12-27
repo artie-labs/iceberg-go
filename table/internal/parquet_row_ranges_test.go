@@ -268,7 +268,7 @@ func TestCoalescingReaderOffsetIndexOnce(t *testing.T) {
 
 func TestGetRecordsPageRanges(t *testing.T) {
 	data := writeRangeFile(t, true, true)
-	on := WithTableProperties(t.Context(), iceberg.Properties{ParquetPageIndexReadKey: "true"})
+	on := readConfigContext(t, iceberg.Properties{ParquetPageIndexReadKey: "true"})
 	cols := []int{0, 1, 2}
 	all, _ := rangeRows(t, must(openRangeFile(t, bytes.NewReader(data)).GetRecordReader(t.Context(), cols, nil)))
 	// Group 0 keeps two ranges, group 1 is whole, group 2 matches no page.

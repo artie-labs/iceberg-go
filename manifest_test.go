@@ -1443,7 +1443,7 @@ func (m *ManifestTestSuite) TestNewManifestReaderMissingFormatVersion() {
 	m.NoError(reader.Close())
 }
 
-func writeManifestWithMetadata(t *testing.T, meta map[string][]byte) bytes.Buffer {
+func writeManifestWithRawMetadata(t *testing.T, meta map[string][]byte) bytes.Buffer {
 	t.Helper()
 
 	spec := NewPartitionSpec()
@@ -1473,7 +1473,7 @@ func (m *ManifestTestSuite) TestManifestReaderSchemaIDFallback() {
 	schemaNoID := `{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true}]}`
 
 	open := func(meta map[string][]byte) *ManifestReader {
-		buf := writeManifestWithMetadata(m.T(), meta)
+		buf := writeManifestWithRawMetadata(m.T(), meta)
 		rd, err := NewManifestReader(&manifestFile{version: 2}, &buf)
 		m.Require().NoError(err)
 

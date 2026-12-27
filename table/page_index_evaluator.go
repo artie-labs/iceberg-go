@@ -23,7 +23,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/artie-labs/iceberg-go"
-	"github.com/artie-labs/iceberg-go/table/internal"
 )
 
 // rowRange is a half-open span of rows, relative to its row group.
@@ -136,8 +135,7 @@ func (p *pageIndexEval) VisitBound(pred iceberg.BoundPredicate) []rowRange {
 		return p.all
 	}
 	descr := p.rg.Schema.Column(col)
-	// Page bounds of a millisecond timestamp are not in the filter's microseconds.
-	if descr.MaxRepetitionLevel() > 0 || internal.IsTimestampMillis(descr) {
+	if descr.MaxRepetitionLevel() > 0 {
 		return p.all
 	}
 

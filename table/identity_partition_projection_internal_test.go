@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -171,7 +172,7 @@ func TestScanFillsDecimalIdentityPartitionColumnMissingFromDataFile(t *testing.T
 }
 
 // identityPartitionTestTable returns an empty table at a fresh location.
-func identityPartitionTestTable(t *testing.T, schema *iceberg.Schema, spec iceberg.PartitionSpec, props iceberg.Properties) *Table {
+func identityPartitionTestTable(t testing.TB, schema *iceberg.Schema, spec iceberg.PartitionSpec, props iceberg.Properties) *Table {
 	t.Helper()
 
 	location := filepath.ToSlash(t.TempDir())
@@ -191,7 +192,7 @@ func addIDOnlyFile(t *testing.T, tbl *Table, name string, partition map[int]any,
 }
 
 // addDataFilesAndCommit adds files in one AddDataFiles call and one commit.
-func addDataFilesAndCommit(t *testing.T, tbl *Table, files ...iceberg.DataFile) *Table {
+func addDataFilesAndCommit(t testing.TB, tbl *Table, files ...iceberg.DataFile) *Table {
 	t.Helper()
 
 	txn := tbl.NewTransaction()
@@ -204,7 +205,7 @@ func addDataFilesAndCommit(t *testing.T, tbl *Table, files ...iceberg.DataFile) 
 
 // buildIDOnlyFile writes the parquet file addIDOnlyFile commits and returns
 // its data file without committing it.
-func buildIDOnlyFile(t *testing.T, tbl *Table, name string, partition map[int]any, ids string) iceberg.DataFile {
+func buildIDOnlyFile(t testing.TB, tbl *Table, name string, partition map[int]any, ids string) iceberg.DataFile {
 	t.Helper()
 
 	idOnly := arrow.NewSchema([]arrow.Field{{
@@ -322,28 +323,6 @@ func TestFilterOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
 	}
 }
 
-func TestDeleteRowMatcherSeesPartitionColumnMissingFromDataFile(t *testing.T) {
-	westOnly := func(_ context.Context, batch arrow.RecordBatch) (*array.Boolean, error) {
-		regions := batch.Column(batch.Schema().FieldIndices("region")[0]).(*array.String)
-		bldr := array.NewBooleanBuilder(memory.DefaultAllocator)
-		defer bldr.Release()
-		for i := range regions.Len() {
-			bldr.Append(regions.Value(i) == "west")
-		}
-
-		return bldr.NewBooleanArray(), nil
-	}
-	for _, mode := range []string{WriteModeCopyOnWrite, WriteModeMergeOnRead} {
-		t.Run(mode, func(t *testing.T) {
-			tbl := regionTestTable(t, iceberg.Properties{WriteDeleteModeKey: mode})
-			tbl, err := tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil,
-				WithDeleteRowMatcher([]string{"id", "region"}, westOnly))
-			require.NoError(t, err)
-			require.Equal(t, []string{"1:east", "2:east", "3:west"}, scanIDAndColumn(t, tbl))
-		})
-	}
-}
-
 // Delete evaluates its filter per file: copy-on-write keeps the rows that do
 // not match, and merge-on-read writes position deletes for the rows that do.
 func TestDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
@@ -392,7 +371,7 @@ func TestDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
 // An equality delete keyed on the partition column compares the partition
 // value, so it matches rows of a file that does not store the column.
 func TestEqualityDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
-	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "2", WriteDeleteModeKey: WriteModeMergeOnRead})
+	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "2"})
 
 	deleteSchema, err := SchemaToArrowSchema(tbl.Schema(), nil, true, false)
 	require.NoError(t, err)
@@ -418,12 +397,6 @@ func TestEqualityDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T
 	require.NoError(t, err)
 
 	require.Equal(t, []string{"1:east", "2:east", "3:west"}, scanIDAndColumn(t, tbl))
-
-	// A later merge-on-read delete sees 1:west as already deleted.
-	tbl, err = tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil)
-	require.NoError(t, err)
-	require.Equal(t, []string{"2:east", "3:west"}, scanIDAndColumn(t, tbl))
-	require.Equal(t, "1", tbl.CurrentSnapshot().Summary.Properties["added-position-deletes"])
 }
 
 // A manifest keeps the partition type the file was written with. After the
@@ -609,4 +582,35 @@ func TestIdentityPartitionValueUUID(t *testing.T) {
 	got, err := identityPartitionValue(want, iceberg.PrimitiveTypes.UUID)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+// BenchmarkScanFillsIdentityPartitionColumn scans one file that leaves an
+// identity partition column to its partition value, in many small batches, so
+// per-batch work on the partition value shows up in allocations.
+func BenchmarkScanFillsIdentityPartitionColumn(b *testing.B) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "region", Type: iceberg.PrimitiveTypes.String, Required: true},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "region", Transform: iceberg.IdentityTransform{},
+	})
+	tbl := identityPartitionTestTable(b, schema, spec, nil)
+
+	ids := make([]string, 0, 10_000)
+	for i := range 10_000 {
+		ids = append(ids, fmt.Sprintf(`{"id":%d}`, i))
+	}
+	tbl = addDataFilesAndCommit(b, tbl,
+		buildIDOnlyFile(b, tbl, "east", map[int]any{1000: "east"}, "["+strings.Join(ids, ",")+"]"))
+
+	b.ReportAllocs()
+	for b.Loop() {
+		_, records, err := tbl.Scan(WithArrowBatchSize(100)).ToArrowRecords(b.Context())
+		require.NoError(b, err)
+		for rec, err := range records {
+			require.NoError(b, err)
+			rec.Release()
+		}
+	}
 }

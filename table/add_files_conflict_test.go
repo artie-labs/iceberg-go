@@ -20,6 +20,7 @@ package table_test
 import (
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/table"
@@ -305,6 +306,8 @@ func TestAddDataFilesByPath_ConcurrentExpiryCommits(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	// Expiry only removes snapshots older than the current millisecond.
+	time.Sleep(2 * time.Millisecond)
 	expire := loadCurrent(t, cat).NewTransaction()
 	require.NoError(t, expire.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(1)))
 	_, err = expire.Commit(ctx)
@@ -332,6 +335,8 @@ func TestAddDataFilesByPath_ConcurrentDuplicateRejectedAfterExpiry(t *testing.T)
 	_, err := txA.Commit(ctx)
 	require.NoError(t, err)
 
+	// Expiry only removes snapshots older than the current millisecond.
+	time.Sleep(2 * time.Millisecond)
 	expire := loadCurrent(t, cat).NewTransaction()
 	require.NoError(t, expire.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(1)))
 	_, err = expire.Commit(ctx)

@@ -1276,6 +1276,21 @@ func equalIgnoringUnassignedFieldIDs(existing iceberg.PartitionSpec, spec *icebe
 	return existing.Equals(iceberg.NewPartitionSpecID(spec.ID(), fields...))
 }
 
+// validateSnapshotManifestList prevents new snapshots from committing without a
+// manifest source. New v2/v3 snapshots require a manifest list, while v1 may
+// use an embedded manifests array (including an explicitly empty array).
+func validateSnapshotManifestList(formatVersion int, snapshotID int64, manifestList string, hasEmbeddedManifests bool) error {
+	if (formatVersion == 2 || formatVersion == 3) && manifestList == "" {
+		return fmt.Errorf("%w: snapshot %d: manifest-list is required for format version %d",
+			ErrInvalidMetadata, snapshotID, formatVersion)
+	}
+	if manifestList == "" && !hasEmbeddedManifests {
+		return fmt.Errorf("%w: snapshot %d requires manifest-list or manifests", ErrInvalidMetadata, snapshotID)
+	}
+
+	return nil
+}
+
 func (b *MetadataBuilder) AddSnapshot(snapshot *Snapshot) error {
 	return b.addSnapshotInternal(snapshot, nil)
 }
@@ -1302,6 +1317,10 @@ func (b *MetadataBuilder) AddSnapshotUpdate(u *addSnapshotUpdate) error {
 func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate *addSnapshotUpdate) error {
 	if snapshot == nil {
 		return nil
+	}
+
+	if err := validateSnapshotManifestList(b.formatVersion, snapshot.SnapshotID, snapshot.ManifestList, snapshot.ManifestLocations != nil); err != nil {
+		return err
 	}
 
 	lastSeqNum := b.currentLastSequenceNumber()
@@ -1515,6 +1534,13 @@ func (b *MetadataBuilder) AddSortOrder(sortOrder *SortOrder) error {
 
 		return nil
 	}
+
+	for idx, field := range sortOrder.fields {
+		if err := validateSortTransformSources(field); err != nil {
+			return fmt.Errorf("sort field at index %d: %w", idx, err)
+		}
+	}
+
 	sortOrder.orderID = newOrderID
 
 	sortOrders := b.sortOrderList
@@ -2609,6 +2635,14 @@ func ParseMetadataString(s string) (Metadata, error) {
 
 // ParseMetadataBytes is like [ParseMetadataString] but for a byte slice.
 func ParseMetadataBytes(b []byte) (Metadata, error) {
+	if meta, ok := parseEagerMetadataV2(b); ok {
+		return meta, nil
+	}
+
+	return parseMetadataBytes(b)
+}
+
+func parseMetadataBytes(b []byte) (Metadata, error) {
 	metadata, formatVersion, err := preflightMetadataBytes(b)
 	if err != nil {
 		return nil, err
@@ -3830,11 +3864,8 @@ func (m *metadataV2) Equals(other Metadata) bool {
 }
 
 func (m *metadataV2) UnmarshalJSON(b []byte) error {
-	type Alias metadataV2
-	next := initMetadataV2Deser()
-	aux := (*Alias)(next)
-
-	if err := json.Unmarshal(b, aux); err != nil {
+	next, err := decodeMetadataV2(b)
+	if err != nil {
 		return err
 	}
 	if err := next.finishUnmarshal(); err != nil {
@@ -3844,6 +3875,18 @@ func (m *metadataV2) UnmarshalJSON(b []byte) error {
 	*m = *next
 
 	return nil
+}
+
+// decodeMetadataV2 reads the wire fields. The eager path fills in the snapshot
+// history before running finishUnmarshal.
+func decodeMetadataV2(b []byte) (*metadataV2, error) {
+	type Alias metadataV2
+	next := initMetadataV2Deser()
+	if err := json.Unmarshal(b, (*Alias)(next)); err != nil {
+		return nil, err
+	}
+
+	return next, nil
 }
 
 func (m *metadataV2) finishUnmarshal() error {
