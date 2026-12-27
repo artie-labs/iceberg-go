@@ -42,7 +42,6 @@ import (
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,7 +137,7 @@ func boundsBatch(t *testing.T, mem memory.Allocator, sc *iceberg.Schema) arrow.R
 			case *array.BinaryBuilder:
 				fb.Append(text(r.IntN(12)))
 			case *extensions.UUIDBuilder:
-				fb.Append(uuid.UUID(text(16)))
+				fb.AppendBytes([16]byte(text(16)))
 			case *array.FixedSizeBinaryBuilder:
 				fb.Append(text(5))
 			default:

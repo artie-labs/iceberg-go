@@ -24,9 +24,9 @@ import (
 	"slices"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table/dv"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // PositionDeleteToDVResult summarizes a position-delete conversion.
@@ -242,7 +242,7 @@ func (t *Transaction) ConvertPositionDeletesToDeletionVectors(ctx context.Contex
 	for i, path := range paths {
 		removals[i] = positionDeleteFiles[path]
 	}
-	if err := t.replaceFiles(ctx, nil, nil, removals, nil, additions, nil,
+	if err := t.replaceFiles(ctx, nil, nil, nil, removals, nil, additions, nil,
 		withRewriteSemantics(), WithoutAutoNameMapping()); err != nil {
 		return nil, err
 	}

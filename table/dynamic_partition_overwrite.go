@@ -24,8 +24,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	tableinternal "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // dynamicPartitionKeys normalizes all partition values before comparing them.

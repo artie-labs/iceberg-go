@@ -37,7 +37,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/iomock"
-	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3274,7 +3273,7 @@ func TestAvroEncodePartitionDataUsesDeclaredDecimalFixedSize(t *testing.T) {
 // first's named type.
 func TestManifestRoundTripFixedPartitions(t *testing.T) {
 	dec := func(v int64, scale int) Decimal { return Decimal{Val: decimal128.FromI64(v), Scale: scale} }
-	ua, ub := uuid.UUID{1, 2, 3}, uuid.UUID{4, 5, 6}
+	ua, ub := UUID{1, 2, 3}, UUID{4, 5, 6}
 	for _, tt := range []struct {
 		name   string
 		types  []Type // one source column and identity partition field per type

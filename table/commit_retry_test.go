@@ -1817,7 +1817,7 @@ func TestTransactionCommit_ThrottledCommitThatLanded(t *testing.T) {
 
 	t.Run("resume in refs mode with a staged expiry", func(t *testing.T) {
 		tx, cat, _ := setup(t, false)
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithPostCommit(false)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithPostCommit(false)))
 		_, err := tx.Commit(t.Context())
 		require.ErrorIs(t, err, throttled)
 		cat.refsOnly = true

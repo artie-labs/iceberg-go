@@ -24,7 +24,7 @@ import (
 	"slices"
 
 	"github.com/artie-labs/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 )
 
 // These are the various update actions defined in the iceberg spec

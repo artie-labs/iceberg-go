@@ -27,8 +27,8 @@ import (
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 const TableRootID = -1

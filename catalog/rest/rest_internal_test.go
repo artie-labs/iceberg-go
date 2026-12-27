@@ -1445,7 +1445,9 @@ type staticAuthManager struct {
 	key, value string
 }
 
-func (s staticAuthManager) AuthHeader() (string, string, error) { return s.key, s.value, nil }
+func (s staticAuthManager) AuthHeader(context.Context) (string, string, error) {
+	return s.key, s.value, nil
+}
 
 func TestRoundTripAuthManagerWinsOverPerRequestHeader(t *testing.T) {
 	t.Parallel()

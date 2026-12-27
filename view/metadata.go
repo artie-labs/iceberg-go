@@ -31,10 +31,9 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/view/internal"
-
-	"github.com/google/uuid"
 )
 
 var (
@@ -739,7 +738,7 @@ func validateRequiredJSONFields(data []byte) error {
 // NewMetadata creates a new view metadata object using the provided version, schema, location, and props,
 // generating a fresh UUID for the new table metadata.
 func NewMetadata(version *Version, sc *iceberg.Schema, location string, props iceberg.Properties) (Metadata, error) {
-	return NewMetadataWithUUID(version, sc, location, props, uuid.Nil)
+	return NewMetadataWithUUID(version, sc, location, props, uuid.UUID{})
 }
 
 // NewMetadataWithUUID is like NewMetadata, but allows the caller to specify the UUID of the view rather than creating a new one.
@@ -747,7 +746,7 @@ func NewMetadataWithUUID(version *Version, sc *iceberg.Schema, location string, 
 	// Don't call AssignFreshSchemaIDs here as it reassigns field IDs which breaks RCK tests.
 	// The MetadataBuilder.SetCurrentVersion method will handle schema ID normalization.
 
-	if viewUUID == uuid.Nil {
+	if viewUUID == (uuid.UUID{}) {
 		viewUUID = uuid.New()
 	}
 

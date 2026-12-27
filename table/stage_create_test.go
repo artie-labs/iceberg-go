@@ -22,8 +22,8 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -152,7 +152,7 @@ func TestNewMetadataPreservingIDs_ZeroRenumberingAndRoundTrip(t *testing.T) {
 
 	assert.Equal(t, 3, parsed.FormatVersion())
 	assert.Equal(t, preserved.TableUUID(), parsed.TableUUID())
-	assert.NotEqual(t, uuid.Nil, parsed.TableUUID())
+	assert.NotEqual(t, uuid.UUID{}, parsed.TableUUID())
 	assert.Equal(t, "s3://warehouse/db/preserved", parsed.Location())
 	assert.Equal(t, 2, parsed.CurrentSchema().ID)
 	wantSchemaJSON, err := json.Marshal(curSchema)
@@ -350,7 +350,7 @@ func TestNewStagedMetadataFromSource_FormatVersionsEvolvedSpecsAndProps(t *testi
 			require.NoError(t, err)
 
 			// Verify fresh UUID & non-overlapping destination location.
-			assert.NotEqual(t, uuid.Nil, destMeta.TableUUID())
+			assert.NotEqual(t, uuid.UUID{}, destMeta.TableUUID())
 			assert.NotEqual(t, sourceMeta.TableUUID(), destMeta.TableUUID())
 			assert.Equal(t, "s3://warehouse/db/source_clone", destMeta.Location())
 			assert.Equal(t, formatVersion, destMeta.FormatVersion())

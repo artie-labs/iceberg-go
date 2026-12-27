@@ -27,8 +27,8 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // equalityDeleteIndex groups equality deletes by partition and sequence number.
@@ -357,7 +357,7 @@ func comparableEqualityDeletePartitionValue(value any) (any, error) {
 	case uuid.UUID:
 		return equalityDeleteBinaryPartitionValue(value[:]), nil
 	default:
-		encoded, err := appendCanonicalPartitionValue(nil, value)
+		encoded, err := tblutils.AppendCanonicalPartitionValue(nil, value)
 		if err != nil {
 			return nil, err
 		}
