@@ -112,6 +112,9 @@ type Transaction struct {
 
 	stagedMu    sync.Mutex
 	stagedFiles []string
+	// parent is set on a planning copy. Files it stages are recorded on the
+	// parent, so CleanupStagedFiles finds them even if the plan is dropped.
+	parent *Transaction
 
 	unusable bool
 
@@ -129,17 +132,17 @@ type Transaction struct {
 }
 
 func (t *Transaction) recordStagedFile(path string) {
-	if path == "" {
-		return
+	if path != "" {
+		t.recordStagedFiles([]string{path})
 	}
-	t.stagedMu.Lock()
-	t.stagedFiles = append(t.stagedFiles, path)
-	t.stagedMu.Unlock()
 }
 
 func (t *Transaction) recordStagedFiles(paths []string) {
 	if len(paths) == 0 {
 		return
+	}
+	for t.parent != nil {
+		t = t.parent
 	}
 	t.stagedMu.Lock()
 	t.stagedFiles = append(t.stagedFiles, paths...)
@@ -465,7 +468,7 @@ func (t *Transaction) rewritePlanningTransaction() (*MetadataBuilder, *Transacti
 		return nil, nil, err
 	}
 
-	return meta, &Transaction{tbl: t.tbl, meta: meta.clone(), branch: t.branch}, nil
+	return meta, &Transaction{tbl: t.tbl, meta: meta.clone(), branch: t.branch, parent: t}, nil
 }
 
 // Property edits append to the staged updates without changing the schema,
