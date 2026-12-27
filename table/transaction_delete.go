@@ -740,8 +740,8 @@ func equalityDeletesForEntries(meta *MetadataBuilder, eqEntries, entries []icebe
 // take its deletion vector with it.
 //
 // Delete manifests are not pruned by the row filter: with filter id=2 the rewrite keeps id=1,
-// so a delete on id=1 must still be applied. They are not pruned by partition either: scans match
-// deletion vectors by path alone, so one written with another partition than its data file applies too.
+// so a delete on id=1 must still be applied. They are not pruned by partition either: a deletion vector
+// written with another partition than its data file must be found and refused, as scans do.
 func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMeta Metadata) (planningDeletes, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
