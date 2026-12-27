@@ -43,7 +43,7 @@ const (
 func matchingRanges(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) ([]RowRange, bool, error) {
 	numRows := fr.ParquetReader().MetaData().RowGroup(rg).NumRows()
 	whole := []RowRange{{0, numRows}}
-	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	rr, err := rowFilterReader(ctx, fr, rf, rg)
 	if err != nil {
 		return nil, false, err
 	}

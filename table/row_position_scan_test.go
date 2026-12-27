@@ -67,6 +67,15 @@ func rowPosByID(t *testing.T, ctx context.Context, tbl *table.Table, opts ...tab
 	return got
 }
 
+func TestScanRowPositionWithNestedInitialDefaultFilter(t *testing.T) {
+	tbl := withNestedInitialDefault(t, newMergeOnReadTestTableVersion(t, "3"))
+	files, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+	require.Len(t, files, 1)
+
+	got := rowPosByID(t, t.Context(), tbl, table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("loc.country"), "DE")))
+	require.Equal(t, map[int64]scannedRowPos{1: {file: files[0], pos: 0}, 3: {file: files[0], pos: 2}}, got)
+}
+
 func TestScanRowPositionPreservedAcrossPrunedRowGroupsAndDeletes(t *testing.T) {
 	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
 	defer alloc.AssertSize(t, 0)

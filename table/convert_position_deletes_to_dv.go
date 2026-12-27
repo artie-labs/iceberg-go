@@ -24,9 +24,9 @@ import (
 	"slices"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table/dv"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // PositionDeleteToDVResult summarizes a position-delete conversion.
@@ -93,10 +93,11 @@ func (t *Transaction) ConvertPositionDeletesToDeletionVectors(ctx context.Contex
 		return nil, fmt.Errorf("%w: position-delete to deletion-vector conversion requires a v3 table, got v%d",
 			iceberg.ErrNotImplemented, meta.formatVersion)
 	}
-	if err := tblutils.ValidateParquetReadProperties(meta.props); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfig(meta.props)
+	if err != nil {
 		return nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, meta.props)
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	snapshot := t.planningSnapshot(meta)
 	if snapshot == nil {
@@ -242,7 +243,7 @@ func (t *Transaction) ConvertPositionDeletesToDeletionVectors(ctx context.Contex
 	for i, path := range paths {
 		removals[i] = positionDeleteFiles[path]
 	}
-	if err := t.replaceFiles(ctx, nil, nil, removals, nil, additions, nil,
+	if err := t.replaceFiles(ctx, nil, nil, nil, removals, nil, additions, nil,
 		withRewriteSemantics(), WithoutAutoNameMapping()); err != nil {
 		return nil, err
 	}

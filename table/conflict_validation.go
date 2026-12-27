@@ -49,14 +49,12 @@ package table
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"math"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,9 +64,79 @@ import (
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
+
+var errRewriteSourceRemoved = fmt.Errorf("%w: rewrite source file removed", ErrCommitFailed)
+
+func rewriteSourceRemoved(snapshotID int64, path string) error {
+	return fmt.Errorf("%w: snapshot %d removed %q after planning", errRewriteSourceRemoved, snapshotID, path)
+}
+
+func rewriteSourcePaths(files []iceberg.DataFile) map[string]struct{} {
+	paths := make(map[string]struct{}, len(files))
+	for _, df := range files {
+		paths[df.FilePath()] = struct{}{}
+	}
+
+	return paths
+}
+
+func validateRewriteConflicts(cc *conflictContext, files []iceberg.DataFile, eqDeleteFloor *int64) error {
+	if len(files) == 0 || len(cc.concurrent) == 0 {
+		return nil
+	}
+	paths := rewriteSourcePaths(files)
+	if err := cc.forEachRemovedDataFile(func(snapshotID int64, path string) error {
+		if _, ok := paths[path]; ok {
+			return rewriteSourceRemoved(snapshotID, path)
+		}
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return validateNoNewDeletesForRewrittenFiles(cc, files, eqDeleteFloor)
+}
+
+var errSnapshotHistoryIncompleteForRewrite = errors.New(
+	"cannot validate compaction: history may be incomplete under REST snapshot-loading-mode=refs; reload with snapshot-loading-mode=all",
+)
+
+// validateRewriteFromSnapshot covers changes already visible when the rewrite
+// is staged. The transaction's existing validators cover subsequent changes
+// discovered during commit retries.
+func (t *Transaction) validateRewriteFromSnapshot(ctx context.Context, head *Snapshot, snapshotID *int64, rewrittenFiles []iceberg.DataFile, eqDeleteFloor *int64) error {
+	if snapshotID == nil || (head != nil && head.SnapshotID == *snapshotID) {
+		return nil
+	}
+	current, err := t.meta.Build()
+	if err != nil {
+		return err
+	}
+	fs, err := t.tbl.fsF(ctx)
+	if err != nil {
+		return err
+	}
+	cc, err := newConflictContextAt(ctx, current, t.branch, head, snapshotID, fs, true)
+	if errors.Is(err, ErrCommitDiverged) && t.tbl.snapshotHistoryRefsOnly && head != nil {
+		_, full, loadErr := loadStagedSnapshotHistory(ctx, t.tbl, t.meta, errSnapshotHistoryIncompleteForRewrite, ErrCommitFailed)
+		if loadErr != nil {
+			return loadErr
+		}
+		current, err = full.Build()
+		if err != nil {
+			return err
+		}
+		cc, err = newConflictContextAt(ctx, current, t.branch, current.SnapshotByID(head.SnapshotID), snapshotID, fs, true)
+	}
+	if err != nil {
+		return err
+	}
+
+	return validateRewriteConflicts(cc, rewrittenFiles, eqDeleteFloor)
+}
 
 // IsolationLevel controls how strictly a commit rejects concurrent
 // writes on the same branch. It mirrors
@@ -455,7 +523,17 @@ func (c *conflictContext) manifestsFor(snap Snapshot) ([]iceberg.ManifestFile, e
 // ErrCommitDiverged; the commit cannot be safely revalidated without
 // a refresh-and-rebuild.
 func newConflictContext(ctx context.Context, base, current Metadata, branch string, fs iceio.IO, caseSensitive bool) (*conflictContext, error) {
-	currentHead := current.SnapshotByName(branch)
+	var baseID *int64
+	if baseHead := base.SnapshotByName(branch); baseHead != nil {
+		baseID = &baseHead.SnapshotID
+	}
+
+	return newConflictContextAt(ctx, current, branch, current.SnapshotByName(branch), baseID, fs, caseSensitive)
+}
+
+// newConflictContextAt walks from the head the operation will inherit to the
+// snapshot its reads were based on.
+func newConflictContextAt(ctx context.Context, current Metadata, branch string, currentHead *Snapshot, baseID *int64, fs iceio.IO, caseSensitive bool) (*conflictContext, error) {
 	if currentHead == nil {
 		// Branch does not exist on the current side — either it was
 		// deleted concurrently or the writer is creating it. Treat as
@@ -463,8 +541,7 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 		return nil, fmt.Errorf("%w: branch %q missing on current metadata", ErrCommitDiverged, branch)
 	}
 
-	baseHead := base.SnapshotByName(branch)
-	if baseHead == nil {
+	if baseID == nil {
 		// Writer's base has no view of this branch (empty table or
 		// branch created concurrently). Every snapshot now reachable
 		// from the branch head is concurrent relative to base.
@@ -488,10 +565,10 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 		}, nil
 	}
 
-	concurrent, baseFound := AncestorsBetween(currentHead.SnapshotID, baseHead.SnapshotID, current.SnapshotByID)
+	concurrent, baseFound := AncestorsBetween(currentHead.SnapshotID, *baseID, current.SnapshotByID)
 	if !baseFound {
 		return nil, fmt.Errorf("%w: base snapshot %d not found in %s ancestry from %d",
-			ErrCommitDiverged, baseHead.SnapshotID, branch, currentHead.SnapshotID)
+			ErrCommitDiverged, *baseID, branch, currentHead.SnapshotID)
 	}
 
 	return &conflictContext{
@@ -504,16 +581,16 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 	}, nil
 }
 
-// forEachEntryInSnapshot visits the ADDED entries, plus the DELETED entries
-// when withDeleted is set, that snap wrote in the selected manifest content.
-// A manifest rewrite may carry entries from an earlier snapshot, so each
-// entry's snapshot ID is checked too.
+// forEachEntryInSnapshot visits the ADDED entries when includeAdded is set and
+// the DELETED entries when includeDeleted is set that snap wrote in the
+// selected manifest content. A manifest rewrite may carry entries from an
+// earlier snapshot, so each entry's snapshot ID is checked too.
 //
 // The visitor returns early if the callback returns a non-nil error.
 func (c *conflictContext) forEachEntryInSnapshot(
 	snap Snapshot,
 	content iceberg.ManifestContent,
-	withDeleted bool,
+	includeAdded, includeDeleted bool,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
 	manifests, err := c.manifestsFor(snap)
@@ -524,7 +601,7 @@ func (c *conflictContext) forEachEntryInSnapshot(
 		if content >= 0 && mf.ManifestContent() != content {
 			continue
 		}
-		if !mayHoldChanges(mf, snap, withDeleted) {
+		if !mayHoldChanges(mf, snap, includeAdded, includeDeleted) {
 			continue
 		}
 
@@ -532,11 +609,10 @@ func (c *conflictContext) forEachEntryInSnapshot(
 			if err != nil {
 				return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
 			}
-			if entry.SnapshotID() != snap.SnapshotID {
-				continue
-			}
 			status := entry.Status()
-			if status != iceberg.EntryStatusADDED && (!withDeleted || status != iceberg.EntryStatusDELETED) {
+			if entry.SnapshotID() != snap.SnapshotID ||
+				((!includeAdded || status != iceberg.EntryStatusADDED) &&
+					(!includeDeleted || status != iceberg.EntryStatusDELETED)) {
 				continue
 			}
 			if err := visit(snap, entry); err != nil {
@@ -548,24 +624,27 @@ func (c *conflictContext) forEachEntryInSnapshot(
 	return nil
 }
 
-// mayHoldChanges reports whether mf can hold ADDED entries, or DELETED
-// entries when withDeleted is set, that snap wrote. Writers stamp those
+// mayHoldChanges reports whether mf can hold ADDED entries (includeAdded)
+// or DELETED entries (includeDeleted) that snap wrote. Writers stamp those
 // entries with the ID of the snapshot that writes the manifest, so manifests
 // snap inherited are skipped. A v1 manifest list may omit added_snapshot_id,
 // which reads as -1, so such manifests are kept.
-func mayHoldChanges(mf iceberg.ManifestFile, snap Snapshot, withDeleted bool) bool {
+func mayHoldChanges(mf iceberg.ManifestFile, snap Snapshot, includeAdded, includeDeleted bool) bool {
 	if id := mf.SnapshotID(); id != -1 && id != snap.SnapshotID {
 		return false
 	}
 
-	return mf.HasAddedFiles() || (withDeleted && mf.DeletedDataFiles() != 0)
+	return (includeAdded && mf.HasAddedFiles()) || (includeDeleted && mf.DeletedDataFiles() != 0)
 }
 
 // forEachAddedEntry visits every ADDED entry attributed to a concurrent
 // snapshot.
 func (c *conflictContext) forEachAddedEntry(content iceberg.ManifestContent, visit func(Snapshot, iceberg.ManifestEntry) error) error {
 	for _, snap := range c.concurrent {
-		if err := c.forEachEntryInSnapshot(snap, content, false, visit); err != nil {
+		if err := c.forEachEntryInSnapshot(snap, content,
+			/* includeAdded */ true,
+			/* includeDeleted */ false,
+			visit); err != nil {
 			return err
 		}
 	}
@@ -581,7 +660,25 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 	content iceberg.ManifestContent,
 	visit func(Snapshot, iceberg.ManifestEntry) error,
 ) error {
-	return c.forEachEntryInSnapshot(snap, content, true, visit)
+	return c.forEachEntryInSnapshot(snap, content,
+		/* includeAdded */ true,
+		/* includeDeleted */ true,
+		visit)
+}
+
+func (c *conflictContext) forEachRemovedDataFile(visit func(snapshotID int64, path string) error) error {
+	for _, snap := range c.concurrent {
+		if err := c.forEachEntryInSnapshot(snap, iceberg.ManifestContentData,
+			/* includeAdded */ false,
+			/* includeDeleted */ true,
+			func(snap Snapshot, entry iceberg.ManifestEntry) error {
+				return visit(snap.SnapshotID, entry.DataFile().FilePath())
+			}); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // validateDataFilesExist verifies that every file path in
@@ -609,7 +706,10 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 // Cost is O(all data manifests × all entries) regardless of
 // len(referencedPaths); callers MUST batch referenced paths into a
 // single call rather than calling once per path.
-func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs map[string]dvStamp) error {
+// deletes maps a data file path to the added position delete files scoped to
+// it; each live data file found is checked with validateDeletesMatchDataFile
+// in the same manifest walk.
+func validateDataFilesExist(cc *conflictContext, referencedPaths []string, deletes map[string][]iceberg.DataFile) error {
 	if len(referencedPaths) == 0 {
 		return nil
 	}
@@ -664,7 +764,7 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs m
 			if _, ok := needed[path]; ok {
 				delete(needed, path)
 				foundLast = remaining.Add(-1) == 0
-				if err := checkDVTarget(dvs, entry.DataFile()); err != nil && mismatch == nil {
+				if err := validateDeletesMatchDataFile(entry.DataFile(), deletes[path]); err != nil && mismatch == nil {
 					// The data file cannot change, so a mismatch ends the transaction.
 					mismatch = fmt.Errorf("%w: validation failed: %w", ErrTransactionUnusable, err)
 				}
@@ -747,7 +847,7 @@ func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, h
 //
 // A retry sees the same changes: it reuses the staged snapshots' added manifests and
 // fails if a file one of them removes is gone from the fresh parent (checkRemovedFiles).
-func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, dvs map[string]dvStamp) ([]string, error) {
+func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, deletes map[string][]iceberg.DataFile) ([]string, error) {
 	if len(referenced) == 0 {
 		return nil, nil
 	}
@@ -824,7 +924,7 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	for _, path := range referenced {
 		// Not committed yet, so no concurrent commit can remove it.
 		if df, ok := live[path]; ok {
-			if err := checkDVTarget(dvs, df); err != nil {
+			if err := validateDeletesMatchDataFile(df, deletes[path]); err != nil {
 				return nil, err
 			}
 
@@ -842,12 +942,6 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 
 	return head, nil
-}
-
-// dvStamp is the path and partition key (dvPartitionKey) of a deletion
-// vector, which must equal the key of the data file it references.
-type dvStamp struct {
-	path, key string
 }
 
 // dvPartitionKey is canonicalPartitionKey without null values, so a partition
@@ -868,20 +962,30 @@ func dvPartitionKey(df iceberg.DataFile) (string, error) {
 	return key, nil
 }
 
-// checkDVTarget returns ErrInvalidOperation if df is the target of a deletion
-// vector in dvs stamped with another spec or partition.
-func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
-	dv, ok := dvs[df.FilePath()]
-	if !ok {
+// validateDeletesMatchDataFile rejects a delete in dels, each scoped to
+// data, whose partition spec or partition differs from data's. The spec
+// requires them to match, and a mismatch would commit a table whose scans fail.
+func validateDeletesMatchDataFile(data iceberg.DataFile, dels []iceberg.DataFile) error {
+	if len(dels) == 0 {
 		return nil
 	}
-	key, err := dvPartitionKey(df)
+	dataKey, err := dvPartitionKey(data)
 	if err != nil {
 		return err
 	}
-	if key != dv.key {
-		return fmt.Errorf("%w: deletion vector %s has partition spec or values that do not match referenced data file %s",
-			ErrInvalidOperation, dv.path, df.FilePath())
+	for _, del := range dels {
+		if del.SpecID() != data.SpecID() {
+			return fmt.Errorf("%w: delete file %s uses partition spec %d, but its referenced data file %s uses partition spec %d; write the delete file with the data file's spec",
+				ErrInvalidOperation, del.FilePath(), del.SpecID(), data.FilePath(), data.SpecID())
+		}
+		delKey, err := dvPartitionKey(del)
+		if err != nil {
+			return err
+		}
+		if delKey != dataKey {
+			return fmt.Errorf("%w: delete file %s partition does not match its referenced data file %s",
+				ErrInvalidOperation, del.FilePath(), data.FilePath())
+		}
 	}
 
 	return nil
@@ -956,7 +1060,7 @@ func validateAddedDataFilesMatchingFilter(
 			return fmt.Errorf("loading manifests for concurrent snapshot %d: %w", snap.SnapshotID, err)
 		}
 		for _, mf := range manifests {
-			if mf.ManifestContent() != iceberg.ManifestContentData || !mayHoldChanges(mf, snap, false) {
+			if mf.ManifestContent() != iceberg.ManifestContentData || !mayHoldChanges(mf, snap, true, false) {
 				continue
 			}
 
@@ -1520,107 +1624,6 @@ func isNaNPartitionLiteral(lit iceberg.Literal, fieldType iceberg.Type) bool {
 	return false
 }
 
-// canonicalPartitionKey returns a deterministic, injective string key for a
-// (specID, partition) tuple. Partition values are compared post-transform
-// (direct equality), matching Java's DeleteFileIndex — no transform-aware
-// logic is needed because both sides store the same post-transform
-// representation.
-//
-// Values are encoded type-normalized across the known Avro-decode and
-// write-side representations (see appendCanonicalPartitionValue):
-// integer-backed types are unified per field, so e.g. an int32 and an
-// iceberg.Date carrying the same day match. An unknown value type fails the
-// key build rather than falling back to lossy formatting that could silently
-// mismatch.
-//
-// Different spec IDs never match, even with identical-looking tuples:
-// Java's DeleteFileIndex keys its PartitionMap by specId, and field IDs
-// are only meaningful within a single spec.
 func canonicalPartitionKey(specID int32, partition map[int]any) (string, error) {
-	var idStorage [8]int
-	ids := idStorage[:0]
-	if len(partition) > len(idStorage) {
-		ids = make([]int, 0, len(partition))
-	}
-	for id := range partition {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-
-	var bufStorage [256]byte
-	buf := strconv.AppendInt(bufStorage[:0], int64(specID), 10)
-	buf = append(buf, '|')
-	for _, id := range ids {
-		buf = strconv.AppendInt(buf, int64(id), 10)
-		buf = append(buf, ':')
-		var err error
-		buf, err = appendCanonicalPartitionValue(buf, partition[id])
-		if err != nil {
-			return "", fmt.Errorf("partition field %d: %w", id, err)
-		}
-		buf = append(buf, ';')
-	}
-
-	return string(buf), nil
-}
-
-// appendCanonicalPartitionValue encodes one partition value into dst by
-// semantic class, so different Go representations of the same logical
-// value produce the same bytes:
-//
-//   - integer-backed types (int/int32/int64, Date, Time, Timestamp,
-//     TimestampNano) collapse into one class — within a single
-//     (specID, fieldID) the logical type is fixed, so this only
-//     tolerates decoder representation drift, never conflates two
-//     logical values of one field;
-//   - uuid.UUID and []byte collapse into raw-bytes hex;
-//   - Decimal and DecimalLiteral collapse into (scale, unscaled).
-//
-// String values are length-prefixed so keys stay injective for inputs
-// containing the field separators. Unknown types return an error.
-func appendCanonicalPartitionValue(dst []byte, v any) ([]byte, error) {
-	switch v := v.(type) {
-	case nil:
-		return append(dst, 'z'), nil
-	case bool:
-		return strconv.AppendBool(append(dst, 'b', ':'), v), nil
-	case int:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case int32:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case int64:
-		return strconv.AppendInt(append(dst, 'i', ':'), v, 10), nil
-	case iceberg.Date:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.Time:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.Timestamp:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.TimestampNano:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case float32:
-		return strconv.AppendFloat(append(dst, 'f', ':'), float64(v), 'x', -1, 64), nil
-	case float64:
-		return strconv.AppendFloat(append(dst, 'f', ':'), v, 'x', -1, 64), nil
-	case string:
-		dst = strconv.AppendInt(append(dst, 's', ':'), int64(len(v)), 10)
-
-		return append(append(dst, ':'), v...), nil
-	case []byte:
-		return hex.AppendEncode(append(dst, 'B', ':'), v), nil
-	case uuid.UUID:
-		return hex.AppendEncode(append(dst, 'B', ':'), v[:]), nil
-	case iceberg.Decimal:
-		return appendCanonicalPartitionDecimal(dst, v), nil
-	case iceberg.DecimalLiteral:
-		return appendCanonicalPartitionDecimal(dst, iceberg.Decimal(v)), nil
-	default:
-		return nil, fmt.Errorf("unsupported partition value type %T in canonical key", v)
-	}
-}
-
-func appendCanonicalPartitionDecimal(dst []byte, v iceberg.Decimal) []byte {
-	dst = strconv.AppendInt(append(dst, 'd', ':'), int64(v.Scale), 10)
-
-	return append(append(dst, ':'), v.Val.BigInt().String()...)
+	return internal.CanonicalPartitionKey(specID, partition)
 }

@@ -28,8 +28,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -111,6 +111,35 @@ func TestWithArrowBatchSizeSurvivesWithOptionsOrdering(t *testing.T) {
 	}
 	assert.Equal(t, int64(numRows), totalRows)
 	assert.Greater(t, batches, int64(1))
+}
+
+func TestWithArrowBatchSizeOverridesTableAndOptionProperties(t *testing.T) {
+	const numRows = 40
+	const batchSize = 6
+	tbl := buildV3TableWithRows(t, manyRowsJSON(numRows))
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(iceberg.Properties{ParquetBatchSizeKey: "1000"}))
+	var err error
+	tbl, err = txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	_, records, err := tbl.Scan(
+		WithOptions(iceberg.Properties{ParquetBatchSizeKey: "500"}),
+		WithArrowBatchSize(batchSize),
+	).ToArrowRecords(t.Context())
+	require.NoError(t, err)
+
+	var totalRows, batches int64
+	for rec, err := range records {
+		require.NoError(t, err)
+		assert.LessOrEqual(t, rec.NumRows(), int64(batchSize))
+		totalRows += rec.NumRows()
+		batches++
+		rec.Release()
+	}
+	assert.Equal(t, int64(numRows), totalRows)
+	assert.Greater(t, batches, int64(numRows/batchSize))
 }
 
 func TestRecordQueueCapacityDefaultAndOverride(t *testing.T) {

@@ -38,6 +38,9 @@ catalog:
     credential: <client-id>:<client-secret>
     output: text
     aws-profile: ""
+    properties:
+      rest.auth.type: google
+      header.x-goog-user-project: my-project
     rest:
       sigv4-enabled: false
       signing-name: ""
@@ -56,6 +59,7 @@ catalog:
 | `catalog.<name>.aws-profile` | AWS named profile for Glue and DynamoDB catalogs. When unset, the AWS SDK default credential chain is used. |
 | `catalog.<name>.sql-driver` | `database/sql` driver name for the SQL catalog. Maps to the `sql.driver` property. The default CLI binary only compiles in `sqliteshim`; other drivers require a custom build. |
 | `catalog.<name>.sql-dialect` | SQL dialect for the SQL catalog (`postgres`, `mysql`, `sqlite`, `mssql`, `oracle`). Maps to the `sql.dialect` property. The default CLI binary only ships `sqlite` via `sqliteshim`; other dialects need a custom build with their drivers. |
+| `catalog.<name>.properties` | Map of extra catalog properties for REST catalogs, passed through with `rest.WithAdditionalProps`. Use it for settings without a dedicated field, such as `rest.auth.type` (`none`, `basic`, `sigv4`, `google`) or `header.<name>` request headers. The dedicated fields and CLI flags win over the same key here. Setting properties for a non-REST catalog returns an error. |
 | `catalog.<name>.rest.sigv4-enabled` | Enable AWS SigV4 signing for REST. When enabled, requests are signed with the `s3.*` credential properties if set (`s3.access-key-id` / `s3.secret-access-key` / `s3.session-token`), otherwise with the AWS default credential chain. The Java-client names (`rest.access-key-id` / `rest.secret-access-key` / `rest.session-token`) are accepted as aliases, resolved per field with the `s3.*` keys taking precedence. |
 | `catalog.<name>.rest.signing-name` | SigV4 service name. |
 | `catalog.<name>.rest.signing-region` | SigV4 region. |
@@ -69,15 +73,34 @@ Each catalog package exposes its own functional `Option` set. The lists below re
 The most option-rich surface. Source: [`catalog/rest/options.go`](https://github.com/apache/iceberg-go/blob/main/catalog/rest/options.go).
 
 When `GET /v1/config` returns a non-null `idempotency-key-lifetime`, the client
-sends fresh UUIDv7 `Idempotency-Key` headers on namespace, table, view and
-transaction mutations, including create view, and on scan cancellation. After
-negotiation, a configured default `Idempotency-Key` is dropped from all requests
-when the server advertises a lifetime; the initial `GET /v1/config` may still
-carry it because advertisement is not yet known. Scan plan and task requests
-send keys independently of this advertisement and have a separate retry policy.
-Go's standard HTTP transport may replay certain failed requests on reused
-connections with the same key. The advertised lifetime is not currently enforced,
-including zero or malformed values.
+sends a fresh UUIDv7 `Idempotency-Key` header on namespace, table, view and
+transaction mutations, including create view, and on scan cancellation, plus on
+scan plan and task requests. After negotiation, a configured default
+`Idempotency-Key` is dropped from all requests when the server advertises a
+lifetime; the initial `GET /v1/config` may still carry it because advertisement
+is not yet known.
+
+A keyed request is resent with the same key and body only after a 500, 502, 503
+or 504 response, a timeout or a connection error, never after a 4xx (including
+408 and 429). A transaction refreshed after a 409 is a new request with a new
+key. Resends use jittered backoff, honor `Retry-After` and the request context,
+and stop after three resends or when the next delay would reach the lifetime,
+counted from the first attempt. A commit that cannot be resent after an ambiguous
+failure returns `ErrCommitStateUnknown`; other calls return the last error.
+
+Resends are allowed only when the lifetime parses (ISO-8601, `PnDTnHnMnS`) and is
+positive. This is stricter than Java, which stops bounding resends when the
+lifetime is malformed. The key is still sent whenever the lifetime is present.
+Go's standard HTTP transport can also replay a keyed request on a reused
+connection that fails before any response, and follow 307/308 redirects. Those
+replays of requests with a body are held to the same window. A keyed `DELETE` has
+no body, so its transport replay cannot be bounded this way and may happen
+outside the lifetime.
+
+Scan plan and task requests send a generated key only when a lifetime is
+advertised. A caller-supplied `IdempotencyKey` is always sent; when a lifetime is
+advertised, its age (read from the UUIDv7 timestamp) counts against the window,
+and without one it is sent once and never resent.
 
 | Group | Options |
 |---|---|
@@ -304,6 +327,10 @@ SDK default credential chain.
 | `dynamodb.endpoint` | Optional endpoint, including DynamoDB Local. |
 | `client.region` | AWS region override. |
 
+`NewCatalog` accepts `WithClientOptions` to configure the AWS SDK DynamoDB
+client and `WithIORegistry(registry *io.Registry)` to use a catalog-scoped
+FileIO registry.
+
 Use separate backing tables for separate logical catalogs. See the
 [DynamoDB catalog guide](https://github.com/apache/iceberg-go/blob/main/catalog/dynamodb/README.md)
 for namespace rules and coordination with other Iceberg clients.
@@ -438,7 +465,7 @@ Tuning properties:
 | `adls.connection-string.<account-name>` (prefix `io.ADLSConnectionStringPrefix`) | Per-account connection string. |
 | `adls.token` (`io.ADLSToken`) | Static Azure Storage access token, without the `Bearer ` prefix. Subject to the precedence above; not refreshed. |
 | `adls.client-id` (`io.ADLSClientID`) | Client ID of a user-assigned managed identity. Used only when the explicit managed-identity authentication path is selected. |
-| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). |
+| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). When unset, the domain comes from the location if it's a known Azure storage domain (including OneLake), otherwise `blob.core.windows.net`. |
 | `adls.protocol` (`io.ADLSProtocol`) | `http` or `https`. |
 | `adls.auth.managed-identity.enabled` (`io.ADLSManagedIdentityEnabled`) | Set to exactly `"true"` to use `ManagedIdentityCredential` directly, subject to the precedence above. |
 
@@ -516,13 +543,16 @@ fs, err := registry.LoadFS(ctx, props, "myfs://bucket/key")
 
 `io.NewRegistry()` copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. `registry.Clone()` makes an isolated copy of another registry. `registry.Names()` lists the schemes registered in that instance. `registry.LoadFSFunc()` is the lazy factory equivalent. Global `io.LoadFS()` and `io.LoadFSFunc()` continue using the default registry.
 
-Pass the catalog's `WithIORegistry(registry)` option to `NewCatalog` in
-Glue, Hadoop, Hive, REST, or SQL. For direct view metadata creation or
-writes, pass `view.WithIORegistry(registry)` to the view helper.
+Pass `catalog.WithIORegistry(registry)` to `catalog.Load` or
+`(*catalog.Registry).Load` for any built-in catalog, or pass each catalog's
+`WithIORegistry(registry)` option directly to `NewCatalog` in DynamoDB, Glue,
+Hadoop, Hive, REST, or SQL. View metadata helpers accept
+`view.WithIORegistry(registry)`.
+
 Omitting the option or passing nil uses the global registry. An empty
-non-nil registry has no registered schemes. A catalog-scoped registry does
-not affect `catalog.Load`, which uses the global registry with the built-in
-catalog registrars.
+non-nil registry has no registered schemes. A custom factory must implement
+`catalog.IORegistryRegistrar` to receive a non-nil scoped registry. Otherwise the
+loader returns an error wrapping `iceberg.ErrNotImplemented`.
 
 The catalog holds the supplied registry, so registering or unregistering a
 scheme affects future FileIO resolutions. Hadoop opens its warehouse
@@ -560,6 +590,10 @@ func init() {
 
 After registration, `catalog.Load(ctx, "default", iceberg.Properties{"type": "mycatalog", ...})` will route to the factory. Custom catalogs must implement `Close() error` to satisfy `catalog.Catalog`, and callers must close them when finished. Built-in types: `rest`, `hive`, `glue`, `sql`, `hadoop`, `dynamodb`.
 
+To opt in to `catalog.WithIORegistry`, implement `catalog.IORegistryRegistrar` or
+register a `catalog.IORegistryRegistrarFunc`. Other factories return an error
+wrapping `iceberg.ErrNotImplemented` when called with a non-nil FileIO registry.
+
 `catalog.GetRegisteredCatalogs()` returns the current list; `catalog.Unregister(catalogType)` removes one.
 
 ### LocationProvider
@@ -574,7 +608,8 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 
 | Key | Default | Description |
 |---|---|---|
-| `write.format.default` | `parquet` | File format used when writing data files. Read in `table/writer.go` and `table/rolling_data_writer.go`. |
+| `write.format.default` | `parquet` | File format used when writing data files, and the fallback for delete files when `write.delete.format.default` is unset. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`, and unknown values also fail. Read in `table/writer.go`. |
+| `write.delete.format.default` | unset, falls back to `write.format.default` | File format used when writing equality deletes and v2 position deletes. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`; unknown values also fail. v3 deletion vectors are always Puffin. Read in `table/writer.go`. |
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
 | `write.fanout.max-live-writers` | `0` (no cap) | Most partition writers a fanout write keeps open at once, raised to the number of write workers if that is larger. The least recently used writer is closed to open another. This bounds memory but costs files: input that cycles through more partitions than the cap writes about one file per partition per pass, for example 3774 files instead of 128 for 128 partitions over 50 round-robin batches with a cap of 64. Sorted or clustered input is not affected. A value `<= 0` or an unparseable value means no cap. Fork-only, not an Iceberg Java property. Read in `table/rolling_data_writer.go`. |
@@ -749,5 +784,9 @@ settings, while position deletes always retain full `file_path` and `pos` bounds
 | `read.parquet.max-uncompressed-page-size-bytes` | Maximum uncompressed page body. Default: 256 MiB. |
 | `read.parquet.late-materialization.enabled` | Read only the filter batches of a row group where the row filter matches. Needs a page index and no repeated (list or map) projected column. Also applies to copy-on-write delete scans. Default: `false`. |
 | `read.parquet.page-index.enabled` | Skip the pages of a scan that the page index proves hold no matching row. Columns in lists or maps turn it off for the file. Default: `false`. |
+| `read.parquet.page-streaming-enabled` | Decode eligible PLAIN data pages larger than 1 MiB incrementally instead of materializing the whole uncompressed page. Default: `false`. |
+| `read.parquet.buffered-stream-enabled` | Read column chunks incrementally through a buffered stream instead of reading the whole chunk into memory at once. On object stores this issues one range request per buffer refill; use a MiB-sized `read.parquet.buffer-size-bytes` to avoid high request counts. Default: `false`. |
+| `read.parquet.buffer-size-bytes` | Initial read buffer size in bytes when `read.parquet.buffered-stream-enabled` is `true`. Default: 16 KiB (`16384`). |
+| `read.parquet.pre-alloc-binary-data` | Pre-allocate binary and string builder data buffers per batch using column chunk metadata. Default: `false`. |
 
-The page limits are Go-specific reader settings; Iceberg Java ignores them. Explicit values must be integers from `1` to `2147483647`, the largest size representable in a Parquet page header. Table properties apply to scans, deletes, delete-file inspection and maintenance. A scan can override them through `table.WithOptions` without changing saved metadata. Compressed and uncompressed limits are independent; raising one does not raise the other.
+These settings (except `read.parquet.batch-size`) are Go-specific Parquet reader settings; Iceberg Java ignores them. Integer size properties must be between `1` and `2147483647`, and boolean properties accept `true`, `false`, `1`, `0`, `t`, `f`, `T`, `F`, `TRUE`, `FALSE`, `True`, or `False` (other values fail validation). Table properties apply to scans, deletes, delete-file inspection and maintenance; a scan can override them through `table.WithOptions` without changing saved metadata. Compressed and uncompressed page limits are independent; raising one does not raise the other. `read.parquet.buffered-stream-enabled` defaults to `false` so object-store reads issue one range request per column chunk unless opted in, and `read.parquet.buffer-size-bytes` sizes the stream read buffer when enabled.

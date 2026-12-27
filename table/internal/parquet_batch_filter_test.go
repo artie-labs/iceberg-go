@@ -249,7 +249,7 @@ func TestGetRecordsFilterRanges(t *testing.T) {
 	for _, s := range wantSpans {
 		want = append(want, all[s.FirstRowPos:s.FirstRowPos+s.NumRows]...)
 	}
-	ctx := WithTableProperties(t.Context(), iceberg.Properties{ParquetLateMaterializationKey: "true"})
+	ctx := readConfigContext(t, iceberg.Properties{ParquetLateMaterializationKey: "true"})
 
 	for _, coalesce := range []bool{false, true} {
 		t.Run(fmt.Sprintf("coalesce %t", coalesce), func(t *testing.T) {

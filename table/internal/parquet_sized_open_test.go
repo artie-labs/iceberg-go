@@ -20,6 +20,8 @@ package internal_test
 import (
 	"bytes"
 	"context"
+	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -121,6 +123,26 @@ func sizedOpenSource(tb testing.TB, fs iceio.IO, size int64) internal.FileSource
 	return src
 }
 
+// boundedIO never reads past the size given to OpenSized.
+type boundedIO struct{ *iceio.MemFS }
+
+type boundedFile struct {
+	*io.SectionReader
+	f iceio.File
+}
+
+func (f boundedFile) Stat() (fs.FileInfo, error) { return f.f.Stat() }
+func (f boundedFile) Close() error               { return f.f.Close() }
+
+func (b boundedIO) OpenSized(ctx context.Context, name string, size int64) (iceio.File, error) {
+	f, err := b.Open(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	return boundedFile{io.NewSectionReader(f, 0, size), f}, nil
+}
+
 func TestParquetGetReaderSizedOpen(t *testing.T) {
 	data := int64Parquet(t, 1000)
 	size := int64(len(data))
@@ -131,10 +153,11 @@ func TestParquetGetReaderSizedOpen(t *testing.T) {
 		fullGets  int64
 		rangeGets int64
 	}{
-		// One tail read serves the footer and the column chunk.
+		// One tail read serves the footer and the column chunk. After a wrong
+		// size, every read opens the file by the store's size.
 		{name: "exact size", size: size, rangeGets: 2},
-		{name: "stale larger size falls back", size: size + 100, fullGets: 1, rangeGets: 4},
-		{name: "stale smaller size falls back", size: size - 100, fullGets: 1, rangeGets: 3},
+		{name: "stale larger size falls back", size: size + 100, fullGets: 2, rangeGets: 4},
+		{name: "stale smaller size falls back", size: size - 100, fullGets: 2, rangeGets: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, stats := newFakeS3(t, data, 0)
@@ -154,6 +177,22 @@ func TestParquetGetReaderSizedOpen(t *testing.T) {
 			assert.Equal(t, tc.rangeGets, stats.rangeGets.Load())
 		})
 	}
+
+	t.Run("cached footer of a file with a wrong size", func(t *testing.T) {
+		fs := boundedIO{iceio.NewMemFS()}
+		require.NoError(t, fs.WriteFile(t.Context(), sizedOpenLocation, data))
+		src := sizedOpenSource(t, fs, 3000)
+		ctx := internal.WithParquetMetadataCache(t.Context())
+		for range 2 {
+			rdr, err := src.GetReader(ctx)
+			require.NoError(t, err)
+			tbl, err := rdr.ReadTable(ctx)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1000, tbl.NumRows())
+			tbl.Release()
+			require.NoError(t, rdr.Close())
+		}
+	})
 
 	t.Run("large file cold open", func(t *testing.T) {
 		data := int64Parquet(t, 100_000)

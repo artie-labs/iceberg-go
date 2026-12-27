@@ -25,7 +25,6 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"log/slog"
-	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -37,9 +36,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/internal/substrait"
-	"github.com/google/uuid"
 )
 
 type snapshotUpdate struct {
@@ -90,6 +89,8 @@ type Transaction struct {
 	// validator (they are safe under any isolation).
 	validators []conflictValidatorFunc
 
+	rewriteNeedsFullHistory bool
+
 	// noReplay marks the commit as non-replayable: on a CAS conflict
 	// doCommit fails instead of refreshing and replaying. Set by
 	// snapshot producers whose staged snapshot carries delete-file removals;
@@ -113,6 +114,9 @@ type Transaction struct {
 
 	stagedMu    sync.Mutex
 	stagedFiles []string
+	// parent is set on a planning copy. Files it stages are recorded on the
+	// parent, so CleanupStagedFiles finds them even if the plan is dropped.
+	parent *Transaction
 
 	unusable bool
 
@@ -130,17 +134,17 @@ type Transaction struct {
 }
 
 func (t *Transaction) recordStagedFile(path string) {
-	if path == "" {
-		return
+	if path != "" {
+		t.recordStagedFiles([]string{path})
 	}
-	t.stagedMu.Lock()
-	t.stagedFiles = append(t.stagedFiles, path)
-	t.stagedMu.Unlock()
 }
 
 func (t *Transaction) recordStagedFiles(paths []string) {
 	if len(paths) == 0 {
 		return
+	}
+	for t.parent != nil {
+		t = t.parent
 	}
 	t.stagedMu.Lock()
 	t.stagedFiles = append(t.stagedFiles, paths...)
@@ -228,6 +232,70 @@ func (t *Transaction) checkNotNil() error {
 	if t == nil {
 		return fmt.Errorf("%w: transaction is nil", ErrInvalidMetadata)
 	}
+
+	return nil
+}
+
+// planningTransaction returns the base metadata builder and a private
+// transaction to plan a write against. ExpireSnapshots replaces t.tbl and
+// t.meta under t.mx, so both are copied together under one hold of the lock:
+// the private transaction gets the current table and a clone of the staged
+// metadata, with its own lock. Callers publish updates staged on the private
+// transaction with publishPlanning.
+func (t *Transaction) planningTransaction() (*MetadataBuilder, *Transaction, error) {
+	if err := t.checkNotNil(); err != nil {
+		return nil, nil, err
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	meta, err := t.txnMeta()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := t.checkUsable(); err != nil {
+		return nil, nil, err
+	}
+
+	return meta, &Transaction{
+		tbl:    t.tbl,
+		meta:   meta.clone(),
+		branch: t.branch,
+		reqs:   slices.Clone(t.reqs),
+		parent: t,
+	}, nil
+}
+
+// publishPlanning merges updates, requirements, validators and replay state
+// staged on a private planning transaction into t under t.mx, then applies the
+// producer's updates atomically.
+func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement) error {
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	reqs = append(slices.Clone(planning.reqs), reqs...)
+
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	if err := t.checkUsable(); err != nil {
+		return err
+	}
+
+	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
+	if err := t.applyLocked(updates, reqs); err != nil {
+		return err
+	}
+	t.validators = append(t.validators, planning.validators...)
+	t.rewriteNeedsFullHistory = t.rewriteNeedsFullHistory || planning.rewriteNeedsFullHistory
+	if len(planning.pinnedRefs) > 0 {
+		if t.pinnedRefs == nil {
+			t.pinnedRefs = make(map[string]struct{}, len(planning.pinnedRefs))
+		}
+		for ref := range planning.pinnedRefs {
+			t.pinnedRefs[ref] = struct{}{}
+		}
+	}
+	t.noReplay = t.noReplay || planning.noReplay
 
 	return nil
 }
@@ -415,6 +483,11 @@ func formatSnapshotID(id *int64) string {
 // move past it as producer commits stage intermediate snapshots the
 // catalog has never seen.
 func (t *Transaction) baseRefSnapshotID(branch string) *int64 {
+	if t == nil {
+		return nil
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
 	if t.tbl == nil || t.tbl.metadata == nil {
 		return nil
 	}
@@ -433,6 +506,161 @@ func (t *Transaction) baseRefSnapshotID(branch string) *int64 {
 // or an operation plans against files the new snapshot does not inherit.
 func (t *Transaction) planningSnapshot(meta *MetadataBuilder) *Snapshot {
 	return meta.currentSnapshotForRef(t.branch)
+}
+
+// checkRewriteParentLocked verifies that the rewrite still has the parent it
+// inspected. The caller holds t.mx.
+func (t *Transaction) checkRewriteParentLocked(expected *Snapshot) error {
+	if err := t.checkUsable(); err != nil {
+		return err
+	}
+	head := t.planningSnapshot(t.meta)
+	if head == nil || head.SnapshotID != expected.SnapshotID {
+		return fmt.Errorf("%w: transaction head changed while staging the rewrite; replan from the target branch", ErrCommitFailed)
+	}
+
+	return nil
+}
+
+// rewritePlanningTransaction takes a private copy for the manifest producer
+// and records the staging state against which its output can be applied.
+func (t *Transaction) rewritePlanningTransaction() (*MetadataBuilder, *Transaction, error) {
+	return t.planningTransaction()
+}
+
+// Property edits append to the staged updates without changing the schema,
+// sequence numbers, or snapshot refs used to write manifests. Keep the
+// original name mapping and destinations, since the rewrite depends on them.
+func rewriteMetadataCompatible(base, current *MetadataBuilder) bool {
+	if base == current {
+		return true
+	}
+	if len(current.updates) < len(base.updates) {
+		return false
+	}
+	for _, update := range current.updates[len(base.updates):] {
+		switch update.(type) {
+		case *setPropertiesUpdate, *removePropertiesUpdate:
+		default:
+			return false
+		}
+	}
+	for _, key := range [...]string{
+		DefaultNameMappingKey, WriteDataPathKey, WriteMetadataPathKey,
+		ObjectStoreEnabledKey, WriteObjectStorePartitionedPathsKey,
+	} {
+		before, had := base.props[key]
+		after, has := current.props[key]
+		if before != after || had != has {
+			return false
+		}
+	}
+
+	return true
+}
+
+// rewriteStartSnapshotID uses the transaction's base for plans without provenance.
+func (t *Transaction) rewriteStartSnapshotID(planned *int64) *int64 {
+	if planned != nil {
+		return planned
+	}
+	if base := latestSnapshotForBranch(t.tbl.metadata, t.branch); base != nil {
+		return &base.SnapshotID
+	}
+
+	return nil
+}
+
+// commitRewrite writes manifests against the private planning transaction and
+// publishes its updates and conflict checks together if staging is still valid.
+func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, parent *Snapshot, updater *snapshotProducer, rewritesData bool, validator conflictValidatorFunc) (err error) {
+	planning := updater.txn
+
+	updates, reqs, pins, err := planning.prepareRewriteCommit(ctx, updater, rewritesData)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			cleanupCtx := context.WithoutCancel(ctx)
+			for path := range updater.written.staged {
+				if removeErr := updater.io.Remove(cleanupCtx, path); removeErr != nil {
+					err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest %s: %w", path, removeErr))
+				}
+			}
+			if removeErr := updater.io.Remove(cleanupCtx, updater.written.stagedList); removeErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest list: %w", removeErr))
+			}
+		}
+	}()
+
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	if err := t.checkRewriteParentLocked(parent); err != nil {
+		return err
+	}
+	if t.tbl != planning.tbl || !rewriteMetadataCompatible(base, t.meta) {
+		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
+	}
+
+	reqs = append(slices.Clone(planning.reqs), reqs...)
+	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
+	if err := t.applyLocked(updates, reqs); err != nil {
+		return err
+	}
+	t.recordPinnedRefsLocked(pins)
+	for ref := range planning.pinnedRefs {
+		t.recordPinnedRefsLocked([]string{ref})
+	}
+	t.validators = append(t.validators, planning.validators...)
+	t.rewriteNeedsFullHistory = t.rewriteNeedsFullHistory || planning.rewriteNeedsFullHistory
+	if validator != nil {
+		t.validators = append(t.validators, validator)
+		t.rewriteNeedsFullHistory = true
+	}
+	t.noReplay = t.noReplay || planning.noReplay
+
+	return nil
+}
+
+// prepareRewriteCommit adds the parent requirement when a new branch inherits main.
+func (t *Transaction) prepareRewriteCommit(ctx context.Context, updater *snapshotProducer, rewritesData bool) ([]Update, []Requirement, []string, error) {
+	updates, reqs, err := updater.commit(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !rewritesData || t.branch == "" || t.branch == MainBranch || t.baseRefSnapshotID(t.branch) != nil ||
+		!t.rewriteNeedsMainRequirement() {
+		return updates, reqs, nil, nil
+	}
+
+	reqs = append(reqs, AssertRefSnapshotID(MainBranch, t.baseRefSnapshotID(MainBranch)))
+
+	return updates, reqs, []string{t.branch, MainBranch}, nil
+}
+
+// A new branch inherits main when a snapshot is staged before its ref is set.
+// An explicit ref assignment tells replay where to start the branch.
+func (t *Transaction) rewriteNeedsMainRequirement() bool {
+	var branchExists bool
+	for _, update := range t.meta.updates {
+		switch u := update.(type) {
+		case *addSnapshotUpdate:
+			if !branchExists {
+				return true
+			}
+		case *setSnapshotRefUpdate:
+			if u.RefName == t.branch {
+				branchExists = true
+			}
+		case *removeSnapshotRefUpdate:
+			if u.RefName == t.branch {
+				branchExists = false
+			}
+		}
+	}
+
+	return !branchExists
 }
 
 // transactionRequirements returns the requirements a commit on branch must carry.
@@ -501,14 +729,17 @@ func (t *Transaction) updateSnapshot(wfs io.WriteFileIO, props iceberg.Propertie
 }
 
 func (t *Transaction) SetProperties(props iceberg.Properties) error {
-	if _, err := t.txnMeta(); err != nil {
-		return err
-	}
 	if len(props) > 0 {
 		return t.apply([]Update{NewSetPropertiesUpdate(props)}, nil)
 	}
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	_, err := t.txnMeta()
 
-	return nil
+	return err
 }
 
 // AssertRefSnapshotID records a requirement that the given branch is
@@ -530,7 +761,8 @@ func (t *Transaction) SetProperties(props iceberg.Properties) error {
 // updates; a transaction with no updates never contacts the catalog,
 // so the requirement alone does not force a commit.
 func (t *Transaction) AssertRefSnapshotID(branch string) error {
-	if _, err := t.txnMeta(); err != nil {
+	_, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
 	if branch == "" {
@@ -540,7 +772,7 @@ func (t *Transaction) AssertRefSnapshotID(branch string) error {
 		branch = MainBranch
 	}
 
-	id := t.baseRefSnapshotID(branch)
+	id := planning.baseRefSnapshotID(branch)
 
 	return t.applyPinned(nil, []Requirement{AssertRefSnapshotID(branch, id)}, []string{branch})
 }
@@ -560,14 +792,21 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
+	t.recordPinnedRefsLocked(refs)
+
+	return nil
+}
+
+func (t *Transaction) recordPinnedRefsLocked(refs []string) {
+	if len(refs) == 0 {
+		return
+	}
 	if t.pinnedRefs == nil {
 		t.pinnedRefs = make(map[string]struct{}, len(refs))
 	}
 	for _, ref := range refs {
 		t.pinnedRefs[ref] = struct{}{}
 	}
-
-	return nil
 }
 
 // AssertDefaultShape registers requirements pinning the table's default
@@ -591,10 +830,11 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 // with no updates never contacts the catalog, so the fence alone does
 // not force a commit.
 func (t *Transaction) AssertDefaultShape() error {
-	if _, err := t.txnMeta(); err != nil {
+	_, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
-	meta := t.tbl.Metadata()
+	meta := planning.tbl.Metadata()
 
 	return t.apply(nil, []Requirement{
 		AssertDefaultSpecID(meta.DefaultPartitionSpec()),
@@ -605,7 +845,7 @@ func (t *Transaction) AssertDefaultShape() error {
 // RemoveProperties removes the given property keys from the table. Keys that
 // are not currently set are ignored.
 func (t *Transaction) RemoveProperties(keys []string) error {
-	if _, err := t.txnMeta(); err != nil {
+	if _, _, err := t.planningTransaction(); err != nil {
 		return err
 	}
 	if len(keys) > 0 {
@@ -618,7 +858,7 @@ func (t *Transaction) RemoveProperties(keys []string) error {
 // UpgradeFormatVersion upgrades the table to the given format version. Downgrading
 // is not allowed. If the table is already at the given version, this is a no-op.
 func (t *Transaction) UpgradeFormatVersion(version int) error {
-	if _, err := t.txnMeta(); err != nil {
+	if _, _, err := t.planningTransaction(); err != nil {
 		return err
 	}
 
@@ -626,10 +866,11 @@ func (t *Transaction) UpgradeFormatVersion(version int) error {
 }
 
 func (t *Transaction) RollbackToSnapshot(snapshotID int64) error {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 
 	branch := t.branch
 	if branch == "" {
@@ -682,7 +923,7 @@ func (t *Transaction) RollbackToSnapshot(snapshotID int64) error {
 	// assertion, and the pin keeps a retry from rebasing it onto a branch a
 	// peer created.
 	var reqs []Requirement
-	if id := t.baseRefSnapshotID(branch); id != nil {
+	if id := planning.baseRefSnapshotID(branch); id != nil {
 		reqs = append(reqs, AssertRefSnapshotID(branch, id))
 	}
 
@@ -701,15 +942,16 @@ func (t *Transaction) UpdateSpec(caseSensitive bool) *UpdateSpec {
 // UpdateRequirements.forUpdateTable on SetDefaultSortOrder. Replacing
 // the default with a field-identical order is a no-op.
 func (t *Transaction) ReplaceSortOrder(order SortOrder) error {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if cur, err := meta.GetSortOrderByID(meta.defaultSortOrderID); err == nil && sameSortFields(*cur, order) {
 		return nil
 	}
 
-	reqs := []Requirement{AssertDefaultSortOrderID(t.tbl.Metadata().DefaultSortOrder())}
+	reqs := []Requirement{AssertDefaultSortOrderID(planning.tbl.Metadata().DefaultSortOrder())}
 	orderID := meta.reuseOrCreateNewSortOrderID(&order)
 	if previous, err := meta.GetSortOrderByID(orderID); err == nil {
 		if err := order.CheckCompatibility(meta.CurrentSchema()); err != nil {
@@ -878,7 +1120,7 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // when gc.enabled is false.
 //
 //	txn := tbl.NewTransaction()
-//	err := txn.ExpireSnapshots(
+//	err := txn.ExpireSnapshots(ctx,
 //		table.WithOlderThan(7*24*time.Hour),
 //		table.WithRetainLast(10),
 //	)
@@ -905,19 +1147,12 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // transaction's metadata revision. Staging fails with ErrInvalidOperation
 // if the catalog cannot supply that history or the table has advanced.
 // Retries also request full history before replaying the expiration.
-// Use [Transaction.ExpireSnapshotsWithContext] to control the staging request.
 //
 // The replay failures that make the transaction unusable are listed on
 // ErrTransactionUnusable.
 //
 // The "iceberg expire-snapshots" CLI command wraps the same operation.
-func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
-	return t.ExpireSnapshotsWithContext(context.Background(), opts...)
-}
-
-// ExpireSnapshotsWithContext stages expiration like [Transaction.ExpireSnapshots],
-// using ctx to load complete snapshot history when the table was loaded refs-only.
-func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...ExpireSnapshotsOpt) error {
+func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapshotsOpt) error {
 	var (
 		cfg   = expireSnapshotsCfg{postCommit: true}
 		nowMs = time.Now().UnixMilli()
@@ -962,7 +1197,7 @@ func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...Ex
 	}
 	base := t.tbl
 	if base.snapshotHistoryRefsOnly {
-		base, meta, err = loadExpirationHistory(ctx, base, meta)
+		base, meta, err = loadStagedSnapshotHistory(ctx, base, meta, errSnapshotHistoryIncompleteForExpiration, ErrInvalidOperation)
 		if err != nil {
 			return err
 		}
@@ -1144,7 +1379,7 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 }
 
 func (t *Transaction) AppendTable(ctx context.Context, tbl arrow.Table, batchSize int64, snapshotProps iceberg.Properties) error {
-	if _, err := t.txnMeta(); err != nil {
+	if _, _, err := t.planningTransaction(); err != nil {
 		return err
 	}
 	rdr := array.NewTableReader(tbl, batchSize)
@@ -1154,14 +1389,12 @@ func (t *Transaction) AppendTable(ctx context.Context, tbl arrow.Table, batchSiz
 }
 
 func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapshotProps iceberg.Properties) error {
-	if err := t.checkActive(); err != nil {
-		return err
-	}
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
-	fs, err := t.tbl.fsF(ctx)
+	meta := planning.meta
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -1169,7 +1402,7 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 	if err != nil {
 		return err
 	}
-	appendFiles := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	appendFiles := planning.appendSnapshotProducer(meta, wfs, snapshotProps)
 	itr := recordsToDataFiles(ctx, meta.loc, meta, recordWritingArgs{
 		sc:        rdr.Schema(),
 		itr:       array.IterFromReader(rdr),
@@ -1190,7 +1423,7 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // ReplaceDataFilesByPath replaces data files identified by their storage paths.
@@ -1201,10 +1434,11 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 //
 // On v3 a removed data file's live deletion vector is removed with it.
 func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete, filesToAdd []string, snapshotProps iceberg.Properties) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if len(filesToDelete) == 0 {
 		if len(filesToAdd) > 0 {
 			return t.AddDataFilesByPath(ctx, filesToAdd, snapshotProps, false)
@@ -1232,12 +1466,12 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		return errors.New("add file paths must be unique for ReplaceDataFilesByPath")
 	}
 
-	s := t.planningSnapshot(meta)
+	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -1269,7 +1503,7 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 	// DVs only exist from v3, so v2 skips the read.
 	var dvs liveDeletionVectors
 	if meta.formatVersion >= 3 && len(markedForDeletion) > 0 {
-		if dvs, err = t.readLiveDeletionVectors(ctx, fs); err != nil {
+		if dvs, err = planning.readLiveDeletionVectors(ctx, fs); err != nil {
 			return err
 		}
 	}
@@ -1279,23 +1513,27 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 			return err
 		}
 	}
-	if err := t.ensureNameMapping(); err != nil {
+	if err := planning.ensureNameMapping(); err != nil {
 		return err
 	}
 
 	commitUUID := uuid.New()
-	updater := t.updateSnapshot(wfs, snapshotProps, OpOverwrite).mergeOverwrite(&commitUUID, nil)
+	updater := planning.updateSnapshot(wfs, snapshotProps, OpOverwrite).mergeOverwrite(&commitUUID, nil)
+	if len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 
 	for _, df := range markedForDeletion {
 		dvs.removeDataFile(updater, df)
 	}
 
-	// SetProperties above may have staged a name mapping, rebuilding t.meta;
-	// re-read the current builder through the accessor before parsing files.
-	meta, err = t.txnMeta()
-	if err != nil {
-		return err
-	}
+	// ensureNameMapping above may have staged a name mapping on the planning
+	// copy, so use its current builder before parsing files.
+	meta = planning.meta
 	dataFiles, err := filesToDataFiles(ctx, fs, meta, filesToAdd, 1, nil)
 	if err != nil {
 		return err
@@ -1309,20 +1547,13 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		return err
 	}
 
-	// Keep validator registration atomic with staging so Commit cannot run
-	// between the two.
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.applyLocked(updates, reqs); err != nil {
-		return err
-	}
 	if len(filesToAdd) > 0 {
 		// A replacement gets a newer data sequence number, so it would stop a
 		// concurrent equality delete from applying to the old file's rows.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion, nil))
+		planning.validators = append(planning.validators, rewriteValidator(markedForDeletion, nil))
 	}
 
-	return nil
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 type partitionValidationField struct {
@@ -1382,15 +1613,7 @@ func (p *partitionValidationPlan) validate(df iceberg.DataFile) error {
 
 // validateDataFilesToAdd performs metadata-only validation for caller-provided
 // DataFiles and returns a set of paths that passed validation.
-//
-// requireFirstRowID gates the v3 first_row_id check: callers handing in
-// externally-written parquet files (e.g. [Transaction.AddDataFiles]) must set
-// first_row_id explicitly because the library cannot fabricate row IDs for
-// files it did not write. Library-internal rewrite paths (compaction via
-// [withRewriteSemantics]) pass false because the manifest-list writer assigns
-// first_row_id via inheritance at write time and the output files carry
-// explicit _row_id columns that win on read regardless.
-func (t *Transaction) validateDataFilesToAdd(dataFiles []iceberg.DataFile, operation string, requireFirstRowID bool) (map[string]struct{}, error) {
+func (t *Transaction) validateDataFilesToAdd(dataFiles []iceberg.DataFile, operation string) (map[string]struct{}, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -1460,12 +1683,6 @@ func (t *Transaction) validateDataFilesToAdd(dataFiles []iceberg.DataFile, opera
 			return nil, fmt.Errorf("data file %s has invalid partition data for %s: %w", path, operation, err)
 		}
 
-		_, firstRowID, _, _, _ := iceberginternal.BorrowedDataFilePointers(df)
-		if requireFirstRowID && meta.formatVersion >= 3 && firstRowID == nil {
-			return nil, fmt.Errorf(
-				"data file %s is missing first_row_id which is required for v3 tables for %s: use DataFileBuilder.FirstRowID() to set it explicitly",
-				path, operation)
-		}
 	}
 
 	return setToAdd, nil
@@ -1641,27 +1858,7 @@ func (t *Transaction) validateDeleteFilesToAdd(deleteFiles []rewriteDeleteFileAd
 // history. Rewriting an existing equality delete must preserve its original
 // key even after a key column has been dropped from the current schema.
 func validateRewriteEqualityFieldIDs(schemas []*iceberg.Schema, fieldIDs []int) error {
-	for _, id := range fieldIDs {
-		var field iceberg.NestedField
-		found := false
-		for _, schema := range schemas {
-			if candidate, ok := schema.FindFieldByID(id); ok {
-				field = candidate
-				found = true
-
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("%w: field ID %d not found in table schema history", iceberg.ErrInvalidSchema, id)
-		}
-		if isFloatingPointType(field.Type) {
-			return fmt.Errorf("%w: equality field ID %d (%s) has unsupported floating-point type %s: floating-point columns cannot be used as equality delete keys",
-				iceberg.ErrInvalidSchema, id, field.Name, field.Type)
-		}
-	}
-
-	return nil
+	return validateEqualityKeyFields(schemas, fieldIDs)
 }
 
 type rewriteFileState struct {
@@ -1689,12 +1886,12 @@ func validateAddedDeletionVectorTargets(
 		}
 		dataFile := dataState.file
 
-		partitionKey, err := canonicalPartitionKey(dataFile.SpecID(), dataFile.Partition())
+		partitionKey, err := canonicalPartitionKey(dataFile.SpecID(), dataFilePartition(dataFile))
 		if err != nil {
 			return fmt.Errorf("building partition key for deletion vector target %s (spec %d): %w",
 				ref, dataFile.SpecID(), err)
 		}
-		dvPartitionKey, err := canonicalPartitionKey(addition.file.SpecID(), addition.file.Partition())
+		dvPartitionKey, err := canonicalPartitionKey(addition.file.SpecID(), dataFilePartition(addition.file))
 		if err != nil {
 			return fmt.Errorf("building partition key for deletion vector %s (spec %d): %w",
 				addition.file.FilePath(), addition.file.SpecID(), err)
@@ -1731,7 +1928,7 @@ func validateAddedDeletionVectorTargets(
 				continue
 			}
 
-			deletePartitionKey, err := canonicalPartitionKey(deleteFile.SpecID(), deleteFile.Partition())
+			deletePartitionKey, err := canonicalPartitionKey(deleteFile.SpecID(), dataFilePartition(deleteFile))
 			if err != nil {
 				return fmt.Errorf("building partition key for surviving position-delete file %s (spec %d): %w",
 					deleteFile.FilePath(), deleteFile.SpecID(), err)
@@ -1752,9 +1949,27 @@ type WriteOption func(*dataFileCfg)
 type dataFileCfg struct {
 	skipAutoNameMapping          bool
 	skipDuplicateCheck           bool
+	skipReplacementPathTracking  bool
 	rewriteSemantics             bool
+	rewriteFromSnapshotID        *int64
 	equalityDeleteToDVConversion bool
 	dataSequenceNumber           *int64
+	// Keep dataFileCfg comparable because it is part of WriteOption's signature.
+	compactionSourceRowLineage *map[string]CompactionSourceRowLineage
+}
+
+func (cfg dataFileCfg) compactionLineage() map[string]CompactionSourceRowLineage {
+	if cfg.compactionSourceRowLineage == nil {
+		return nil
+	}
+
+	return *cfg.compactionSourceRowLineage
+}
+
+func withCompactionSourceRowLineage(lineage map[string]CompactionSourceRowLineage) WriteOption {
+	return func(cfg *dataFileCfg) {
+		cfg.compactionSourceRowLineage = &lineage
+	}
 }
 
 // withRewriteSemantics marks an overwrite/replace operation as a
@@ -1770,6 +1985,12 @@ type dataFileCfg struct {
 func withRewriteSemantics() WriteOption {
 	return func(cfg *dataFileCfg) {
 		cfg.rewriteSemantics = true
+	}
+}
+
+func withSkipReplacementPathTracking() WriteOption {
+	return func(cfg *dataFileCfg) {
+		cfg.skipReplacementPathTracking = true
 	}
 }
 
@@ -1861,8 +2082,11 @@ func (t *Transaction) ensureNameMapping() error {
 //
 // Callers are responsible for ensuring each DataFile is valid and consistent with the table.
 // Supplying incorrect DataFile metadata can produce an invalid snapshot and break reads.
+// For v3 tables, new files inherit their first row IDs at commit time.
+// Any FirstRowID supplied on an added file is ignored.
 func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
-	if _, err := t.txnMeta(); err != nil {
+	base, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
 	if len(dataFiles) == 0 {
@@ -1874,12 +2098,12 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		o(&cfg)
 	}
 
-	setToAdd, err := t.validateDataFilesToAdd(dataFiles, "AddDataFiles", true)
+	setToAdd, err := planning.validateDataFilesToAdd(dataFiles, "AddDataFiles")
 	if err != nil {
 		return err
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -1889,22 +2113,19 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 	}
 
 	if !cfg.skipAutoNameMapping {
-		if err := t.ensureNameMapping(); err != nil {
+		if err := planning.ensureNameMapping(); err != nil {
 			return err
 		}
 	}
 
-	// ensureNameMapping above may have staged a name mapping, rebuilding t.meta;
-	// read the current builder through the accessor before inspecting the
-	// snapshot and creating the producer.
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
+	// ensureNameMapping above may have staged a name mapping on the planning
+	// copy, so use its current builder before inspecting the snapshot and
+	// creating the producer.
+	meta := planning.meta
 
 	var checkedManifests map[string]struct{}
 	if !cfg.skipDuplicateCheck {
-		if s := t.planningSnapshot(meta); s != nil {
+		if s := planning.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
 			for df, err := range s.dataFiles(ctx, fs, nil) {
 				if err != nil {
@@ -1925,10 +2146,9 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		}
 	}
 
-	appendFiles := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	appendFiles := planning.appendSnapshotProducer(meta, wfs, snapshotProps)
 	if !cfg.skipDuplicateCheck {
-		appendFiles.duplicateCheckPaths = maps.Clone(setToAdd)
-		appendFiles.checkedManifests = checkedManifests
+		appendFiles.trackReplacementPaths(setToAdd, checkedManifests)
 	}
 	for _, df := range dataFiles {
 		appendFiles.appendDataFile(df)
@@ -1939,7 +2159,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // ReplaceDataFiles replaces files using pre-built DataFile objects.
@@ -1966,8 +2186,8 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 //   - Files are written via a separate I/O path and metadata is already known
 //   - Avoiding file scanning improves performance or reliability
 //   - Working with storage systems where immediate file reads may be unreliable
-func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, filesToAdd []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
-	meta, err := t.txnMeta()
+func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, filesToAdd []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) (err error) {
+	base, planning, err := t.rewritePlanningTransaction()
 	if err != nil {
 		return err
 	}
@@ -1976,15 +2196,27 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 			return t.AddDataFiles(ctx, filesToAdd, snapshotProps, opts...)
 		}
 
-		return nil
+		if err := t.checkNotNil(); err != nil {
+			return err
+		}
+		t.mx.Lock()
+		defer t.mx.Unlock()
+		_, err := t.txnMeta()
+
+		return err
 	}
 
+	meta := planning.meta
 	var cfg dataFileCfg
 	for _, o := range opts {
 		o(&cfg)
 	}
+	if cfg.dataSequenceNumber != nil && *cfg.dataSequenceNumber > meta.nextSequenceNumber() {
+		return fmt.Errorf("%w: data sequence number %d cannot be greater than new snapshot sequence number %d",
+			ErrInvalidOperation, *cfg.dataSequenceNumber, meta.nextSequenceNumber())
+	}
 
-	setToAdd, err := t.validateDataFilesToAdd(filesToAdd, "ReplaceDataFiles", !cfg.rewriteSemantics)
+	setToAdd, err := planning.validateDataFilesToAdd(filesToAdd, "ReplaceDataFiles")
 	if err != nil {
 		return err
 	}
@@ -2006,12 +2238,16 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		setToDelete[path] = struct{}{}
 	}
 
-	s := t.planningSnapshot(meta)
+	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
+	if err := planning.validateRewriteFromSnapshot(ctx, s, cfg.rewriteFromSnapshotID, filesToDelete,
+		rewriteEqDeleteFloor(cfg, filesToDelete, filesToAdd)); err != nil {
+		return err
+	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -2031,6 +2267,11 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 			if err := checkReplacedDataSequenceNumber(cfg, df.FilePath(), entry.DataSequenceNumber()); err != nil {
 				return err
 			}
+			if lineage, ok := cfg.compactionLineage()[df.FilePath()]; ok {
+				if err := lineage.validate(entry); err != nil {
+					return err
+				}
+			}
 			markedForDeletion = append(markedForDeletion, df)
 		}
 
@@ -2047,13 +2288,13 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	// DVs only exist from v3, so v2 skips the read.
 	var dvs liveDeletionVectors
 	if meta.formatVersion >= 3 {
-		if dvs, err = t.readLiveDeletionVectors(ctx, fs); err != nil {
+		if dvs, err = planning.readLiveDeletionVectors(ctx, fs); err != nil {
 			return err
 		}
 	}
 
 	if !cfg.skipAutoNameMapping {
-		if err := t.ensureNameMapping(); err != nil {
+		if err := planning.ensureNameMapping(); err != nil {
 			return err
 		}
 	}
@@ -2064,7 +2305,14 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	}
 
 	commitUUID := uuid.New()
-	updater := t.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	updater := planning.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 	if cfg.rewriteSemantics {
 		updater.setSkipDefaultValidator(true)
 	}
@@ -2075,32 +2323,22 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	for _, df := range markedForDeletion {
 		dvs.removeDataFile(updater, df)
 	}
+	updater.compactionSourceRowLineage = cfg.compactionLineage()
 
 	for _, df := range filesToAdd {
 		updater.appendDataFile(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
-	if err != nil {
-		return err
-	}
-
-	// Keep validator registration atomic with staging so Commit cannot run
-	// between the two.
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.applyLocked(updates, reqs); err != nil {
-		return err
-	}
+	var validator conflictValidatorFunc
 	if len(filesToAdd) > 0 || cfg.rewriteSemantics {
 		// Replacing data files must preserve deletes committed after the
 		// replacement was planned. This is independent of overwrite isolation:
 		// a newer replacement file would otherwise stop an older equality
 		// delete from applying.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion, rewriteEqDeleteFloor(cfg, markedForDeletion, filesToAdd)))
+		validator = rewriteValidator(markedForDeletion, rewriteEqDeleteFloor(cfg, markedForDeletion, filesToAdd))
 	}
 
-	return nil
+	return t.commitRewrite(ctx, base, s, updater, cfg.rewriteSemantics, validator)
 }
 
 // ReplaceFiles atomically replaces data files and removes associated delete files
@@ -2109,7 +2347,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 // applied are removed. On v3 a removed data file's live deletion vector is
 // removed with it, whether or not it is in deleteFilesToRemove.
 func (t *Transaction) ReplaceFiles(ctx context.Context, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
-	return t.replaceFiles(ctx, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove, nil, nil, snapshotProps, opts...)
+	return t.replaceFiles(ctx, dataFilesToDelete, dataFilesToAdd, nil, deleteFilesToRemove, nil, nil, snapshotProps, opts...)
 }
 
 // rewriteEqDeleteFloor returns the data sequence number above which a
@@ -2142,11 +2380,22 @@ func checkReplacedDataSequenceNumber(cfg dataFileCfg, path string, seq int64) er
 		ErrInvalidOperation, *cfg.dataSequenceNumber, seq, path)
 }
 
-func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataFilesToAdd, deleteFilesToRemove, autoDeleteFilesToRemove []iceberg.DataFile, deleteFilesToAdd []rewriteDeleteFileAddition, snapshotProps iceberg.Properties, opts ...WriteOption) error {
-	meta, err := t.txnMeta()
+// deleteParent identifies the snapshot used to select automatic position-delete
+// removals. Pass nil when there are no such removals.
+func (t *Transaction) replaceFiles(
+	ctx context.Context,
+	dataFilesToDelete, dataFilesToAdd []iceberg.DataFile,
+	deleteParent *Snapshot,
+	deleteFilesToRemove, autoDeleteFilesToRemove []iceberg.DataFile,
+	deleteFilesToAdd []rewriteDeleteFileAddition,
+	snapshotProps iceberg.Properties,
+	opts ...WriteOption,
+) (err error) {
+	base, planning, err := t.rewritePlanningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	var cfg dataFileCfg
 	for _, o := range opts {
 		o(&cfg)
@@ -2158,7 +2407,7 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 			ErrInvalidOperation, *cfg.dataSequenceNumber, nextSequenceNumber)
 	}
 
-	// Delegate data file replacement to existing logic.
+	// Delegate data-only replacements to the existing logic.
 	if len(deleteFilesToRemove) == 0 && len(autoDeleteFilesToRemove) == 0 && len(deleteFilesToAdd) == 0 {
 		return t.ReplaceDataFiles(ctx, dataFilesToDelete, dataFilesToAdd, snapshotProps, opts...)
 	}
@@ -2167,11 +2416,11 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 			ErrInvalidOperation)
 	}
 
-	setToAdd, err := t.validateDataFilesToAdd(dataFilesToAdd, "ReplaceFiles", !cfg.rewriteSemantics)
+	setToAdd, err := planning.validateDataFilesToAdd(dataFilesToAdd, "ReplaceFiles")
 	if err != nil {
 		return err
 	}
-	setDeleteFilesToAdd, err := t.validateDeleteFilesToAdd(deleteFilesToAdd, "ReplaceFiles")
+	setDeleteFilesToAdd, err := planning.validateDeleteFilesToAdd(deleteFilesToAdd, "ReplaceFiles")
 	if err != nil {
 		return err
 	}
@@ -2257,18 +2506,26 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 		autoSetDeleteFilesToRemove[path] = struct{}{}
 	}
 
-	s := t.planningSnapshot(meta)
+	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
+	if err := planning.validateRewriteFromSnapshot(ctx, s, cfg.rewriteFromSnapshotID, dataFilesToDelete,
+		rewriteEqDeleteFloor(cfg, dataFilesToDelete, dataFilesToAdd)); err != nil {
+		return err
+	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
 	wfs, err := requireWriteFileIO(fs)
 	if err != nil {
 		return err
+	}
+
+	if deleteParent != nil && deleteParent.SnapshotID != s.SnapshotID {
+		return fmt.Errorf("%w: transaction head changed while selecting automatic delete removals; replan from the target branch", ErrCommitFailed)
 	}
 
 	// Scan all entries (data + delete files) in a single pass to validate
@@ -2297,6 +2554,11 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 			if _, ok := setToDelete[path]; ok {
 				if err := checkReplacedDataSequenceNumber(cfg, path, entry.DataSequenceNumber()); err != nil {
 					return err
+				}
+				if lineage, ok := cfg.compactionLineage()[path]; ok {
+					if err := lineage.validate(entry); err != nil {
+						return err
+					}
 				}
 				markedDataForDeletion = append(markedDataForDeletion, df)
 			}
@@ -2489,13 +2751,13 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 			referencedDataFilePaths = append(referencedDataFilePaths, ref)
 		}
 		slices.Sort(referencedDataFilePaths)
-		if referencedDataFilePaths, err = t.headDataFiles(ctx, fs, referencedDataFilePaths, nil, nil); err != nil {
+		if referencedDataFilePaths, err = planning.headDataFiles(ctx, fs, referencedDataFilePaths, nil, nil); err != nil {
 			return err
 		}
 	}
 
 	if !cfg.skipAutoNameMapping {
-		if err := t.ensureNameMapping(); err != nil {
+		if err := planning.ensureNameMapping(); err != nil {
 			return err
 		}
 	}
@@ -2506,7 +2768,14 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 	}
 
 	commitUUID := uuid.New()
-	updater := t.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	updater := planning.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 	if cfg.rewriteSemantics {
 		updater.setSkipDefaultValidator(true)
 	}
@@ -2517,6 +2786,7 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 	for _, df := range markedDataForDeletion {
 		updater.deleteDataFile(df)
 	}
+	updater.compactionSourceRowLineage = cfg.compactionLineage()
 	for _, df := range dataFilesToAdd {
 		updater.appendDataFile(df)
 	}
@@ -2540,11 +2810,6 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 		updater.removeDeletionVector(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
-	if err != nil {
-		return err
-	}
-
 	var validator conflictValidatorFunc
 	if len(rewriteValidationFiles) > 0 {
 		validator = rewriteValidatorWithReferencedDataFiles(rewriteValidationFiles, referencedDataFilePaths, nil)
@@ -2552,18 +2817,7 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 		validator = rewriteValidator(markedDataForDeletion, rewriteEqDeleteFloor(cfg, markedDataForDeletion, dataFilesToAdd))
 	}
 
-	// Keep validator registration atomic with staging so Commit cannot run
-	// between the two.
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.applyLocked(updates, reqs); err != nil {
-		return err
-	}
-	if validator != nil {
-		t.validators = append(t.validators, validator)
-	}
-
-	return nil
+	return t.commitRewrite(ctx, base, s, updater, cfg.rewriteSemantics && len(markedDataForDeletion) > 0, validator)
 }
 
 type AddDataFilesByPathOption func(addFilesOp *addFilesOperation)
@@ -2614,10 +2868,11 @@ func WithAddDataFilesByPathPartitionValues(values map[string]map[int]any) AddDat
 // and the commit fails with ErrDuplicateDataFiles if a concurrent commit
 // added one of the same paths first.
 func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string, snapshotProps iceberg.Properties, ignoreDuplicates bool, opts ...AddDataFilesByPathOption) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	addFilesOp := addFilesOperation{
 		concurrency: runtime.GOMAXPROCS(0),
 	}
@@ -2642,7 +2897,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		}
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -2653,7 +2908,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 
 	var checkedManifests map[string]struct{}
 	if !ignoreDuplicates {
-		if s := t.planningSnapshot(meta); s != nil {
+		if s := planning.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
 			for df, err := range s.dataFiles(ctx, fs, nil) {
 				if err != nil {
@@ -2678,21 +2933,17 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 			return err
 		}
 	}
-	if err := t.ensureNameMapping(); err != nil {
+	if err := planning.ensureNameMapping(); err != nil {
 		return err
 	}
 
-	// SetProperties above may have staged a name mapping, rebuilding t.meta;
-	// re-read the current builder through the accessor before creating the
-	// producer or parsing files.
-	meta, err = t.txnMeta()
-	if err != nil {
-		return err
-	}
-	updater := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	// ensureNameMapping above may have staged a name mapping on the planning
+	// copy, so use its current builder before creating the producer or parsing
+	// files.
+	meta = planning.meta
+	updater := planning.appendSnapshotProducer(meta, wfs, snapshotProps)
 	if !ignoreDuplicates {
-		updater.duplicateCheckPaths = maps.Clone(set)
-		updater.checkedManifests = checkedManifests
+		updater.trackReplacementPaths(set, checkedManifests)
 	}
 
 	dataFiles, err := filesToDataFiles(ctx, fs, meta, filePaths, addFilesOp.concurrency, partitionValues)
@@ -2708,7 +2959,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // OverwriteTable overwrites the table data using an Arrow Table.
@@ -2723,7 +2974,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // New data from the provided table is written to the table regardless of the filter.
 //
@@ -2794,7 +3045,7 @@ func WithOverwriteCaseInsensitive() OverwriteOption {
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // New data from the provided RecordReader is written to the table regardless of the filter.
 //
@@ -2807,10 +3058,8 @@ func WithOverwriteCaseInsensitive() OverwriteOption {
 // can be overridden using the WithOverwriteConcurrency option.
 // If concurrency <= 0, defaults to runtime.GOMAXPROCS(0).
 func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, snapshotProps iceberg.Properties, opts ...OverwriteOption) error {
-	if err := t.checkActive(); err != nil {
-		return err
-	}
-	if _, err := t.txnMeta(); err != nil {
+	base, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
 	overwrite := overwriteOperation{
@@ -2822,18 +3071,15 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 		apply(&overwrite)
 	}
 
-	updater, wfs, err := t.performCopyOnWriteDeletion(ctx, OpOverwrite, snapshotProps, overwrite.filter, overwrite.caseSensitive, overwrite.concurrency, nil)
+	updater, wfs, err := planning.performCopyOnWriteDeletion(ctx, OpOverwrite, snapshotProps, overwrite.filter, overwrite.caseSensitive, overwrite.concurrency, nil)
 	if err != nil {
 		return err
 	}
 
-	// Re-read through the accessor: performCopyOnWriteDeletion may have staged a
-	// name mapping (which rebuilds t.meta), and the records must be written
-	// against that current builder.
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
+	// Use the planning builder: performCopyOnWriteDeletion may have staged a
+	// name mapping there, and the records must be written against that current
+	// builder.
+	meta := planning.meta
 
 	itr := recordsToDataFiles(ctx, meta.loc, meta, recordWritingArgs{
 		sc:        rdr.Schema(),
@@ -2873,11 +3119,23 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
+	if err := t.checkNotNil(); err != nil {
+		return nil, err
+	}
+	// apply swaps t.meta and ExpireSnapshots swaps t.tbl under t.mx, so copy
+	// the builder and read the table under the lock, then build the scan from
+	// those.
+	t.mx.Lock()
+	tbl := t.tbl
 	meta, err := t.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	t.mx.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -2887,13 +3145,13 @@ func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
 	}
 
 	s := &Scan{
-		identifier:           slices.Clone(t.tbl.identifier),
+		identifier:           slices.Clone(tbl.identifier),
 		metadata:             updatedMeta,
-		metadataLocation:     t.tbl.metadataLocation,
-		ioF:                  t.tbl.fsF,
+		metadataLocation:     tbl.metadataLocation,
+		ioF:                  tbl.fsF,
 		manifestCache:        newSnapshotManifestCacheForMetadata(updatedMeta),
-		manifestContentCache: t.tbl.manifestContentCache,
-		manifestEntryCache:   t.tbl.manifestEntryCache,
+		manifestContentCache: tbl.manifestContentCache,
+		manifestEntryCache:   tbl.manifestEntryCache,
 		// Catalog planners can only see committed table state, not metadata
 		// staged inside this transaction. Keep transaction scans local so auto
 		// mode cannot silently return stale tasks. The catalog's
@@ -2907,7 +3165,7 @@ func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
 		caseSensitive:  true,
 		limit:          ScanNoLimit,
 		concurrency:    runtime.GOMAXPROCS(0),
-		reporter:       t.tbl.MetricsReporter(),
+		reporter:       tbl.MetricsReporter(),
 	}
 
 	for _, opt := range opts {
@@ -2921,7 +3179,19 @@ func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
 }
 
 func (t *Transaction) StagedTable() (*StagedTable, error) {
+	if err := t.checkNotNil(); err != nil {
+		return nil, err
+	}
+	// apply swaps t.meta and ExpireSnapshots swaps t.tbl under t.mx, so copy
+	// the builder and read the table under the lock, then build the staged
+	// view from those.
+	t.mx.Lock()
+	tbl := t.tbl
 	meta, err := t.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	t.mx.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -2932,17 +3202,17 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 
 	return &StagedTable{
 		Table: New(
-			t.tbl.identifier,
+			tbl.identifier,
 			updatedMeta,
 			updatedMeta.Location(),
-			t.tbl.fsF,
-			t.tbl.cat,
-			withReporterState(t.tbl.reporter, t.tbl.reporterSet),
-			WithScanPlanningIOProperties(t.tbl.scanPlanningIOProps),
-			WithScanPlanningDirective(t.tbl.scanPlanningDirective, t.tbl.hasScanPlanningDirective),
-			WithLabels(t.tbl.labels),
-			WithSavedConfig(t.tbl.savedConfig),
-			WithSnapshotHistoryLimitedToRefsFrom(t.tbl),
+			tbl.fsF,
+			tbl.cat,
+			withReporterState(tbl.reporter, tbl.reporterSet),
+			WithScanPlanningIOProperties(tbl.scanPlanningIOProps),
+			WithScanPlanningDirective(tbl.scanPlanningDirective, tbl.hasScanPlanningDirective),
+			WithLabels(tbl.labels),
+			WithSavedConfig(tbl.savedConfig),
+			WithSnapshotHistoryLimitedToRefsFrom(tbl),
 		),
 	}, nil
 }
@@ -2985,6 +3255,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 		commitOptions := []commitOption{
 			withCommitBranch(t.branch),
 			withCommitValidators(t.validators...),
+			withCommitRewriteFullHistory(t.rewriteNeedsFullHistory),
 			withCommitNoReplay(t.noReplay),
 			withCommitPinnedRefs(t.pinnedRefs),
 			withCommitResume(t.failedCommits),

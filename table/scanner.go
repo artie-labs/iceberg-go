@@ -33,8 +33,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
-	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/scanmetrics"
 	"github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/metrics"
@@ -134,7 +134,7 @@ type partitionRecord = tblutils.PartitionRecord
 // binary values. It is only valid for the current evaluator call.
 type borrowedPartitionRecord struct {
 	partition     map[int]any
-	partitionType *iceberg.StructType
+	partitionType iceberg.StructType
 }
 
 func (p borrowedPartitionRecord) Size() int {
@@ -357,7 +357,7 @@ func flattenClassifiedManifestEntries(results []classifiedManifestEntries) *mani
 
 // GetPartitionRecord converts a DataFile's partition map into a positional
 // record ordered by the fields of the given partition struct type.
-func GetPartitionRecord(dataFile iceberg.DataFile, partitionType *iceberg.StructType) iceberg.StructLike {
+func GetPartitionRecord(dataFile iceberg.DataFile, partitionType iceberg.StructType) iceberg.StructLike {
 	return tblutils.NewPartitionRecord(dataFilePartition(dataFile), partitionType)
 }
 
@@ -562,7 +562,8 @@ type Scan struct {
 	// property. Set via WithArrowBatchSize; kept as a dedicated field
 	// (like limit and concurrency) so WithOptions replacing the options
 	// map cannot silently drop it.
-	arrowBatchSize int
+	arrowBatchSize    int
+	reuseArrowBuffers bool
 
 	deleteBitmapCache *DeleteBitmapCache
 
@@ -1040,42 +1041,6 @@ func minSequenceNum(manifests []iceberg.ManifestFile) int64 {
 	return n
 }
 
-// matchEqualityDeletesToData returns the equality delete files that apply to
-// the given data entry. An equality delete applies when:
-//   - it has a strictly greater sequence number than the data file
-//   - it shares the same partition (for partitioned tables)
-//
-// The "strictly greater" rule ensures that data files committed in the same
-// snapshot as the equality deletes are not affected — this is how RowDelta
-// atomically adds new rows alongside deletes for old rows.
-func matchEqualityDeletesToData(dataEntry iceberg.ManifestEntry, eqDeleteEntries []iceberg.ManifestEntry) []iceberg.DataFile {
-	dataSeqNum := dataEntry.DataSequenceNumber()
-	dataPartition := dataEntry.DataFile().Partition()
-
-	out := make([]iceberg.DataFile, 0)
-	for _, del := range eqDeleteEntries {
-		// Equality deletes only apply to data files with a strictly lower
-		// sequence number.
-		if del.DataSequenceNumber() <= dataSeqNum {
-			continue
-		}
-
-		// For partitioned tables, equality deletes must share the same
-		// partition as the data file. Unpartitioned deletes (nil/empty
-		// partition) apply globally.
-		delPartition := del.DataFile().Partition()
-		if len(delPartition) > 0 && len(dataPartition) > 0 {
-			if !partitionsMatch(dataPartition, delPartition) {
-				continue
-			}
-		}
-
-		out = append(out, del.DataFile())
-	}
-
-	return out
-}
-
 func partitionsMatch(a, b map[int]any) bool {
 	return maps.EqualFunc(a, b, promotedPartitionValuesEqual)
 }
@@ -1096,45 +1061,6 @@ func widenPromotedPartitionValue(value any) any {
 	}
 
 	return value
-}
-
-// buildDVIndex indexes deletion vectors by the data file path they reference.
-// A missing reference must fail planning instead of silently exposing deleted
-// rows. The spec also requires at most one DV per data file.
-func buildDVIndex(dvEntries []iceberg.ManifestEntry) (map[string]iceberg.ManifestEntry, error) {
-	dvIndex := make(map[string]iceberg.ManifestEntry, len(dvEntries))
-	for _, del := range dvEntries {
-		file := del.DataFile()
-		ref := iceberginternal.BorrowedDataFileReferencedDataFile(file)
-		if ref == nil || *ref == "" {
-			return nil, fmt.Errorf("%w: deletion vector %q is missing referenced_data_file",
-				ErrInvalidMetadata, file.FilePath())
-		}
-		if _, exists := dvIndex[*ref]; exists {
-			return nil, fmt.Errorf("%w: can't index multiple deletion vectors for %s", ErrInvalidMetadata, *ref)
-		}
-		dvIndex[*ref] = del
-	}
-
-	return dvIndex, nil
-}
-
-// matchDVToData returns the deletion vector that applies to the given data
-// entry, if any. A DV whose sequence number is lower than its data file's is
-// invalid metadata and returns an error. An unset sequence number (-1) on
-// either side is indeterminate, so the DV applies.
-func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) ([]iceberg.DataFile, error) {
-	dvEntry, ok := dvIndex[dataEntry.DataFile().FilePath()]
-	if !ok {
-		return nil, nil
-	}
-	dvSeq, dataSeq := dvEntry.DataSequenceNumber(), dataEntry.DataSequenceNumber()
-	if dvSeq < 0 || dataSeq < 0 || dataSeq <= dvSeq {
-		return []iceberg.DataFile{dvEntry.DataFile()}, nil
-	}
-
-	return nil, fmt.Errorf("%w: deletion vector %s data sequence number (%d) must be greater than or equal to data file %s sequence number (%d)",
-		ErrInvalidMetadata, dvEntry.DataFile().FilePath(), dvSeq, dataEntry.DataFile().FilePath(), dataSeq)
 }
 
 // fetchPartitionSpecFilteredManifests retrieves the table's current snapshot,
@@ -1550,6 +1476,7 @@ func (scan *Scan) planPrefetchedDataManifestTasks(
 		return nil, err
 	}
 
+	dvSpecByID := dvSpecLookupForMetadata(scan.metadata)
 	taskBatches := make([][]FileScanTask, len(manifestList))
 	skippedFiles := make([]int64, len(manifestList))
 	taskCapacities := make([]int, len(manifestList))
@@ -1651,7 +1578,7 @@ func (scan *Scan) planPrefetchedDataManifestTasks(
 						ErrInvalidMetadata, dataFile.ContentType(), dataFile.FilePath())
 				}
 
-				task, err := fileScanTaskForDataEntry(entry, posDeleteIndex, dvIndex, eqDeleteIndex)
+				task, err := fileScanTaskForDataEntry(entry, posDeleteIndex, dvIndex, eqDeleteIndex, dvSpecByID, schema)
 				if err != nil {
 					return err
 				}
@@ -1740,6 +1667,8 @@ func fileScanTaskForDataEntry(
 	posDeleteIndex *positionalDeleteIndex,
 	dvIndex map[string]iceberg.ManifestEntry,
 	eqDeleteIndex *equalityDeleteIndex,
+	dvSpecByID dvSpecLookup,
+	schema *iceberg.Schema,
 ) (FileScanTask, error) {
 	// Spec §Scan Planning: when a deletion vector applies to a data file,
 	// positional-delete files must NOT be applied. The DV is guaranteed to
@@ -1747,7 +1676,7 @@ func fileScanTaskForDataEntry(
 	// would be wasteful I/O, and on a buggy writer whose DV omits prior
 	// positions, applying both would over-delete. Mirrors Java's
 	// DeleteFileIndex.forDataFile.
-	dvFiles, err := matchDVToData(entry, dvIndex)
+	dvFiles, err := matchDVToData(entry, dvIndex, dvSpecByID, schema)
 	if err != nil {
 		return FileScanTask{}, err
 	}
@@ -1788,7 +1717,9 @@ func fileScanTaskForDataEntry(
 // list of FileScanTasks that match the current Scan criteria. When planning
 // happens locally it times the whole operation and emits a ScanReport to the
 // scan's reporter on success; remote (server-side) planning reports its own
-// metrics and does not emit here.
+// metrics and does not emit here. Tasks identify their planning snapshot in
+// [FileScanTask.PlanningSnapshotID]. A loaded table without a snapshot has no
+// tasks to plan, even if a remote planner could see a newer snapshot.
 func (scan *Scan) PlanFiles(ctx context.Context) ([]FileScanTask, error) {
 	return scan.planFiles(ctx, false)
 }
@@ -1822,14 +1753,14 @@ func (scan *Scan) planFiles(ctx context.Context, projectScanColumns bool) ([]Fil
 
 	switch mode {
 	case ScanPlanningRemote:
-		return scan.planFilesRemote(ctx)
+		return scan.planFilesRemote(ctx, !projectScanColumns)
 	case ScanPlanningAuto:
 		if !supportsAutomaticRemotePlanning(scan.planner) {
 			scanmetrics.Fallback(ctx, "capability")
 		} else if scan.requiresLastUpdatedSequenceNumber() {
 			scanmetrics.Fallback(ctx, "row-lineage")
 		} else {
-			return scan.planFilesRemote(ctx)
+			return scan.planFilesRemote(ctx, !projectScanColumns)
 		}
 	case ScanPlanningLocal:
 	default:
@@ -1916,10 +1847,14 @@ func (scan *Scan) planFilesLocal(
 	if len(manifestList) == 0 {
 		return nil, scan.validateRowFilter(schema)
 	}
-	if scan.canLimitLocalPlanning(acc) {
+	if scan.canLimitLocalPlanning() {
 		// The manifest counters above describe partition pruning. Keep them
 		// unchanged when a row limit narrows the manifest list afterwards.
-		if limitedManifests, limited := limitManifestListByRows(manifestList, scan.limit); limited {
+		limitManifests := limitManifestListByRows
+		if acc.totalDeleteManifests > 0 {
+			limitManifests = limitDataManifestsAboveDeletes
+		}
+		if limitedManifests, limited := limitManifests(manifestList, scan.limit); limited {
 			manifestList = limitedManifests
 		}
 	}
@@ -1978,7 +1913,15 @@ func (scan *Scan) planFilesLocal(
 		eqDeleteIndex = nil
 	}
 
-	return scan.finalizePlannedTasks(plannedTasks, schema, acc)
+	results, err = scan.finalizePlannedTasks(plannedTasks, schema, acc)
+	if err == nil && !projectScanColumns {
+		snapshotID := snap.SnapshotID
+		for i := range results {
+			results[i].PlanningSnapshotID = &snapshotID
+		}
+	}
+
+	return results, err
 }
 
 func dataFilesWithoutColumnStats(
@@ -2008,14 +1951,13 @@ func dataFilesWithoutColumnStats(
 	return projected
 }
 
-// canLimitLocalPlanning reports whether the manifest-list row counts are
-// sufficient to safely narrow local planning for this scan. A row filter can
-// remove rows from a data file, and delete manifests can remove rows at read
-// time, so both cases keep the existing full planning path.
-func (scan *Scan) canLimitLocalPlanning(acc *scanMetricsAccumulator) bool {
+// canLimitLocalPlanning reports whether a row limit may narrow local planning
+// for this scan. A row filter can remove rows from a data file, so filtered
+// scans keep the existing full planning path. Delete manifests can remove rows
+// at read time; limitDataManifestsAboveDeletes decides whether they can apply.
+func (scan *Scan) canLimitLocalPlanning() bool {
 	return scan.limit > 0 &&
-		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{})) &&
-		acc.totalDeleteManifests == 0
+		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{}))
 }
 
 // limitManifestListByRows returns the shortest manifest prefix whose live row
@@ -2047,7 +1989,67 @@ func limitManifestListByRows(manifestList []iceberg.ManifestFile, limit int64) (
 	return manifestList, false
 }
 
-func (scan *Scan) planFilesRemote(ctx context.Context) ([]FileScanTask, error) {
+// limitDataManifestsAboveDeletes returns the shortest prefix of the data
+// manifests whose live row counts reach limit, without any delete manifest,
+// when no delete file in the snapshot can apply to a data file in that prefix.
+//
+// A position delete or deletion vector applies only to data files whose data
+// sequence number is less than or equal to its own, and an equality delete
+// only to data files with a strictly lower one. A delete manifest's sequence
+// number bounds the data sequence numbers of the delete files it tracks, and a
+// data manifest's minimum sequence number bounds those of its live data files.
+// So no delete can apply to a data manifest whose minimum sequence number is
+// strictly greater than every delete manifest's sequence number. Using the
+// minimum keeps rewritten manifests that carry old data files on the full
+// path, and the strict comparison does the same for position deletes
+// committed together with their data files.
+//
+// It falls back to the complete list when a count or sequence number is
+// unknown, when a data manifest in the prefix fails the check, or when the
+// data manifests cannot reach limit.
+func limitDataManifestsAboveDeletes(manifestList []iceberg.ManifestFile, limit int64) ([]iceberg.ManifestFile, bool) {
+	if limit <= 0 {
+		return manifestList, false
+	}
+
+	maxDeleteSeq := int64(-1)
+	for _, manifest := range manifestList {
+		if manifest.ManifestContent() != iceberg.ManifestContentDeletes {
+			continue
+		}
+		seq := manifest.SequenceNumber()
+		if seq < 0 {
+			return manifestList, false
+		}
+		maxDeleteSeq = max(maxDeleteSeq, seq)
+	}
+
+	remaining := limit
+	prefix := make([]iceberg.ManifestFile, 0, len(manifestList))
+	for _, manifest := range manifestList {
+		if manifest.ManifestContent() == iceberg.ManifestContentDeletes {
+			continue
+		}
+		if manifest.MinSequenceNumber() <= maxDeleteSeq {
+			return manifestList, false
+		}
+		addedRows, existingRows := manifest.AddedRows(), manifest.ExistingRows()
+		if addedRows < 0 || existingRows < 0 || existingRows > math.MaxInt64-addedRows {
+			return manifestList, false
+		}
+
+		prefix = append(prefix, manifest)
+		rows := addedRows + existingRows
+		if rows >= remaining {
+			return prefix, true
+		}
+		remaining -= rows
+	}
+
+	return manifestList, false
+}
+
+func (scan *Scan) planFilesRemote(ctx context.Context, recordPlanningSnapshot bool) ([]FileScanTask, error) {
 	if scan.requiresLastUpdatedSequenceNumber() {
 		return nil, fmt.Errorf(
 			"%w: remote scan planning cannot populate %s",
@@ -2085,13 +2087,22 @@ func (scan *Scan) planFilesRemote(ctx context.Context) ([]FileScanTask, error) {
 		minRowsRequested = &minRows
 	}
 
+	snapshotID := scan.snapshotID
+	if snapshotID == nil && scan.metadata != nil {
+		// Pin both plan-only and projected reads to the loaded snapshot.
+		snap := scan.metadata.CurrentSnapshot()
+		if snap == nil {
+			return nil, scan.closePlanIO()
+		}
+		snapshotID = &snap.SnapshotID
+	}
 	result, err := scan.planner.PlanFiles(ctx, ScanPlanningRequest{
 		Identifier:        slices.Clone(scan.identifier),
 		Metadata:          scan.metadata,
 		Schema:            schema,
 		MetadataLocation:  scan.metadataLocation,
 		FileIOProperties:  maps.Clone(scan.scanPlanningIOProps),
-		SnapshotID:        scan.snapshotID,
+		SnapshotID:        snapshotID,
 		SelectedFields:    selectedFields,
 		RowFilter:         scan.rowFilter,
 		MinRowsRequested:  minRowsRequested,
@@ -2109,6 +2120,13 @@ func (scan *Scan) planFilesRemote(ctx context.Context) ([]FileScanTask, error) {
 	targetSize := int64(ReadSplitTargetSizeDefault)
 	if scan.metadata != nil {
 		targetSize = scan.metadata.Properties().GetInt64(ReadSplitTargetSizeKey, targetSize)
+	}
+	if recordPlanningSnapshot && snapshotID != nil && len(result.Tasks) > 0 {
+		id := *snapshotID
+		result.Tasks = slices.Clone(result.Tasks)
+		for i := range result.Tasks {
+			result.Tasks[i].PlanningSnapshotID = &id
+		}
 	}
 	result.Tasks = splitRemoteScanTasks(result.Tasks, targetSize)
 
@@ -2154,6 +2172,40 @@ func (scan *Scan) requiresLastUpdatedSequenceNumber() bool {
 	}
 
 	return false
+}
+
+// checkTaskSequenceNumbers rejects a read that needs
+// _last_updated_sequence_number when a task has a first_row_id but no data
+// sequence number, as tasks from remote planning do. The reader keeps a stored
+// non-null value but cannot fill in a null one, so the column would silently
+// mix real values and nulls. Planning already refuses such scans (see
+// requiresLastUpdatedSequenceNumber); this covers tasks passed to ReadTasks.
+func checkTaskSequenceNumbers(projected *iceberg.Schema, options iceberg.Properties, tasks []FileScanTask) error {
+	// FindFieldByID would index the whole schema for this one lookup.
+	hasSeq := false
+	for _, field := range projected.All() {
+		if field.ID == iceberg.LastUpdatedSequenceNumberFieldID {
+			hasSeq = true
+
+			break
+		}
+	}
+	if !hasSeq || !rowLineageEnabledOption(options) {
+		return nil
+	}
+	for i, task := range tasks {
+		if task.FirstRowID != nil && task.DataSequenceNumber == nil {
+			path := "<nil>"
+			if task.File != nil {
+				path = task.File.FilePath()
+			}
+
+			return fmt.Errorf("%w: cannot populate %s: task %d (%s) has a first_row_id but no data sequence number",
+				ErrInvalidOperation, iceberg.LastUpdatedSequenceNumberColumnName, i, path)
+		}
+	}
+
+	return nil
 }
 
 func (scan *Scan) remoteSelectedFields(schema *iceberg.Schema) []string {
@@ -2284,6 +2336,10 @@ type FileScanTask struct {
 	// DataSequenceNumber is the data sequence number of the file's manifest entry.
 	FirstRowID         *int64
 	DataSequenceNumber *int64
+
+	// PlanningSnapshotID identifies the snapshot used by [Scan.PlanFiles].
+	// Nil indicates unknown provenance. Treat the pointer as read-only.
+	PlanningSnapshotID *int64
 }
 
 // ToArrowRecords returns the arrow schema of the expected records and an interator
@@ -2353,6 +2409,10 @@ func bindReadTasksResiduals(
 // reached; if no such task is processed, the file is not read and its error is not
 // returned. The returned iterator is single-use.
 //
+// When the projection includes _last_updated_sequence_number, every task with a
+// FirstRowID must also carry a DataSequenceNumber; otherwise ReadTasks fails during
+// setup with [ErrInvalidOperation]. Tasks from remote scan planning do not carry one.
+//
 // On success, callers must not modify tasks or its elements until
 // the range over the returned iterator has finished, including an early break.
 // If the iterator is never ranged over, callers must ensure it will not be used
@@ -2370,7 +2430,25 @@ func bindReadTasksResiduals(
 // hold its whole decoded contents while it waits. The bound for a compaction
 // pipeline is stated on [WithCompactionArrowBatchSize].
 func (scan *Scan) ReadTasks(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
-	return scan.readFileTasks(ctx, tasks, nil)
+	if !scan.reuseArrowBuffers {
+		return scan.readFileTasks(ctx, tasks, nil)
+	}
+	backing, canPool := compute.GetAllocator(ctx).(*memory.GoAllocator)
+	if !canPool {
+		return scan.readFileTasks(ctx, tasks, nil)
+	}
+	pool := &arrowBufferPool{backing: backing}
+	schema, records, err := scan.readFileTasks(compute.WithAllocator(ctx, pool), tasks, nil)
+	if err != nil {
+		pool.close()
+
+		return nil, nil, err
+	}
+
+	return schema, func(yield func(arrow.RecordBatch, error) bool) {
+		defer pool.close()
+		records(yield)
+	}, nil
 }
 
 // readFileTasks reads tasks. addedDeletes, when non-nil, is paired with the
@@ -2450,6 +2528,16 @@ func (scan *Scan) readFileTasksWithAddedDeletes(
 	return outSchema, records, nil
 }
 
+// readTasksUnordered is [Scan.ReadTasks] with [WithUnordered]: batches are
+// yielded in the order workers decode them, so read-side memory stays bounded
+// by worker count and arrow batch size rather than file size.
+func (scan *Scan) readTasksUnordered(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
+	unordered := scan.clone()
+	unordered.unordered = true
+
+	return unordered.ReadTasks(ctx, tasks)
+}
+
 // readTasksPerTask is [Scan.ReadTasks] returning one single-use record
 // stream per task, in task order, instead of one stream for all tasks.
 // The streams share the scan's delete files, so each delete file is read
@@ -2515,6 +2603,10 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 
 	dictionaryFieldIDs, err := scan.dictionaryFieldIDs(schema)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := checkTaskSequenceNumbers(schema, scan.options, tasks); err != nil {
 		return nil, nil, nil, err
 	}
 

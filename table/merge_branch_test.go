@@ -605,6 +605,7 @@ func TestMergeBranchConflicts(t *testing.T) {
 		// Expire the LCA snapshot so ancestry cannot prove a complete diff.
 		expireTx := tbl.NewTransaction()
 		require.NoError(t, expireTx.ExpireSnapshots(
+			t.Context(),
 			table.WithExpireSnapshotIDs(lcaID),
 			table.WithPostCommit(false),
 		))
@@ -1293,7 +1294,7 @@ func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
 			return b.RemoveSnapshotRef(branchPlanningRef)
 		})
 		etx := tbl.NewTransaction()
-		require.NoError(t, etx.ExpireSnapshots(table.WithExpireSnapshotIDs(s2ID), table.WithPostCommit(false)))
+		require.NoError(t, etx.ExpireSnapshots(t.Context(), table.WithExpireSnapshotIDs(s2ID), table.WithPostCommit(false)))
 		tbl, err = etx.Commit(t.Context())
 		require.NoError(t, err)
 		require.Nil(t, tbl.SnapshotByID(s2ID))
@@ -1348,7 +1349,7 @@ func TestMergeBranchRejectsRepeatMergeAfterCompactionOrDelete(t *testing.T) {
 			return b.RemoveSnapshotRef("qa")
 		})
 		etx := tbl.NewTransaction()
-		require.NoError(t, etx.ExpireSnapshots(table.WithExpireSnapshotIDs(q1ID), table.WithPostCommit(false)))
+		require.NoError(t, etx.ExpireSnapshots(t.Context(), table.WithExpireSnapshotIDs(q1ID), table.WithPostCommit(false)))
 		tbl, err = etx.Commit(t.Context())
 		require.NoError(t, err)
 

@@ -314,6 +314,7 @@ func newConflictValidationBenchmarkContext(b *testing.B, manifestCount, entryCou
 		SnapshotID:     baseID,
 		SequenceNumber: 1,
 		TimestampMs:    baseMeta.LastUpdatedMillis() + 1,
+		ManifestList:   "mem://conflict-validation-benchmark/base-manifest-list.avro",
 		Summary:        &Summary{Operation: OpAppend},
 	}
 	if err := baseBuilder.AddSnapshot(&baseSnapshot); err != nil {

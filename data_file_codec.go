@@ -214,6 +214,42 @@ func cloneDataFileAvroFields(src *dataFile) *dataFile {
 	}
 }
 
+// dataFileForAppend materializes an external DataFile with no assigned row ID.
+func dataFileForAppend(src DataFile, spec PartitionSpec, fields dataFileFieldMaps) (*dataFile, error) {
+	b, err := NewDataFileBuilder(spec, src.ContentType(), src.FilePath(), src.FileFormat(),
+		src.Partition(), fields.idToType, fields.idToFixedSize, src.Count(), src.FileSizeBytes())
+	if err != nil {
+		return nil, err
+	}
+
+	b.ColumnSizes(src.ColumnSizes()).ValueCounts(src.ValueCounts()).
+		NullValueCounts(src.NullValueCounts()).NaNValueCounts(src.NaNValueCounts()).
+		LowerBoundValues(src.LowerBoundValues()).UpperBoundValues(src.UpperBoundValues())
+	if v := src.KeyMetadata(); v != nil {
+		b.KeyMetadata(v)
+	}
+	if v := src.SplitOffsets(); v != nil {
+		b.SplitOffsets(v)
+	}
+	if v := src.EqualityFieldIDs(); v != nil {
+		b.EqualityFieldIDs(v)
+	}
+	if v := src.SortOrderID(); v != nil {
+		b.SortOrderID(*v)
+	}
+	if v := src.ReferencedDataFile(); v != nil {
+		b.ReferencedDataFile(*v)
+	}
+	if v := src.ContentOffset(); v != nil {
+		b.ContentOffset(*v)
+	}
+	if v := src.ContentSizeInBytes(); v != nil {
+		b.ContentSizeInBytes(*v)
+	}
+
+	return b.d, nil
+}
+
 // avroEncodePartitionData converts an id-keyed partition tuple (carrying
 // iceberg-typed values like Date or Decimal) into the name-keyed
 // avro-friendly map the manifest-entry schema expects. Idempotent:
@@ -329,9 +365,7 @@ func partitionSchemaFingerprint(spec PartitionSpec, schema *Schema) (string, err
 	var key strings.Builder
 	for _, field := range spec.fields {
 		sourceType := Type(UnknownType{})
-		// ResultType only inspects the source type here; borrow it to avoid
-		// cloning nested source types on every schema-cache hit.
-		if sourceField, ok := schema.FindFieldByIDRef(field.FirstSourceID(), internal.SchemaRef{}); ok {
+		if sourceField, ok := schema.FindFieldByID(field.FirstSourceID()); ok {
 			sourceType = sourceField.Type
 		}
 		resultType := field.Transform.ResultType(sourceType)

@@ -26,8 +26,9 @@ import (
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // These are the various update actions defined in the iceberg spec
@@ -695,6 +696,37 @@ func (u *removeSnapshotsUpdate) Apply(builder *MetadataBuilder) error {
 
 func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table, postTable *Table) error {
 	return deleteExpiredFiles(ctx, preTable, postTable, u)
+}
+
+const expireFilesConcurrency = 8
+
+func runBounded(ctx context.Context, limit, n int, fn func(context.Context, int) error) error {
+	if n == 0 {
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(min(limit, n))
+	for i := range n {
+		if gctx.Err() != nil {
+			break
+		}
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
+			return fn(gctx, i)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+
+	return ctx.Err()
 }
 
 // Removals can share files. Collect all candidates before deleting any files.

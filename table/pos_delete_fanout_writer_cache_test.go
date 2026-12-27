@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newPosDeleteWriterCacheFixture(t *testing.T, path string) (*positionDeletePartitionedFanoutWriter, rollingWriterKey) {
+func newPosDeleteWriterCacheFixture(t *testing.T, path string) (*positionDeletePartitionedFanoutWriter, string) {
 	t.Helper()
 	meta, err := newPositionDeletePartitionedMetadata(t, 2).Build()
 	require.NoError(t, err)
@@ -33,9 +33,8 @@ func newPosDeleteWriterCacheFixture(t *testing.T, path string) (*positionDeleteP
 	pCtx := partitionContext{partitionData: map[int]any{iceberg.PartitionDataIDStart: 1}, specID: 0}
 	factory := &writerFactory{}
 	p := newPositionDeletePartitionedFanoutWriter(meta, map[string]partitionContext{path: pCtx}, nil, factory)
-	partitionPath, err := p.partitionPath(pCtx)
+	key, err := canonicalPartitionKey(0, pCtx.partitionData)
 	require.NoError(t, err)
-	key := rollingWriterKey{0, partitionPath}
 	factory.writers.Store(key, &RollingDataWriter{key: key, factory: factory})
 
 	return p, key

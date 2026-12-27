@@ -84,7 +84,7 @@ type coalescingReader struct {
 }
 
 func newCoalescingReader(ctx context.Context, f iceio.File) iceio.File {
-	if !TablePropertiesFromContext(ctx).GetBool(ParquetCoalesceReadsKey, ParquetCoalesceReadsDefault) {
+	if !parquetReadConfigFromContext(ctx).CoalesceReads {
 		return f
 	}
 	info, err := f.Stat()
