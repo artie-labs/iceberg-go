@@ -31,7 +31,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/artie-labs/iceberg-go"
-	iceinternal "github.com/artie-labs/iceberg-go/internal"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/artie-labs/iceberg-go/table/internal/substrait"
 	"github.com/substrait-io/substrait-go/v8/expr"
@@ -244,7 +243,7 @@ func physicalSchemaKey(fileSchema *iceberg.Schema) (key string, err error) {
 	// The key includes field names, IDs, requiredness, and type details. Schema
 	// IDs, docs, and defaults do not affect filter translation or compilation.
 	var builder strings.Builder
-	for _, field := range fileSchema.FieldsRef(iceinternal.SchemaRef{}) {
+	for _, field := range fileSchema.All() {
 		writePhysicalFieldKey(&builder, field)
 	}
 
@@ -267,20 +266,14 @@ func writePhysicalTypeKey(builder *strings.Builder, typ iceberg.Type) {
 	// Type tags are internal to the cache key. Parameterized types append their
 	// parameters so equal physical layouts still produce equal keys.
 	switch t := typ.(type) {
-	case *iceberg.StructType:
-		if t == nil {
-			panic(physicalSchemaKeyPanic("nil struct type"))
-		}
+	case iceberg.StructType:
 		builder.WriteByte('s')
 		builder.WriteByte('{')
 		for i := range t.NumFields() {
 			writePhysicalFieldKey(builder, t.Field(i))
 		}
 		builder.WriteByte('}')
-	case *iceberg.ListType:
-		if t == nil {
-			panic(physicalSchemaKeyPanic("nil list type"))
-		}
+	case iceberg.ListType:
 		builder.WriteByte('l')
 		writePhysicalInt(builder, t.ElementID())
 		if t.ElementRequired() {
@@ -289,10 +282,7 @@ func writePhysicalTypeKey(builder *strings.Builder, typ iceberg.Type) {
 			builder.WriteByte('0')
 		}
 		writePhysicalTypeKey(builder, t.Element())
-	case *iceberg.MapType:
-		if t == nil {
-			panic(physicalSchemaKeyPanic("nil map type"))
-		}
+	case iceberg.MapType:
 		builder.WriteByte('m')
 		writePhysicalInt(builder, t.KeyID())
 		writePhysicalTypeKey(builder, t.KeyType())

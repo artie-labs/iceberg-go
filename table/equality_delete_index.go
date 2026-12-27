@@ -26,7 +26,6 @@ import (
 	"sort"
 
 	"github.com/artie-labs/iceberg-go"
-	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/uuid"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 )
@@ -387,7 +386,7 @@ func newEqualityDeleteIndexEntry(
 		field := &indexed.fields[i]
 		field.fieldID = fieldID
 
-		schemaField, ok := schema.FindFieldByIDRef(fieldID, iceberginternal.SchemaRef{})
+		schemaField, ok := schema.FindFieldByID(fieldID)
 		if !ok {
 			// A field can be absent from the current schema after it was
 			// dropped. Without its type, the bounds cannot be decoded safely.
