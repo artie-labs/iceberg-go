@@ -3753,14 +3753,14 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 				return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 					defer r.Release()
 
-					return ToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties})
+					return projectToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties}, nil, partitionConstants)
 				}
 			}
 			pipeline = append(pipeline, convert(eqSchema, enrichedIcebergSchema), eqFn, convert(enrichedIcebergSchema, eqSchema))
 		}
 	}
 	if as.deleteMatcher != nil {
-		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))
+		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, partitionConstants, as.useLargeTypes))
 	}
 	pipeline = append(pipeline, appendFilePathColumn(cmp.Or(as.filePathAllocator, compute.GetAllocator(ctx)), task.Value.File.FilePath()), func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
@@ -3774,12 +3774,13 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 }
 
 // matchDeleteRows keeps the rows matcher selects. The matcher sees them in the table's schema, as tableSchema projects
-// it, not in the data file's: names, promoted types and columns the file lacks (as nulls) all follow the table.
-func matchDeleteRows(ctx context.Context, matcher *deleteRowMatcher, tableSchema, fileSchema *iceberg.Schema, useLargeTypes bool) recProcessFn {
+// it, not in the data file's: names, promoted types and columns the file lacks (as their identity partition value,
+// else their default or null) all follow the table.
+func matchDeleteRows(ctx context.Context, matcher *deleteRowMatcher, tableSchema, fileSchema *iceberg.Schema, partitionConstants map[int]any, useLargeTypes bool) recProcessFn {
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
-		asTable, err := ToRequestedSchema(ctx, tableSchema, fileSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: useLargeTypes})
+		asTable, err := projectToRequestedSchema(ctx, tableSchema, fileSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: useLargeTypes}, nil, partitionConstants)
 		if err != nil {
 			return nil, err
 		}
