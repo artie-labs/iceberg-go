@@ -4558,7 +4558,13 @@ func (p *pruneParquetSchema) projectMap(m *arrow.MapType, valResult arrow.DataTy
 		return m
 	}
 
-	return arrow.MapOf(m.KeyType(), valResult)
+	// Keep the key and value field IDs: without them, a file with IDs is read as if it had no such map.
+	item := m.ItemField()
+	item.Type = valResult
+	result := arrow.MapOfFields(m.KeyField(), item)
+	result.KeysSorted = m.KeysSorted
+
+	return result
 }
 
 type id2ParquetPath struct {
