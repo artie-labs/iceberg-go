@@ -1360,9 +1360,10 @@ type recordingOpenIO struct {
 func (r *recordingOpenIO) Open(ctx context.Context, name string) (iceio.File, error) {
 	r.mu.Lock()
 	r.paths = append(r.paths, name)
+	fs := r.IO
 	r.mu.Unlock()
 
-	return r.IO.Open(ctx, name)
+	return fs.Open(ctx, name)
 }
 
 func (r *recordingOpenIO) opened() []string {
@@ -1385,7 +1386,9 @@ func wrapChangelogOpens(t *testing.T, tbl *Table) *recordingOpenIO {
 		if err != nil {
 			return nil, err
 		}
+		recorder.mu.Lock()
 		recorder.IO = fs
+		recorder.mu.Unlock()
 
 		return recorder, nil
 	}

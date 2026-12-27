@@ -254,6 +254,8 @@ func TestWriteStatisticsCommitFailureCleanup(t *testing.T) {
 		// After an unknown-state failure the catalog may have accepted the
 		// commit, so the file must be kept.
 		{name: "unknown state", commitErr: errors.New("500 internal server error"), wantFiles: 1},
+		// A throttled commit may have landed too.
+		{name: "throttled", commitErr: table.ErrCommitThrottled, wantFiles: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

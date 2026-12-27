@@ -296,6 +296,44 @@ func TestCopyOnWriteDeleteDropsFileByPrefixBounds(t *testing.T) {
 	}
 }
 
+// A delete that fails on one file must not leave behind the files it already
+// rewrote. Each file fails in turn, because the order of the files isn't fixed.
+func TestCopyOnWriteDeleteRemovesRewrittenFilesOnFailure(t *testing.T) {
+	for i, name := range []string{"first file missing", "second file missing"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl := newCopyOnWriteNullRowsTable(t, "2")
+			arrowSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+			require.NoError(t, err)
+			data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+				`[{"id":5,"age":30,"name":"e"},{"id":6,"age":50,"name":"f"}]`,
+			})
+			require.NoError(t, err)
+			defer data.Release()
+			rdr := array.NewTableReader(data, -1)
+			defer rdr.Release()
+			tbl, err = tbl.Append(ctx, rdr, nil)
+			require.NoError(t, err)
+
+			paths := dataFilePaths(t, tbl)
+			require.Len(t, paths, 2)
+			missing := strings.TrimPrefix(paths[i], "file://")
+			require.NoError(t, os.Remove(missing))
+			files := filepath.Join(filepath.Dir(missing), "*.parquet")
+			before, err := filepath.Glob(files)
+			require.NoError(t, err)
+			require.Len(t, before, 1)
+
+			err = tbl.NewTransaction().Delete(ctx, iceberg.EqualTo(iceberg.Reference("age"), int64(30)), nil)
+			require.ErrorIs(t, err, os.ErrNotExist)
+
+			after, err := filepath.Glob(files)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+}
+
 func dataFilePaths(t *testing.T, tbl *table.Table) []string {
 	t.Helper()
 

@@ -124,7 +124,7 @@ func (k sortKeyColumn) chain(rec arrow.RecordBatch) []arrow.Array {
 // leaf returns the sort source of k in rec, and reports whether its value
 // at row is null. A null enclosing struct makes the value null, whatever
 // the child array holds at that row, and returns a nil array.
-func (k sortKeyColumn) leaf(rec arrow.RecordBatch, row int) (arrow.Array, bool) {
+func (k *sortKeyColumn) leaf(rec arrow.RecordBatch, row int) (arrow.Array, bool) {
 	col := rec.Column(k.path[0])
 	for _, idx := range k.path[1:] {
 		if col.IsNull(row) {
@@ -199,9 +199,15 @@ func compareNulls(xNull, yNull, nullsFirst bool) (int, bool) {
 }
 
 func (c rowComparator) compare(a arrow.RecordBatch, i int, b arrow.RecordBatch, j int) int {
-	for _, k := range c {
-		x, xNull := k.leaf(a, i)
-		y, yNull := k.leaf(b, j)
+	for n := range c {
+		k := &c[n]
+		// This runs per row of a merge, so top-level columns skip the path walk.
+		x, y := a.Column(k.path[0]), b.Column(k.path[0])
+		xNull, yNull := x.IsNull(i), y.IsNull(j)
+		if len(k.path) > 1 {
+			x, xNull = k.leaf(a, i)
+			y, yNull = k.leaf(b, j)
+		}
 		r, isNull := compareNulls(xNull, yNull, k.nullsFirst)
 		if !isNull {
 			r = k.values.compare(x, i, y, j)

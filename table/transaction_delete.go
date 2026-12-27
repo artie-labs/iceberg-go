@@ -37,6 +37,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
+	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/uuid"
@@ -369,8 +370,7 @@ type deleteRowMatcher struct {
 // WithDeleteRowMatcher deletes only the rows that match the filter and that match also selects; columns are the
 // columns match reads. The filter must then match a superset of the rows to delete; it still prunes files and row
 // groups. Use it when the exact rows are cheap to test in Go but expensive as an expression, such as many composite
-// keys: an OR of one conjunction per key is evaluated against every row. Only merge-on-read deletes support it; a
-// copy-on-write Delete returns an error.
+// keys: an OR of one conjunction per key is evaluated against every row.
 func WithDeleteRowMatcher(columns []string, match DeleteRowMatcher) DeleteOption {
 	return func(op *deleteOperation) {
 		op.rowMatcher = &deleteRowMatcher{columns: columns, match: match}
@@ -1057,6 +1057,11 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 	}
 
 	var writtenPaths []string
+	fail := func(err error) ([]iceberg.DataFile, error) {
+		_, removeErr := removeStagedPaths(context.WithoutCancel(ctx), wfs, writtenPaths)
+
+		return nil, errors.Join(err, removeErr)
+	}
 	var removedFiles []iceberg.DataFile
 	// The classifier only knows the filter might match from the file's metrics.
 	// A row matcher rewrite detects an unchanged file itself (skipIfUnchanged).
@@ -1070,14 +1075,16 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 	for _, entry := range entries {
 		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 
+		// The drop check and the rewrite share one read of the file's footer.
+		fileCtx := tblutils.WithParquetMetadataCache(ctx)
 		// Rewriting a file that would lose no row would copy it unchanged.
 		if dropCheck != nil {
-			drops, err := dropCheck.dropsRows(ctx, task)
+			drops, err := dropCheck.dropsRows(fileCtx, task)
 			if err != nil {
-				return nil, fmt.Errorf("failed to check file %s for matching rows: %w", task.File.FilePath(), err)
+				return fail(fmt.Errorf("failed to check file %s for matching rows: %w", task.File.FilePath(), err))
 			}
 			if !drops {
 				continue
@@ -1098,11 +1105,9 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 			commitUUID:      rewriteUUID,
 			concurrency:     concurrency,
 		}
-		rewrittenFiles, rewrote, err := t.rewriteSingleFile(ctx, args)
+		rewrittenFiles, rewrote, err := t.rewriteSingleFile(fileCtx, args)
 		if err != nil {
-			_, removeErr := removeStagedPaths(context.WithoutCancel(ctx), wfs, writtenPaths)
-
-			return nil, errors.Join(fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err), removeErr)
+			return fail(fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err))
 		}
 		if !rewrote {
 			continue
@@ -1120,6 +1125,9 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 
 	return removedFiles, nil
 }
+
+// dropCheckBatchSize is small because a check stops at the first dropped row.
+const dropCheckBatchSize = 8192
 
 // rewriteDropCheck tells whether rewriting a file would drop any of its rows.
 // It evaluates the filter the way [Transaction.rewriteSingleFile] does for that file, so both agree on the rows that go.
@@ -1245,6 +1253,10 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 		return true, nil
 	}
 
+	if proven, err := c.statsProveDrop(ctx, task); err != nil || proven {
+		return proven, err
+	}
+
 	if preservesRowLineage(c.formatVersion, task.File) {
 		return c.postFilterDropsRows(ctx, task)
 	}
@@ -1256,6 +1268,7 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 		projectedSchema: c.dropProjection,
 		boundRowFilter:  c.dropFilter,
 		caseSensitive:   c.caseSensitive,
+		arrowBatchSize:  dropCheckBatchSize,
 		rowLimit:        1,
 		concurrency:     c.concurrency,
 	}
@@ -1278,6 +1291,57 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 	return false, nil
 }
 
+// statsProveDrop reports whether the statistics in the footer prove that the rewrite drops every row of some row group.
+// Then no data has to be read. If the proof were wrong, the rewrite would only copy a file that it could have kept.
+func (c *rewriteDropCheck) statsProveDrop(ctx context.Context, task FileScanTask) (proven bool, err error) {
+	// Deletes may already have removed the rows that the statistics describe.
+	if task.File.FileFormat() != iceberg.ParquetFile ||
+		len(task.DeleteFiles)+len(task.EqualityDeleteFiles)+len(task.DeletionVectorFiles) > 0 {
+		return false, nil
+	}
+
+	scanner := &arrowScan{
+		metadata:        c.builtMeta,
+		fs:              c.fs,
+		scanSchema:      c.schema,
+		projectedSchema: c.dropProjection,
+		boundRowFilter:  c.dropFilter,
+		caseSensitive:   c.caseSensitive,
+	}
+	invariants, err := scanner.scanInvariants(c.builtMeta.Properties())
+	if err != nil {
+		return false, err
+	}
+	fileSchema, _, rdr, err := scanner.prepareToRead(ctx, task.File, invariants, nil)
+	if err != nil {
+		return false, err
+	}
+	defer iceberginternal.CheckedClose(rdr, &err)
+	filters, err := scanner.foldTaskFilters(task.File, fileSchema, c.dropFilter)
+	if err != nil {
+		return false, err
+	}
+	plan, planErr := compileFileFilterPlan(fileSchema, filters.rowFilter, c.caseSensitive, true, false)
+	parquetReader, ok := rdr.(interface{ ParquetReader() *file.Reader })
+	if planErr != nil || !ok || plan.strictFilter == nil {
+		// The filter may not compile against the file's own types, but the row check can still work,
+		// because it first converts the rows to the table's types.
+		return false, nil
+	}
+
+	checker := tblutils.NewRowGroupChecker(&tblutils.ParquetRowGroupTester{
+		AllMatch:         newParquetRowGroupStrictEvaluator(plan.strictFilter),
+		AllMatchFieldIDs: plan.strictFieldIDs,
+	}, parquetReader.ParquetReader(), nil)
+	for rg := range parquetReader.ParquetReader().NumRowGroups() {
+		if checker.AllMatch(rg) {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // postFilterDropsRows reads the filter columns projected to the table schema, as a rewrite that preserves row lineage does,
 // so type promotion and initial defaults apply before the survivor filter.
 // It skips every row group whose statistics show that none of its rows would be dropped,
@@ -1291,6 +1355,7 @@ func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileSca
 		boundRowFilter:  iceberg.AlwaysTrue{},
 		rowGroupFilter:  c.dropFilter,
 		caseSensitive:   c.caseSensitive,
+		arrowBatchSize:  dropCheckBatchSize,
 		rowLimit:        -1,
 		concurrency:     c.concurrency,
 	}

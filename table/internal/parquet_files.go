@@ -2674,9 +2674,9 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 	return true, nil
 }
 
-// allMatch reports whether rg's statistics prove that every row matches the
+// AllMatch reports whether rg's statistics prove that every row matches the
 // record filter. It is false when a filter column has no field ID in the file.
-func (c *RowGroupChecker) allMatch(rg int, rgMeta *metadata.RowGroupMetaData) bool {
+func (c *RowGroupChecker) AllMatch(rg int) bool {
 	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
 		return false
 	}
@@ -2959,7 +2959,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 					RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
 			}
 			if proven != nil {
-				proven[rg] = checker.allMatch(rg, rgMeta)
+				proven[rg] = checker.AllMatch(rg)
 			}
 		}
 
@@ -3225,16 +3225,26 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 	return kept, ranges, nil
 }
 
+// rowFilterReader reads the columns of rf in row group rg, with timestamps in
+// the units rf compares.
+func rowFilterReader(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (array.RecordReader, error) {
+	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	if err != nil {
+		return nil, err
+	}
+	if norm, ok := normalizeParquetTimestampSchema(rr.Schema()); ok {
+		return newParquetTimestampRecordReader(rr, norm, compute.GetAllocator(ctx)), nil
+	}
+
+	return rr, nil
+}
+
 // rowGroupMatches reports whether any row of group rg matches rf, and whether
 // the first batch with a match matched in over half its rows.
 func rowGroupMatches(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (match, dense bool, err error) {
-	var rr array.RecordReader
-	rr, err = fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	rr, err := rowFilterReader(ctx, fr, rf, rg)
 	if err != nil {
 		return false, false, err
-	}
-	if norm, ok := normalizeParquetTimestampSchema(rr.Schema()); ok {
-		rr = newParquetTimestampRecordReader(rr, norm, compute.GetAllocator(ctx))
 	}
 	defer rr.Release()
 
@@ -3854,19 +3864,27 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	}()
 
 	src := newCoalescingReader(ctx, pf)
+	// The manifest's file size may be wrong; reopen uses the store's size.
+	reopened := false
+	reopen := func() error {
+		_ = pf.Close()
+		if pf, err = pfs.fs.Open(ctx, pfs.file.FilePath()); err != nil {
+			pf = nil
+
+			return err
+		}
+		src, reopened = newCoalescingReader(ctx, pf), true
+
+		return nil
+	}
 	parse := func() (*file.Reader, error) {
 		rdr, err := file.NewParquetReader(src, file.WithReadProps(readProps))
 		if err == nil || !sized || ctx.Err() != nil {
 			return rdr, err
 		}
-		// The manifest's file size may be wrong; retry with the store's size.
-		_ = pf.Close()
-		if pf, err = pfs.fs.Open(ctx, pfs.file.FilePath()); err != nil {
-			pf = nil
-
+		if err := reopen(); err != nil {
 			return nil, err
 		}
-		src = newCoalescingReader(ctx, pf)
 
 		return file.NewParquetReader(src, file.WithReadProps(readProps))
 	}
@@ -3885,6 +3903,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 			if entry.err == nil {
 				entry.fileMetadata = parsed.MetaData()
 				entry.rowGroupInfos = parquetRowGroupInfos(parsed)
+				entry.wrongSize = reopened
 			}
 		})
 		if entry.err != nil {
@@ -3895,6 +3914,11 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		if parsed != nil {
 			rdr = parsed
 		} else {
+			if entry.wrongSize {
+				if err = reopen(); err != nil {
+					return nil, err
+				}
+			}
 			rdr, err = file.NewParquetReader(src,
 				file.WithMetadata(entry.fileMetadata), file.WithReadProps(readProps))
 			if err != nil {
@@ -4116,6 +4140,12 @@ func absentWithoutID(f arrow.Field) bool {
 // every field that is absent because of a missing ID, at any depth. A list or
 // map is removed as a whole when its element, key or value is.
 func DropFieldsWithoutIDs(sc *arrow.Schema) *arrow.Schema {
+	fields := sc.Fields()
+	if !slices.ContainsFunc(fields, func(f arrow.Field) bool {
+		return arrow.IsNested(f.Type.ID()) || absentWithoutID(f)
+	}) {
+		return sc
+	}
 	md := sc.Metadata()
 
 	return arrow.NewSchema(keepFieldsWithIDs(sc.Fields()), &md)

@@ -34,14 +34,15 @@ import (
 )
 
 // writeAllMatchParquet writes rows in row groups of four.
-func writeAllMatchParquet(t *testing.T, arrowSchema *arrow.Schema, rows string) iceberg.DataFile {
+func writeAllMatchParquet(t *testing.T, arrowSchema *arrow.Schema, rows string, opts ...parquet.WriterProperty) iceberg.DataFile {
 	rec := mustLoadRecordBatchFromJSON(arrowSchema, rows)
 	defer rec.Release()
 	tbl := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
 	defer tbl.Release()
 
 	var buf bytes.Buffer
-	props := parquet.NewWriterProperties(parquet.WithStats(true), parquet.WithMaxRowGroupLength(4))
+	opts = append([]parquet.WriterProperty{parquet.WithStats(true), parquet.WithMaxRowGroupLength(4)}, opts...)
+	props := parquet.NewWriterProperties(opts...)
 	require.NoError(t, pqarrow.WriteTable(tbl, &buf, 4, props, pqarrow.DefaultWriterProps()))
 
 	path := filepath.Join(t.TempDir(), "data.parquet")
@@ -53,7 +54,7 @@ func writeAllMatchParquet(t *testing.T, arrowSchema *arrow.Schema, rows string) 
 	return builder.Build()
 }
 
-func scanAllMatch(t *testing.T, schema *iceberg.Schema, filter iceberg.UnboundPredicate, batchSize int, task FileScanTask) ([]int64, error) {
+func scanAllMatch(t *testing.T, schema *iceberg.Schema, filter iceberg.BooleanExpression, batchSize int, task FileScanTask) ([]int64, error) {
 	metadata, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, t.TempDir(), nil)
 	require.NoError(t, err)
 	bound, err := iceberg.BindExpr(schema, filter, true)
@@ -116,6 +117,47 @@ func TestScanSkipsFilterOnlyForProvenRowGroups(t *testing.T) {
 			ids, err := scanAllMatch(t, schema, filter, batchSize, task)
 			require.NoError(t, err)
 			require.Equal(t, []int64{0, 2, 4, 6, 7, 9, 10, 11}, ids)
+		})
+	}
+}
+
+// Statistics may only save work: a scan returns the same rows without them,
+// whatever the filter and wherever the nulls and NaNs are.
+func TestScanFilterSameRowsWithoutStatistics(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "s", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "f", Type: iceberg.PrimitiveTypes.Float64},
+	)
+	arrowSchema, err := SchemaToArrowSchema(schema, nil, true, false)
+	require.NoError(t, err)
+	// After the first group, one group has nulls beside values, one has none,
+	// one has only nulls and one has a NaN.
+	const rows = `[
+		{"id": 0, "s": "a", "f": 1}, {"id": 1, "s": "b", "f": 2}, {"id": 2, "s": "b", "f": 3}, {"id": 3, "s": null, "f": null},
+		{"id": 4, "s": "b", "f": 5}, {"id": 5, "s": null, "f": null}, {"id": 6, "s": "c", "f": 6}, {"id": 7, "s": "c", "f": 7},
+		{"id": 8, "s": "b", "f": 5}, {"id": 9, "s": "b", "f": 5}, {"id": 10, "s": "b", "f": 5}, {"id": 11, "s": "b", "f": 5},
+		{"id": 12, "s": null, "f": null}, {"id": 13, "s": null, "f": null}, {"id": 14, "s": null, "f": null}, {"id": 15, "s": null, "f": null},
+		{"id": 16, "s": "d", "f": 8}, {"id": 17, "s": "d", "f": "NaN"}, {"id": 18, "s": "da", "f": 9}, {"id": 19, "s": "db", "f": 9}
+	]`
+	withStats := writeAllMatchParquet(t, arrowSchema, rows)
+	without := writeAllMatchParquet(t, arrowSchema, rows, parquet.WithStats(false), parquet.WithDictionaryDefault(false))
+
+	s, f := iceberg.Reference("s"), iceberg.Reference("f")
+	for _, filter := range []iceberg.BooleanExpression{
+		iceberg.IsNull(s), iceberg.NotNull(s), iceberg.IsNaN(f), iceberg.NotNaN(f),
+		iceberg.EqualTo(s, "b"), iceberg.NotEqualTo(s, "a"), iceberg.EqualTo(f, 5.0), iceberg.NotEqualTo(f, 1.0),
+		iceberg.LessThan(f, 100.0), iceberg.LessThanEqual(f, 5.0), iceberg.GreaterThan(f, 0.0), iceberg.GreaterThanEqual(f, 5.0),
+		iceberg.StartsWith(s, "b"), iceberg.StartsWith(s, "d"), iceberg.NotStartsWith(s, "a"), iceberg.NotStartsWith(s, "x"),
+		iceberg.IsIn(s, "b", "c"), iceberg.NotIn(s, "a", "x"),
+		iceberg.IsIn(f, 5.0, 6.0), iceberg.NotIn(f, 1.0, 100.0),
+	} {
+		t.Run(filter.String(), func(t *testing.T) {
+			want, err := scanAllMatch(t, schema, filter, 2, FileScanTask{File: without})
+			require.NoError(t, err)
+			got, err := scanAllMatch(t, schema, filter, 2, FileScanTask{File: withStats})
+			require.NoError(t, err)
+			require.Equal(t, want, got)
 		})
 	}
 }
