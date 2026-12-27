@@ -323,6 +323,28 @@ func TestFilterOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
 	}
 }
 
+func TestDeleteRowMatcherSeesPartitionColumnMissingFromDataFile(t *testing.T) {
+	westOnly := func(_ context.Context, batch arrow.RecordBatch) (*array.Boolean, error) {
+		regions := batch.Column(batch.Schema().FieldIndices("region")[0]).(*array.String)
+		bldr := array.NewBooleanBuilder(memory.DefaultAllocator)
+		defer bldr.Release()
+		for i := range regions.Len() {
+			bldr.Append(regions.Value(i) == "west")
+		}
+
+		return bldr.NewBooleanArray(), nil
+	}
+	for _, mode := range []string{WriteModeCopyOnWrite, WriteModeMergeOnRead} {
+		t.Run(mode, func(t *testing.T) {
+			tbl := regionTestTable(t, iceberg.Properties{WriteDeleteModeKey: mode})
+			tbl, err := tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil,
+				WithDeleteRowMatcher([]string{"id", "region"}, westOnly))
+			require.NoError(t, err)
+			require.Equal(t, []string{"1:east", "2:east", "3:west"}, scanIDAndColumn(t, tbl))
+		})
+	}
+}
+
 // Delete evaluates its filter per file: copy-on-write keeps the rows that do
 // not match, and merge-on-read writes position deletes for the rows that do.
 func TestDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {

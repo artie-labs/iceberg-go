@@ -2181,10 +2181,12 @@ func (scan *Scan) requiresLastUpdatedSequenceNumber() bool {
 // mix real values and nulls. Planning already refuses such scans (see
 // requiresLastUpdatedSequenceNumber); this covers tasks passed to ReadTasks.
 func checkTaskSequenceNumbers(projected *iceberg.Schema, options iceberg.Properties, tasks []FileScanTask) error {
-	if !rowLineageEnabledOption(options) {
-		return nil
+	// FindFieldByID would index the whole schema for this one lookup.
+	hasSeq := false
+	for _, field := range projected.All() {
+		hasSeq = hasSeq || field.ID == iceberg.LastUpdatedSequenceNumberFieldID
 	}
-	if _, ok := projected.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID); !ok {
+	if !hasSeq || !rowLineageEnabledOption(options) {
 		return nil
 	}
 	for i, task := range tasks {

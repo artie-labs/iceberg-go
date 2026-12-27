@@ -1762,6 +1762,16 @@ func (as *arrowScan) projectedFieldIDs(rowFilter iceberg.BooleanExpression, equa
 	return idset, nil
 }
 
+func hasNestedField(sc *iceberg.Schema) bool {
+	for _, field := range sc.All() {
+		if _, ok := field.Type.(iceberg.NestedType); ok {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowScanInvariants, error) {
 	// Filter columns are added per task below. A local task may have a
 	// partition-elided residual that no longer references the original filter
@@ -1775,14 +1785,16 @@ func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowS
 		return nil, err
 	}
 
-	fields, err := as.projectedSchema.FlatFields()
-	if err != nil {
-		return nil, err
-	}
 	var structIDs []int
-	for field := range fields {
-		if _, ok := field.Type.(iceberg.StructType); ok {
-			structIDs = append(structIDs, field.ID)
+	if hasNestedField(as.projectedSchema) {
+		fields, err := as.projectedSchema.FlatFields()
+		if err != nil {
+			return nil, err
+		}
+		for field := range fields {
+			if _, ok := field.Type.(iceberg.StructType); ok {
+				structIDs = append(structIDs, field.ID)
+			}
 		}
 	}
 
@@ -3817,6 +3829,9 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		if hasRowID || hasSeq {
 			logicalDefaultSchema = iceberg.SchemaWithRowLineageColumns(logicalDefaultSchema, hasRowID, hasSeq)
 		}
+		if wantFilePath || wantRowPos {
+			logicalDefaultSchema = iceberg.SchemaWithRowPositionColumns(logicalDefaultSchema, wantFilePath, wantRowPos)
+		}
 		logicalDefaultConstants, err = convertPartitionConstants(logicalDefaultSchema, filters.partitionConstants)
 		if err != nil {
 			return err
@@ -4106,7 +4121,11 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		}
 	}
 	if as.deleteMatcher != nil {
-		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, as.useLargeTypes))
+		constants, err := convertPartitionConstants(as.projectedSchema, filters.partitionConstants)
+		if err != nil {
+			return err
+		}
+		pipeline = append(pipeline, matchDeleteRows(ctx, as.deleteMatcher, as.projectedSchema, enrichedIcebergSchema, constants, as.useLargeTypes))
 	}
 	stampedIcebergSchema := iceberg.NewSchema(iceSchema.ID+1, append(enrichedIcebergSchema.Fields(), pathField)...)
 	pipeline = append(pipeline, appendFilePathColumn(cmp.Or(as.filePathAllocator, compute.GetAllocator(ctx)), task.Value.File.FilePath()), func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
@@ -4121,12 +4140,12 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 }
 
 // matchDeleteRows keeps the rows matcher selects. The matcher sees them in the table's schema, as tableSchema projects
-// it, not in the data file's: names, promoted types and columns the file lacks (as nulls) all follow the table.
-func matchDeleteRows(ctx context.Context, matcher *deleteRowMatcher, tableSchema, fileSchema *iceberg.Schema, useLargeTypes bool) recProcessFn {
+// it, not in the data file's: names, promoted types and columns the file lacks (as their identity partition value, else their default or null) all follow the table.
+func matchDeleteRows(ctx context.Context, matcher *deleteRowMatcher, tableSchema, fileSchema *iceberg.Schema, partitionConstants map[int]any, useLargeTypes bool) recProcessFn {
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
-		asTable, err := ToRequestedSchema(ctx, tableSchema, fileSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: useLargeTypes})
+		asTable, err := projectToRequestedSchema(ctx, tableSchema, fileSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: useLargeTypes}, nil, partitionConstants)
 		if err != nil {
 			return nil, err
 		}
@@ -4484,9 +4503,10 @@ func (as *arrowScan) limitedBatchConfig(cfg tblutils.ParquetReadConfig, tasks []
 	if size >= cfg.BatchSize {
 		return nil
 	}
-	cfg.BatchSize = size
+	limited := cfg // so that cfg stays off the heap in the common case above
+	limited.BatchSize = size
 
-	return &cfg
+	return &limited
 }
 
 func isAlwaysTrueFilter(filter iceberg.BooleanExpression) bool {

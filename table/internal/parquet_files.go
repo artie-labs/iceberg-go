@@ -3237,16 +3237,26 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 	return kept, ranges, nil
 }
 
+// rowFilterReader reads the columns of rf in row group rg, with timestamps in
+// the units rf compares.
+func rowFilterReader(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (array.RecordReader, error) {
+	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	if err != nil {
+		return nil, err
+	}
+	if norm, ok := normalizeParquetTimestampSchema(rr.Schema()); ok {
+		return newParquetTimestampRecordReader(rr, norm, compute.GetAllocator(ctx)), nil
+	}
+
+	return rr, nil
+}
+
 // rowGroupMatches reports whether any row of group rg matches rf, and whether
 // the first batch with a match matched in over half its rows.
 func rowGroupMatches(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (match, dense bool, err error) {
-	var rr array.RecordReader
-	rr, err = fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	rr, err := rowFilterReader(ctx, fr, rf, rg)
 	if err != nil {
 		return false, false, err
-	}
-	if norm, ok := normalizeParquetTimestampSchema(rr.Schema()); ok {
-		rr = newParquetTimestampRecordReader(rr, norm, compute.GetAllocator(ctx))
 	}
 	defer rr.Release()
 
@@ -4174,9 +4184,15 @@ func absentResolvedField(f arrow.Field, mapping *iceberg.MappedField, byName boo
 // every field that is absent because of a missing ID, at any depth. A list or
 // map is removed as a whole when its element, key or value is.
 func DropFieldsWithoutIDs(sc *arrow.Schema) *arrow.Schema {
+	fields := sc.Fields()
+	if !slices.ContainsFunc(fields, func(f arrow.Field) bool {
+		return arrow.IsNested(f.Type.ID()) || absentWithoutID(f)
+	}) {
+		return sc
+	}
 	md := sc.Metadata()
 
-	return arrow.NewSchema(keepResolvedFields(sc.Fields(), nil, false), &md)
+	return arrow.NewSchema(keepResolvedFields(fields, nil, false), &md)
 }
 
 // DropUnmappedFields removes fields not resolved by the name mapping from

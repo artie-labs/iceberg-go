@@ -46,7 +46,8 @@ type Schema struct {
 
 	identifierFieldIDs []int
 
-	fields []NestedField
+	// structType holds the top-level fields.
+	structType
 
 	// the following maps are lazily populated as needed.
 	// rather than have lock contention with a mutex, we can use
@@ -96,7 +97,7 @@ func NewSchema(id int, fields ...NestedField) *Schema {
 // stored as the value it points to.
 func NewSchemaWithIdentifiers(id int, identifierIDs []int, fields ...NestedField) *Schema {
 	fields, _ = normalizeDefaults(ownFields(fields))
-	s := &Schema{ID: id, fields: fields, identifierFieldIDs: slices.Clone(identifierIDs)}
+	s := &Schema{ID: id, structType: structType{fields: fields}, identifierFieldIDs: slices.Clone(identifierIDs)}
 	s.init()
 
 	// Eagerly check for duplicate field IDs, mirroring Java's Schema.<init>.
@@ -392,6 +393,10 @@ func (s *Schema) Type() string { return "struct" }
 // then be used as a Type. It shares the schema's fields, which cannot change.
 func (s *Schema) AsStruct() StructType { return newStructType(s.fields) }
 
+// structView is AsStruct without the allocation, for visits. Do not keep it:
+// UnmarshalJSON changes its fields.
+func (s *Schema) structView() StructType { return StructType{p: &s.structType} }
+
 func (s *Schema) NumFields() int          { return len(s.fields) }
 func (s *Schema) Field(i int) NestedField { return s.fields[i].detached() }
 
@@ -465,7 +470,7 @@ func (s *Schema) UnmarshalJSON(b []byte) error {
 		seenIDs[id] = struct{}{}
 		ids = append(ids, id)
 	}
-	if err := (&Schema{fields: fields, identifierFieldIDs: ids}).ValidateIdentifierFields(); err != nil {
+	if err := (&Schema{structType: structType{fields: fields}, identifierFieldIDs: ids}).ValidateIdentifierFields(); err != nil {
 		return err
 	}
 
@@ -862,7 +867,7 @@ func Visit[T any](sc *Schema, visitor SchemaVisitor[T]) (res T, err error) {
 		}
 	}()
 
-	return visitor.Schema(sc, visitStruct(sc.AsStruct(), visitor)), nil
+	return visitor.Schema(sc, visitStruct(sc.structView(), visitor)), nil
 }
 
 func visitStruct[T any](obj StructType, visitor SchemaVisitor[T]) T {
@@ -1034,7 +1039,7 @@ func PreOrderVisit[T any](sc *Schema, visitor PreOrderSchemaVisitor[T]) (res T, 
 	}()
 
 	return visitor.Schema(sc, func() T {
-		return visitStructPreOrder(sc.AsStruct(), visitor)
+		return visitStructPreOrder(sc.structView(), visitor)
 	}), nil
 }
 
@@ -1324,7 +1329,7 @@ func PruneColumns(schema *Schema, selected map[int]Void, selectFullTypes bool) (
 	}
 
 	return &Schema{
-		fields:             n.Fields(),
+		structType:         structType{fields: n.Fields()},
 		ID:                 schema.ID,
 		identifierFieldIDs: newIdentifierIDs,
 	}, nil
@@ -1784,7 +1789,7 @@ func VisitSchemaWithPartner[T, P any](sc *Schema, partner P, visitor SchemaWithP
 
 	structPartner := accessor.SchemaPartner(partner)
 
-	return visitor.Schema(sc, partner, visitStructWithPartner(sc.AsStruct(), structPartner, visitor, accessor)), nil
+	return visitor.Schema(sc, partner, visitStructWithPartner(sc.structView(), structPartner, visitor, accessor)), nil
 }
 
 func visitStructWithPartner[T, P any](st StructType, partner P, visitor SchemaWithPartnerVisitor[T, P], accessor PartnerAccessor[P]) T {
