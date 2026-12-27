@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
@@ -61,7 +62,7 @@ func TestEmptyValuesAreInFileBounds(t *testing.T) {
 		require.NoError(t, err)
 		tbl := table.New(table.Identifier{"db", "empty_values"}, meta, location+"/metadata/v1.metadata.json",
 			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, &rowDeltaCatalog{metadata: meta})
-		tbl, err = tbl.AppendTable(t.Context(), data, 2, nil)
+		tbl, err = tbl.AppendTable(compute.WithAllocator(t.Context(), mem), data, 2, nil)
 		require.NoError(t, err)
 
 		return tbl
