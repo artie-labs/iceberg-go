@@ -341,6 +341,28 @@ func TestS3BulkDeleteRejectedByStore(t *testing.T) {
 			assert.EqualValues(t, 2, single.Load())
 		})
 	}
+
+	t.Run("several batches and one key that fails", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost:
+				w.WriteHeader(http.StatusNotImplemented)
+			case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/0.parquet"):
+				w.WriteHeader(http.StatusForbidden)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		uris := make([]string, s3DeleteObjectsMaxKeys+1)
+		for i := range uris {
+			uris[i] = fmt.Sprintf("s3://test-bucket/data/%d.parquet", i)
+		}
+
+		deleted, err := loadTestS3FileIO(t, srv.URL, nil).DeleteFiles(t.Context(), uris)
+		require.ErrorContains(t, err, "StatusCode: 501", "the reason for the bulk rejection is kept")
+		require.ErrorContains(t, err, "failed to delete data/0.parquet")
+		assert.ElementsMatch(t, uris[1:], deleted)
+	})
 }
 
 func TestS3BulkDeleteFallbackKeys(t *testing.T) {

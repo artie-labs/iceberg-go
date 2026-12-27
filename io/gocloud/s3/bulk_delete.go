@@ -198,11 +198,9 @@ func deleteFallbackKeys(ctx context.Context, bucket *blob.Bucket, keys []string)
 	return deleted, errors.Join(errs...)
 }
 
+// deleteObjectsBatches deletes keys with DeleteObjects. Some S3-compatible stores reject that request itself: the keys
+// of a rejected batch are then deleted one by one.
 func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucketName string, bucket *blob.Bucket, keys []string) ([]string, error) {
-	if len(keys) <= s3DeleteObjectsMaxKeys {
-		return deleteObjectsBatch(ctx, client, bucketName, bucket, keys)
-	}
-
 	type batchResult struct {
 		deleted []string
 		err     error
@@ -227,7 +225,7 @@ func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucketName str
 				return nil
 			}
 
-			results[i].deleted, results[i].err = deleteObjectsBatch(ctx, client, bucketName, bucket, batch)
+			results[i].deleted, results[i].err = deleteObjectsBatch(ctx, client, bucketName, batch)
 
 			return nil
 		})
@@ -235,11 +233,26 @@ func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucketName str
 	_ = g.Wait()
 
 	deleted := make([]string, 0, len(keys))
-	var errs []error
-	for _, res := range results {
+	var rejected []string
+	var errs, rejectedErrs []error
+	for i, res := range results {
+		if rejectsBulkDelete(res.err) {
+			rejected = append(rejected, batches[i]...)
+			rejectedErrs = append(rejectedErrs, res.err)
+
+			continue
+		}
 		deleted = append(deleted, res.deleted...)
 		if res.err != nil {
 			errs = append(errs, res.err)
+		}
+	}
+
+	if len(rejected) > 0 {
+		done, err := deleteFallbackKeys(ctx, bucket, rejected)
+		deleted = append(deleted, done...)
+		if err != nil {
+			errs = append(append(errs, rejectedErrs...), err)
 		}
 	}
 
@@ -248,16 +261,13 @@ func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucketName str
 
 // deleteObjectsBatch deletes at most s3DeleteObjectsMaxKeys keys. S3 can answer 200 and still refuse single keys with
 // SlowDown or InternalError, which the client does not retry. Those keys are sent again, as often and with the same
-// waits as the client's own retries. Some S3-compatible stores reject DeleteObjects itself: then each key is deleted alone.
-func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucketName string, bucket *blob.Bucket, keys []string) ([]string, error) {
+// waits as the client's own retries.
+func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, keys []string) ([]string, error) {
 	retryer := client.Options().Retryer
 	var deleted []string
 	var errs []error
 	for attempt := 1; ; attempt++ {
-		done, refused, err := deleteObjectsOnce(ctx, client, bucketName, keys)
-		if rejectsBulkDelete(err) {
-			done, err = deleteFallbackKeys(ctx, bucket, keys)
-		}
+		done, refused, err := deleteObjectsOnce(ctx, client, bucket, keys)
 		deleted = append(deleted, done...)
 		errs = append(errs, err)
 		if len(refused) == 0 {
@@ -297,10 +307,8 @@ func rejectsBulkDelete(err error) bool {
 	switch code := respErr.HTTPStatusCode(); code {
 	case http.StatusNotFound, http.StatusRequestTimeout, http.StatusTooManyRequests:
 		return false
-	case http.StatusNotImplemented:
-		return true
 	default:
-		return code >= 400 && code < 500
+		return code == http.StatusNotImplemented || code >= 400 && code < 500
 	}
 }
 
