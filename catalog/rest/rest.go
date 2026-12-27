@@ -394,6 +394,14 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 
+	// Trace only now: a signer or auth manager that fetches credentials with the
+	// request's context must not count as a sent commit.
+	if written, ok := r.Context().Value(commitWrittenKey{}).(*atomic.Bool); ok {
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) { written.Store(true) },
+		}))
+	}
+
 	redirect, _ := r.Context().Value(redirectResponseKey{}).(*atomic.Bool)
 	if redirect != nil {
 		redirect.Store(false)
@@ -405,6 +413,10 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 	return resp, err
 }
+
+// commitWrittenKey carries the *atomic.Bool that sessionTransport sets once it
+// has written a commit request.
+type commitWrittenKey struct{}
 
 // suppressHeadersKey carries the set of session-default header keys (canonical
 // form) that a request opted out of, so sessionTransport.RoundTrip can consult
@@ -644,9 +656,7 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		if err := ctx.Err(); err != nil {
 			return ret, err
 		}
-		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			WroteRequest: func(httptrace.WroteRequestInfo) { written.Store(true) },
-		})
+		ctx = context.WithValue(ctx, commitWrittenKey{}, &written)
 	}
 
 	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)

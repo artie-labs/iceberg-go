@@ -1844,7 +1844,7 @@ func TestCommitTransportErrorAfterWrite(t *testing.T) {
 
 	baseURI, err := url.Parse("http://example.com")
 	require.NoError(t, err)
-	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: &sessionTransport{RoundTripper: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		defer req.Body.Close()
 		trace := httptrace.ContextClientTrace(req.Context())
 		require.NotNil(t, trace)
@@ -1852,12 +1852,49 @@ func TestCommitTransportErrorAfterWrite(t *testing.T) {
 		trace.WroteRequest(httptrace.WroteRequestInfo{})
 
 		return nil, io.ErrUnexpectedEOF
-	})}
+	})}}
 
 	_, err = doPost[struct{}, struct{}](t.Context(), baseURI, []string{"commit"},
 		struct{}{}, client, nil, withCommitState())
 	require.ErrorIs(t, err, ErrCommitStateUnknown)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// A signer can fetch credentials over HTTP with the commit request's context. If that fails, no commit was sent.
+func TestCommitCredentialFailureIsNotUnknown(t *testing.T) {
+	var commits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/config", serveEmptyConfig)
+	mux.HandleFunc("/v1/namespaces/db/tables/tbl", func(http.ResponseWriter, *http.Request) { commits.Add(1) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	credentials := httptest.NewServer(http.NotFoundHandler())
+	defer credentials.Close()
+
+	errCredentials := errors.New("credentials expired")
+	cat, err := NewCatalog(t.Context(), "rest", srv.URL, WithSigner(signerFunc(func(req *http.Request) error {
+		if req.Method != http.MethodPost {
+			return nil
+		}
+		fetch, err := http.NewRequestWithContext(req.Context(), http.MethodPost, credentials.URL, strings.NewReader("refresh"))
+		if err != nil {
+			return err
+		}
+		resp, err := credentials.Client().Do(fetch)
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+
+		return errCredentials
+	})))
+	require.NoError(t, err)
+	defer cat.Close()
+
+	_, _, err = cat.CommitTable(t.Context(), table.Identifier{"db", "tbl"}, nil, nil)
+	require.ErrorIs(t, err, errCredentials)
+	require.NotErrorIs(t, err, ErrCommitStateUnknown)
+	require.Zero(t, commits.Load())
 }
 
 func TestCommitRetryDialFailureHasUnknownState(t *testing.T) {
