@@ -2686,9 +2686,9 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 	return true, nil
 }
 
-// allMatch reports whether rg's statistics prove that every row matches the
+// AllMatch reports whether rg's statistics prove that every row matches the
 // record filter. It is false when a filter column has no field ID in the file.
-func (c *RowGroupChecker) allMatch(rg int) bool {
+func (c *RowGroupChecker) AllMatch(rg int) bool {
 	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
 		return false
 	}
@@ -2971,7 +2971,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 					RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
 			}
 			if proven != nil {
-				proven[rg] = checker.allMatch(rg)
+				proven[rg] = checker.AllMatch(rg)
 			}
 		}
 

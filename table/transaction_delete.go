@@ -37,6 +37,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
+	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/uuid"
@@ -1256,6 +1257,10 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 		return true, nil
 	}
 
+	if proven, err := c.statsProveDrop(ctx, task); err != nil || proven {
+		return proven, err
+	}
+
 	if preservesRowLineage(c.formatVersion, task.File) {
 		return c.postFilterDropsRows(ctx, task)
 	}
@@ -1283,6 +1288,58 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 		found := rec.NumRows() > 0
 		rec.Release()
 		if found {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// statsProveDrop reports whether the statistics in the footer prove that the rewrite drops every row of some row group.
+// Then no data has to be read. If the proof were wrong, the rewrite would only copy a file that it could have kept.
+func (c *rewriteDropCheck) statsProveDrop(ctx context.Context, task FileScanTask) (proven bool, err error) {
+	// Deletes may already have removed the rows that the statistics describe.
+	if task.File.FileFormat() != iceberg.ParquetFile ||
+		len(task.DeleteFiles)+len(task.EqualityDeleteFiles)+len(task.DeletionVectorFiles) > 0 {
+		return false, nil
+	}
+
+	scanner := &arrowScan{
+		metadata:        c.builtMeta,
+		fs:              c.fs,
+		scanSchema:      c.schema,
+		projectedSchema: c.dropProjection,
+		boundRowFilter:  c.dropFilter,
+		caseSensitive:   c.caseSensitive,
+	}
+	invariants, err := scanner.scanInvariants(c.builtMeta.Properties())
+	if err != nil {
+		return false, err
+	}
+	fileSchema, _, rdr, err := scanner.prepareToRead(ctx, task.File, invariants, nil)
+	if err != nil {
+		return false, err
+	}
+	defer iceberginternal.CheckedClose(rdr, &err)
+	filters, err := scanner.foldTaskFilters(task.File, fileSchema, c.dropFilter)
+	if err != nil {
+		return false, err
+	}
+	plan, err := compileFileFilterPlan(fileSchema, filters.rowFilter, c.caseSensitive, true, false)
+	if err != nil {
+		return false, err
+	}
+	parquetReader, ok := rdr.(interface{ ParquetReader() *file.Reader })
+	if !ok || plan.strictFilter == nil {
+		return false, nil
+	}
+
+	checker := tblutils.NewRowGroupChecker(&tblutils.ParquetRowGroupTester{
+		AllMatch:         newParquetRowGroupStrictEvaluator(plan.strictFilter),
+		AllMatchFieldIDs: plan.strictFieldIDs,
+	}, parquetReader.ParquetReader(), nil)
+	for rg := range parquetReader.ParquetReader().NumRowGroups() {
+		if checker.AllMatch(rg) {
 			return true, nil
 		}
 	}
