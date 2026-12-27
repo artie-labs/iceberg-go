@@ -1001,6 +1001,11 @@ func (w *ParquetFileWriter) Write(batch arrow.RecordBatch) error {
 		defer writeBatch.Release()
 	}
 
+	if filled := fillNilValueBuffers(writeBatch); filled != writeBatch {
+		defer filled.Release()
+		writeBatch = filled
+	}
+
 	if err := w.accumulateGeoBounds(writeBatch); err != nil {
 		return err
 	}
@@ -1020,6 +1025,59 @@ func (w *ParquetFileWriter) Write(batch arrow.RecordBatch) error {
 	}
 
 	return w.pqWriter.WriteBuffered(writeBatch)
+}
+
+// fillNilValueBuffers returns batch with an empty value buffer in every string
+// and binary array whose buffer has no bytes at all, as compute.Take leaves it
+// when every value is empty. Parquet statistics take a nil value for a missing
+// one, so the file's lower bound would skip "", and a filter or delete that
+// trusts the bounds would be wrong. It returns batch itself if nothing changes.
+func fillNilValueBuffers(batch arrow.RecordBatch) arrow.RecordBatch {
+	var columns []arrow.Array
+	for i, column := range batch.Columns() {
+		data := column.Data()
+		filled := fillNilValues(data)
+		if filled == data {
+			continue
+		}
+		if columns == nil {
+			columns = slices.Clone(batch.Columns())
+		}
+		columns[i] = array.MakeFromData(filled)
+		defer columns[i].Release()
+		filled.Release()
+	}
+	if columns == nil {
+		return batch
+	}
+
+	return array.NewRecordBatch(batch.Schema(), columns, batch.NumRows())
+}
+
+func fillNilValues(data arrow.ArrayData) arrow.ArrayData {
+	buffers, children := data.Buffers(), data.Children()
+	noValues := len(buffers) == 3 && buffers[2] != nil && buffers[2].Bytes() == nil
+	if noValues {
+		buffers = []*memory.Buffer{buffers[0], buffers[1], memory.NewBufferBytes([]byte{})}
+	}
+	filledChild := false
+	for i, child := range children {
+		filled := fillNilValues(child)
+		if filled == child {
+			continue
+		}
+		defer filled.Release()
+		if !filledChild {
+			children = slices.Clone(children)
+			filledChild = true
+		}
+		children[i] = filled
+	}
+	if !noValues && !filledChild {
+		return data
+	}
+
+	return array.NewData(data.DataType(), data.Len(), buffers, children, data.NullN(), data.Offset())
 }
 
 // wkbStorage is the subset of the binary Arrow arrays that back a geoarrow WKB
