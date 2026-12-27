@@ -1680,6 +1680,8 @@ type arrowScanInvariants struct {
 	outputArrowSchema *arrow.Schema
 	// projectedStructIDs are the IDs of every projected struct, at any depth.
 	projectedStructIDs []int
+	// metadataColumns are the IDs of the projected metadata columns.
+	metadataColumns set[int]
 }
 
 func (inv *arrowScanInvariants) arrowToIcebergOptions() ArrowToIcebergOptions {
@@ -1762,16 +1764,6 @@ func (as *arrowScan) projectedFieldIDs(rowFilter iceberg.BooleanExpression, equa
 	return idset, nil
 }
 
-func hasNestedField(sc *iceberg.Schema) bool {
-	for _, field := range sc.All() {
-		if _, ok := field.Type.(iceberg.NestedType); ok {
-			return true
-		}
-	}
-
-	return false
-}
-
 func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowScanInvariants, error) {
 	// Filter columns are added per task below. A local task may have a
 	// partition-elided residual that no longer references the original filter
@@ -1786,7 +1778,20 @@ func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowS
 	}
 
 	var structIDs []int
-	if hasNestedField(as.projectedSchema) {
+	var metadataColumns set[int]
+	nested := false
+	for _, field := range as.projectedSchema.All() {
+		if _, ok := field.Type.(iceberg.NestedType); ok {
+			nested = true
+		}
+		if iceberg.IsReservedFieldID(field.ID) {
+			if metadataColumns == nil {
+				metadataColumns = set[int]{}
+			}
+			metadataColumns[field.ID] = struct{}{}
+		}
+	}
+	if nested {
 		fields, err := as.projectedSchema.FlatFields()
 		if err != nil {
 			return nil, err
@@ -1800,6 +1805,7 @@ func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowS
 
 	return &arrowScanInvariants{
 		projectedStructIDs: structIDs,
+		metadataColumns:    metadataColumns,
 		tableSchema:        as.metadata.CurrentSchema(),
 		tableProperties:    tableProperties,
 		projectedIDs:       projectedIDs,
@@ -3667,10 +3673,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	// ToRequestedSchema. Gated so non-lineage scans keep the allocation-free path.
 	readSchema := iceSchema
 	rowLineageEnabled := rowLineageEnabledOption(as.options)
-	_, wantRowID := as.projectedSchema.FindFieldByID(iceberg.RowIDFieldID)
-	_, wantSeqNum := as.projectedSchema.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
-	_, wantFilePath := as.projectedSchema.FindFieldByID(iceberg.FilePathFieldID)
-	_, wantRowPos := as.projectedSchema.FindFieldByID(iceberg.RowPositionFieldID)
+	_, wantRowID := invariants.metadataColumns[iceberg.RowIDFieldID]
+	_, wantSeqNum := invariants.metadataColumns[iceberg.LastUpdatedSequenceNumberFieldID]
+	_, wantFilePath := invariants.metadataColumns[iceberg.FilePathFieldID]
+	_, wantRowPos := invariants.metadataColumns[iceberg.RowPositionFieldID]
 	// A data file with a null first_row_id (any file of a snapshot written before
 	// the table was upgraded to v3) reads null for both lineage columns, so the
 	// sequence number is only inherited when a first_row_id is too.
@@ -4110,11 +4116,15 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		if eqSchema == enrichedIcebergSchema {
 			pipeline = append(pipeline, eqFn)
 		} else {
+			constants, err := convertPartitionConstants(eqSchema, filters.partitionConstants)
+			if err != nil {
+				return err
+			}
 			convert := func(to, from *iceberg.Schema) recProcessFn {
 				return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 					defer r.Release()
 
-					return ToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties})
+					return projectToRequestedSchema(ctx, to, from, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes, TableProperties: invariants.tableProperties}, nil, constants)
 				}
 			}
 			pipeline = append(pipeline, convert(eqSchema, enrichedIcebergSchema), eqFn, convert(enrichedIcebergSchema, eqSchema))
@@ -4140,7 +4150,8 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 }
 
 // matchDeleteRows keeps the rows matcher selects. The matcher sees them in the table's schema, as tableSchema projects
-// it, not in the data file's: names, promoted types and columns the file lacks (as their identity partition value, else their default or null) all follow the table.
+// it, not in the data file's: names, promoted types and columns the file lacks (as their identity partition value,
+// else their default or null) all follow the table.
 func matchDeleteRows(ctx context.Context, matcher *deleteRowMatcher, tableSchema, fileSchema *iceberg.Schema, partitionConstants map[int]any, useLargeTypes bool) recProcessFn {
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()

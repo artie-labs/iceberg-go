@@ -393,7 +393,7 @@ func TestDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
 // An equality delete keyed on the partition column compares the partition
 // value, so it matches rows of a file that does not store the column.
 func TestEqualityDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
-	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "2"})
+	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "2", WriteDeleteModeKey: WriteModeMergeOnRead})
 
 	deleteSchema, err := SchemaToArrowSchema(tbl.Schema(), nil, true, false)
 	require.NoError(t, err)
@@ -419,6 +419,12 @@ func TestEqualityDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T
 	require.NoError(t, err)
 
 	require.Equal(t, []string{"1:east", "2:east", "3:west"}, scanIDAndColumn(t, tbl))
+
+	// A later merge-on-read delete sees 1:west as already deleted.
+	tbl, err = tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"2:east", "3:west"}, scanIDAndColumn(t, tbl))
+	require.Equal(t, "1", tbl.CurrentSnapshot().Summary.Properties["added-position-deletes"])
 }
 
 // A manifest keeps the partition type the file was written with. After the

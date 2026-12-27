@@ -2184,7 +2184,11 @@ func checkTaskSequenceNumbers(projected *iceberg.Schema, options iceberg.Propert
 	// FindFieldByID would index the whole schema for this one lookup.
 	hasSeq := false
 	for _, field := range projected.All() {
-		hasSeq = hasSeq || field.ID == iceberg.LastUpdatedSequenceNumberFieldID
+		if field.ID == iceberg.LastUpdatedSequenceNumberFieldID {
+			hasSeq = true
+
+			break
+		}
 	}
 	if !hasSeq || !rowLineageEnabledOption(options) {
 		return nil
