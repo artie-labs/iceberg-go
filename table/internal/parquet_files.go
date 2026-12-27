@@ -3197,16 +3197,26 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 	return kept, ranges, nil
 }
 
+// rowFilterReader reads the columns of rf in row group rg, with timestamps in
+// the units rf compares.
+func rowFilterReader(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (array.RecordReader, error) {
+	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	if err != nil {
+		return nil, err
+	}
+	if norm, ok := normalizeTimestampMillisSchema(rr.Schema()); ok {
+		return newTimestampMillisRecordReader(rr, norm, compute.GetAllocator(ctx)), nil
+	}
+
+	return rr, nil
+}
+
 // rowGroupMatches reports whether any row of group rg matches rf, and whether
 // the first batch with a match matched in over half its rows.
 func rowGroupMatches(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (match, dense bool, err error) {
-	var rr array.RecordReader
-	rr, err = fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	rr, err := rowFilterReader(ctx, fr, rf, rg)
 	if err != nil {
 		return false, false, err
-	}
-	if norm, ok := normalizeTimestampMillisSchema(rr.Schema()); ok {
-		rr = newTimestampMillisRecordReader(rr, norm, compute.GetAllocator(ctx))
 	}
 	defer rr.Release()
 
