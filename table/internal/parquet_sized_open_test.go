@@ -132,6 +132,7 @@ type boundedFile struct {
 
 func (f boundedFile) Read(p []byte) (int, error)              { return f.SectionReader.Read(p) }
 func (f boundedFile) ReadAt(p []byte, off int64) (int, error) { return f.SectionReader.ReadAt(p, off) }
+
 func (f boundedFile) Seek(off int64, whence int) (int64, error) {
 	return f.SectionReader.Seek(off, whence)
 }
