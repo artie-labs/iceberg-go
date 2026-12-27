@@ -89,49 +89,41 @@ func collectPositionDeleteCandidates(
 	ctx context.Context, fs iceio.IO, manifests []iceberg.ManifestFile, expectedPaths map[string]struct{},
 ) (candidates []positionDeleteCandidate, hasPartitionScoped bool, err error) {
 	seen := make(map[string]struct{})
-	for _, m := range manifests {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, false, cerr
+	for e, err := range liveManifestEntriesParallel(ctx, fs, manifestsWithContent(manifests, iceberg.ManifestContentDeletes)) {
+		if err != nil {
+			return nil, false, err
 		}
-		if m.ManifestContent() != iceberg.ManifestContentDeletes {
+		df := e.DataFile()
+		if df.ContentType() != iceberg.EntryContentPosDeletes || IsDeletionVector(df) {
 			continue
 		}
-		for e, err := range m.Entries(ctx, fs, true) {
+		path := df.FilePath()
+		if _, expected := expectedPaths[path]; len(expectedPaths) > 0 && !expected {
+			continue
+		}
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+
+		if target := referencedDataFilePath(df); target != "" {
+			candidates = append(candidates, positionDeleteCandidate{df: df, fileScopedTarget: target})
+
+			continue
+		}
+
+		// An unset delete sequence cannot be compared safely. Retain it.
+		if seq := e.DataSequenceNumber(); seq >= 0 {
+			partitionKey, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
 			if err != nil {
-				return nil, false, err
+				return nil, false, fmt.Errorf("building partition key for position delete %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
 			}
-			df := e.DataFile()
-			if df.ContentType() != iceberg.EntryContentPosDeletes || IsDeletionVector(df) {
-				continue
-			}
-			path := df.FilePath()
-			if _, expected := expectedPaths[path]; len(expectedPaths) > 0 && !expected {
-				continue
-			}
-			if _, ok := seen[path]; ok {
-				continue
-			}
-			seen[path] = struct{}{}
-
-			if target := referencedDataFilePath(df); target != "" {
-				candidates = append(candidates, positionDeleteCandidate{df: df, fileScopedTarget: target})
-
-				continue
-			}
-
-			// An unset delete sequence cannot be compared safely. Retain it.
-			if seq := e.DataSequenceNumber(); seq >= 0 {
-				partitionKey, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
-				if err != nil {
-					return nil, false, fmt.Errorf("building partition key for position delete %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
-				}
-				hasPartitionScoped = true
-				candidates = append(candidates, positionDeleteCandidate{
-					df:           df,
-					partitionKey: partitionKey,
-					seq:          seq,
-				})
-			}
+			hasPartitionScoped = true
+			candidates = append(candidates, positionDeleteCandidate{
+				df:           df,
+				partitionKey: partitionKey,
+				seq:          seq,
+			})
 		}
 	}
 
@@ -146,37 +138,29 @@ func collectPositionDeleteCandidates(
 
 func minSurvivorSeqByPartition(ctx context.Context, fs iceio.IO, manifests []iceberg.ManifestFile, rewrittenPaths map[string]struct{}) (map[string]int64, error) {
 	minSeq := make(map[string]int64)
-	for _, m := range manifests {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
+	for e, err := range liveManifestEntriesParallel(ctx, fs, manifestsWithContent(manifests, iceberg.ManifestContentData)) {
+		if err != nil {
+			return nil, err
 		}
-		if m.ManifestContent() != iceberg.ManifestContentData {
+		df := e.DataFile()
+		if df.ContentType() != iceberg.EntryContentData {
 			continue
 		}
-		for e, err := range m.Entries(ctx, fs, true) {
-			if err != nil {
-				return nil, err
-			}
-			df := e.DataFile()
-			if df.ContentType() != iceberg.EntryContentData {
-				continue
-			}
-			if _, rewritten := rewrittenPaths[df.FilePath()]; rewritten {
-				continue
-			}
-
-			// Unknown survivor sequence numbers are treated as old as possible,
-			// retaining every delete whose applicability is uncertain.
-			seq := max(e.DataSequenceNumber(), 0)
-			key, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
-			if err != nil {
-				return nil, fmt.Errorf("building partition key for surviving data file %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
-			}
-			if cur, ok := minSeq[key]; ok {
-				seq = min(seq, cur)
-			}
-			minSeq[key] = seq
+		if _, rewritten := rewrittenPaths[df.FilePath()]; rewritten {
+			continue
 		}
+
+		// Unknown survivor sequence numbers are treated as old as possible,
+		// retaining every delete whose applicability is uncertain.
+		seq := max(e.DataSequenceNumber(), 0)
+		key, err := canonicalPartitionKey(df.SpecID(), dataFilePartition(df))
+		if err != nil {
+			return nil, fmt.Errorf("building partition key for surviving data file %s (spec %d): %w", df.FilePath(), df.SpecID(), err)
+		}
+		if cur, ok := minSeq[key]; ok {
+			seq = min(seq, cur)
+		}
+		minSeq[key] = seq
 	}
 
 	return minSeq, nil

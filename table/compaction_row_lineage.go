@@ -134,7 +134,11 @@ func readCompactionSourceLineage(ctx context.Context, fs iceio.IO, parent *Snaps
 		return lineage, nil
 	}
 
-	for entry, err := range parent.entries(ctx, fs, iceberg.ManifestContentData, true) {
+	manifests, err := parent.Manifests(ctx, fs)
+	if err != nil {
+		return nil, err
+	}
+	for entry, err := range liveManifestEntriesParallel(ctx, fs, manifestsWithContent(manifests, iceberg.ManifestContentData)) {
 		if err != nil {
 			return nil, err
 		}

@@ -530,7 +530,8 @@ func ArrowSchemaToIcebergWithOptions(sc *arrow.Schema, opts ArrowToIcebergOption
 // that is being read. A file that has a field ID at any depth is resolved by
 // ID only: its fields without an ID, its lists without an element ID and its
 // maps without a key or value ID are absent, and the name mapping is not used.
-// The name mapping applies to a file with no field IDs.
+// For a file with no field IDs, the name mapping is used and unmapped fields
+// (including their children) are absent.
 //
 // ArrowSchemaToIcebergWithOptions keeps rejecting such a schema, because
 // dropping a field is only correct for a file that is read, not for data that
@@ -539,6 +540,9 @@ func dataFileSchemaToIceberg(sc *arrow.Schema, opts ArrowToIcebergOptions) (*ice
 	if tblutils.HasAnyFieldID(sc) {
 		sc = tblutils.DropFieldsWithoutIDs(sc)
 		opts.NameMapping = nil
+	} else if opts.NameMapping != nil {
+		// An explicitly empty mapping also resolves no ID-less columns.
+		sc = tblutils.DropUnmappedFields(sc, opts.NameMapping)
 	}
 
 	return ArrowSchemaToIcebergWithOptions(sc, opts)
@@ -1429,6 +1433,18 @@ func (a *arrowProjectionVisitor) Struct(st iceberg.StructType, structArr arrow.A
 		} else {
 			nullBitmap = structArr.Data().Buffers()[0]
 		}
+	}
+
+	if len(fieldArrs) == 0 {
+		// A mapped struct may have no mapped physical children. Preserve its
+		// length and validity: a nested initial-default depends on whether the
+		// parent was present, even if none of its old children were resolved.
+		// The convenience constructor cannot infer a length from zero children.
+		data := array.NewData(arrow.StructOf(), structArr.Len(),
+			[]*memory.Buffer{nullBitmap}, nil, structArr.NullN(), 0)
+		defer data.Release()
+
+		return array.NewStructData(data)
 	}
 
 	return retOrPanic(array.NewStructArrayWithFieldsAndNulls(fieldArrs, fields,
@@ -3266,7 +3282,8 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 				return
 			}
 
-			filePaths, err := tblutils.FilePathValues(batch.Column(0))
+			pathColumn := batch.Column(0)
+			filePaths, err := tblutils.FilePathValues(pathColumn)
 			if err != nil {
 				yield(nil, err)
 
@@ -3278,6 +3295,11 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 			// paths once and add its positions in bulk.
 			for start, end := 0, 0; start < len(positions); start = end {
 				filePath := filePaths.Value(start)
+				if filePath == "" || isNullPositionDeletePath(filePaths, pathColumn, start) {
+					yield(nil, fmt.Errorf("%w: empty file_path in position delete", iceberg.ErrInvalidSchema))
+
+					return
+				}
 				end = start + 1
 				for end < len(positions) && filePaths.Value(end) == filePath {
 					end++
@@ -3303,7 +3325,7 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 					run = kept
 					if _, ok := loaded[filePath]; !ok {
 						writer.Load(filePath, seed, pCtx.specID, pCtx.partitionData)
-						loaded[filePath] = struct{}{}
+						loaded[strings.Clone(filePath)] = struct{}{}
 					}
 				}
 				if len(run) == 1 {

@@ -48,9 +48,22 @@ type MergeBranchResult struct {
 // merges fail closed with [ErrBranchMergeConflict] on file/delete conflicts,
 // v3 row lineage, preserved pre-LCA seqnums, or repeated/shared provenance.
 func (t *Transaction) MergeBranch(ctx context.Context, target, source string, snapshotProps iceberg.Properties) (*MergeBranchResult, error) {
-	if err := cmp.Or(t.checkActive(), ctx.Err()); err != nil {
+	base, planning, err := t.planningTransaction()
+	if err := cmp.Or(err, ctx.Err()); err != nil {
 		return nil, err
 	}
+	result, err := planning.mergeBranch(ctx, target, source, snapshotProps)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.publishPlanning(base, planning, nil, nil); err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+func (t *Transaction) mergeBranch(ctx context.Context, target, source string, snapshotProps iceberg.Properties) (*MergeBranchResult, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err

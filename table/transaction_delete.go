@@ -286,7 +286,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 			return nil, err
 		}
 		for _, entry := range withPartialDeletions {
-			if _, err := matchDVToData(entry, dvs); err != nil {
+			if _, err := matchDVToData(entry, dvs, meta.GetSpecByID, meta.CurrentSchema()); err != nil {
 				return nil, err
 			}
 		}
@@ -434,13 +434,11 @@ func WithDeleteCaseInsensitive() DeleteOption {
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option. Defaults to runtime.GOMAXPROCS(0).
 func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpression, snapshotProps iceberg.Properties, opts ...DeleteOption) (err error) {
-	if err := t.checkActive(); err != nil {
-		return err
-	}
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	deleteOp := deleteOperation{
 		concurrency:   runtime.GOMAXPROCS(0),
 		caseSensitive: true,
@@ -461,12 +459,12 @@ func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpressi
 	}
 	switch writeDeleteMode {
 	case WriteModeCopyOnWrite:
-		updater, _, err = t.performCopyOnWriteDeletion(ctx, OpDelete, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency, deleteOp.rowMatcher)
+		updater, _, err = planning.performCopyOnWriteDeletion(ctx, OpDelete, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency, deleteOp.rowMatcher)
 		if err != nil {
 			return err
 		}
 	case WriteModeMergeOnRead:
-		updater, err = t.performMergeOnReadDeletion(ctx, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency, deleteOp.rowMatcher, deleteOp.pooledBuffers)
+		updater, err = planning.performMergeOnReadDeletion(ctx, snapshotProps, filter, deleteOp.caseSensitive, deleteOp.concurrency, deleteOp.rowMatcher, deleteOp.pooledBuffers)
 		if err != nil {
 			return err
 		}
@@ -478,9 +476,9 @@ func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpressi
 		if !updater.hasChanges() {
 			updater.registerValidator()
 
-			return nil
+			return t.publishPlanning(base, planning, nil, nil)
 		}
-		if err := t.ensureNameMapping(); err != nil {
+		if err := planning.ensureNameMapping(); err != nil {
 			return err
 		}
 	}
@@ -490,7 +488,7 @@ func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpressi
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // classifyFilesForDeletions classifies existing data files based on the provided filter.
@@ -868,11 +866,15 @@ func (t *Transaction) readLiveDeletionVectors(ctx context.Context, fs io.IO) (li
 // file has a deletion vector. The position delete files themselves are not returned for removal: RowDelta can
 // only remove deletion vectors, and leaving them is safe because readers ignore them for this file from now on.
 func (t *Transaction) PreviousDeletesLoader(ctx context.Context) (dv.PreviousDeletesLoader, error) {
-	fs, err := t.tbl.fsF(ctx)
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
-	classified, err := t.classifyLiveDeletes(ctx, fs)
+	fs, err := planning.tbl.fsF(ctx)
+	if err != nil {
+		return nil, err
+	}
+	classified, err := planning.classifyLiveDeletes(ctx, fs)
 	if err != nil {
 		return nil, err
 	}
@@ -891,7 +893,7 @@ func (t *Transaction) PreviousDeletesLoader(ctx context.Context) (dv.PreviousDel
 		if positional, err = buildPositionalDeleteIndex(classified.positionalDeleteEntries); err != nil {
 			return nil, err
 		}
-		if dataEntries, err = t.liveDataEntriesByPath(ctx, fs); err != nil {
+		if dataEntries, err = planning.liveDataEntriesByPath(ctx, fs); err != nil {
 			return nil, err
 		}
 	}
@@ -998,7 +1000,8 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		}
 	}
 	for _, entry := range entries {
-		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
+		task, err := fileScanTaskForDataEntry(
+			entry, deletes.positional, deletes.dvs, deletes.equality, meta.GetSpecByID, meta.CurrentSchema())
 		if err != nil {
 			return fail(err)
 		}

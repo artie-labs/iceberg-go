@@ -1090,7 +1090,7 @@ func (sp *snapshotProducer) newManifestWriter(ctx context.Context, spec iceberg.
 }
 
 func (sp *snapshotProducer) newManifestOutput(ctx context.Context) (io.WriteCloser, string, error) {
-	provider, err := sp.txn.stagedLocationProvider()
+	provider, err := sp.stagedLocationProvider()
 	if err != nil {
 		return nil, "", err
 	}
@@ -1581,8 +1581,15 @@ func (sp *snapshotProducer) accumulateSummaryDelta(countDeleteRemoval func(icebe
 func (sp *snapshotProducer) rebaseSummary(delta, previousSummary, props iceberg.Properties) (Summary, error) {
 	maps.Copy(delta, props)
 
+	// A copy-on-write delete that writes the kept rows into new data files is an overwrite, as in Java's
+	// BaseOverwriteFiles. sp.op stays OpDelete so that validation still reads the delete isolation level.
+	op := sp.op
+	if op == OpDelete && len(sp.addedFiles) > 0 {
+		op = OpOverwrite
+	}
+
 	summary, err := updateSnapshotSummaries(Summary{
-		Operation:  sp.op,
+		Operation:  op,
 		Properties: delta,
 	}, previousSummary)
 	if err != nil {
@@ -1879,7 +1886,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 	}
 
 	fname := newManifestListFileName(sp.snapshotID, 0, sp.commitUuid)
-	locProvider, err := sp.txn.stagedLocationProvider()
+	locProvider, err := sp.stagedLocationProvider()
 	if err != nil {
 		return nil, nil, err
 	}

@@ -50,9 +50,9 @@ func dataFilesByPartition(t *testing.T, tbl *Table) map[string]iceberg.ManifestE
 	return files
 }
 
-// Scans apply a deletion vector by the path it names, even if it has another partition than its data file. A
-// copy-on-write rewrite of the file must apply it too, or its rows come back.
-func TestCopyOnWriteDeleteAppliesDeletionVectorOfOtherPartition(t *testing.T) {
+// Scans refuse a deletion vector with another partition than its data file. A copy-on-write rewrite of the file
+// must refuse it too: a rewrite that skipped it would bring its rows back.
+func TestCopyOnWriteDeleteRefusesDeletionVectorOfOtherPartition(t *testing.T) {
 	region, id := iceberg.Reference("region"), iceberg.Reference("id")
 	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "3", WriteDeleteModeKey: WriteModeCopyOnWrite})
 	east := dataFilesByPartition(t, tbl)["east"].DataFile()
@@ -72,10 +72,11 @@ func TestCopyOnWriteDeleteAppliesDeletionVectorOfOtherPartition(t *testing.T) {
 	require.NoError(t, txn.apply(updates, reqs))
 	tbl, err = txn.Commit(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []string{"1:west", "2:east", "3:west"}, scanIDAndColumn(t, tbl))
 
-	tbl = morDelete(t, tbl, iceberg.NewAnd(iceberg.EqualTo(region, "east"), iceberg.EqualTo(id, int64(2))))
-	require.Equal(t, []string{"1:west", "3:west"}, scanIDAndColumn(t, tbl))
+	_, err = tbl.Scan().PlanFiles(t.Context())
+	require.ErrorIs(t, err, ErrInvalidMetadata)
+	err = tbl.NewTransaction().Delete(t.Context(), iceberg.NewAnd(iceberg.EqualTo(region, "east"), iceberg.EqualTo(id, int64(2))), nil)
+	require.ErrorIs(t, err, ErrInvalidMetadata)
 }
 
 // A copy-on-write rewrite of east still drops the row an

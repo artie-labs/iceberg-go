@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
@@ -111,6 +112,8 @@ func (w *DVWriter) getOrCreateEntry(dataFilePath string, specID int32, partition
 		specID:        specID,
 		partitionData: maps.Clone(partitionData),
 	}
+	// The caller's path may point into a batch it releases before Flush.
+	dataFilePath = strings.Clone(dataFilePath)
 	w.entries[dataFilePath] = entry
 	w.order = append(w.order, dataFilePath)
 

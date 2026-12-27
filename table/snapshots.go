@@ -593,12 +593,9 @@ func (s Snapshot) entries(ctx context.Context, fio iceio.IO, manifestContent ice
 
 // liveDeleteEntries yields the live entries of the snapshot's delete
 // manifests in manifest order, like entries(ctx, fio, ManifestContentDeletes, true).
-// It reads up to 8 manifests at a time and skips manifests with no added or
-// existing files, which hold only DELETED entries. No read is in flight while
-// it yields.
+// It skips manifests with no added or existing files, which hold only DELETED
+// entries.
 func (s Snapshot) liveDeleteEntries(ctx context.Context, fio iceio.IO) iter.Seq2[iceberg.ManifestEntry, error] {
-	const maxConcurrentManifests = 8
-
 	return func(yield func(iceberg.ManifestEntry, error) bool) {
 		manifests, err := s.Manifests(ctx, fio)
 		if err != nil {
@@ -614,8 +611,23 @@ func (s Snapshot) liveDeleteEntries(ctx context.Context, fio iceio.IO) iter.Seq2
 				live = append(live, m)
 			}
 		}
+		liveManifestEntriesParallel(ctx, fio, live)(yield)
+	}
+}
 
-		for window := range slices.Chunk(live, maxConcurrentManifests) {
+func manifestsWithContent(manifests []iceberg.ManifestFile, content iceberg.ManifestContent) []iceberg.ManifestFile {
+	return slices.DeleteFunc(slices.Clone(manifests), func(m iceberg.ManifestFile) bool {
+		return m.ManifestContent() != content
+	})
+}
+
+// liveManifestEntriesParallel yields the live entries of manifests in order,
+// reading up to 8 manifests at a time. No read is in flight while it yields.
+func liveManifestEntriesParallel(ctx context.Context, fio iceio.IO, manifests []iceberg.ManifestFile) iter.Seq2[iceberg.ManifestEntry, error] {
+	const maxConcurrentManifests = 8
+
+	return func(yield func(iceberg.ManifestEntry, error) bool) {
+		for window := range slices.Chunk(manifests, maxConcurrentManifests) {
 			read := make([][]iceberg.ManifestEntry, len(window))
 			g, gctx := errgroup.WithContext(ctx)
 			for i, m := range window {
