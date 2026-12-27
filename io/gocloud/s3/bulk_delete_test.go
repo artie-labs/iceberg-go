@@ -221,8 +221,8 @@ func TestS3BulkDeleteResponses(t *testing.T) {
 			wantErr: "unexpected key data/other.parquet",
 		},
 		{
-			name:    "HTTP 400 transport error",
-			status:  http.StatusBadRequest,
+			name:    "HTTP 404 transport error",
+			status:  http.StatusNotFound,
 			body:    `<Error><Code>InvalidRequest</Code><Message>bad request</Message></Error>`,
 			wantErr: "InvalidRequest",
 		},
@@ -297,6 +297,71 @@ func TestS3BulkDeleteRetriesRefusedKeys(t *testing.T) {
 		require.ErrorContains(t, err, "failed to delete data/b.parquet: SlowDown")
 		assert.Equal(t, []string{a}, deleted)
 		assert.EqualValues(t, 3, calls.Load())
+	})
+}
+
+func TestS3BulkDeleteRejectedByStore(t *testing.T) {
+	t.Parallel()
+
+	a, b := "s3://test-bucket/data/a.parquet", "s3://test-bucket/data/b.parquet"
+	for _, tc := range []struct {
+		status int
+		perKey bool
+	}{
+		{status: http.StatusBadRequest, perKey: true},
+		{status: http.StatusForbidden, perKey: true},
+		{status: http.StatusMethodNotAllowed, perKey: true},
+		{status: http.StatusNotImplemented, perKey: true},
+		{status: http.StatusNotFound},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			t.Parallel()
+			var single atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPost:
+					w.WriteHeader(tc.status)
+				case http.MethodDelete:
+					single.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			deleted, err := loadTestS3FileIO(t, srv.URL, nil).DeleteFiles(t.Context(), []string{a, b})
+			if !tc.perKey {
+				require.Error(t, err)
+				assert.Empty(t, deleted)
+				assert.Zero(t, single.Load())
+
+				return
+			}
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{a, b}, deleted)
+			assert.EqualValues(t, 2, single.Load())
+		})
+	}
+
+	t.Run("several batches and one key that fails", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost:
+				w.WriteHeader(http.StatusNotImplemented)
+			case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/0.parquet"):
+				w.WriteHeader(http.StatusForbidden)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		uris := make([]string, s3DeleteObjectsMaxKeys+1)
+		for i := range uris {
+			uris[i] = fmt.Sprintf("s3://test-bucket/data/%d.parquet", i)
+		}
+
+		deleted, err := loadTestS3FileIO(t, srv.URL, nil).DeleteFiles(t.Context(), uris)
+		require.ErrorContains(t, err, "StatusCode: 501", "the reason for the bulk rejection is kept")
+		require.ErrorContains(t, err, "failed to delete data/0.parquet")
+		assert.ElementsMatch(t, uris[1:], deleted)
 	})
 }
 

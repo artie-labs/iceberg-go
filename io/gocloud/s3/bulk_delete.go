@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/artie-labs/iceberg-go/io/gocloud/blobfs"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -62,13 +64,13 @@ func newS3BatchDeleter(client *s3.Client, bucketName string, bucket *blob.Bucket
 
 		batchKeys, fallbackKeys := partitionDeleteKeys(keys)
 		if len(fallbackKeys) == 0 {
-			return deleteObjectsBatches(ctx, client, bucketName, batchKeys)
+			return deleteObjectsBatches(ctx, client, bucketName, bucket, batchKeys)
 		}
 		if len(batchKeys) == 0 {
 			return deleteFallbackKeys(ctx, bucket, fallbackKeys)
 		}
 
-		batchDeleted, batchErr := deleteObjectsBatches(ctx, client, bucketName, batchKeys)
+		batchDeleted, batchErr := deleteObjectsBatches(ctx, client, bucketName, bucket, batchKeys)
 		fallbackDeleted, fallbackErr := deleteFallbackKeys(ctx, bucket, fallbackKeys)
 
 		deleted := make([]string, 0, len(batchDeleted)+len(fallbackDeleted))
@@ -196,11 +198,9 @@ func deleteFallbackKeys(ctx context.Context, bucket *blob.Bucket, keys []string)
 	return deleted, errors.Join(errs...)
 }
 
-func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucket string, keys []string) ([]string, error) {
-	if len(keys) <= s3DeleteObjectsMaxKeys {
-		return deleteObjectsBatch(ctx, client, bucket, keys)
-	}
-
+// deleteObjectsBatches deletes keys with DeleteObjects. Some S3-compatible stores reject that request itself: the keys
+// of a rejected batch are then deleted one by one.
+func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucketName string, bucket *blob.Bucket, keys []string) ([]string, error) {
 	type batchResult struct {
 		deleted []string
 		err     error
@@ -225,7 +225,7 @@ func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucket string,
 				return nil
 			}
 
-			results[i].deleted, results[i].err = deleteObjectsBatch(ctx, client, bucket, batch)
+			results[i].deleted, results[i].err = deleteObjectsBatch(ctx, client, bucketName, batch)
 
 			return nil
 		})
@@ -233,11 +233,26 @@ func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucket string,
 	_ = g.Wait()
 
 	deleted := make([]string, 0, len(keys))
-	var errs []error
-	for _, res := range results {
+	var rejected []string
+	var errs, rejectedErrs []error
+	for i, res := range results {
+		if rejectsBulkDelete(res.err) {
+			rejected = append(rejected, batches[i]...)
+			rejectedErrs = append(rejectedErrs, res.err)
+
+			continue
+		}
 		deleted = append(deleted, res.deleted...)
 		if res.err != nil {
 			errs = append(errs, res.err)
+		}
+	}
+
+	if len(rejected) > 0 {
+		done, err := deleteFallbackKeys(ctx, bucket, rejected)
+		deleted = append(deleted, done...)
+		if err != nil {
+			errs = append(append(errs, rejectedErrs...), err)
 		}
 	}
 
@@ -279,6 +294,21 @@ func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, k
 		}
 
 		return deleted, errors.Join(append(errs, ctx.Err())...)
+	}
+}
+
+// rejectsBulkDelete reports whether the store refused a whole DeleteObjects request. Throttling and a missing bucket are
+// left out: deleting key by key does not help there.
+func rejectsBulkDelete(err error) bool {
+	var respErr *awshttp.ResponseError
+	if !errors.As(err, &respErr) {
+		return false
+	}
+	switch code := respErr.HTTPStatusCode(); code {
+	case http.StatusNotFound, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	default:
+		return code == http.StatusNotImplemented || code >= 400 && code < 500
 	}
 }
 
