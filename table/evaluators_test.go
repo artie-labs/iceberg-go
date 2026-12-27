@@ -2211,6 +2211,8 @@ func (suite *InclusiveMetricsTestSuite) TestNotEqualAndNotInSingleValue() {
 	zero := bound(iceberg.Float32Literal(0))
 	nan := bound(iceberg.Float32Literal(float32(math.NaN())))
 
+	prefix := iceberg.NewUnboundTransform(iceberg.TruncateTransform{Width: 1}, iceberg.Reference("required"))
+
 	tests := []struct {
 		expr     iceberg.BooleanExpression
 		file     iceberg.DataFile
@@ -2220,6 +2222,8 @@ func (suite *InclusiveMetricsTestSuite) TestNotEqualAndNotInSingleValue() {
 		{iceberg.NotEqualTo(iceberg.Reference("required"), "aaa"), rangeOfValues, true, "should read: range of values"},
 		{iceberg.NotEqualTo(iceberg.Reference("required"), "abc"), singleValue(3, abc, 0, nil), false, "should skip: single value equals literal"},
 		{iceberg.NotEqualTo(iceberg.Reference("required"), "def"), singleValue(3, abc, 0, nil), true, "should read: single value differs from literal"},
+		{iceberg.LiteralPredicate(iceberg.OpNEQ, prefix, iceberg.NewLiteral("abc")), singleValue(3, abc, 0, nil), true, "should read: the literal is compared with the transformed value"},
+		{iceberg.SetPredicate(iceberg.OpNotIn, prefix, []iceberg.Literal{iceberg.NewLiteral("abc"), iceberg.NewLiteral("x")}), singleValue(3, abc, 0, nil), true, "should read: the set is compared with the transformed value"},
 		{iceberg.NotEqualTo(iceberg.Reference("some_empty"), "abc"), singleValue(14, abc, 2, nil), true, "should read: nulls match !="},
 		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, map[int]int64{9: 0}), false, "should skip: single float equals literal"},
 		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, map[int]int64{9: 3}), true, "should read: NaNs match !="},
