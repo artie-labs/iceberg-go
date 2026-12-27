@@ -609,7 +609,10 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 // Cost is O(all data manifests × all entries) regardless of
 // len(referencedPaths); callers MUST batch referenced paths into a
 // single call rather than calling once per path.
-func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs map[string]dvStamp) error {
+// deletes maps a data file path to the added position delete files scoped to
+// it; each live data file found is checked with validateDeletesMatchDataFile
+// in the same manifest walk.
+func validateDataFilesExist(cc *conflictContext, referencedPaths []string, deletes map[string][]iceberg.DataFile) error {
 	if len(referencedPaths) == 0 {
 		return nil
 	}
@@ -664,7 +667,7 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string, dvs m
 			if _, ok := needed[path]; ok {
 				delete(needed, path)
 				foundLast = remaining.Add(-1) == 0
-				if err := checkDVTarget(dvs, entry.DataFile()); err != nil && mismatch == nil {
+				if err := validateDeletesMatchDataFile(entry.DataFile(), deletes[path]); err != nil && mismatch == nil {
 					// The data file cannot change, so a mismatch ends the transaction.
 					mismatch = fmt.Errorf("%w: validation failed: %w", ErrTransactionUnusable, err)
 				}
@@ -747,7 +750,7 @@ func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, h
 //
 // A retry sees the same changes: it reuses the staged snapshots' added manifests and
 // fails if a file one of them removes is gone from the fresh parent (checkRemovedFiles).
-func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, dvs map[string]dvStamp) ([]string, error) {
+func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced []string, added []iceberg.DataFile, deletes map[string][]iceberg.DataFile) ([]string, error) {
 	if len(referenced) == 0 {
 		return nil, nil
 	}
@@ -824,7 +827,7 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	for _, path := range referenced {
 		// Not committed yet, so no concurrent commit can remove it.
 		if df, ok := live[path]; ok {
-			if err := checkDVTarget(dvs, df); err != nil {
+			if err := validateDeletesMatchDataFile(df, deletes[path]); err != nil {
 				return nil, err
 			}
 
@@ -842,12 +845,6 @@ func (t *Transaction) headDataFiles(ctx context.Context, fs iceio.IO, referenced
 	}
 
 	return head, nil
-}
-
-// dvStamp is the path and partition key (dvPartitionKey) of a deletion
-// vector, which must equal the key of the data file it references.
-type dvStamp struct {
-	path, key string
 }
 
 // dvPartitionKey is canonicalPartitionKey without null values, so a partition
@@ -868,20 +865,32 @@ func dvPartitionKey(df iceberg.DataFile) (string, error) {
 	return key, nil
 }
 
-// checkDVTarget returns ErrInvalidOperation if df is the target of a deletion
-// vector in dvs stamped with another spec or partition.
-func checkDVTarget(dvs map[string]dvStamp, df iceberg.DataFile) error {
-	dv, ok := dvs[df.FilePath()]
-	if !ok {
+// validateDeletesMatchDataFile rejects a delete in dels, each scoped to
+// data, whose partition spec or partition differs from data's. The spec
+// requires them to match. Scans match deletion vectors by path alone, so a
+// mismatched DV would otherwise commit and be applied, and a mismatched v2
+// position delete would commit a table whose scans fail.
+func validateDeletesMatchDataFile(data iceberg.DataFile, dels []iceberg.DataFile) error {
+	if len(dels) == 0 {
 		return nil
 	}
-	key, err := dvPartitionKey(df)
+	dataKey, err := dvPartitionKey(data)
 	if err != nil {
 		return err
 	}
-	if key != dv.key {
-		return fmt.Errorf("%w: deletion vector %s has partition spec or values that do not match referenced data file %s",
-			ErrInvalidOperation, dv.path, df.FilePath())
+	for _, del := range dels {
+		if del.SpecID() != data.SpecID() {
+			return fmt.Errorf("%w: delete file %s uses partition spec %d, but its referenced data file %s uses partition spec %d; write the delete file with the data file's spec",
+				ErrInvalidOperation, del.FilePath(), del.SpecID(), data.FilePath(), data.SpecID())
+		}
+		delKey, err := dvPartitionKey(del)
+		if err != nil {
+			return err
+		}
+		if delKey != dataKey {
+			return fmt.Errorf("%w: delete file %s partition does not match its referenced data file %s",
+				ErrInvalidOperation, del.FilePath(), data.FilePath())
+		}
 	}
 
 	return nil

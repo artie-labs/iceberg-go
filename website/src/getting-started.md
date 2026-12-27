@@ -46,7 +46,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -77,9 +76,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if closer, ok := cat.(io.Closer); ok {
-		defer closer.Close()
-	}
+	defer cat.Close()
 
 	if err := cat.CreateNamespace(ctx, catalog.ToIdentifier("taxi"), nil); err != nil {
 		return err

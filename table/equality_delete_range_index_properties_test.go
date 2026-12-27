@@ -178,7 +178,7 @@ func equalityDeleteRandomRangeFile(t testing.TB, rng *rand.Rand, fields []iceber
 		case iceberg.StringType:
 			lower, upper = equalityDeleteMetricsTestBounds(t, fmt.Sprintf("%04d", lo), fmt.Sprintf("%04d", hi))
 		case iceberg.BinaryType:
-			lower, upper = equalityDeleteMetricsTestBounds(t, []byte(fmt.Sprintf("%04d", lo)), []byte(fmt.Sprintf("%04d", hi)))
+			lower, upper = equalityDeleteMetricsTestBounds(t, fmt.Appendf(nil, "%04d", lo), fmt.Appendf(nil, "%04d", hi))
 		default:
 			t.Fatalf("unsupported test type %s", field.Type)
 		}

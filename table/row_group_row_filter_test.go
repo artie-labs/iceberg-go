@@ -393,6 +393,64 @@ func TestScanFilterBatchRanges(t *testing.T) {
 	})
 }
 
+// The page index and late materialization must compare a millisecond column in
+// the filter's microseconds, or they drop rows that match.
+func TestScanTimestampMillisWithPageSkipping(t *testing.T) {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp, Required: true},
+		iceberg.NestedField{ID: 3, Name: "payload", Type: iceberg.PrimitiveTypes.String, Required: true},
+	)
+	arrSchema, err := SchemaToArrowSchema(sc, nil, true, false)
+	require.NoError(t, err)
+	fields := arrSchema.Fields()
+	fields[1].Type = &arrow.TimestampType{Unit: arrow.Millisecond}
+	arrSchema = arrow.NewSchema(fields, nil)
+
+	const start, rows = int64(1_704_067_200_000), 30000 // 2024-01-01
+	bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrSchema)
+	defer bldr.Release()
+	for i := range int64(rows) {
+		bldr.Field(0).(*array.Int64Builder).Append(i)
+		bldr.Field(1).(*array.TimestampBuilder).Append(arrow.Timestamp(start + i))
+		bldr.Field(2).(*array.StringBuilder).Append(strings.Repeat("x", 120))
+	}
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+
+	path := filepath.Join(t.TempDir(), "data.parquet")
+	fo, err := iceio.LocalFS{}.Create(t.Context(), path)
+	require.NoError(t, err)
+	require.NoError(t, pqarrow.WriteTable(tbl, fo, rows, parquet.NewWriterProperties(
+		parquet.WithDictionaryDefault(false), parquet.WithStats(true), parquet.WithPageIndexEnabled(true),
+	), pqarrow.DefaultWriterProps()))
+	data := &mockDataFile{path: path, contentType: iceberg.EntryContentData, format: iceberg.ParquetFile, count: rows}
+
+	ref := iceberg.Reference("ts")
+	filter := iceberg.NewAnd(
+		iceberg.GreaterThanEqual(ref, iceberg.Timestamp((start+20000)*1000)),
+		iceberg.LessThan(ref, iceberg.Timestamp((start+20003)*1000)),
+	)
+	for _, opts := range []iceberg.Properties{
+		{},
+		{ParquetPageIndexReadKey: "true"},
+		{ParquetLateMaterializationKey: "true"},
+		{ParquetPageIndexReadKey: "true", ParquetLateMaterializationKey: "true"},
+	} {
+		t.Run(fmt.Sprint(opts), func(t *testing.T) {
+			scan := newRowFilterScanOf(t, sc, filter)
+			scan.options = opts
+			var ids []string
+			for _, row := range scanRows(t, scan, FileScanTask{File: data}) {
+				ids = append(ids, row[0])
+			}
+			require.Equal(t, []string{"20000", "20001", "20002"}, ids)
+		})
+	}
+}
+
 // scanRows returns every column of the rows scan reads.
 func scanRows(tb testing.TB, scan *arrowScan, task FileScanTask) [][]string {
 	tb.Helper()
