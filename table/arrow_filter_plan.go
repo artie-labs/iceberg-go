@@ -381,21 +381,6 @@ func compileFileFilterPlan(
 		return nil, err
 	}
 
-	// Variant extract terms become synthetic derived columns bound against an
-	// augmented schema for the record filter and residual.
-	recordSchema := fileSchema
-	if len(extracts) > 0 {
-		recordSchema = augmentSchemaWithExtracts(fileSchema, extracts)
-	}
-
-	boundFilter := translatedRecord
-	if !translatedRecord.Equals(iceberg.AlwaysFalse{}) {
-		boundFilter, err = iceberg.BindExpr(recordSchema, translatedRecord, caseSensitive)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	plan := &compiledFileFilterPlan{extracts: extracts}
 	if includePruning {
 		// Variant extract terms have no row-group statistics. The spec prunes them
@@ -447,6 +432,21 @@ func compileFileFilterPlan(
 	}
 	if !includeRecordFilter {
 		return plan, nil
+	}
+
+	// Variant extract terms become synthetic derived columns bound against an
+	// augmented schema for the record filter and residual.
+	recordSchema := fileSchema
+	if len(extracts) > 0 {
+		recordSchema = augmentSchemaWithExtracts(fileSchema, extracts)
+	}
+
+	boundFilter := translatedRecord
+	if !translatedRecord.Equals(iceberg.AlwaysFalse{}) {
+		boundFilter, err = iceberg.BindExpr(recordSchema, translatedRecord, caseSensitive)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if boundFilter.Equals(iceberg.AlwaysFalse{}) {
 		plan.dropFile = true
