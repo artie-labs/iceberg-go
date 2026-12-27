@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -126,16 +127,12 @@ func sizedOpenSource(tb testing.TB, fs iceio.IO, size int64) internal.FileSource
 type boundedIO struct{ *iceio.MemFS }
 
 type boundedFile struct {
-	iceio.File
 	*io.SectionReader
+	f iceio.File
 }
 
-func (f boundedFile) Read(p []byte) (int, error)              { return f.SectionReader.Read(p) }
-func (f boundedFile) ReadAt(p []byte, off int64) (int, error) { return f.SectionReader.ReadAt(p, off) }
-
-func (f boundedFile) Seek(off int64, whence int) (int64, error) {
-	return f.SectionReader.Seek(off, whence)
-}
+func (f boundedFile) Stat() (fs.FileInfo, error) { return f.f.Stat() }
+func (f boundedFile) Close() error               { return f.f.Close() }
 
 func (b boundedIO) OpenSized(ctx context.Context, name string, size int64) (iceio.File, error) {
 	f, err := b.Open(ctx, name)
@@ -143,7 +140,7 @@ func (b boundedIO) OpenSized(ctx context.Context, name string, size int64) (icei
 		return nil, err
 	}
 
-	return boundedFile{f, io.NewSectionReader(f, 0, size)}, nil
+	return boundedFile{io.NewSectionReader(f, 0, size), f}, nil
 }
 
 func TestParquetGetReaderSizedOpen(t *testing.T) {
