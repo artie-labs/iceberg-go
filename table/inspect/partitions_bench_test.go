@@ -174,7 +174,7 @@ func BenchmarkInspectPartitionBinaryLookup(b *testing.B) {
 		record := make(tblutils.PartitionRecord, fieldCount)
 		partition := make(map[int]any, fieldCount)
 		for j, field := range fields {
-			value := []byte(fmt.Sprintf("partition-%d-field-%d", i, j))
+			value := fmt.Appendf(nil, "partition-%d-field-%d", i, j)
 			record[j] = value
 			partition[field.ID] = value
 		}
