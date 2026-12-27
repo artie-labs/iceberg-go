@@ -38,12 +38,25 @@ func init() {
 			return nil, err
 		}
 
-		bucket, err := createS3Bucket(ctx, parsed, props)
+		bucket, client, err := createS3Bucket(ctx, parsed, props)
 		if err != nil {
 			return nil, err
 		}
 
-		return blobfs.NewWithWriterOptions(ctx, bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...), writerOpts), nil
+		extractor := blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...)
+		// Compat-mode endpoints (e.g. GCS S3 interop) reject the checksum
+		// header required by S3 DeleteObjects, so stay on per-key deletes.
+		if s3CompatModeEnabled(props) {
+			return blobfs.NewWithOptions(ctx, bucket, extractor, blobfs.WithWriterOptions(writerOpts)), nil
+		}
+
+		return blobfs.NewWithOptions(
+			ctx,
+			bucket,
+			extractor,
+			blobfs.WithWriterOptions(writerOpts),
+			blobfs.WithBatchDeleter(newS3BatchDeleter(client, parsed.Host, bucket)),
+		), nil
 	}
 
 	for _, scheme := range schemes.S3 {

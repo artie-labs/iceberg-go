@@ -128,7 +128,8 @@ func TestScanAllMatchKeepsFilterTypeErrors(t *testing.T) {
 	fieldID := func(id string) arrow.Metadata {
 		return arrow.NewMetadata([]string{ArrowParquetFieldIDKey}, []string{id})
 	}
-	// Millisecond values: statistics read as microseconds would prove x < 500000.
+	// Millisecond values: statistics read as raw microseconds would prove
+	// x < 500000, but they are scaled, so no row matches.
 	arrowSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Metadata: fieldID("1")},
 		{Name: "x", Type: &arrow.TimestampType{Unit: arrow.Millisecond}, Nullable: true, Metadata: fieldID("2")},
@@ -139,7 +140,13 @@ func TestScanAllMatchKeepsFilterTypeErrors(t *testing.T) {
 	]`)
 
 	t.Run("timestamp in milliseconds", func(t *testing.T) {
-		_, err := scanAllMatch(t, schema, iceberg.LessThan(iceberg.Reference("x"), int64(500000)), 4, FileScanTask{File: data})
-		require.ErrorContains(t, err, "timestamp[ms]")
+		ids, err := scanAllMatch(t, schema, iceberg.LessThan(iceberg.Reference("x"), int64(500000)), 4, FileScanTask{File: data})
+		require.NoError(t, err)
+		require.Empty(t, ids)
+	})
+	t.Run("timestamp in milliseconds all match", func(t *testing.T) {
+		ids, err := scanAllMatch(t, schema, iceberg.LessThan(iceberg.Reference("x"), int64(2_000_000)), 4, FileScanTask{File: data})
+		require.NoError(t, err)
+		require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7}, ids)
 	})
 }

@@ -32,8 +32,8 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -250,6 +250,7 @@ func (w *cloneManifestBatchWriter) open() error {
 		w.schema,
 		w.dstSnapshotID,
 		iceberg.WithManifestWriterContent(w.content),
+		iceberg.WithManifestWriterKeepRowIDs(),
 	)
 	if err != nil {
 		return errors.Join(err, out.Close())

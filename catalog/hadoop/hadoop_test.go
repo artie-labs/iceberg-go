@@ -33,10 +33,10 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	icebergio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/metrics"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -155,7 +155,7 @@ func TestHadoopCatalogTestSuite(t *testing.T) {
 }
 
 func (s *HadoopCatalogTestSuite) registerScheme(factory icebergio.SchemeFactory) string {
-	scheme := "hadoop-test-" + uuid.NewString()
+	scheme := "hadoop-test-" + uuid.New().String()
 	icebergio.Register(scheme, factory)
 	s.T().Cleanup(func() {
 		icebergio.Unregister(scheme)
@@ -1843,7 +1843,7 @@ func (s *HadoopCatalogTestSuite) TestCommitMetadataFileFailsClosedOnMetadataScan
 	metaDir := s.cat.metadataDir(ident)
 	s.Require().NoError(os.MkdirAll(metaDir, 0o755))
 
-	tempPath := filepath.Join(metaDir, uuid.NewString()+".metadata.json")
+	tempPath := filepath.Join(metaDir, uuid.New().String()+".metadata.json")
 	s.Require().NoError(os.WriteFile(tempPath, []byte("{}"), 0o644))
 
 	metaPath, err := s.cat.metadataFilePathForCompression(ident, 1, table.MetadataCompressionCodecNone)

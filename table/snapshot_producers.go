@@ -35,8 +35,8 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/config"
 	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -921,6 +921,8 @@ type snapshotProducer struct {
 	checkedManifests        map[string]struct{}
 	snapshotProps           iceberg.Properties
 	written                 writtenManifests
+
+	compactionSourceRowLineage map[string]CompactionSourceRowLineage
 }
 
 // deleteFileAddition carries the data sequence number of a rewritten delete
@@ -1088,7 +1090,7 @@ func (sp *snapshotProducer) newManifestWriter(ctx context.Context, spec iceberg.
 }
 
 func (sp *snapshotProducer) newManifestOutput(ctx context.Context) (io.WriteCloser, string, error) {
-	provider, err := sp.txn.stagedLocationProvider()
+	provider, err := sp.stagedLocationProvider()
 	if err != nil {
 		return nil, "", err
 	}
@@ -1579,8 +1581,15 @@ func (sp *snapshotProducer) accumulateSummaryDelta(countDeleteRemoval func(icebe
 func (sp *snapshotProducer) rebaseSummary(delta, previousSummary, props iceberg.Properties) (Summary, error) {
 	maps.Copy(delta, props)
 
+	// A copy-on-write delete that writes the kept rows into new data files is an overwrite, as in Java's
+	// BaseOverwriteFiles. sp.op stays OpDelete so that validation still reads the delete isolation level.
+	op := sp.op
+	if op == OpDelete && len(sp.addedFiles) > 0 {
+		op = OpOverwrite
+	}
+
 	summary, err := updateSnapshotSummaries(Summary{
-		Operation:  sp.op,
+		Operation:  op,
 		Properties: delta,
 	}, previousSummary)
 	if err != nil {
@@ -1630,6 +1639,16 @@ func manifestPaths(ctx context.Context, fio iceio.IO, s *Snapshot) (map[string]s
 	}
 
 	return paths, nil
+}
+
+// trackReplacementPaths records the manifest paths already checked
+// while staging a replacement so a replay only scans new data manifests.
+func (sp *snapshotProducer) trackReplacementPaths(paths, checkedManifests map[string]struct{}) {
+	if len(paths) == 0 {
+		return
+	}
+	sp.duplicateCheckPaths = maps.Clone(paths)
+	sp.checkedManifests = checkedManifests
 }
 
 // checkDuplicatePaths fails if a data file live on parent has a path in
@@ -1710,6 +1729,11 @@ func (sp *snapshotProducer) checkRemovedFiles(ctx context.Context, parent *Snaps
 			}
 			df := entry.DataFile()
 			if m.ManifestContent() == iceberg.ManifestContentData {
+				if lineage, ok := sp.compactionSourceRowLineage[df.FilePath()]; ok {
+					if err := lineage.validate(entry); err != nil {
+						return nil, fmt.Errorf("%w: %w: %w", ErrTransactionUnusable, ErrCommitFailed, err)
+					}
+				}
 				delete(missingData, df.FilePath())
 
 				continue
@@ -1846,6 +1870,15 @@ func writeManifestListFile(
 // before anything is written (RewriteManifests detecting a no-op) can build the
 // manifests themselves and only then decide to write the manifest list.
 func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, addedContent []iceberg.ManifestFile) (_ []Update, _ []Requirement, err error) {
+	var replacesRowsWithoutLineage bool
+	if sp.op == OpReplace && len(sp.deletedFiles) > 0 && len(sp.addedFiles) > 0 {
+		parent, err := sp.parentSnapshot()
+		if err != nil {
+			return nil, nil, err
+		}
+		replacesRowsWithoutLineage = parent != nil && parent.FirstRowID == nil
+	}
+
 	nextSequence := sp.txn.meta.nextSequenceNumber()
 	summary, err := sp.summary(sp.snapshotProps)
 	if err != nil {
@@ -1853,7 +1886,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 	}
 
 	fname := newManifestListFileName(sp.snapshotID, 0, sp.commitUuid)
-	locProvider, err := sp.txn.stagedLocationProvider()
+	locProvider, err := sp.stagedLocationProvider()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1947,6 +1980,10 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 		// parent would duplicate rows, so abort terminally. The scan also
 		// reports which removed delete files / DVs survive on the fresh parent
 		// so the summary below does not double-subtract a peer's prior removal.
+		if replacesRowsWithoutLineage && freshParent != nil && freshParent.FirstRowID != nil {
+			return nil, fmt.Errorf("%w: %w: the rewrite's source rows were assigned v3 row IDs after planning; replan from the target branch",
+				ErrTransactionUnusable, ErrCommitFailed)
+		}
 		present, err := sp.checkRemovedFiles(rebuildCtx, freshParent)
 		if err != nil {
 			return nil, err

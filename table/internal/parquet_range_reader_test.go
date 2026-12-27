@@ -263,7 +263,7 @@ func TestCoalesceReadsKeyValidation(t *testing.T) {
 		{value: "yes", valid: false},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			err := ValidateParquetReadProperties(iceberg.Properties{ParquetCoalesceReadsKey: tc.value})
+			_, err := ParseParquetReadConfig(iceberg.Properties{ParquetCoalesceReadsKey: tc.value})
 			if tc.valid {
 				require.NoError(t, err)
 			} else {

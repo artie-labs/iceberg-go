@@ -23,17 +23,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/twmb/avro"
 )
 
 // EncodeFileScanTask encodes a FileScanTask for cross-process transport.
 // Each carried DataFile is encoded with [EncodeDataFile] and wrapped in
-// a small record that also carries the scan range and v3 row lineage. A task
-// residual, when present, is appended as a framed JSON extension.
+// a small record that also carries the scan range and v3 row lineage. The
+// planning snapshot ID and task residual are appended when present.
+// Tasks carrying a planning snapshot ID require a decoder that supports it.
 // The (spec, schema, version) triple must match what [DecodeFileScanTask]
 // is given on the receiver.
 //
@@ -94,6 +95,10 @@ func EncodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, sch
 	if err != nil {
 		return nil, err
 	}
+	if task.PlanningSnapshotID != nil {
+		encodedTask = append(encodedTask, fileScanTaskSnapshotMagic...)
+		encodedTask = binary.AppendVarint(encodedTask, *task.PlanningSnapshotID)
+	}
 	if task.Residual == nil {
 		return encodedTask, nil
 	}
@@ -153,6 +158,14 @@ func DecodeFileScanTask(data []byte, spec iceberg.PartitionSpec, schema *iceberg
 	if err != nil {
 		return table.FileScanTask{}, fmt.Errorf("codec: DecodeFileScanTask: deletion vector files: %w", err)
 	}
+	var snapshotID *int64
+	if afterMagic, ok := bytes.CutPrefix(rest, fileScanTaskSnapshotMagic); ok {
+		id, n := binary.Varint(afterMagic)
+		if n <= 0 {
+			return table.FileScanTask{}, errors.New("codec: DecodeFileScanTask: invalid planning snapshot ID")
+		}
+		snapshotID, rest = &id, afterMagic[n:]
+	}
 	residual, err := decodeFileScanTaskResidual(rest, schema)
 	if err != nil {
 		return table.FileScanTask{}, fmt.Errorf("codec: DecodeFileScanTask: residual: %w", err)
@@ -168,6 +181,7 @@ func DecodeFileScanTask(data []byte, spec iceberg.PartitionSpec, schema *iceberg
 		Residual:            residual,
 		FirstRowID:          envelope.FirstRowID,
 		DataSequenceNumber:  envelope.DataSequenceNumber,
+		PlanningSnapshotID:  snapshotID,
 	}, nil
 }
 
@@ -201,6 +215,7 @@ type fileScanTaskShape struct {
 	Residual            iceberg.BooleanExpression
 	FirstRowID          *int64
 	DataSequenceNumber  *int64
+	PlanningSnapshotID  *int64
 }
 
 var _ = table.FileScanTask(fileScanTaskShape{})
@@ -237,10 +252,15 @@ const fileScanTaskSchemaJSON = `{
 
 var fileScanTaskSchema *avro.Schema
 
-// Residuals are framed as an optional extension after the original Avro
-// envelope. Keeping the envelope schema byte-for-byte stable lets the new
-// decoder read legacy payloads and lets legacy decoders continue reading the
-// known prefix (they already ignored the bytes returned by Schema.Decode).
+// The optional snapshot ID precedes the optional residual. The Avro
+// envelope and residual framing stay stable for tasks without a snapshot ID.
+var fileScanTaskSnapshotMagic = []byte{0xf5, 's', 'n', 'p', 1}
+
+// Residuals are framed as an optional extension after the Avro envelope (and
+// the snapshot ID, when present). Keeping the envelope schema byte-for-byte
+// stable lets the new decoder read legacy payloads and lets legacy decoders
+// continue reading the known prefix (they already ignored the bytes returned
+// by Schema.Decode).
 var fileScanTaskResidualMagic = []byte{0xf5, 'r', 'e', 's', 1}
 
 func init() {
@@ -276,7 +296,7 @@ func decodeFileScanTaskResidual(data []byte, schema *iceberg.Schema) (iceberg.Bo
 // carrying a different spec would silently mis-map or drop partition values and
 // still succeed. Every file in a FileScanTask must therefore share spec.ID().
 func checkDataFileSpecID(f iceberg.DataFile, spec iceberg.PartitionSpec) error {
-	if isNilDataFile(f) {
+	if internal.IsNil(f) {
 		return fmt.Errorf("%w: data file is nil", iceberg.ErrInvalidArgument)
 	}
 	if int(f.SpecID()) != spec.ID() {
@@ -284,20 +304,6 @@ func checkDataFileSpecID(f iceberg.DataFile, spec iceberg.PartitionSpec) error {
 	}
 
 	return nil
-}
-
-func isNilDataFile(f iceberg.DataFile) bool {
-	if f == nil {
-		return true
-	}
-
-	v := reflect.ValueOf(f)
-	switch v.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
-		return v.IsNil()
-	default:
-		return false
-	}
 }
 
 func encodeDataFileSlice(files []iceberg.DataFile, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([][]byte, error) {

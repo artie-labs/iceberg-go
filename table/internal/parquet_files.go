@@ -45,11 +45,12 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	parquetschema "github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/geoarrow/geoarrow-go"
-	"github.com/google/uuid"
 )
 
 const (
@@ -131,10 +132,8 @@ type parquetFormat struct{}
 
 func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ FileReader, err error) {
 	alloc := compute.GetAllocator(ctx)
-	readProps, err := newParquetReaderProperties(ctx, alloc)
-	if err != nil {
-		return nil, err
-	}
+	cfg := parquetReadConfigFromContext(ctx)
+	readProps := cfg.readerProperties(alloc)
 	inputfile, err := fs.Open(ctx, path)
 	if err != nil {
 		return nil, err
@@ -153,7 +152,9 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 		return nil, err
 	}
 
-	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, alloc)
+	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{
+		PreAllocBinaryData: cfg.PreAllocBinaryData,
+	}, alloc)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +162,7 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 	return wrapPqArrowReader{
 		FileReader:          arrRdr,
 		dictionarySource:    inputfile,
-		dictionaryMem:       alloc,
+		mem:                 alloc,
 		dictionaryReadProps: readProps,
 	}, nil
 }
@@ -671,7 +672,8 @@ type geoColumn struct {
 //
 // Parquet drops the Statistics block (min, max, null count) for GEOMETRY and
 // GEOGRAPHY columns because their sort order is undefined, so these metrics are
-// computed from the Arrow data instead. Geo files imported via
+// computed from the Arrow data instead. (GEOMETRY chunks do
+// carry a GeospatialStatistics bbox in the footer, which row-group pruning reads.) Geo files imported via
 // DataFileStatsFromMeta alone (e.g. AddDataFilesByPath) get no geo null counts
 // or bounds, which costs pruning but never gives a wrong answer.
 func collectGeoColumns(sc *arrow.Schema, colMapping map[string]int) []geoColumn {
@@ -1767,7 +1769,7 @@ func (w *wrappedUUIDStats) HasMinMax() bool {
 
 func (w *wrappedUUIDStats) Min() uuid.UUID {
 	if !w.HasMinMax() {
-		return uuid.Nil
+		return uuid.UUID{}
 	}
 
 	uid, err := uuid.FromBytes(w.FixedLenByteArrayStatistics.Min())
@@ -1780,7 +1782,7 @@ func (w *wrappedUUIDStats) Min() uuid.UUID {
 
 func (w *wrappedUUIDStats) Max() uuid.UUID {
 	if !w.HasMinMax() {
-		return uuid.Nil
+		return uuid.UUID{}
 	}
 
 	uid, err := uuid.FromBytes(w.FixedLenByteArrayStatistics.Max())
@@ -1853,7 +1855,18 @@ type wrappedDecByteArrayStats struct {
 	scale int
 }
 
+// The length is not checked against the column's precision.
+func (w wrappedDecByteArrayStats) HasMinMax() bool {
+	return w.ByteArrayStatistics.HasMinMax() &&
+		IsDecimalByteLen(len(w.ByteArrayStatistics.Min())) &&
+		IsDecimalByteLen(len(w.ByteArrayStatistics.Max()))
+}
+
 func (w wrappedDecByteArrayStats) Min() iceberg.Decimal {
+	if !w.HasMinMax() {
+		return iceberg.Decimal{Scale: w.scale}
+	}
+
 	dec, err := BigEndianToDecimal(w.ByteArrayStatistics.Min())
 	if err != nil {
 		panic(err)
@@ -1863,12 +1876,121 @@ func (w wrappedDecByteArrayStats) Min() iceberg.Decimal {
 }
 
 func (w wrappedDecByteArrayStats) Max() iceberg.Decimal {
+	if !w.HasMinMax() {
+		return iceberg.Decimal{Scale: w.scale}
+	}
+
 	dec, err := BigEndianToDecimal(w.ByteArrayStatistics.Max())
 	if err != nil {
 		panic(err)
 	}
 
 	return iceberg.Decimal{Val: dec, Scale: w.scale}
+}
+
+// IsTimestampMillis reports whether a Parquet column stores timestamps in
+// milliseconds, whether declared by the TIMESTAMP logical type or only by the
+// legacy TIMESTAMP_MILLIS converted type. Iceberg reads such a column as a
+// microsecond timestamp, so raw values, statistics and encoded literals are
+// off by a factor of 1000 unless they are converted.
+func IsTimestampMillis(descr *parquetschema.Column) bool {
+	if descr.PhysicalType() != parquet.Types.Int64 {
+		return false
+	}
+	if ts, ok := descr.LogicalType().(parquetschema.TimestampLogicalType); ok {
+		return ts.TimeUnit() == parquetschema.TimeUnitMillis
+	}
+
+	return descr.ConvertedType() == parquetschema.ConvertedTypes.TimestampMillis
+}
+
+// TimestampMillisAsMicros returns stats with min and max scaled to
+// microseconds when they describe a TIMESTAMP(MILLIS) column, and stats
+// unchanged otherwise. Only the min and max accessors and encoders are
+// converted. A bound that overflows int64 once scaled leaves the wrapper
+// without min and max.
+func TimestampMillisAsMicros(stats metadata.TypedStatistics) metadata.TypedStatistics {
+	i64, ok := stats.(*metadata.Int64Statistics)
+	if !ok || !IsTimestampMillis(i64.Descr()) {
+		return stats
+	}
+
+	return &wrappedMillisTimestampStats{i64}
+}
+
+func isTimestampMicrosType(fieldType iceberg.Type) bool {
+	switch fieldType.(type) {
+	case iceberg.TimestampType, iceberg.TimestampTzType:
+		return true
+	default:
+		return false
+	}
+}
+
+// TimestampMillisStatsForType scales TIMESTAMP(MILLIS) statistics to
+// microseconds for Iceberg timestamp and timestamptz fields and drops
+// min/max bounds for any other Iceberg field type. Non-millisecond
+// statistics are returned unchanged.
+func TimestampMillisStatsForType(stats metadata.TypedStatistics, fieldType iceberg.Type) metadata.TypedStatistics {
+	if !IsTimestampMillis(stats.Descr()) {
+		return stats
+	}
+	if isTimestampMicrosType(fieldType) {
+		return TimestampMillisAsMicros(stats)
+	}
+
+	return statsWithoutMinMax{stats}
+}
+
+type wrappedMillisTimestampStats struct {
+	*metadata.Int64Statistics
+}
+
+func millisToMicros(v int64) (int64, bool) {
+	const unitsPerMilli = 1000
+	if v > math.MaxInt64/unitsPerMilli || v < math.MinInt64/unitsPerMilli {
+		return 0, false
+	}
+
+	return v * unitsPerMilli, true
+}
+
+func (w wrappedMillisTimestampStats) HasMinMax() bool {
+	if !w.Int64Statistics.HasMinMax() {
+		return false
+	}
+	_, minOK := millisToMicros(w.Int64Statistics.Min())
+	_, maxOK := millisToMicros(w.Int64Statistics.Max())
+
+	return minOK && maxOK
+}
+
+func (w wrappedMillisTimestampStats) Min() int64 {
+	v, _ := millisToMicros(w.Int64Statistics.Min())
+
+	return v
+}
+
+func (w wrappedMillisTimestampStats) Max() int64 {
+	v, _ := millisToMicros(w.Int64Statistics.Max())
+
+	return v
+}
+
+func (w wrappedMillisTimestampStats) EncodeMin() []byte {
+	if !w.HasMinMax() {
+		return nil
+	}
+
+	return binary.LittleEndian.AppendUint64(nil, uint64(w.Min()))
+}
+
+func (w wrappedMillisTimestampStats) EncodeMax() []byte {
+	if !w.HasMinMax() {
+		return nil
+	}
+
+	return binary.LittleEndian.AppendUint64(nil, uint64(w.Max()))
 }
 
 // parquetStatsColumn contains the immutable per-file resolution needed to
@@ -1960,10 +2082,13 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		splitOffsets     = make([]int64, 0)
 		nullValueCounts  = make(map[int]int64)
 		nanValueCounts   = make(map[int]int64)
-		invalidateCol    = make(map[int]struct{})
 		missingNulls     = make(map[int]struct{})
 		incompleteBounds = make(map[int]StatsAgg)
 		colAggs          = make(map[int]StatsAgg)
+		// Bounds of none and counts partition sources, kept only for inference.
+		partitionBounds = make(map[int]StatsAgg)
+		// Null counts of partition sources in every mode, used only for inference.
+		sourceNullCounts = make(map[int]int64)
 	)
 
 	for rg := range pqmeta.NumRowGroups() {
@@ -1990,11 +2115,17 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 				panic(column.resolveErr)
 			}
-			if column.variantChild || column.skipStats || column.statsCol.Mode.Typ == MetricModeNone {
+			if column.variantChild || column.skipStats {
 				continue
 			}
 
 			fieldID, statsCol := column.fieldID, column.statsCol
+			// Partition sources are read even when their metrics mode omits
+			// counts or bounds, so a partition value can be inferred.
+			if statsCol.Mode.Typ == MetricModeNone && !statsCol.PartitionSource {
+				continue
+			}
+			recordCounts := statsCol.Mode.Typ != MetricModeNone
 			colChunk, err = rowGroup.ColumnChunk(pos)
 			if err != nil {
 				panic(err)
@@ -2002,13 +2133,12 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 			// These metrics come from column chunk metadata, so keep totaling them even when stats are invalid.
 			// This deliberately diverges from Java, which drops value_counts for a column once any row group lacks stats.
-			colSizes[fieldID] += colChunk.TotalCompressedSize()
-			valueCounts[fieldID] += colChunk.NumValues()
+			if recordCounts {
+				colSizes[fieldID] += colChunk.TotalCompressedSize()
+				valueCounts[fieldID] += colChunk.NumValues()
+			}
 			// An empty row group contributes no nulls or bounds.
 			if rowGroup.NumRows() == 0 && colChunk.NumValues() == 0 {
-				continue
-			}
-			if _, invalid := invalidateCol[fieldID]; invalid {
 				continue
 			}
 
@@ -2033,13 +2163,18 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 			}
 
 			hasNullCount, hasBounds := ParquetColumnStatsPresence(pqmeta, rg, pos)
-			if hasNullCount {
-				nullValueCounts[fieldID] += stats.NullCount()
-			} else {
+			if !hasNullCount {
 				missingNulls[fieldID] = struct{}{}
+			} else {
+				if statsCol.PartitionSource {
+					sourceNullCounts[fieldID] += stats.NullCount()
+				}
+				if recordCounts {
+					nullValueCounts[fieldID] += stats.NullCount()
+				}
 			}
 
-			if statsCol.Mode.Typ == MetricModeCounts {
+			if statsCol.Mode.Typ == MetricModeCounts && !statsCol.PartitionSource {
 				continue
 			}
 
@@ -2058,6 +2193,13 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 				continue
 			}
 
+			stats = wrapStatsForType(stats, statsCol.IcebergTyp)
+			if !stats.HasMinMax() || hasNaNBound(stats) {
+				incompleteBounds[fieldID] = nil
+
+				continue
+			}
+
 			agg, ok := colAggs[fieldID]
 			if !ok {
 				agg, err = p.createStatsAgg(statsCol.IcebergTyp, stats.Type().String(), statsCol.Mode.Len)
@@ -2068,26 +2210,14 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 				colAggs[fieldID] = agg
 			}
 
-			stats = wrapStatsForType(stats, statsCol.IcebergTyp)
-
-			if !stats.HasMinMax() || hasNaNBound(stats) {
-				invalidateCol[fieldID] = struct{}{}
-				delete(colAggs, fieldID)
-
-				continue
-			}
-
 			agg.Update(stats)
 		}
 
 	}
 
 	slices.Sort(splitOffsets)
-	for fieldID := range invalidateCol {
-		delete(nullValueCounts, fieldID)
-		delete(colAggs, fieldID)
-		incompleteBounds[fieldID] = nil
-	}
+	// A null count known in any row group still proves the file has nulls, so
+	// sourceNullCounts keeps it when another row group omits its null count.
 	for fieldID := range missingNulls {
 		delete(nullValueCounts, fieldID)
 	}
@@ -2095,6 +2225,12 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 	for fieldID := range incompleteBounds {
 		incompleteBounds[fieldID] = colAggs[fieldID]
 		delete(colAggs, fieldID)
+	}
+	for fieldID, agg := range colAggs {
+		if mode := statsCols[fieldID].Mode.Typ; mode == MetricModeNone || mode == MetricModeCounts {
+			partitionBounds[fieldID] = agg
+			delete(colAggs, fieldID)
+		}
 	}
 
 	vlo, vup := p.collectVariantBoundsWithColumns(pqmeta, arrowSchema, colMapping, statsCols, columns)
@@ -2108,6 +2244,8 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		SplitOffsets:       splitOffsets,
 		ColAggs:            colAggs,
 		incompleteBounds:   incompleteBounds,
+		partitionBounds:    partitionBounds,
+		sourceNullCounts:   sourceNullCounts,
 		VariantLowerBounds: vlo,
 		VariantUpperBounds: vup,
 	}
@@ -2125,8 +2263,18 @@ func hasNaNBound(stats metadata.TypedStatistics) bool {
 	return false
 }
 
+type statsWithoutMinMax struct {
+	metadata.TypedStatistics
+}
+
+func (statsWithoutMinMax) HasMinMax() bool { return false }
+
 // wrapStatsForType adapts Parquet stats so a StatsAgg reads Iceberg-typed min/max.
 func wrapStatsForType(stats metadata.TypedStatistics, typ iceberg.PrimitiveType) metadata.TypedStatistics {
+	if IsTimestampMillis(stats.Descr()) {
+		return TimestampMillisStatsForType(stats, typ)
+	}
+
 	switch t := typ.(type) {
 	case iceberg.BinaryType:
 		return &wrappedBinaryStats{stats.(*metadata.ByteArrayStatistics)}
@@ -2270,7 +2418,13 @@ func (p parquetFormat) collectVariantBoundsWithColumns(meta *metadata.FileMetaDa
 					}
 					e.agg = agg
 				}
-				e.agg.Update(wrapStatsForType(st, e.leaf.icebergType))
+				wrapped := wrapStatsForType(st, e.leaf.icebergType)
+				if !wrapped.HasMinMax() {
+					e.invalid = true
+
+					break
+				}
+				e.agg.Update(wrapped)
 			case !hasNullCount || cc.NumValues()-st.NullCount() > 0:
 				e.invalid = true
 			}
@@ -2331,7 +2485,10 @@ type ParquetFileSource struct {
 // bloom-filterable predicate on one field. A row group can be skipped when
 // NONE of the bytes appear in the column's bloom filter.
 type RowGroupBloomPred struct {
-	FieldID   int
+	FieldID int
+	// FieldType gates TIMESTAMP(MILLIS) literal conversion; predicate collectors
+	// must always set it. Nil conservatively skips pruning on TIMESTAMP(MILLIS) columns.
+	FieldType iceberg.Type
 	PhysBytes [][]byte // one entry for EqualTo; one per value for In
 }
 
@@ -2341,7 +2498,10 @@ type RowGroupBloomPred struct {
 // mirrors RowGroupBloomPred because both predicates use the same physical
 // literal encoding.
 type RowGroupDictionaryPred struct {
-	FieldID   int
+	FieldID int
+	// FieldType gates TIMESTAMP(MILLIS) literal conversion; predicate collectors
+	// must always set it. Nil conservatively skips pruning on TIMESTAMP(MILLIS) columns.
+	FieldType iceberg.Type
 	PhysBytes [][]byte // one entry for EqualTo; one per value for In
 }
 
@@ -2428,10 +2588,15 @@ func (t *ParquetRowGroupTester) prunes() bool {
 // tester's range, Survivors, Matched and FullyDeleted. It is not safe for concurrent
 // use, because the statistics evaluator keeps per-row-group state.
 type RowGroupChecker struct {
-	tester           *ParquetRowGroupTester
-	fileMeta         *metadata.FileMetaData
-	cols             []int
-	fieldIDToColIdx  map[int]int
+	tester          *ParquetRowGroupTester
+	fileMeta        *metadata.FileMetaData
+	cols            []int
+	fieldIDToColIdx map[int]int
+	// dictPreds and bloomPreds are the tester's predicates with literals
+	// converted for TIMESTAMP(MILLIS) columns.
+	dictPreds        []RowGroupDictionaryPred
+	bloomPreds       []RowGroupBloomPred
+	unsatisfiable    bool
 	dictionaryPreds  map[int][]int
 	dictionaryReader *file.Reader
 	bfReader         *metadata.BloomFilterReader
@@ -2462,13 +2627,24 @@ func NewRowGroupChecker(tester *ParquetRowGroupTester, rdr *file.Reader, cols []
 		}
 		c.cols = statsCols
 	}
-	if len(tester.DictionaryPreds) > 0 {
-		c.dictionaryPreds = groupRowGroupDictionaryPredicates(c.fieldIDToColIdx, tester.DictionaryPreds)
+	// Dictionary and bloom predicates carry the Iceberg literal's physical
+	// bytes, which for a millisecond timestamp column are microseconds.
+	c.dictPreds, c.unsatisfiable = adaptTimestampMillisDictionaryPreds(
+		c.fileMeta, c.fieldIDToColIdx, tester.DictionaryPreds)
+	if !c.unsatisfiable {
+		c.bloomPreds, c.unsatisfiable = adaptTimestampMillisBloomPreds(
+			c.fileMeta, c.fieldIDToColIdx, tester.BloomPreds)
+	}
+	if c.unsatisfiable {
+		return c
+	}
+	if len(c.dictPreds) > 0 {
+		c.dictionaryPreds = groupRowGroupDictionaryPredicates(c.fieldIDToColIdx, c.dictPreds)
 		if len(c.dictionaryPreds) > 0 {
 			c.dictionaryReader = rdr
 		}
 	}
-	if len(tester.BloomPreds) > 0 {
+	if len(c.bloomPreds) > 0 {
 		c.bfReader = rdr.GetBloomFilterReader()
 	}
 
@@ -2487,6 +2663,9 @@ func (c *RowGroupChecker) Keep(rg int) (bool, error) {
 
 // keep is Keep with rg's metadata, which it reads from the footer when nil.
 func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool, error) {
+	if c.unsatisfiable {
+		return false, nil
+	}
 	if rgMeta == nil && len(c.dictionaryPreds) > 0 {
 		rgMeta = c.fileMeta.RowGroup(rg)
 	}
@@ -2497,11 +2676,11 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 		}
 	}
 	if len(c.dictionaryPreds) > 0 && !checkRowGroupDictionaries(
-		c.dictionaryReader, c.fileMeta, rgMeta, rg, c.dictionaryPreds, c.tester.DictionaryPreds) {
+		c.dictionaryReader, c.fileMeta, rgMeta, rg, c.dictionaryPreds, c.dictPreds) {
 		return false, nil
 	}
 	if c.bfReader != nil {
-		return checkRowGroupBloomFilters(c.bfReader, rg, c.fieldIDToColIdx, c.tester.BloomPreds)
+		return checkRowGroupBloomFilters(c.bfReader, rg, c.fieldIDToColIdx, c.bloomPreds)
 	}
 
 	return true, nil
@@ -2509,7 +2688,7 @@ func (c *RowGroupChecker) keep(rg int, rgMeta *metadata.RowGroupMetaData) (bool,
 
 // allMatch reports whether rg's statistics prove that every row matches the
 // record filter. It is false when a filter column has no field ID in the file.
-func (c *RowGroupChecker) allMatch(rg int, rgMeta *metadata.RowGroupMetaData) bool {
+func (c *RowGroupChecker) allMatch(rg int) bool {
 	if c.tester.AllMatch == nil || len(c.allMatchCols) != len(c.tester.AllMatchFieldIDs) {
 		return false
 	}
@@ -2523,7 +2702,7 @@ type wrapPqArrowReader struct {
 	// dictionarySource is shared with FileReader. The temporary reader created
 	// from it wraps the source so it cannot close the main reader's input.
 	dictionarySource    parquet.ReaderAtSeeker
-	dictionaryMem       memory.Allocator
+	mem                 memory.Allocator
 	dictionaryReadProps *parquet.ReaderProperties
 	// coalescer, when set, is the source of FileReader and fetches the
 	// planned column chunks of each row group together.
@@ -2542,8 +2721,24 @@ func (w wrapPqArrowReader) Close() error {
 	return w.ParquetReader().Close()
 }
 
+func (w wrapPqArrowReader) Schema() (*arrow.Schema, error) {
+	sc, err := w.FileReader.Schema()
+	if err != nil {
+		return nil, err
+	}
+	norm, _ := normalizeParquetTimestampSchema(sc)
+
+	return norm, nil
+}
+
 func (w wrapPqArrowReader) PrunedSchema(projectedIDs map[int]struct{}, mapping iceberg.NameMapping) (*arrow.Schema, []int, error) {
-	return pruneParquetColumns(w.Manifest, projectedIDs, false, mapping)
+	sc, cols, err := pruneParquetColumns(w.Manifest, projectedIDs, false, mapping)
+	if err != nil {
+		return nil, nil, err
+	}
+	norm, _ := normalizeParquetTimestampSchema(sc)
+
+	return norm, cols, nil
 }
 
 // ReadDictionaries rebuilds the schema manifest because pqarrow decides
@@ -2708,7 +2903,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 			// section-read reader cannot be created, use the main reader and
 			// keep the existing conservative behaviour.
 			dictionaryReader, _ := newParquetDictionaryReader(
-				w.dictionarySource, fileMeta, w.dictionaryMem, w.dictionaryReadProps)
+				w.dictionarySource, fileMeta, w.mem, w.dictionaryReadProps)
 			if dictionaryReader != nil {
 				// The temporary reader owns only its buffers. Its source is
 				// wrapped so this cannot close the main reader's input.
@@ -2776,13 +2971,13 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 					RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
 			}
 			if proven != nil {
-				proven[rg] = checker.allMatch(rg, rgMeta)
+				proven[rg] = checker.allMatch(rg)
 			}
 		}
 
 		if rowGroupTester.RowFilter != nil && rowFilterPays(fileMeta, cols, nil, rgList) {
 			if rf := rowGroupTester.RowFilter(); rf != nil && rowFilterPays(fileMeta, cols, rf.Cols, rgList) {
-				byRange := TablePropertiesFromContext(ctx).GetBool(ParquetLateMaterializationKey, ParquetLateMaterializationDefault)
+				byRange := parquetReadConfigFromContext(ctx).LateMaterialization
 				var err error
 				rgList, ranges, err = w.prefilterRowGroups(ctx, rf, rgList, cols, rowGroupTester.Survivors, byRange)
 				if err != nil {
@@ -2793,7 +2988,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 
 		// Page ranges are skipped once the row filter narrowed a group: its
 		// survivors are then per range, and its ranges come from the data.
-		if ranges == nil && TablePropertiesFromContext(ctx).GetBool(ParquetPageIndexReadKey, ParquetPageIndexReadDefault) {
+		if ranges == nil && parquetReadConfigFromContext(ctx).PageIndexRead {
 			rgList, ranges = w.pageRanges(rowGroupTester, checker.fieldIDToColIdx, cols, rgList, proven)
 		}
 
@@ -2808,15 +3003,33 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		}
 	}
 
+	var (
+		rr  array.RecordReader
+		err error
+	)
 	if ranges != nil {
-		return w.readRowRanges(ctx, cols, rgList, ranges)
+		rr, err = w.readRowRanges(ctx, cols, rgList, ranges)
+	} else {
+		if w.coalescer != nil {
+			w.coalescer.plan(w.ParquetReader().MetaData(), cols, rgList)
+		}
+		rr, err = w.GetRecordReader(ctx, cols, rgList)
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	if w.coalescer != nil {
-		w.coalescer.plan(w.ParquetReader().MetaData(), cols, rgList)
+	normSchema, needsNorm := normalizeParquetTimestampSchema(rr.Schema())
+	if !needsNorm {
+		return rr, nil
 	}
 
-	return w.GetRecordReader(ctx, cols, rgList)
+	alloc := w.mem
+	if alloc == nil {
+		alloc = compute.GetAllocator(ctx)
+	}
+
+	return newParquetTimestampRecordReader(rr, normSchema, alloc), nil
 }
 
 // pageRanges drops the groups of rgList whose page index rules out every row
@@ -2946,7 +3159,7 @@ func rowFilterPays(meta *metadata.FileMetaData, cols, filterCols, rgList []int) 
 func (w wrapPqArrowReader) prefilterRowGroups(
 	ctx context.Context, rf *RowGroupRowFilter, rgList, cols []int, survivors *[]RowGroupSpan, byRange bool,
 ) ([]int, [][]RowRange, error) {
-	mem := w.dictionaryMem
+	mem := w.mem
 	if mem == nil {
 		mem = memory.DefaultAllocator
 	}
@@ -3027,9 +3240,13 @@ func (w wrapPqArrowReader) prefilterRowGroups(
 // rowGroupMatches reports whether any row of group rg matches rf, and whether
 // the first batch with a match matched in over half its rows.
 func rowGroupMatches(ctx context.Context, fr *pqarrow.FileReader, rf *RowGroupRowFilter, rg int) (match, dense bool, err error) {
-	rr, err := fr.GetRecordReader(ctx, rf.Cols, []int{rg})
+	var rr array.RecordReader
+	rr, err = fr.GetRecordReader(ctx, rf.Cols, []int{rg})
 	if err != nil {
 		return false, false, err
+	}
+	if norm, ok := normalizeParquetTimestampSchema(rr.Schema()); ok {
+		rr = newParquetTimestampRecordReader(rr, norm, compute.GetAllocator(ctx))
 	}
 	defer rr.Release()
 
@@ -3064,6 +3281,9 @@ func newParquetDictionaryReader(
 	readProps := parquet.NewReaderProperties(mem)
 	if configured != nil {
 		props := *configured
+		if !configured.BufferedStreamEnabled {
+			props.BufferSize = parquet.DefaultBufSize
+		}
 		readProps = &props
 	}
 	readProps.BufferedStreamEnabled = true
@@ -3448,6 +3668,125 @@ func buildFieldIDToColIdx(meta *metadata.FileMetaData) map[int]int {
 	return result
 }
 
+type timestampMillisPredStatus uint8
+
+const (
+	timestampMillisPredUnchanged timestampMillisPredStatus = iota
+	timestampMillisPredConverted
+	timestampMillisPredSkip
+	timestampMillisPredUnsatisfiable
+)
+
+// adaptTimestampMillisPhysBytes converts microsecond timestamp literals to
+// milliseconds when fieldID maps to a Parquet TIMESTAMP(MILLIS) column.
+// Non-millisecond columns are returned unchanged. Unexpected field types or
+// byte widths skip the predicate conservatively; sub-millisecond literals are
+// dropped, marking the predicate unsatisfiable if none remain.
+func adaptTimestampMillisPhysBytes(
+	fileMeta *metadata.FileMetaData,
+	fieldIDToColIdx map[int]int,
+	fieldID int,
+	fieldType iceberg.Type,
+	physBytes [][]byte,
+) ([][]byte, timestampMillisPredStatus) {
+	if len(physBytes) == 0 {
+		return physBytes, timestampMillisPredUnchanged
+	}
+	colIdx, ok := fieldIDToColIdx[fieldID]
+	if !ok || !IsTimestampMillis(fileMeta.Schema.Column(colIdx)) {
+		return physBytes, timestampMillisPredUnchanged
+	}
+	if !isTimestampMicrosType(fieldType) {
+		return nil, timestampMillisPredSkip
+	}
+
+	const microsPerMilli = 1000
+	converted := make([][]byte, 0, len(physBytes))
+	for _, b := range physBytes {
+		if len(b) != 8 {
+			return nil, timestampMillisPredSkip
+		}
+		us := int64(binary.LittleEndian.Uint64(b))
+		if us%microsPerMilli != 0 {
+			continue
+		}
+		converted = append(converted, binary.LittleEndian.AppendUint64(nil, uint64(us/microsPerMilli)))
+	}
+	if len(converted) == 0 {
+		return nil, timestampMillisPredUnsatisfiable
+	}
+
+	return converted, timestampMillisPredConverted
+}
+
+func adaptTimestampMillisPreds[T any](
+	fileMeta *metadata.FileMetaData,
+	fieldIDToColIdx map[int]int,
+	preds []T,
+	inspect func(T) (int, iceberg.Type, [][]byte),
+	withPhysBytes func(T, [][]byte) T,
+) ([]T, bool) {
+	var adapted []T
+	for i, pred := range preds {
+		fieldID, fieldType, rawBytes := inspect(pred)
+		physBytes, status := adaptTimestampMillisPhysBytes(
+			fileMeta, fieldIDToColIdx, fieldID, fieldType, rawBytes)
+		if status == timestampMillisPredUnsatisfiable {
+			return nil, true
+		}
+		if adapted == nil {
+			if status == timestampMillisPredUnchanged {
+				continue
+			}
+			adapted = make([]T, i, len(preds))
+			copy(adapted, preds[:i])
+		}
+		if status != timestampMillisPredSkip {
+			if status == timestampMillisPredConverted {
+				pred = withPhysBytes(pred, physBytes)
+			}
+			adapted = append(adapted, pred)
+		}
+	}
+	if adapted == nil {
+		return preds, false
+	}
+
+	return adapted, false
+}
+
+func adaptTimestampMillisDictionaryPreds(
+	fileMeta *metadata.FileMetaData,
+	fieldIDToColIdx map[int]int,
+	preds []RowGroupDictionaryPred,
+) ([]RowGroupDictionaryPred, bool) {
+	return adaptTimestampMillisPreds(fileMeta, fieldIDToColIdx, preds,
+		func(p RowGroupDictionaryPred) (int, iceberg.Type, [][]byte) {
+			return p.FieldID, p.FieldType, p.PhysBytes
+		},
+		func(p RowGroupDictionaryPred, b [][]byte) RowGroupDictionaryPred {
+			p.PhysBytes = b
+
+			return p
+		})
+}
+
+func adaptTimestampMillisBloomPreds(
+	fileMeta *metadata.FileMetaData,
+	fieldIDToColIdx map[int]int,
+	preds []RowGroupBloomPred,
+) ([]RowGroupBloomPred, bool) {
+	return adaptTimestampMillisPreds(fileMeta, fieldIDToColIdx, preds,
+		func(p RowGroupBloomPred) (int, iceberg.Type, [][]byte) {
+			return p.FieldID, p.FieldType, p.PhysBytes
+		},
+		func(p RowGroupBloomPred, b [][]byte) RowGroupBloomPred {
+			p.PhysBytes = b
+
+			return p
+		})
+}
+
 // checkRowGroupBloomFilters checks each bloom predicate against the bloom filter
 // for its column in row group rg. Returns false (skip) if ANY predicate has none
 // of its values present in the bloom filter. Returns true (keep) on any error or
@@ -3511,10 +3850,8 @@ func (pfs *ParquetFileSource) open(ctx context.Context) (iceio.File, bool, error
 }
 
 func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader, err error) {
-	readProps, err := newParquetReaderProperties(ctx, pfs.mem)
-	if err != nil {
-		return nil, err
-	}
+	cfg := parquetReadConfigFromContext(ctx)
+	readProps := cfg.readerProperties(pfs.mem)
 	pf, sized, err := pfs.open(ctx)
 	if err != nil {
 		return nil, err
@@ -3584,11 +3921,10 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	}
 
 	coalescer, _ := src.(*coalescingReader)
-	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
 		Parallel:           true,
-		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
-		PreAllocBinaryData: props.GetBool(ParquetPreallocBinaryKey, ParquetPreallocBinaryDefault),
+		BatchSize:          cfg.BatchSize,
+		PreAllocBinaryData: cfg.PreAllocBinaryData,
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {
@@ -3605,7 +3941,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		FileReader:          fr,
 		rowGroupInfos:       rowGroupInfos,
 		dictionarySource:    pf,
-		dictionaryMem:       pfs.mem,
+		mem:                 pfs.mem,
 		dictionaryReadProps: readProps,
 		coalescer:           coalescer,
 	}
@@ -3707,6 +4043,19 @@ func pruneParquetColumns(manifest *pqarrow.SchemaManifest, selected map[int]stru
 		indices:   []int{},
 	}
 
+	// The decision is made on the full file schema, so that it does not depend
+	// on the projection. A file that has a field ID at any depth is resolved by
+	// ID only: the name mapping applies to files without field IDs.
+	for _, f := range manifest.Fields {
+		if fieldHasAnyID(*f.Field) {
+			visitor.fileHasIDs = true
+			mapping = nil
+
+			break
+		}
+	}
+
+	visitor.hasNameMapping = mapping != nil
 	result, err := visitParquetManifest(manifest, visitor, &iceberg.MappedField{Fields: mapping})
 	if err != nil {
 		return nil, nil, err
@@ -3734,17 +4083,184 @@ func getFieldID(f arrow.Field) *int {
 	return &id
 }
 
+// HasAnyFieldID reports whether a field at any depth of the file schema has a
+// field ID. Such a file is resolved by ID only, and the name mapping is not
+// used for it.
+func HasAnyFieldID(sc *arrow.Schema) bool {
+	return slices.ContainsFunc(sc.Fields(), fieldHasAnyID)
+}
+
+func fieldHasAnyID(f arrow.Field) bool {
+	if getFieldID(f) != nil {
+		return true
+	}
+
+	switch dt := f.Type.(type) {
+	case *arrow.StructType:
+		return slices.ContainsFunc(dt.Fields(), fieldHasAnyID)
+	case *arrow.MapType:
+		return fieldHasAnyID(dt.KeyField()) || fieldHasAnyID(dt.ItemField())
+	case arrow.ListLikeType:
+		return fieldHasAnyID(dt.ElemField())
+	}
+
+	return false
+}
+
+// absentWithoutID reports whether a field of a file that has field IDs cannot
+// be resolved: it has no ID, or it is a list without an element ID or a map
+// without a key or value ID. Such a field is not present in the file.
+func absentWithoutID(f arrow.Field) bool {
+	if getFieldID(f) == nil {
+		return true
+	}
+
+	switch dt := f.Type.(type) {
+	case *arrow.MapType:
+		return getFieldID(dt.KeyField()) == nil || getFieldID(dt.ItemField()) == nil
+	case arrow.ListLikeType:
+		return getFieldID(dt.ElemField()) == nil
+	}
+
+	return false
+}
+
+// absentWithNameMapping reports whether a field in an ID-less file is absent
+// from the name mapping. A list or map is absent if any of its required
+// element, key or value mappings are absent, including nested containers.
+func absentWithNameMapping(f arrow.Field, mapping *iceberg.MappedField) bool {
+	if mapping == nil || mapping.ID() <= 0 {
+		return true
+	}
+
+	switch dt := f.Type.(type) {
+	case *arrow.MapType:
+		key, _ := mapping.FindFieldByName("key")
+		value, _ := mapping.FindFieldByName("value")
+
+		return absentWithNameMapping(dt.KeyField(), key) || absentWithNameMapping(dt.ItemField(), value)
+	case arrow.ListLikeType:
+		element, _ := mapping.FindFieldByName("element")
+
+		return absentWithNameMapping(dt.ElemField(), element)
+	}
+
+	return false
+}
+
+func absentResolvedField(f arrow.Field, mapping *iceberg.MappedField, byName bool) bool {
+	if byName {
+		return absentWithNameMapping(f, mapping)
+	}
+
+	return absentWithoutID(f)
+}
+
+// DropFieldsWithoutIDs removes from the schema of a file that has field IDs
+// every field that is absent because of a missing ID, at any depth. A list or
+// map is removed as a whole when its element, key or value is.
+func DropFieldsWithoutIDs(sc *arrow.Schema) *arrow.Schema {
+	md := sc.Metadata()
+
+	return arrow.NewSchema(keepResolvedFields(sc.Fields(), nil, false), &md)
+}
+
+// DropUnmappedFields removes fields not resolved by the name mapping from
+// the schema of an ID-less file. It preserves the physical field names for
+// record projection and never changes the table's mapping.
+func DropUnmappedFields(sc *arrow.Schema, mapping iceberg.NameMapping) *arrow.Schema {
+	md := sc.Metadata()
+
+	return arrow.NewSchema(keepResolvedFields(sc.Fields(), &iceberg.MappedField{Fields: mapping}, true), &md)
+}
+
+func keepResolvedFields(fields []arrow.Field, mapping *iceberg.MappedField, byName bool) []arrow.Field {
+	kept := make([]arrow.Field, 0, len(fields))
+	for _, f := range fields {
+		mapped, _ := mapping.FindFieldByName(f.Name)
+		if absentResolvedField(f, mapped, byName) {
+			continue
+		}
+		if f.Type = keepResolvedType(f.Type, mapped, byName); f.Type != nil {
+			kept = append(kept, f)
+		}
+	}
+
+	return kept
+}
+
+// keepResolvedType returns nil when the type cannot be kept.
+func keepResolvedType(dt arrow.DataType, mapping *iceberg.MappedField, byName bool) arrow.DataType {
+	switch dt := dt.(type) {
+	case *arrow.StructType:
+		return arrow.StructOf(keepResolvedFields(dt.Fields(), mapping, byName)...)
+	case *arrow.MapType:
+		key, item := dt.KeyField(), dt.ItemField()
+		keyMapping, _ := mapping.FindFieldByName("key")
+		itemMapping, _ := mapping.FindFieldByName("value")
+		if absentResolvedField(key, keyMapping, byName) || absentResolvedField(item, itemMapping, byName) {
+			return nil
+		}
+		if key.Type = keepResolvedType(key.Type, keyMapping, byName); key.Type == nil {
+			return nil
+		}
+		if item.Type = keepResolvedType(item.Type, itemMapping, byName); item.Type == nil {
+			return nil
+		}
+		if arrow.TypeEqual(key.Type, dt.KeyType()) && arrow.TypeEqual(item.Type, dt.ItemType()) {
+			return dt
+		}
+		result := arrow.MapOfFields(key, item)
+		result.KeysSorted = dt.KeysSorted
+
+		return result
+	case arrow.ListLikeType:
+		elem := dt.ElemField()
+		elemMapping, _ := mapping.FindFieldByName("element")
+		if absentResolvedField(elem, elemMapping, byName) {
+			return nil
+		}
+		if elem.Type = keepResolvedType(elem.Type, elemMapping, byName); elem.Type == nil {
+			return nil
+		}
+		if arrow.TypeEqual(elem.Type, dt.Elem()) {
+			return dt
+		}
+
+		switch dt := dt.(type) {
+		case *arrow.ListType:
+			return arrow.ListOfField(elem)
+		case *arrow.LargeListType:
+			return arrow.LargeListOfField(elem)
+		case *arrow.ListViewType:
+			return arrow.ListViewOfField(elem)
+		case *arrow.LargeListViewType:
+			return arrow.LargeListViewOfField(elem)
+		case *arrow.FixedSizeListType:
+			return arrow.FixedSizeListOfField(dt.Len(), elem)
+		}
+
+		return nil
+	}
+
+	return dt
+}
+
 type pruneParquetSchema struct {
 	selected  map[int]struct{}
 	fullTypes bool
 	manifest  *pqarrow.SchemaManifest
+	// fileHasIDs is set when the file has a field ID at any depth. Fields
+	// without an ID are then absent, and no name mapping is applied.
+	fileHasIDs     bool
+	hasNameMapping bool
 
 	indices []int
 }
 
 func (p *pruneParquetSchema) fieldID(field arrow.Field, mapping *iceberg.MappedField) int {
-	// Embedded Parquet field IDs are authoritative. Name mappings are only a
-	// fallback for files and fields that do not carry their own IDs.
+	// A file is resolved either by its embedded field IDs or, when it has
+	// none at all, by the name mapping. The two are never mixed.
 	if id := getFieldID(field); id != nil {
 		return *id
 	}
@@ -3806,6 +4322,10 @@ func (p *pruneParquetSchema) Struct(field pqarrow.SchemaField, children []arrow.
 }
 
 func (p *pruneParquetSchema) Field(field pqarrow.SchemaField, result arrow.Field, mapping *iceberg.MappedField) arrow.Field {
+	if (p.fileHasIDs || p.hasNameMapping) && absentResolvedField(*field.Field, mapping, p.hasNameMapping) {
+		return p.dropAbsent(field)
+	}
+
 	_, ok := p.selected[p.fieldID(*field.Field, mapping)]
 	if !ok {
 		if result.Type != nil {
@@ -3847,6 +4367,11 @@ func (p *pruneParquetSchema) List(field pqarrow.SchemaField, elemResult arrow.Fi
 		elemMapping, _ = mapping.FindFieldByName("element")
 	}
 
+	if (p.fileHasIDs && getFieldID(*field.Children[0].Field) == nil) ||
+		(p.hasNameMapping && absentWithNameMapping(*field.Field, mapping)) {
+		return p.dropAbsent(field)
+	}
+
 	_, ok := p.selected[p.fieldID(*field.Children[0].Field, elemMapping)]
 	if !ok {
 		if elemResult.Type != nil {
@@ -3885,6 +4410,12 @@ func (p *pruneParquetSchema) Map(field pqarrow.SchemaField, keyResult, valResult
 	var valMapping *iceberg.MappedField
 	if mapping != nil {
 		valMapping, _ = mapping.FindFieldByName("value")
+	}
+
+	if (p.fileHasIDs && (getFieldID(*field.Children[0].Children[0].Field) == nil ||
+		getFieldID(*field.Children[0].Children[1].Field) == nil)) ||
+		(p.hasNameMapping && absentWithNameMapping(*field.Field, mapping)) {
+		return p.dropAbsent(field)
 	}
 
 	_, ok := p.selected[p.fieldID(*field.Children[0].Children[1].Field, valMapping)]
@@ -3936,6 +4467,22 @@ func (p *pruneParquetSchema) projectSelectedStruct(projected arrow.DataType) *ar
 	}
 
 	panic("expected a struct")
+}
+
+// dropAbsent removes an absent field from the projection. Its children are
+// visited before it, so a child that has an ID may already have selected its
+// leaf columns; they are not read, because the field they belong to is absent.
+func (p *pruneParquetSchema) dropAbsent(field pqarrow.SchemaField) arrow.Field {
+	selected := p.indices
+	p.indices = nil
+	p.collectLeafIndices(field)
+	absent := p.indices
+
+	p.indices = slices.DeleteFunc(selected, func(idx int) bool {
+		return slices.Contains(absent, idx)
+	})
+
+	return arrow.Field{}
 }
 
 func (p *pruneParquetSchema) collectLeafIndices(field pqarrow.SchemaField) {

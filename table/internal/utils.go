@@ -36,7 +36,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/artie-labs/iceberg-go"
-	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/twmb/avro/atype"
 	"golang.org/x/sync/errgroup"
 )
@@ -123,13 +122,18 @@ func u64FromBigEndianShifted(buf []byte) uint64 {
 	return binary.BigEndian.Uint64(bytes[:])
 }
 
-func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
-	const (
-		minDecBytes = 1
-		maxDecBytes = 16
-	)
+const (
+	minDecBytes = 1
+	maxDecBytes = 16
+)
 
-	if len(buf) < minDecBytes || len(buf) > maxDecBytes {
+// IsDecimalByteLen reports whether n bytes can hold a big-endian decimal128.
+func IsDecimalByteLen(n int) bool {
+	return n >= minDecBytes && n <= maxDecBytes
+}
+
+func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
+	if !IsDecimalByteLen(len(buf)) {
 		return decimal.Decimal128{},
 			fmt.Errorf("invalid length for conversion to decimal: %d, must be between %d and %d",
 				len(buf), minDecBytes, maxDecBytes)
@@ -220,6 +224,13 @@ type DataFileStatistics struct {
 	// one row group. Key presence blocks partition inference. The value is the
 	// partial aggregate from the other row groups and may be nil.
 	incompleteBounds map[int]StatsAgg
+	// partitionBounds holds complete bounds for columns whose metrics mode
+	// omits bounds. They infer partition values but are not written.
+	partitionBounds map[int]StatsAgg
+	// sourceNullCounts holds the null counts the footer reports for partition
+	// sources, regardless of metrics mode. A row group without a null count
+	// adds nothing, so a positive count proves the file has nulls.
+	sourceNullCounts map[int]int64
 	SplitOffsets     []int64
 	EqualityFieldIDs []int
 	// Variant bounds: serialized variant objects keyed by parent variant field id.
@@ -232,7 +243,7 @@ type DataFileStatistics struct {
 // bounds when inferring a value.
 func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *iceberg.Schema) any {
 	sourceID := field.FirstSourceID()
-	agg := d.ColAggs[sourceID]
+	agg := d.sourceBounds(sourceID)
 	if agg == nil {
 		agg = d.incompleteBounds[sourceID]
 	}
@@ -244,13 +255,21 @@ func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *ic
 		return nil
 	}
 
-	sourceField, ok := sc.FindFieldByIDRef(field.FirstSourceID(), iceberginternal.SchemaRef{})
+	sourceField, ok := sc.FindFieldByID(field.FirstSourceID())
 	if !ok {
 		panic(fmt.Errorf("%w: could not find source field in schema for %s",
 			iceberg.ErrInvalidSchema, field.String()))
 	}
 
 	return d.partitionValueWithSourceType(field, agg, sourceField.Type)
+}
+
+func (d *DataFileStatistics) sourceBounds(sourceID int) StatsAgg {
+	if agg := d.ColAggs[sourceID]; agg != nil {
+		return agg
+	}
+
+	return d.partitionBounds[sourceID]
 }
 
 func (d *DataFileStatistics) partitionValueWithSourceType(field iceberg.PartitionField, agg StatsAgg, sourceType iceberg.Type) any {
@@ -321,8 +340,7 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 	if !opts.Spec.Equals(*iceberg.UnpartitionedSpec) {
 		fieldIDToPartitionData = make(map[int]any, opts.Spec.NumFields())
 		for _, field := range opts.Spec.Fields() {
-			sourceField, sourceFieldFound := opts.Schema.FindFieldByIDRef(
-				field.FirstSourceID(), iceberginternal.SchemaRef{})
+			sourceField, sourceFieldFound := opts.Schema.FindFieldByID(field.FirstSourceID())
 			partitionVal, supplied := opts.PartitionValues[field.FieldID]
 			switch {
 			case partitionVal != nil || (supplied && opts.PreserveNullPartitionValues):
@@ -333,7 +351,14 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 					panic(fmt.Errorf("%w: cannot infer partition field %q (id %d) from incomplete Parquet bounds; supply a partition value",
 						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
 				}
-				val := d.partitionValueWithSourceType(field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
+				agg := d.sourceBounds(field.FirstSourceID())
+				// Bounds cover only non-null values, so a file with nulls and
+				// values spans a null partition and a non-null one.
+				if agg != nil && d.sourceNullCounts[field.FirstSourceID()] > 0 {
+					panic(fmt.Errorf("%w: cannot infer partition field %q (id %d): Parquet file contains both null and non-null values",
+						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
+				}
+				val := d.partitionValueWithSourceType(field, agg, sourceField.Type)
 				if val == nil && d.mayHaveNonNullValues(field.FirstSourceID()) {
 					panic(fmt.Errorf("%w: cannot infer partition value for field %q (id %d): stats do not prove the source column is all null",
 						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
@@ -377,12 +402,14 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 	upperBounds := make(map[int][]byte)
 
 	for fieldID, agg := range d.ColAggs {
+		// An empty string or binary bound serializes to zero bytes, so only
+		// nil means there is no bound.
 		min := must(agg.MinAsBytes())
 		max := must(agg.MaxAsBytes())
-		if len(min) > 0 {
+		if min != nil {
 			lowerBounds[fieldID] = min
 		}
-		if len(max) > 0 {
+		if max != nil {
 			upperBounds[fieldID] = max
 		}
 	}
@@ -477,6 +504,9 @@ type StatisticsCollector struct {
 	IcebergTyp iceberg.PrimitiveType
 	Mode       MetricsMode
 	ColName    string
+	// PartitionSource marks a column that partition inference reads. Its
+	// footer bounds and null counts are read even when Mode omits them.
+	PartitionSource bool
 }
 
 type typedStat[T iceberg.LiteralType] interface {
@@ -523,7 +553,15 @@ func (s *statsAggregator[T]) toBytes(val iceberg.Literal) ([]byte, error) {
 		return nil, err
 	}
 
-	return v.MarshalBinary()
+	b, err := v.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		b = []byte{}
+	}
+
+	return b, nil
 }
 
 func (s *statsAggregator[T]) updateMin(val T) {
@@ -584,23 +622,23 @@ func (s *statsAggregator[T]) MaxAsBytes() ([]byte, error) {
 		}
 
 		curMax := any(s.curMax.Value()).(string)
-		result := TruncateUpperBoundText(curMax, s.truncLen)
-		if result != "" {
-			return s.toBytes(iceberg.StringLiteral(result))
+		result, truncated := truncateUpperBoundText(curMax, s.truncLen)
+		if truncated && result == "" {
+			return nil, nil
 		}
 
-		return nil, nil
+		return s.toBytes(iceberg.StringLiteral(result))
 	case iceberg.BinaryType, iceberg.FixedType:
 		curMax, ok := any(s.curMax.Value()).([]byte)
 		if !ok {
 			return nil, errors.New("expected current max to be bytes")
 		}
 
-		if result := TruncateUpperBoundBinary(curMax, s.truncLen); len(result) > 0 {
-			return result, nil
+		if len(curMax) <= s.truncLen {
+			return append([]byte{}, curMax...), nil
 		}
 
-		return nil, nil
+		return TruncateUpperBoundBinary(curMax, s.truncLen), nil
 	default:
 		return nil, fmt.Errorf("%s cannot be truncated for upper bound", s.primitiveType)
 	}

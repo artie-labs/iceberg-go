@@ -34,7 +34,7 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal/fileuri"
 	"github.com/artie-labs/iceberg-go/internal/schemes"
-	"github.com/google/uuid"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 )
 
 // ErrStagedCreatePreservationUnsupported is returned when requested metadata
@@ -452,7 +452,7 @@ type preserveMetadataCfg struct {
 type PreserveMetadataOption func(*preserveMetadataCfg)
 
 // WithPreservedTableUUID sets the fresh table UUID for the constructed metadata.
-// If unset or uuid.Nil, a new random UUID is generated.
+// If unset or the zero UUID, a new random UUID is generated.
 func WithPreservedTableUUID(id uuid.UUID) PreserveMetadataOption {
 	return func(cfg *preserveMetadataCfg) {
 		cfg.tableUUID = id
@@ -583,7 +583,7 @@ func NewMetadataPreservingIDs(
 	}
 
 	tableUUID := cfg.tableUUID
-	if tableUUID == uuid.Nil {
+	if tableUUID == (uuid.UUID{}) {
 		tableUUID = uuid.New()
 	}
 
@@ -674,6 +674,7 @@ func NewMetadataPreservingIDs(
 	if err != nil {
 		return nil, err
 	}
+	builder.preserving = true
 	if err := builder.SetUUID(tableUUID); err != nil {
 		return nil, err
 	}
@@ -810,10 +811,10 @@ func NewStagedMetadataFromSource(source Metadata, destLocation string, opts ...P
 	}
 
 	tableUUID := cfg.tableUUID
-	if tableUUID == uuid.Nil {
+	if tableUUID == (uuid.UUID{}) {
 		tableUUID = uuid.New()
 	}
-	if source.TableUUID() != uuid.Nil && tableUUID == source.TableUUID() {
+	if source.TableUUID() != (uuid.UUID{}) && tableUUID == source.TableUUID() {
 		return nil, fmt.Errorf("%w: destination table UUID must differ from source table UUID %s",
 			iceberg.ErrInvalidArgument, source.TableUUID())
 	}

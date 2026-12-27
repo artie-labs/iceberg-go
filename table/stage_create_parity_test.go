@@ -89,7 +89,7 @@ func TestValidateStagedCreateRESTPreservation_RejectsUnreproducible(t *testing.T
 			table.WithPreservedFormatVersion(1))
 		require.NoError(t, err)
 		require.NoError(t, table.ValidateStagedCreateRESTPreservation(meta))
-		snapshot := table.Snapshot{SnapshotID: 1, TimestampMs: time.Now().UnixMilli()}
+		snapshot := table.Snapshot{SnapshotID: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: preservedLoc + "/metadata/snap-1.avro"}
 		_, err = table.VerifyStagedCreateRESTParity(nil, meta,
 			append(table.StagedCreateUpdatesFromMetadata(meta), table.NewAddSnapshotUpdate(&snapshot)))
 		require.ErrorContains(t, err, "1 snapshots")

@@ -20,6 +20,7 @@ package inspect
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,9 +30,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,7 +75,7 @@ func newTestMetadata(m testMetadata) table.Metadata {
 	if m.FormatVersion == 0 {
 		m.FormatVersion = 2
 	}
-	if m.UUID == uuid.Nil {
+	if m.UUID == (uuid.UUID{}) {
 		m.UUID = uuid.New()
 	}
 	if m.Loc == "" {
@@ -92,6 +93,15 @@ func newTestMetadata(m testMetadata) table.Metadata {
 	}
 	if m.SortOrderList == nil {
 		m.SortOrderList = []table.SortOrder{table.UnsortedSortOrder}
+	}
+	// Metadata-only tests do not read manifest lists. Supply a placeholder
+	// when neither source is set, preserving explicit legacy manifests.
+	m.SnapshotList = slices.Clone(m.SnapshotList)
+	for i := range m.SnapshotList {
+		snapshot := &m.SnapshotList[i]
+		if snapshot.ManifestList == "" && snapshot.ManifestLocations == nil {
+			snapshot.ManifestList = "/unused-manifest-list.avro"
+		}
 	}
 	if m.FormatVersion > 1 && m.LastSequenceNumber == nil {
 		var last int64

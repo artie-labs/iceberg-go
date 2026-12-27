@@ -25,9 +25,9 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,7 +138,7 @@ func TestRollbackViewRejectsRecreatedView(t *testing.T) {
 	current := rollbackFixture(t)
 	data, err := os.ReadFile("../view/testdata/view-metadata.json")
 	require.NoError(t, err)
-	data = bytes.ReplaceAll(data, []byte(current.Metadata().ViewUUID().String()), []byte(uuid.NewString()))
+	data = bytes.ReplaceAll(data, []byte(current.Metadata().ViewUUID().String()), []byte(uuid.New().String()))
 	replacement, err := view.ParseMetadataBytes(data)
 	require.NoError(t, err)
 	c := &rollbackTestCatalog{current: current, commitMetadata: replacement}

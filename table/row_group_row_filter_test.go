@@ -362,7 +362,9 @@ func TestScanFilterBatchRanges(t *testing.T) {
 	t.Run("reader narrows this file shape", func(t *testing.T) {
 		data := writeRowFilterParquetWith(t, filepath.Join(t.TempDir(), "data.parquet"), rowFilterTestSchema, 3, g, 40,
 			parquet.WithPageIndexEnabled(true))
-		ctx := internal.WithTableProperties(t.Context(), iceberg.Properties{ParquetLateMaterializationKey: "true"})
+		cfg, err := internal.ParseParquetReadConfig(iceberg.Properties{ParquetLateMaterializationKey: "true"})
+		require.NoError(t, err)
+		ctx := internal.WithParquetReadConfig(t.Context(), cfg)
 		src, err := internal.GetFile(ctx, iceio.LocalFS{}, data, false)
 		require.NoError(t, err)
 		rdr, err := src.GetReader(ctx)
