@@ -50,6 +50,10 @@ func dvPartitionValuesEqual(
 	spec *iceberg.PartitionSpec,
 	schema *iceberg.Schema,
 ) bool {
+	if (dataValue == nil) != (dvValue == nil) && partitionSourceDropped(partitionFieldID, spec, schema) {
+		return true
+	}
+
 	_, dataIsFloat32 := dataValue.(float32)
 	_, dataIsFloat64 := dataValue.(float64)
 	_, dvIsFloat32 := dvValue.(float32)
@@ -82,6 +86,23 @@ func dvPartitionComparisonKey(value any) any {
 	default:
 		return tblutils.ComparablePartitionKey(value)
 	}
+}
+
+// partitionSourceDropped reports whether the source column of the partition field is gone from the schema. A
+// manifest written after that stores null for the partition value, so a data file and its DV can disagree.
+func partitionSourceDropped(partitionFieldID int, spec *iceberg.PartitionSpec, schema *iceberg.Schema) bool {
+	if spec == nil || schema == nil {
+		return false
+	}
+	for i := range spec.NumFields() {
+		if field := spec.Field(i); field.FieldID == partitionFieldID {
+			_, ok := schema.FindTypeByID(field.FirstSourceID())
+
+			return !ok
+		}
+	}
+
+	return false
 }
 
 func partitionFieldAllowsFloatWidening(

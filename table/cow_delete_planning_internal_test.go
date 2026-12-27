@@ -20,6 +20,7 @@ package table
 import (
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/artie-labs/iceberg-go"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/dv"
@@ -126,4 +127,40 @@ func TestCopyOnWriteDeleteDropsDeletionVectorOfRemovedFile(t *testing.T) {
 	require.NotContains(t, dvTargets, eastPath)
 	require.Equal(t, []string{westPath}, dvTargets)
 	require.Equal(t, []string{"1:west"}, scanIDAndColumn(t, tbl))
+}
+
+// Once the source column of a partition field is dropped, rewritten manifests store null for its partition value.
+// The deletion vectors and data files written before must still match those written after.
+func TestDeletionVectorsMatchAfterPartitionSourceIsDropped(t *testing.T) {
+	id := iceberg.Reference("id")
+	for _, mode := range []string{WriteModeMergeOnRead, WriteModeCopyOnWrite} {
+		t.Run(mode, func(t *testing.T) {
+			tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "3", WriteDeleteModeKey: WriteModeMergeOnRead})
+			tbl = morDelete(t, tbl, iceberg.EqualTo(id, int64(2)))
+			for _, change := range []func(*Transaction) error{
+				func(txn *Transaction) error { return txn.UpdateSpec(true).RemoveField("region").Commit() },
+				func(txn *Transaction) error {
+					return txn.UpdateSchema(true, false).DeleteColumn([]string{"region"}).Commit()
+				},
+				func(txn *Transaction) error { return txn.SetProperties(iceberg.Properties{WriteDeleteModeKey: mode}) },
+				func(txn *Transaction) error { return txn.Delete(t.Context(), iceberg.EqualTo(id, int64(3)), nil) },
+			} {
+				txn := tbl.NewTransaction()
+				require.NoError(t, change(txn))
+				var err error
+				tbl, err = txn.Commit(t.Context())
+				require.NoError(t, err)
+			}
+
+			_, records, err := tbl.Scan().ToArrowRecords(t.Context())
+			require.NoError(t, err)
+			var ids []int64
+			for rec, err := range records {
+				require.NoError(t, err)
+				ids = append(ids, rec.Column(0).(*array.Int64).Int64Values()...)
+				rec.Release()
+			}
+			require.Equal(t, []int64{1, 1}, ids)
+		})
+	}
 }

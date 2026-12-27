@@ -807,6 +807,10 @@ func TestDVPartitionsMatchUsesPromotedIdentityType(t *testing.T) {
 		{name: "dropped source NaN payloads", data: math.Float64frombits(0x7ff8000000000001), dv: math.Float32frombits(0x7fc00002), schema: droppedSourceSchema, match: true},
 		{name: "dropped source negative zero widening", data: math.Copysign(0, -1), dv: float32(math.Copysign(0, -1)), schema: droppedSourceSchema, match: true},
 		{name: "dropped source signed zero mismatch", data: float64(0), dv: float32(math.Copysign(0, -1)), schema: droppedSourceSchema},
+		{name: "dropped source null data value", dv: 4.5, schema: droppedSourceSchema, match: true},
+		{name: "dropped source null DV value", data: 4.5, schema: droppedSourceSchema, match: true},
+		{name: "dropped source different values", data: 4.5, dv: 5.5, schema: droppedSourceSchema},
+		{name: "live source null DV value", data: 4.5, schema: doubleSchema},
 	}
 
 	for _, tt := range tests {
