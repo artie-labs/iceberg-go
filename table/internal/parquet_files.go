@@ -3866,19 +3866,27 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	}()
 
 	src := newCoalescingReader(ctx, pf)
+	// The manifest's file size may be wrong; reopen uses the store's size.
+	reopened := false
+	reopen := func() error {
+		_ = pf.Close()
+		if pf, err = pfs.fs.Open(ctx, pfs.file.FilePath()); err != nil {
+			pf = nil
+
+			return err
+		}
+		src, reopened = newCoalescingReader(ctx, pf), true
+
+		return nil
+	}
 	parse := func() (*file.Reader, error) {
 		rdr, err := file.NewParquetReader(src, file.WithReadProps(readProps))
 		if err == nil || !sized || ctx.Err() != nil {
 			return rdr, err
 		}
-		// The manifest's file size may be wrong; retry with the store's size.
-		_ = pf.Close()
-		if pf, err = pfs.fs.Open(ctx, pfs.file.FilePath()); err != nil {
-			pf = nil
-
+		if err := reopen(); err != nil {
 			return nil, err
 		}
-		src = newCoalescingReader(ctx, pf)
 
 		return file.NewParquetReader(src, file.WithReadProps(readProps))
 	}
@@ -3897,6 +3905,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 			if entry.err == nil {
 				entry.fileMetadata = parsed.MetaData()
 				entry.rowGroupInfos = parquetRowGroupInfos(parsed)
+				entry.wrongSize = reopened
 			}
 		})
 		if entry.err != nil {
@@ -3907,6 +3916,11 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		if parsed != nil {
 			rdr = parsed
 		} else {
+			if entry.wrongSize {
+				if err = reopen(); err != nil {
+					return nil, err
+				}
+			}
 			rdr, err = file.NewParquetReader(src,
 				file.WithMetadata(entry.fileMetadata), file.WithReadProps(readProps))
 			if err != nil {

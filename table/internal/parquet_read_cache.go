@@ -35,7 +35,9 @@ type parquetMetadataCacheEntry struct {
 	once          sync.Once
 	fileMetadata  *metadata.FileMetaData
 	rowGroupInfos []parquetRowGroupInfo
-	err           error
+	// wrongSize is set when the manifest's file size did not fit the file.
+	wrongSize bool
+	err       error
 }
 
 type parquetMetadataCache struct {
