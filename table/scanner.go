@@ -32,6 +32,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/scanmetrics"
@@ -552,8 +553,9 @@ type Scan struct {
 	includeRowLineage  bool
 	includeRowPosition bool
 
-	concurrency int
-	unordered   bool
+	concurrency   int
+	unordered     bool
+	pooledBuffers bool
 
 	// arrowBatchSize, when positive, caps the rows decoded per Arrow
 	// record batch, overriding the table's read.parquet.batch-size
@@ -563,6 +565,10 @@ type Scan struct {
 	arrowBatchSize int
 
 	deleteBitmapCache *DeleteBitmapCache
+
+	// dictionaryColumns holds the names given to WithDictionaryColumns,
+	// resolved to field IDs only when the scan reads.
+	dictionaryColumns []string
 
 	// readRecords is a scan-local reader seam; nil uses (*arrowScan).GetRecords.
 	// Tests can wrap it to observe the task slice handed to the Arrow reader.
@@ -744,6 +750,46 @@ func (scan *Scan) Projection() (*iceberg.Schema, error) {
 	return schema, nil
 }
 
+func (scan *Scan) dictionaryFieldIDs(projected *iceberg.Schema) (set[int], error) {
+	if len(scan.dictionaryColumns) == 0 {
+		return nil, nil
+	}
+
+	schema, err := scan.effectiveSchema()
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make(set[int], len(scan.dictionaryColumns))
+	for _, name := range scan.dictionaryColumns {
+		var (
+			field iceberg.NestedField
+			ok    bool
+		)
+		if scan.caseSensitive {
+			field, ok = schema.FindFieldByName(name)
+		} else {
+			field, ok = schema.FindFieldByNameCaseInsensitive(name)
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: could not find dictionary column %s", iceberg.ErrInvalidSchema, name)
+		}
+
+		switch field.Type.(type) {
+		case iceberg.StringType, iceberg.BinaryType:
+		default:
+			return nil, fmt.Errorf("%w: dictionary column %s has type %s, only string and binary columns can be read as dictionaries",
+				iceberg.ErrInvalidArgument, name, field.Type)
+		}
+
+		if _, ok := projected.FindFieldByID(field.ID); ok {
+			ids[field.ID] = struct{}{}
+		}
+	}
+
+	return ids, nil
+}
+
 func (scan *Scan) effectiveSchema() (*iceberg.Schema, error) {
 	if scan.selectorErr != nil {
 		return nil, scan.selectorErr
@@ -865,7 +911,7 @@ func appendMissingLineageFields(s *iceberg.Schema, lineageFields []iceberg.Neste
 		existing[f.ID] = struct{}{}
 	}
 
-	return iceberg.NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs, fields...)
+	return iceberg.NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs(), fields...)
 }
 
 func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema, rowFilter iceberg.BooleanExpression, caseSensitive bool) (iceberg.BooleanExpression, error) {
@@ -2349,6 +2395,9 @@ func (scan *Scan) readFileTasksWithAddedDeletes(
 	addedDeletes []FileScanTask,
 	positionSinks map[string]func([]int64),
 ) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
+	if scan.pooledBuffers {
+		ctx = compute.WithAllocator(ctx, scanBufferPool)
+	}
 	as, readTasks, releasePlanIO, err := scan.arrowScanForTasks(ctx, tasks)
 	if err != nil {
 		return nil, nil, err
@@ -2464,6 +2513,11 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		return nil, nil, nil, err
 	}
 
+	dictionaryFieldIDs, err := scan.dictionaryFieldIDs(schema)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	// Bind task residuals against the schema selected by this scan, which may
 	// be an older snapshot schema rather than the table's current schema.
 	readTasks, err = bindReadTasksResiduals(effectiveSchema, tasks, scan.caseSensitive)
@@ -2503,6 +2557,7 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		unordered:          scan.unordered,
 		arrowBatchSize:     scan.arrowBatchSize,
 		deleteBitmapCache:  scan.deleteBitmapCache,
+		dictionaryFieldIDs: dictionaryFieldIDs,
 	}, readTasks, releasePlanIO, nil
 }
 

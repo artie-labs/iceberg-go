@@ -82,12 +82,20 @@ func (r *RewriteManifestsResult) IsNoOp() bool {
 type rewriteManifestsCfg struct {
 	targetSizeBytes int64
 	specID          *int
+	content         iceberg.ManifestContent
 	predicate       func(iceberg.ManifestFile) bool
 	clusterBy       func(iceberg.DataFile) any
 }
 
 // RewriteManifestsOpt configures [Transaction.RewriteManifests].
 type RewriteManifestsOpt func(*rewriteManifestsCfg)
+
+// WithRewriteManifestContent selects which manifest content type to rewrite
+// ([iceberg.ManifestContentData] or [iceberg.ManifestContentDeletes]).
+// Defaults to [iceberg.ManifestContentData].
+func WithRewriteManifestContent(content iceberg.ManifestContent) RewriteManifestsOpt {
+	return func(c *rewriteManifestsCfg) { c.content = content }
+}
 
 // WithManifestTargetSize overrides the target manifest size in bytes. The
 // clustered writer observes the size after Avro blocks flush, so an output can
@@ -268,9 +276,9 @@ func (r *rewriteManifests) processManifests(ctx context.Context, manifests []ice
 	return slices.Concat(merged, kept), nil
 }
 
-// eligible reports whether m is a data manifest selected for rewrite.
+// eligible reports whether m is selected for rewrite.
 func (r *rewriteManifests) eligible(m iceberg.ManifestFile) bool {
-	if m.ManifestContent() != iceberg.ManifestContentData {
+	if m.ManifestContent() != r.cfg.content {
 		return false
 	}
 	if r.cfg.specID != nil && int(m.PartitionSpecID()) != *r.cfg.specID {
@@ -393,10 +401,11 @@ func manifestActiveFiles(ctx context.Context, fs iceio.IO, manifests []iceberg.M
 	return total, nil
 }
 
-// RewriteManifests merges small data manifests in the current snapshot into
-// fewer, target-sized ones and stages the result as a REPLACE snapshot. It
-// rewrites metadata only; no data files are read or written. Delete manifests
-// are left untouched.
+// RewriteManifests merges small manifests in the current snapshot into fewer,
+// target-sized ones and stages the result as a REPLACE snapshot. It rewrites
+// metadata only; no data or delete files are read or written. By default only
+// data manifests are rewritten; pass [WithRewriteManifestContent] with
+// [iceberg.ManifestContentDeletes] to compact delete manifests instead.
 //
 // By default, manifests are clustered by size only (bin-packed toward the
 // target size). With WithRewriteManifestClusterBy, entries are grouped by the
@@ -429,9 +438,14 @@ func (t *Transaction) RewriteManifests(ctx context.Context, opts ...RewriteManif
 
 	cfg := rewriteManifestsCfg{
 		targetSizeBytes: int64(meta.props.GetInt(ManifestTargetSizeBytesKey, ManifestTargetSizeBytesDefault)),
+		content:         iceberg.ManifestContentData,
 	}
 	for _, o := range opts {
 		o(&cfg)
+	}
+
+	if cfg.content != iceberg.ManifestContentData && cfg.content != iceberg.ManifestContentDeletes {
+		return nil, fmt.Errorf("cannot rewrite manifests: unsupported manifest content %v", cfg.content)
 	}
 
 	if cfg.specID != nil {

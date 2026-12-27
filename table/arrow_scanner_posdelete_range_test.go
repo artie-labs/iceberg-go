@@ -19,10 +19,12 @@ package table
 
 import (
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go/table/dv"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
@@ -30,8 +32,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The previous per-row implementation is preserved here to measure the same
-// scan path and compare its output and cursor advancement against the range path.
+// combinePositionalDeleteBitmapBefore is a per-row reference: it returns the
+// surviving row indices of a batch, or nil when no row is deleted.
 func combinePositionalDeleteBitmapBefore(
 	mem memory.Allocator,
 	deletes *dv.RoaringPositionBitmap,
@@ -70,7 +72,7 @@ func combinePositionalDeleteBitmapBefore(
 	return bldr.NewArray()
 }
 
-func TestCombinePositionalDeleteBitmapRangeParity(t *testing.T) {
+func TestProcessPositionalDeleteBitmapParity(t *testing.T) {
 	const boundary uint64 = 1 << 32
 	cases := []struct {
 		name       string
@@ -121,7 +123,7 @@ func TestCombinePositionalDeleteBitmapRangeParity(t *testing.T) {
 	}
 }
 
-func TestCombinePositionalDeleteBitmapRangeRandomized(t *testing.T) {
+func TestProcessPositionalDeleteBitmapRandomized(t *testing.T) {
 	rng := rand.New(rand.NewSource(1020))
 	for i := range 200 {
 		start := []int64{0, 73, 1<<32 - 32, 1 << 40}[i%4]
@@ -144,61 +146,25 @@ func checkPosDeleteRangeParity(t *testing.T, bitmap *dv.RoaringPositionBitmap,
 	gotCursor, wantCursor := source.cursor(), source.cursor()
 	gotCursor.consumed, wantCursor.consumed = start, start
 
+	process := processPositionalDeleteBitmap(compute.WithAllocator(t.Context(), mem), bitmap, gotCursor)
 	for _, nrows := range batches {
-		got := combinePositionalDeleteBitmap(mem, bitmap, gotCursor, nrows)
-		want := combinePositionalDeleteBitmapBefore(mem, bitmap, wantCursor, nrows)
-		if want == nil {
-			require.Nil(t, got)
-		} else {
-			require.NotNil(t, got)
-			assert.Equal(t, want.(*array.Int64).Int64Values(), got.(*array.Int64).Int64Values())
-			got.Release()
-			want.Release()
+		rows := make([]int64, nrows)
+		for i := range rows {
+			rows[i] = int64(i)
 		}
+		got, err := process(checkedInt64RecordBatch(mem, rows...))
+		require.NoError(t, err)
+		want := rows
+		if idx := combinePositionalDeleteBitmapBefore(mem, bitmap, wantCursor, nrows); idx != nil {
+			want = slices.Clone(idx.(*array.Int64).Int64Values())
+			idx.Release()
+		}
+		assert.Equal(t, len(want), int(got.NumRows()))
+		if len(want) > 0 {
+			assert.Equal(t, want, got.Column(0).(*array.Int64).Int64Values())
+		}
+		got.Release()
 		assert.Equal(t, wantCursor.consumed, gotCursor.consumed)
 		assert.Equal(t, wantCursor.spanIdx, gotCursor.spanIdx)
-	}
-}
-
-var positionalDeleteRangeBenchmarkSink int64
-
-func BenchmarkCombinePositionalDeleteBitmapRange(b *testing.B) {
-	const nrows int64 = 65_536
-	for _, tc := range []struct {
-		name  string
-		setup func(*dv.RoaringPositionBitmap)
-	}{
-		{name: "clean", setup: func(bm *dv.RoaringPositionBitmap) { bm.Set(uint64(nrows + 100)) }},
-		{name: "sparse", setup: func(bm *dv.RoaringPositionBitmap) {
-			bm.Set(1)
-			bm.Set(uint64(nrows - 1))
-		}},
-		{name: "half", setup: func(bm *dv.RoaringPositionBitmap) { bm.SetRange(0, uint64(nrows/2)) }},
-		{name: "all", setup: func(bm *dv.RoaringPositionBitmap) { bm.SetRange(0, uint64(nrows)) }},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			bitmap := dv.NewRoaringPositionBitmap()
-			tc.setup(bitmap)
-			for _, bench := range []struct {
-				name string
-				fn   func(memory.Allocator, *dv.RoaringPositionBitmap, *rowPositionCursor, int64) arrow.Array
-			}{
-				{name: "before", fn: combinePositionalDeleteBitmapBefore},
-				{name: "after", fn: combinePositionalDeleteBitmap},
-			} {
-				b.Run(bench.name, func(b *testing.B) {
-					b.ReportAllocs()
-					b.ResetTimer()
-					for b.Loop() {
-						cursor := (&rowPositionSource{}).cursor()
-						indices := bench.fn(memory.DefaultAllocator, bitmap, cursor, nrows)
-						if indices != nil {
-							positionalDeleteRangeBenchmarkSink = int64(indices.Len())
-							indices.Release()
-						}
-					}
-				})
-			}
-		})
 	}
 }

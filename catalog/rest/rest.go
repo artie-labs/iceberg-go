@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,7 @@ import (
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/udf"
 	"github.com/artie-labs/iceberg-go/view"
+	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 	"golang.org/x/sync/semaphore"
@@ -1384,6 +1386,19 @@ func (r *Catalog) checkValidNamespace(ident table.Identifier) error {
 	return nil
 }
 
+// tableIOLocation uses the table directory when a staged table has no metadata file.
+// Keep an absent location empty so the IO registry can use its warehouse fallback.
+func tableIOLocation(metadata table.Metadata, metadataLocation string) string {
+	if metadataLocation != "" {
+		return metadataLocation
+	}
+	if location := strings.TrimRight(metadata.Location(), "/"); location != "" {
+		return location + "/"
+	}
+
+	return ""
+}
+
 func (r *Catalog) tableFromResponse(
 	_ context.Context,
 	identifier []string,
@@ -1400,22 +1415,23 @@ func (r *Catalog) tableFromResponse(
 	if err != nil {
 		return nil, err
 	}
+	ioLocation := tableIOLocation(metadata, loc)
 	var fsF func(context.Context) (iceio.IO, error)
 	if credsVended {
 		refresher := &vendedCredentialRefresher{
 			mu:         semaphore.NewWeighted(1),
 			identifier: identifier,
 			ioRegistry: r.ioRegistry,
-			location:   loc,
+			location:   ioLocation,
 			props:      config,
 			vended:     vended,
 			fetchCreds: func(ctx context.Context, ident []string) (iceberg.Properties, error) {
-				return r.fetchTableCreds(ctx, ident, loc)
+				return r.fetchTableCreds(ctx, ident, ioLocation)
 			},
 		}
 		fsF = refresher.loadFS
 	} else {
-		fsF = loadRegistryFSFunc(r.ioRegistry, config, loc)
+		fsF = loadRegistryFSFunc(r.ioRegistry, config, ioLocation)
 	}
 
 	loadFS := fsF
@@ -1534,7 +1550,8 @@ func (r *Catalog) fetchTableCreds(ctx context.Context, ident []string, location 
 // metadata.Properties() into table.WithSavedConfig().
 func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table) (*table.Table, error) {
 	metadataLoc := tbl.MetadataLocation()
-	resp, err := r.fetchTableCreds(ctx, tbl.Identifier(), metadataLoc)
+	ioLocation := tableIOLocation(tbl.Metadata(), metadataLoc)
+	resp, err := r.fetchTableCreds(ctx, tbl.Identifier(), ioLocation)
 	if err != nil {
 		return nil, err
 	}
@@ -1548,7 +1565,7 @@ func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table)
 	config := maps.Clone(r.props)
 	maps.Copy(config, tbl.SavedConfig())
 	scanCfg := maps.Clone(config)
-	mergeVendedCredentials(config, resp, metadataLoc)
+	mergeVendedCredentials(config, resp, ioLocation)
 
 	opts := []table.Option{
 		table.WithSavedConfig(tbl.SavedConfig()),
@@ -1729,13 +1746,28 @@ func (r *Catalog) functionIdentifierPath(ident table.Identifier) (identifierPath
 }
 
 func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
+	created, _, err := r.createTable(ctx, identifier, schema, false, opts...)
+
+	return created, err
+}
+
+// StageCreateTable allocates a new table without publishing it. The returned commit
+// creates it atomically through CommitTable or CommitTransaction. Later table changes
+// must be appended to that commit, not committed through the returned Table.
+// Discarding the commit leaves the table invisible, with
+// any staged files left for orphan cleanup. The server must honor stage-create.
+func (r *Catalog) StageCreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, table.TableCommit, error) {
+	return r.createTable(ctx, identifier, schema, true, opts...)
+}
+
+func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, stageOnly bool, opts ...catalog.CreateTableOpt) (*table.Table, table.TableCommit, error) {
 	if err := r.endpoints.check(endpointCreateTable); err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
 	identPath, err := r.tableIdentifierPath(identifier)
 	if err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
 	// Resolve the reporter before the create POST mutates the server: it is
@@ -1745,7 +1777,7 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	// caches this for that tableFromResponse call. Resolved from the
 	// client-supplied properties only (see the reporterProps field).
 	if _, err := r.reporter.Get(r.reporterProps); err != nil {
-		return nil, fmt.Errorf("failed to initialize metrics reporter: %w", err)
+		return nil, table.TableCommit{}, fmt.Errorf("failed to initialize metrics reporter: %w", err)
 	}
 
 	cfg := catalog.NewCreateTableCfg()
@@ -1753,53 +1785,299 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 		o(&cfg)
 	}
 
-	if cfg.SortOrder.Fields() == nil && cfg.SortOrder.OrderID() == 0 {
-		cfg.SortOrder = table.UnsortedSortOrder
-	}
-	if cfg.PartitionSpec != nil {
-		// REST create-table sends the caller's spec directly. Validate it against
-		// the schema in this request before encoding the payload, since ordinary
-		// PartitionSpec JSON must remain lenient for historical metadata.
-		if _, err := cfg.PartitionSpec.BindToSchema(schema, nil, nil); err != nil {
-			return nil, err
+	reqSchema := schema
+	reqSpec := cfg.PartitionSpec
+	reqOrder := cfg.SortOrder
+	reqProps := cfg.Properties
+
+	if cfg.SourceMetadata != nil {
+		if cfg.PartitionSpec != nil {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: WithSourceMetadata cannot be combined with WithPartitionSpec", iceberg.ErrInvalidArgument)
+		}
+		if cfg.SortOrderSet {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: WithSourceMetadata cannot be combined with WithSortOrder", iceberg.ErrInvalidArgument)
+		}
+
+		srcSchema := cfg.SourceMetadata.CurrentSchema()
+		if srcSchema == nil {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: source metadata has no current schema", table.ErrInvalidMetadata)
+		}
+		if reqSchema != nil && !reqSchema.Equals(srcSchema) {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: provided schema does not match source metadata current schema", iceberg.ErrInvalidArgument)
+		}
+
+		if err := table.ValidateNonOverlappingLocations(
+			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
+			cfg.Location, cfg.Properties, false,
+		); err != nil {
+			return nil, table.TableCommit{}, err
+		}
+
+		targetFormatVersion := cfg.SourceMetadata.FormatVersion()
+		reqProps = table.FilterCompatibleProperties(cfg.SourceMetadata.Properties())
+		for k, v := range cfg.Properties {
+			if k == table.PropertyFormatVersion {
+				ver, err := strconv.Atoi(v)
+				if err != nil {
+					return nil, table.TableCommit{}, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, v)
+				}
+				if ver < targetFormatVersion {
+					return nil, table.TableCommit{}, fmt.Errorf("%w: downgrading format version from %d to %d is not allowed",
+						iceberg.ErrInvalidArgument, targetFormatVersion, ver)
+				}
+				targetFormatVersion = ver
+			}
+			reqProps[k] = v
+		}
+		reqProps[table.PropertyFormatVersion] = strconv.Itoa(targetFormatVersion)
+
+		// Pre-validate preservation constraints before Phase 1 so unsupported
+		// high-water marks or non-sequential IDs fail without staging an orphan table.
+		precheckMeta, err := table.NewStagedMetadataFromSource(
+			cfg.SourceMetadata,
+			"iceberg-staged-precheck://"+uuid.NewString(),
+			table.WithPreservedProperties(cfg.Properties),
+		)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		if err := table.ValidateStagedCreateRESTPreservation(precheckMeta); err != nil {
+			return nil, table.TableCommit{}, err
+		}
+
+		reqSchema, reqSpec, reqOrder, err = initialPhase1FromSource(cfg.SourceMetadata)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+	} else if cfg.PreserveIDs {
+		if reqSchema == nil {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: schema is nil", iceberg.ErrInvalidArgument)
+		}
+		// Without a requested format version the server picks one, so check
+		// against the newest. The version it picks is checked after phase 1.
+		precheckVersion := 3
+		if verStr, ok := cfg.Properties[table.PropertyFormatVersion]; ok {
+			var err error
+			if precheckVersion, err = strconv.Atoi(verStr); err != nil {
+				return nil, table.TableCommit{}, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, verStr)
+			}
+		}
+		if reqOrder.Fields() == nil && reqOrder.OrderID() == 0 {
+			reqOrder = table.UnsortedSortOrder
+		}
+		// Pre-validate ID preservation constraints before Phase 1 so invalid
+		// format versions or non-sequential IDs fail without staging an orphan table.
+		precheckMeta, err := table.NewMetadataPreservingIDs(
+			reqSchema,
+			reqSpec,
+			reqOrder,
+			"iceberg-staged-precheck://"+uuid.NewString(),
+			cfg.Properties,
+			table.WithPreservedFormatVersion(precheckVersion),
+		)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		if err := table.ValidateStagedCreateRESTPreservation(precheckMeta); err != nil {
+			return nil, table.TableCommit{}, err
 		}
 	}
 
-	stagedCreate := len(cfg.StagedUpdates) > 0
+	if reqOrder.Fields() == nil && reqOrder.OrderID() == 0 {
+		reqOrder = table.UnsortedSortOrder
+	}
+	if reqSpec != nil {
+		// REST create-table sends the caller's spec directly. Validate it against
+		// the schema in this request before encoding the payload, since ordinary
+		// PartitionSpec JSON must remain lenient for historical metadata.
+		if _, err := reqSpec.BindToSchema(reqSchema, nil, nil); err != nil {
+			return nil, table.TableCommit{}, err
+		}
+	}
+
+	stagedCreate := stageOnly
+	if len(cfg.StagedUpdates) > 0 || cfg.PreserveIDs || cfg.SourceMetadata != nil {
+		stagedCreate = true
+	}
 	if stagedCreate {
 		// Phase two runs after the server has created the staged table. Check
 		// that its updates can be encoded now, before the first POST can leave an
 		// orphaned staged table on a local serialization error.
 		if _, err := json.Marshal(cfg.StagedUpdates); err != nil {
-			return nil, fmt.Errorf("failed to encode staged create updates: %w", err)
+			return nil, table.TableCommit{}, fmt.Errorf("failed to encode staged create updates: %w", err)
 		}
 	}
 
 	payload := createTableRequest{
 		Name:          identPath.rawName,
-		Schema:        schema,
+		Schema:        reqSchema,
 		Location:      cfg.Location,
-		PartitionSpec: cfg.PartitionSpec,
-		WriteOrder:    &cfg.SortOrder,
+		PartitionSpec: reqSpec,
+		WriteOrder:    &reqOrder,
 		StageCreate:   stagedCreate,
-		Props:         cfg.Properties,
+		Props:         reqProps,
 	}
 
 	path, err := identPath.namespaceReqPath(endpointCreateTable)
 	if err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
 	ret, err := doPost[createTableRequest, loadTableResponse](ctx, r.baseURI, path, payload,
 		r.cl, map[int]error{http.StatusNotFound: catalog.ErrNoSuchNamespace, http.StatusConflict: catalog.ErrTableAlreadyExists}, r.mutationHeaders())
 	if err != nil {
-		return nil, err
+		return nil, table.TableCommit{}, err
 	}
 
-	if stagedCreate {
-		meta, metaLoc, err := r.commitStagedCreate(ctx, identifier, ret.Metadata, cfg.StagedUpdates)
+	// targetMeta is what the updates sent in phase 2 describe. preservedMeta is
+	// the same on top of the phase-1 metadata, which may hold more properties.
+	var targetMeta, preservedMeta table.Metadata
+	var updates []table.Update
+	switch {
+	case cfg.SourceMetadata != nil:
+		freshUUID := ret.Metadata.TableUUID()
+		if freshUUID == uuid.Nil || freshUUID == cfg.SourceMetadata.TableUUID() {
+			freshUUID = uuid.New()
+		}
+		// Check the server's own properties too, since a caller's property can
+		// replace an overlapping write.data.path or write.metadata.path below.
+		if err := table.ValidateNonOverlappingLocations(
+			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
+			ret.Metadata.Location(), ret.Metadata.Properties(), true,
+		); err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		mergedProps := unreservedProperties(ret.Metadata)
+		maps.Copy(mergedProps, table.FilterCompatibleProperties(cfg.SourceMetadata.Properties()))
+		maps.Copy(mergedProps, cfg.Properties)
+		targetMeta, err = table.NewStagedMetadataFromSource(
+			cfg.SourceMetadata,
+			ret.Metadata.Location(),
+			table.WithPreservedTableUUID(freshUUID),
+			table.WithPreservedProperties(mergedProps),
+		)
 		if err != nil {
-			return nil, err
+			return nil, table.TableCommit{}, err
+		}
+		// Keep the server's spelling of the location, such as a trailing slash.
+		targetMeta, err = table.ApplyStagedUpdates(targetMeta, []table.Update{table.NewSetLocationUpdate(ret.Metadata.Location())})
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		baseUpdates := table.StagedCreateUpdatesFromMetadata(targetMeta)
+		verifiedMeta, err := table.VerifyStagedCreateRESTParity(ret.Metadata, targetMeta, baseUpdates)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		preservedMeta = verifiedMeta
+		updates = append(baseUpdates, cfg.StagedUpdates...)
+
+	case cfg.PreserveIDs:
+		freshUUID := ret.Metadata.TableUUID()
+		if freshUUID == uuid.Nil {
+			freshUUID = uuid.New()
+		}
+		mergedProps := unreservedProperties(ret.Metadata)
+		formatVersion := ret.Metadata.FormatVersion()
+		for k, v := range cfg.Properties {
+			if k == table.PropertyFormatVersion {
+				ver, err := strconv.Atoi(v)
+				if err != nil {
+					return nil, table.TableCommit{}, fmt.Errorf("%w: %s", iceberg.ErrInvalidFormatVersion, v)
+				}
+				formatVersion = ver
+
+				continue
+			}
+			mergedProps[k] = v
+		}
+		targetMeta, err = table.NewMetadataPreservingIDs(
+			reqSchema,
+			reqSpec,
+			reqOrder,
+			ret.Metadata.Location(),
+			mergedProps,
+			table.WithPreservedTableUUID(freshUUID),
+			table.WithPreservedFormatVersion(formatVersion),
+		)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		baseUpdates := table.StagedCreateUpdatesFromMetadata(targetMeta)
+		verifiedMeta, err := table.VerifyStagedCreateRESTParity(ret.Metadata, targetMeta, baseUpdates)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		preservedMeta = verifiedMeta
+		updates = append(baseUpdates, cfg.StagedUpdates...)
+	}
+
+	var expectedCommitted table.Metadata
+	if targetMeta != nil {
+		expectedCommitted, err = table.ApplyStagedUpdates(targetMeta, cfg.StagedUpdates)
+		if err != nil {
+			return nil, table.TableCommit{}, err
+		}
+	}
+	if cfg.SourceMetadata != nil {
+		// Staged updates can change the location, paths and UUID checked above.
+		if err := table.ValidateNonOverlappingLocations(
+			cfg.SourceMetadata.Location(), cfg.SourceMetadata.Properties(),
+			expectedCommitted.Location(), expectedCommitted.Properties(), true,
+		); err != nil {
+			return nil, table.TableCommit{}, err
+		}
+		if expectedCommitted.TableUUID() == cfg.SourceMetadata.TableUUID() {
+			return nil, table.TableCommit{}, fmt.Errorf("%w: staged updates set the source table's UUID", iceberg.ErrInvalidArgument)
+		}
+	}
+
+	var commit table.TableCommit
+	if stageOnly {
+		if preservedMeta != nil {
+			commit = table.TableCommit{Identifier: slices.Clone(identifier), Requirements: table.RequirementsForCreateTable(updates), Updates: updates}
+			ret.Metadata, err = table.ApplyStagedUpdates(preservedMeta, cfg.StagedUpdates)
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
+		} else {
+			updates = stagedCreateUpdates(ret.Metadata, cfg.StagedUpdates)
+			commit = table.TableCommit{Identifier: slices.Clone(identifier), Requirements: table.RequirementsForCreateTable(updates), Updates: updates}
+			if len(cfg.StagedUpdates) > 0 {
+				// Apply the same sequence the server will receive, including the derived
+				// add-* updates needed by -1 references. Decode a separate copy because
+				// applying updates can assign IDs into their payloads.
+				encoded, err := json.Marshal(updates)
+				if err != nil {
+					return nil, table.TableCommit{}, err
+				}
+				var localUpdates table.Updates
+				if err := json.Unmarshal(encoded, &localUpdates); err != nil {
+					return nil, table.TableCommit{}, err
+				}
+				ret.Metadata, err = table.UpdateTableMetadata(ret.Metadata, localUpdates, "")
+				if err != nil {
+					return nil, table.TableCommit{}, err
+				}
+			}
+		}
+	} else if stagedCreate {
+		var meta table.Metadata
+		var metaLoc string
+		if preservedMeta != nil {
+			meta, metaLoc, err = r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
+			if err := table.VerifyCommittedPreservedMetadata(expectedCommitted, meta); err != nil {
+				return nil, table.TableCommit{}, fmt.Errorf("table %s was created at %s, but does not match the request: %w",
+					strings.Join(identifier, "."), metaLoc, err)
+			}
+		} else {
+			meta, metaLoc, err = r.commitStagedCreate(ctx, identifier, ret.Metadata, cfg.StagedUpdates)
+			if err != nil {
+				return nil, table.TableCommit{}, err
+			}
 		}
 		ret.Metadata = meta
 		ret.MetadataLoc = metaLoc
@@ -1808,10 +2086,64 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
-	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
+	created, err := r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
+
+	return created, commit, err
+}
+
+// unreservedProperties returns the properties of meta that an update can set.
+func unreservedProperties(meta table.Metadata) iceberg.Properties {
+	props := iceberg.Properties{}
+	maps.Copy(props, meta.Properties())
+	for _, reserved := range table.ReservedProperties() {
+		delete(props, reserved)
+	}
+
+	return props
+}
+
+// initialPhase1FromSource selects the initial (ID-0) schema, partition spec,
+// and sort order from source for the phase-1 stage-create request so that
+// multi-schema/spec/order tables avoid colliding with a phase-1 table staged at
+// ID 0 when phase-2 updates are replayed onto the phase-1 metadata. It fails when
+// spec 0 does not fit schema 0, as no phase-1 request can then keep both IDs.
+func initialPhase1FromSource(source table.Metadata) (*iceberg.Schema, *iceberg.PartitionSpec, table.SortOrder, error) {
+	var schema0 *iceberg.Schema
+	for _, s := range source.Schemas() {
+		if s != nil && s.ID == 0 {
+			schema0 = s
+
+			break
+		}
+	}
+	spec0 := source.PartitionSpecByID(0)
+	if schema0 != nil && spec0 != nil {
+		if _, err := spec0.BindToSchema(schema0, nil, nil); err == nil {
+			order0 := table.UnsortedSortOrder
+			hasUnsorted := false
+			var order1 *table.SortOrder
+			for _, o := range source.SortOrders() {
+				if o.OrderID() == table.UnsortedSortOrderID {
+					hasUnsorted = true
+				} else if o.OrderID() == table.UnsortedSortOrderID+1 {
+					oc := o
+					order1 = &oc
+				}
+			}
+			if !hasUnsorted && order1 != nil && order1.CheckCompatibility(schema0) == nil {
+				order0 = *order1
+			}
+
+			return schema0, spec0, order0, nil
+		}
+	}
+
+	return nil, nil, table.SortOrder{}, fmt.Errorf("%w: source partition spec 0 does not fit schema 0",
+		table.ErrStagedCreatePreservationUnsupported)
 }
 
 // commitStagedCreate performs the second phase of a staged table
@@ -1824,6 +2156,12 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 // If phase 2 fails, the server is left with an orphaned staged table
 // (no automatic rollback).
 func (r *Catalog) commitStagedCreate(ctx context.Context, identifier table.Identifier, meta table.Metadata, stagedUpdates []table.Update) (table.Metadata, string, error) {
+	updates := stagedCreateUpdates(meta, stagedUpdates)
+
+	return r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
+}
+
+func stagedCreateUpdates(meta table.Metadata, stagedUpdates []table.Update) []table.Update {
 	// Build updates from server-returned metadata, mirroring Java's
 	// RESTSessionCatalog.createChanges.
 	updates := make([]table.Update, 0, len(stagedUpdates)+10)
@@ -1860,7 +2198,7 @@ func (r *Catalog) commitStagedCreate(ctx context.Context, identifier table.Ident
 	// Append user-provided staged updates at the end.
 	updates = append(updates, stagedUpdates...)
 
-	return r.CommitTable(ctx, identifier, table.RequirementsForCreateTable(updates), updates)
+	return updates
 }
 
 func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
@@ -2038,8 +2376,9 @@ func (r *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
 	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
 }
@@ -2106,8 +2445,9 @@ func (r *Catalog) loadTableWithMode(ctx context.Context, identifier table.Identi
 	config, saved := ret.fileIOProperties(r.props)
 	scanPlanningConfig := maps.Clone(config)
 	credsVended := len(ret.StorageCredentials) > 0
-	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
-	mergeVendedCredentials(config, vended, ret.MetadataLoc)
+	ioLocation := tableIOLocation(ret.Metadata, ret.MetadataLoc)
+	vended := resolveStorageCredentials(ret.StorageCredentials, ioLocation)
+	mergeVendedCredentials(config, vended, ioLocation)
 
 	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved),
 		table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)),

@@ -984,6 +984,10 @@ func (c *Catalog) checkIdentifierAvailableInCatalog(
 }
 
 func (c *Catalog) CreateTable(ctx context.Context, ident table.Identifier, sc *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
+	if err := internal.RejectUnsupportedCreateOpts(opts...); err != nil {
+		return nil, err
+	}
+
 	// Resolve the reporter before any mutation: this method ends in LoadTable,
 	// which is where the reporter is otherwise first built, so a bad
 	// metrics-reporter-impl would only surface after the row was inserted —

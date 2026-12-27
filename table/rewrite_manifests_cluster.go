@@ -75,13 +75,14 @@ func (w *manifestClusterWriter) abort() {
 	}
 }
 
-func (m *manifestMergeManager) newClusterWriter(specID int) (*manifestClusterWriter, error) {
+func (m *manifestMergeManager) newClusterWriter(specID int, content iceberg.ManifestContent) (*manifestClusterWriter, error) {
 	spec, err := m.snap.spec(specID)
 	if err != nil {
 		return nil, err
 	}
 
-	writer, path, counter, fileCloser, err := m.snap.newManifestWriter(m.operationContext(), spec)
+	writer, path, counter, fileCloser, err := m.snap.newManifestWriter(m.operationContext(), spec,
+		iceberg.WithManifestWriterContent(content))
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +198,7 @@ func (m *manifestMergeManager) clusterManifests(manifests []iceberg.ManifestFile
 					return nil, fmt.Errorf("cluster data file %q: %w", entry.DataFile().FilePath(), clusterErr)
 				}
 				var openErr error
-				writer, openErr = m.newClusterWriter(specID)
+				writer, openErr = m.newClusterWriter(specID, manifest.ManifestContent())
 				if openErr != nil {
 					return nil, openErr
 				}
@@ -214,7 +215,7 @@ func (m *manifestMergeManager) clusterManifests(manifests []iceberg.ManifestFile
 				}
 			}
 			if writer.writer == nil {
-				next, openErr := m.newClusterWriter(specID)
+				next, openErr := m.newClusterWriter(specID, manifest.ManifestContent())
 				if openErr != nil {
 					return nil, openErr
 				}

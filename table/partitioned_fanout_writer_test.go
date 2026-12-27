@@ -514,6 +514,43 @@ func (s *FanoutWriterTestSuite) TestPartitionMapUsesComparableKeysAtEveryLevel()
 	s.ElementsMatch([][]int64{{0, 1}, {2}, {3, 4}}, rowsByPartition)
 }
 
+func (s *FanoutWriterTestSuite) TestStringPartitionValuesOutliveTheBatch() {
+	for _, dt := range []arrow.DataType{arrow.BinaryTypes.String, arrow.BinaryTypes.LargeString} {
+		s.Run(dt.String(), func() {
+			bldr := array.NewBuilder(memory.DefaultAllocator, dt)
+			for _, v := range []string{"east", "west", "east"} {
+				bldr.(interface{ Append(string) }).Append(v)
+			}
+			col := bldr.NewArray()
+			bldr.Release()
+			arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "region", Type: dt}}, nil)
+			record := array.NewRecordBatch(arrowSchema, []arrow.Array{col}, 3)
+			col.Release()
+			defer record.Release()
+
+			icebergSchema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "region", Type: iceberg.PrimitiveTypes.String})
+			spec := iceberg.NewPartitionSpec(
+				iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "region", Transform: iceberg.IdentityTransform{}},
+			)
+
+			partitions, err := getRecordPartitions(spec, icebergSchema, record)
+			s.Require().NoError(err)
+
+			// Overwrite the batch's string bytes, as a reused buffer would be.
+			data := record.Column(0).Data().Buffers()[2].Bytes()
+			for i := range data {
+				data[i] = 'x'
+			}
+
+			var got []any
+			for _, partition := range partitions {
+				got = append(got, partition.partitionValues[1000], partition.partitionRec[0])
+			}
+			s.ElementsMatch([]any{"east", "east", "west", "west"}, got)
+		})
+	}
+}
+
 func (s *FanoutWriterTestSuite) TestCollectPartitionsReturnsAllLeavesInOneResult() {
 	fieldInfo := []partitionFieldInfo{
 		{fieldID: 1000},

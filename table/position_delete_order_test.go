@@ -134,7 +134,7 @@ func TestPositionDeleteFilesSortedByPathAndPosition(t *testing.T) {
 
 	files := []iceberg.DataFile{tasks[2].File, tasks[1].File, tasks[0].File}
 	records, err := txn.makePositionDeleteRecordsForFilter(t.Context(), fs, files, nil, nil,
-		iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(0)), true, 3, nil)
+		iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(0)), true, 3, nil, false)
 	require.NoError(t, err)
 	meta, err := txn.txnMeta()
 	require.NoError(t, err)
@@ -250,7 +250,7 @@ func TestPositionDeleteRecordsOpenNextFileWhileWaitingForCredit(t *testing.T) {
 				}
 
 				records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil, nil,
-					tc.filter, true, numWorkers, nil)
+					tc.filter, true, numWorkers, nil, false)
 				require.NoError(t, err)
 				done := countRows(records)
 
@@ -298,7 +298,7 @@ func TestPositionDeleteRecordsTailFilesWithoutMatchesKeepExactPositions(t *testi
 			iceberg.GreaterThanEqual(iceberg.Reference("id"), int64((files-1)*rowsPerFile)))
 
 		records, err := tbl.NewTransaction().makePositionDeleteRecordsForFilter(t.Context(), gateIO, dataFiles, nil, nil,
-			filter, true, numWorkers, nil)
+			filter, true, numWorkers, nil, false)
 		require.NoError(t, err)
 		type result struct {
 			deletes []string

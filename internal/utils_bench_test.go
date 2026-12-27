@@ -24,6 +24,7 @@ import (
 	"github.com/artie-labs/iceberg-go/internal"
 )
 
+// packEndBenchmarkItem is a 64-byte item; the blank field only sets its size.
 type packEndBenchmarkItem struct {
 	_ [8]int64
 }

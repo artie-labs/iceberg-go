@@ -120,6 +120,23 @@ func CreateStagedTableWithNamespaceKey(
 	return createStagedTable(ctx, catprops, nspropsFn, ident, namespaceKey, sc, registry, opts...)
 }
 
+// RejectUnsupportedCreateOpts returns iceberg.ErrNotImplemented when opts
+// includes REST-only ID/source-metadata preservation options
+// (catalog.WithPreserveIDs or catalog.WithSourceMetadata).
+func RejectUnsupportedCreateOpts(opts ...catalog.CreateTableOpt) error {
+	var cfg catalog.CreateTableCfg
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.PreserveIDs || cfg.SourceMetadata != nil {
+		return fmt.Errorf("%w: WithPreserveIDs and WithSourceMetadata are only supported by REST catalogs", iceberg.ErrNotImplemented)
+	}
+
+	return nil
+}
+
 func createStagedTable(
 	ctx context.Context,
 	catprops iceberg.Properties,
@@ -130,6 +147,9 @@ func createStagedTable(
 	registry *icebergio.Registry,
 	opts ...catalog.CreateTableOpt,
 ) (table.StagedTable, error) {
+	if err := RejectUnsupportedCreateOpts(opts...); err != nil {
+		return table.StagedTable{}, err
+	}
 	if len(ident) < 2 {
 		return table.StagedTable{}, fmt.Errorf("%w: missing namespace or invalid identifier %v", catalog.ErrNoSuchNamespace, ident)
 	}

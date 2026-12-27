@@ -125,11 +125,12 @@ var errThrottledCommitLandingUnknown = errors.New(
 // commit branch's head assertion is rebased. A staged update that cannot
 // apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
-// missing (ErrDataFilesMissing), when a RowDelta retry detects a duplicate
-// live data file path (ErrDuplicateDataFiles), or when a RowDelta deletion
-// vector's partition does not match its data file on the branch head
-// (ErrInvalidOperation). An error that also matches ErrCommitThrottled means
-// the commit may have landed, so a new transaction could apply it twice.
+// missing (ErrDataFilesMissing), when a RowDelta, AddDataFiles or
+// AddDataFilesByPath retry detects a duplicate live data file path
+// (ErrDuplicateDataFiles), or when a RowDelta deletion vector's partition does
+// not match its data file on the branch head (ErrInvalidOperation). An error
+// that also matches ErrCommitThrottled means the commit may have landed, so a
+// new transaction could apply it twice.
 var ErrTransactionUnusable = errors.New("transaction cannot be committed again")
 
 // ErrWriteIORequired is returned by write paths when the table's file system
@@ -254,6 +255,12 @@ func (t Table) Location() string                     { return t.metadata.Locatio
 func (t Table) CurrentSnapshot() *Snapshot           { return t.metadata.CurrentSnapshot() }
 func (t Table) SnapshotByID(id int64) *Snapshot      { return t.metadata.SnapshotByID(id) }
 func (t Table) SnapshotByName(name string) *Snapshot { return t.metadata.SnapshotByName(name) }
+
+// SnapshotHistoryLimitedToRefs reports whether this table was loaded with only
+// snapshots directly referenced by branches and tags, so older snapshots may be
+// missing from its metadata.
+func (t Table) SnapshotHistoryLimitedToRefs() bool { return t.snapshotHistoryRefsOnly }
+
 func (t Table) Schemas() map[int]*iceberg.Schema {
 	m := make(map[int]*iceberg.Schema)
 	for _, s := range t.metadata.Schemas() {
@@ -687,6 +694,15 @@ type commitOpts struct {
 	mayHaveLanded bool
 
 	replay *stagedReplay
+
+	// skipDeleteOldMetadata suppresses post-commit deletion of pruned metadata
+	// files under write.metadata.delete-after-commit.enabled. Set for
+	// metadata-only snapshot expirations so zero FileIO.Remove calls are issued.
+	skipDeleteOldMetadata bool
+
+	// onPrunedMetadataFiles, when non-nil, receives the deduplicated, sorted
+	// metadata file paths pruned from the metadata log by the landed commit.
+	onPrunedMetadataFiles func([]string)
 }
 
 type commitOption func(*commitOpts)
@@ -725,6 +741,14 @@ func withCommitMayHaveLanded(mayHaveLanded bool) commitOption {
 
 func withCommitReplay(replay *stagedReplay) commitOption {
 	return func(o *commitOpts) { o.replay = replay }
+}
+
+func withCommitSkipDeleteOldMetadata() commitOption {
+	return func(o *commitOpts) { o.skipDeleteOldMetadata = true }
+}
+
+func withCommitOnPrunedMetadataFiles(fn func([]string)) commitOption {
+	return func(o *commitOpts) { o.onPrunedMetadataFiles = fn }
 }
 
 func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requirement, opts ...commitOption) (*Table, error) {
@@ -1085,7 +1109,12 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		return nil, err
 	}
 
-	deleteOldMetadata(fs, t.metadata, newMeta)
+	if co.onPrunedMetadataFiles != nil {
+		co.onPrunedMetadataFiles(prunedMetadataFiles(current, newMeta, newLoc))
+	}
+	if !co.skipDeleteOldMetadata {
+		deleteOldMetadata(fs, current, newMeta, newLoc)
+	}
 
 	// Emit a commit report on success. Prefer the just-committed branch head
 	// over the table's current snapshot so commits to a non-default branch
@@ -1313,6 +1342,7 @@ func rebuildStagedSnapshot(ctx context.Context, su *addSnapshotUpdate, meta Meta
 		ownManifests:        su.ownManifests,
 		rebuildManifestList: su.rebuildManifestList,
 		written:             su.written,
+		targetBranch:        su.targetBranch,
 	}, nil
 }
 
@@ -1440,32 +1470,20 @@ func (t Table) SnapshotAsOf(timestampMs int64) *Snapshot {
 	return nil
 }
 
-func getFiles(it iter.Seq[MetadataLogEntry]) iter.Seq[string] {
-	return func(yield func(string) bool) {
-		next, stop := iter.Pull(it)
-		defer stop()
-		for {
-			entry, ok := next()
-			if !ok {
-				return
-			}
-			if !yield(entry.MetadataFile) {
-				return
-			}
-		}
-	}
-}
-
-func deleteOldMetadata(fs icebergio.IO, baseMeta, newMeta Metadata) {
+// deleteOldMetadata removes metadata files pruned from the metadata log after
+// a commit when write.metadata.delete-after-commit.enabled is true.
+//
+// Following the Iceberg specification and Java implementation, this path is
+// gated by write.metadata.delete-after-commit.enabled rather than gc.enabled
+// because metadata JSON files are table-private. Metadata-only snapshot
+// expirations suppress this call via commitOpts.skipDeleteOldMetadata so zero
+// FileIO.Remove calls are issued regardless of table properties.
+func deleteOldMetadata(fs icebergio.IO, baseMeta, newMeta Metadata, newLoc string) {
 	deleteAfterCommit := newMeta.Properties().GetBool(MetadataDeleteAfterCommitEnabledKey,
 		MetadataDeleteAfterCommitEnabledDefault)
 
 	if deleteAfterCommit {
-		removedPrevious := slices.Collect(getFiles(baseMeta.PreviousFiles()))
-		currentMetadata := slices.Collect(getFiles(newMeta.PreviousFiles()))
-		toRemove := internal.Difference(removedPrevious, currentMetadata)
-
-		for _, file := range toRemove {
+		for _, file := range prunedMetadataFiles(baseMeta, newMeta, newLoc) {
 			// deleteOldMetadata is best-effort cleanup with no caller context.
 			if err := fs.Remove(context.Background(), file); err != nil {
 				// Log the error instead of raising it when deleting old metadata files, as an external entity like a compactor may have already deleted them
@@ -1575,6 +1593,17 @@ func WithUnordered() ScanOption {
 	}
 }
 
+// WithPooledBuffers makes the scan decode into buffers that are reused after
+// a batch is released, which lowers GC work and can lower peak memory. A released
+// batch's memory is then rewritten by later batches: do not keep values that
+// point into a batch, such as strings from [array.String.Value], after
+// calling Release. It replaces the allocator set on the context.
+func WithPooledBuffers() ScanOption {
+	return func(scan *Scan) {
+		scan.pooledBuffers = true
+	}
+}
+
 // WithDeleteBitmapCache lets the scan reuse position-delete bitmaps from
 // cache, and adds the bitmaps it loads. Share one cache between scans to
 // skip reading the same delete files again. A nil cache is ignored.
@@ -1648,6 +1677,32 @@ func WithArrowBatchSize(n int) ScanOption {
 
 	return func(scan *Scan) {
 		scan.arrowBatchSize = n
+	}
+}
+
+// WithDictionaryColumns returns the named string and binary columns as Arrow
+// dictionary arrays. Names may be dotted paths to nested fields. They are
+// resolved when the scan reads, against the schema it reads with, honoring
+// [WithCaseSensitive].
+//
+// Requested columns always have type dictionary<int32, utf8> or
+// dictionary<int32, binary>, in the declared schema and in every batch, even
+// with the arrow.use_large_types option or when a data file stores the column
+// plain, as a large type, or as another dictionary type. Columns that are not
+// requested keep their usual types.
+//
+// The dictionary can differ from one batch to the next, including within a
+// file, so callers must not rely on dictionary identity across batches.
+//
+// Filtering on a requested column decodes the dictionary for each batch to
+// evaluate the predicate, so a filtered scan may not be faster.
+//
+// Reading fails if a name does not exist or names a column of another type. A
+// valid name that the scan does not project is ignored. Repeated calls replace
+// the earlier list.
+func WithDictionaryColumns(names ...string) ScanOption {
+	return func(scan *Scan) {
+		scan.dictionaryColumns = slices.Clone(names)
 	}
 }
 

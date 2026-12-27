@@ -176,9 +176,9 @@ func newPageIndexTable(t *testing.T, version string) *table.Table {
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "n", Type: iceberg.PrimitiveTypes.Int64},
-		iceberg.NestedField{ID: 3, Name: "s", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-			{ID: 4, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		}}},
+		iceberg.NestedField{ID: 3, Name: "s", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 4, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)},
 	)
 	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location,
 		iceberg.Properties{

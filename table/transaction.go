@@ -25,6 +25,7 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"log/slog"
+	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -754,11 +755,14 @@ func (t *Transaction) UpdateSchema(caseSensitive bool, allowIncompatibleChanges 
 }
 
 type expireSnapshotsCfg struct {
-	minSnapshotsToKeep *int
-	maxSnapshotAgeMs   *int64
-	postCommit         bool
-	snapshotIDs        []int64
-	validationErr      error
+	minSnapshotsToKeep  *int
+	maxSnapshotAgeMs    *int64
+	postCommit          bool
+	postCommitRequested bool
+	metadataOnly        bool
+	candidateConsumers  []func(DeletionCandidates)
+	snapshotIDs         []int64
+	validationErr       error
 }
 
 // Keep calls that staged no updates so retries can replan them.
@@ -810,9 +814,16 @@ func WithOlderThan(t time.Duration) ExpireSnapshotsOpt {
 // data files) are deleted immediately after expiring snapshots. Defaults to true.
 // Set to false to defer file deletion to a separate maintenance job, avoiding
 // conflicts with in-flight queries that may still reference those files.
+//
+// For guaranteed zero-delete logical expiration (including suppressing
+// write.metadata.delete-after-commit.enabled and allowing expiration when
+// gc.enabled is false), use [WithMetadataOnly] instead. Combining
+// WithPostCommit(true) with [WithMetadataOnly] returns an invalid-argument
+// error.
 func WithPostCommit(postCommit bool) ExpireSnapshotsOpt {
 	return func(cfg *expireSnapshotsCfg) {
 		cfg.postCommit = postCommit
+		cfg.postCommitRequested = postCommit
 	}
 }
 
@@ -860,6 +871,11 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // By default the now-unreferenced manifests, manifest lists, and data files are
 // deleted once the commit lands; pass WithPostCommit(false) to defer that
 // cleanup to a separate maintenance job and avoid racing in-flight readers.
+// Pass [WithMetadataOnly] (optionally paired with
+// [WithDeletionCandidateConsumer]) to separate logical snapshot expiration from
+// all physical file removals — including old metadata file pruning under
+// write.metadata.delete-after-commit.enabled — and to allow logical expiration
+// when gc.enabled is false.
 //
 //	txn := tbl.NewTransaction()
 //	err := txn.ExpireSnapshots(
@@ -913,6 +929,12 @@ func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...Ex
 	if cfg.validationErr != nil {
 		return cfg.validationErr
 	}
+	if cfg.metadataOnly {
+		if cfg.postCommitRequested {
+			return fmt.Errorf("%w: cannot combine WithMetadataOnly with WithPostCommit(true)", iceberg.ErrInvalidArgument)
+		}
+		cfg.postCommit = false
+	}
 	if err := t.checkNotNil(); err != nil {
 		return err
 	}
@@ -926,8 +948,17 @@ func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...Ex
 	if err := t.checkUsable(); err != nil {
 		return err
 	}
-	if err := validateGCEnabledForSnapshotExpiration(meta.props); err != nil {
-		return err
+	// Expired snapshots can share files, so cleanup for one expiration could
+	// delete files that a metadata-only expiration must keep.
+	for _, rec := range t.expirations {
+		if (cfg.metadataOnly && rec.cfg.postCommit) || (cfg.postCommit && rec.cfg.metadataOnly) {
+			return fmt.Errorf("%w: cannot combine metadata-only snapshot expiration with one that deletes files in the same transaction", iceberg.ErrInvalidArgument)
+		}
+	}
+	if !cfg.metadataOnly {
+		if err := validateGCEnabledForSnapshotExpiration(meta.props); err != nil {
+			return err
+		}
 	}
 	base := t.tbl
 	if base.snapshotHistoryRefsOnly {
@@ -1102,7 +1133,9 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 
 	// Only add the update if there are actually snapshots to delete
 	if len(snapsToDelete) > 0 {
-		removal := NewRemoveSnapshotsUpdate(snapsToDelete, cfg.postCommit)
+		removal := NewRemoveSnapshotsUpdate(snapsToDelete, cfg.postCommit && !cfg.metadataOnly)
+		removal.metadataOnly = cfg.metadataOnly
+		removal.collectCandidates = len(cfg.candidateConsumers) > 0
 		removal.expired = captureExpired(snapsToDelete, lookup, slices.Values(meta.statisticsList), slices.Values(meta.partitionStatsList))
 		updates = append(updates, removal)
 	}
@@ -1774,6 +1807,8 @@ func WithoutAutoNameMapping() WriteOption {
 // table. For tables with many manifests this scan can be expensive because
 // each manifest must be read from storage. Use this option when the caller
 // can guarantee that the files being added are not already in the table.
+// It also disables the commit-time check against files that concurrent
+// commits added.
 func WithoutDuplicateCheck() WriteOption {
 	return func(cfg *dataFileCfg) {
 		cfg.skipDuplicateCheck = true
@@ -1820,6 +1855,10 @@ func (t *Transaction) ensureNameMapping() error {
 // disable this behavior, for example when working with catalogs that reject
 // the name mapping property.
 //
+// Unless [WithoutDuplicateCheck] is passed, it fails if a file path is already
+// in the table, and the commit fails with ErrDuplicateDataFiles if a
+// concurrent commit added one of the same paths first.
+//
 // Callers are responsible for ensuring each DataFile is valid and consistent with the table.
 // Supplying incorrect DataFile metadata can produce an invalid snapshot and break reads.
 func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
@@ -1863,6 +1902,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		return err
 	}
 
+	var checkedManifests map[string]struct{}
 	if !cfg.skipDuplicateCheck {
 		if s := t.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
@@ -1879,10 +1919,17 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 			if len(referenced) > 0 {
 				return fmt.Errorf("cannot add files that are already referenced by table, files: %v", referenced)
 			}
+			if checkedManifests, err = manifestPaths(ctx, fs, s); err != nil {
+				return err
+			}
 		}
 	}
 
 	appendFiles := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	if !cfg.skipDuplicateCheck {
+		appendFiles.duplicateCheckPaths = maps.Clone(setToAdd)
+		appendFiles.checkedManifests = checkedManifests
+	}
 	for _, df := range dataFiles {
 		appendFiles.appendDataFile(df)
 	}
@@ -2562,6 +2609,10 @@ func WithAddDataFilesByPathPartitionValues(values map[string]map[int]any) AddDat
 // Unlike AddDataFiles, it opens each file to read its schema and statistics.
 // Use WithAddDataFilesByPathPartitionValues for partition transforms whose
 // values cannot be inferred from column statistics (for example, bucket[N]).
+//
+// Unless ignoreDuplicates is set, it fails if a path is already in the table,
+// and the commit fails with ErrDuplicateDataFiles if a concurrent commit
+// added one of the same paths first.
 func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string, snapshotProps iceberg.Properties, ignoreDuplicates bool, opts ...AddDataFilesByPathOption) error {
 	meta, err := t.txnMeta()
 	if err != nil {
@@ -2600,6 +2651,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 
+	var checkedManifests map[string]struct{}
 	if !ignoreDuplicates {
 		if s := t.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
@@ -2614,6 +2666,9 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 			}
 			if len(referenced) > 0 {
 				return fmt.Errorf("cannot add files that are already referenced by table, files: %v", referenced)
+			}
+			if checkedManifests, err = manifestPaths(ctx, fs, s); err != nil {
+				return err
 			}
 		}
 	}
@@ -2635,6 +2690,10 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 	updater := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	if !ignoreDuplicates {
+		updater.duplicateCheckPaths = maps.Clone(set)
+		updater.checkedManifests = checkedManifests
+	}
 
 	dataFiles, err := filesToDataFiles(ctx, fs, meta, filePaths, addFilesOp.concurrency, partitionValues)
 	if err != nil {
@@ -2916,10 +2975,14 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 		return nil, err
 	}
 
+	metadataOnlyExpiry := t.hasMetadataOnlyExpiration()
+	consumers := t.deletionCandidateConsumers()
+
 	if len(meta.updates) > 0 {
 		reqs := append(transactionRequirements(t.reqs, t.branch, t.tbl.metadata), AssertTableUUID(meta.uuid))
 		replay := newStagedReplay(cmp.Or(t.branch, MainBranch), meta.updates, t.expirations)
-		tbl, err := t.tbl.doCommit(ctx, meta.updates, reqs,
+		var prunedMeta []string
+		commitOptions := []commitOption{
 			withCommitBranch(t.branch),
 			withCommitValidators(t.validators...),
 			withCommitNoReplay(t.noReplay),
@@ -2927,7 +2990,16 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			withCommitResume(t.failedCommits),
 			withCommitMayHaveLanded(t.mayHaveLanded),
 			withCommitReplay(replay),
-		)
+		}
+		if metadataOnlyExpiry {
+			commitOptions = append(commitOptions, withCommitSkipDeleteOldMetadata())
+		}
+		if len(consumers) > 0 {
+			commitOptions = append(commitOptions, withCommitOnPrunedMetadataFiles(func(paths []string) {
+				prunedMeta = paths
+			}))
+		}
+		tbl, err := t.tbl.doCommit(ctx, meta.updates, reqs, commitOptions...)
 		if err != nil {
 			// A failure that committed nothing stays committable, and the next
 			// Commit resumes from a refresh. See ErrTransactionUnusable for
@@ -2972,7 +3044,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 				err = errors.Join(err, perr)
 			}
 		}
-		if perr := deleteExpiredFiles(ctx, t.tbl, tbl, removals...); perr != nil {
+		if perr := postCommitRemoveSnapshots(ctx, t.tbl, tbl, prunedMeta, consumers, removals...); perr != nil {
 			err = errors.Join(err, perr)
 		}
 
@@ -2981,7 +3053,32 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 
 	t.committed = true
 
+	// No-op commit (including no-op snapshot expiration): emit empty candidates
+	// without touching metadata or issuing any FileIO removals.
+	for _, consumer := range consumers {
+		consumer(DeletionCandidates{})
+	}
+
 	return t.tbl, nil
+}
+
+func (t *Transaction) hasMetadataOnlyExpiration() bool {
+	for _, rec := range t.expirations {
+		if rec.cfg.metadataOnly {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (t *Transaction) deletionCandidateConsumers() []func(DeletionCandidates) {
+	var consumers []func(DeletionCandidates)
+	for _, rec := range t.expirations {
+		consumers = append(consumers, rec.cfg.candidateConsumers...)
+	}
+
+	return consumers
 }
 
 // CleanupStagedFiles removes data, delete, manifest, and manifest-list files written by this transaction (via Append,

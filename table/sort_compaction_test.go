@@ -306,3 +306,79 @@ func TestExecuteCompactionGroup_MergesSortedFiles(t *testing.T) {
 	}
 	assert.Equal(t, []int64{1, 3, 5, 6, 7, 8, 9, 10, 12}, all)
 }
+
+// TestExecuteCompactionGroup_SortRunBytes rewrites unsorted files through
+// one compressed run per batch, and through a single run.
+func TestExecuteCompactionGroup_SortRunBytes(t *testing.T) {
+	tbl := newSortCompactionTestTable(t, iceberg.UnpartitionedSpec)
+	tbl = addSortTestFile(t, tbl, "f0", "x", 7, 3, 11, 13)
+	tbl = addSortTestFile(t, tbl, "f1", "y", 2, 9, 5)
+	tbl = addSortTestFile(t, tbl, "f2", "z", 12, 1, 8, 4, 10, 6)
+
+	for _, runBytes := range []int64{1, 1 << 20} {
+		res, err := table.ExecuteCompactionGroup(t.Context(), tbl, sortTestGroup(t, tbl),
+			table.WithCompactionSortOrder(tbl.SortOrder()),
+			table.WithCompactionSortRunBytes(runBytes),
+			table.WithCompactionArrowBatchSize(2))
+		require.NoError(t, err)
+		require.Len(t, res.NewDataFiles, 1)
+		out := res.NewDataFiles[0]
+		assert.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, readInt64Column(t, out.FilePath(), "id"))
+		require.NotNil(t, out.SortOrderID())
+		assert.Equal(t, tbl.SortOrder().OrderID(), *out.SortOrderID())
+	}
+}
+
+// TestRewriteDataFiles_SortRunBytesDeletesAndLineage rewrites v3 files that
+// have a deletion vector and an equality delete through one compressed run
+// per row. Deleted rows must stay gone and the others keep their _row_id.
+func TestRewriteDataFiles_SortRunBytesDeletesAndLineage(t *testing.T) {
+	// Rows 1,2 and 3,4 in two files, with row 1 deleted by a deletion vector.
+	tbl, _ := seedV3TableWithDV(t)
+
+	delSc, err := table.SchemaToArrowSchema(
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}),
+		nil, true, false)
+	require.NoError(t, err)
+	eqDelPath := tbl.Location() + "/data/eq-del.parquet"
+	writeParquetFile(t, eqDelPath, delSc, `[{"id": 3}]`)
+	eqDel, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+		eqDelPath, iceberg.ParquetFile, nil, nil, nil, 1, 1)
+	require.NoError(t, err)
+	tx := tbl.NewTransaction()
+	delta := tx.NewRowDelta(nil)
+	delta.AddDeletes(eqDel.EqualityFieldIDs([]int{1}).Build())
+	require.NoError(t, delta.Commit(t.Context()))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	want := map[int64]int64{2: 1, 4: 3}
+	require.Equal(t, want, rowIDByID(t, tbl))
+	group := sortTestGroup(t, tbl)
+	var dvs, eqDeletes int
+	for _, task := range group.Tasks {
+		dvs += len(task.DeletionVectorFiles)
+		eqDeletes += len(task.EqualityDeleteFiles)
+	}
+	require.Positive(t, dvs)
+	require.Positive(t, eqDeletes)
+
+	// Descending, so the rows have to move.
+	order, err := table.NewSortOrder(1, []table.SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortDESC, NullOrder: table.NullsLast,
+	}})
+	require.NoError(t, err)
+	res, err := tbl.RewriteDataFiles(t.Context(), []table.CompactionTaskGroup{group}, table.RewriteDataFilesOptions{
+		GroupOptions: []table.CompactionGroupOption{
+			table.WithCompactionSortOrder(order),
+			table.WithCompactionSortRunBytes(1),
+			table.WithCompactionArrowBatchSize(1),
+		},
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, want, rowIDByID(t, res.Table))
+	rewritten := sortTestGroup(t, res.Table)
+	require.Len(t, rewritten.Tasks, 1)
+	assert.Equal(t, []int64{4, 2}, readInt64Column(t, rewritten.Tasks[0].File.FilePath(), "id"))
+}

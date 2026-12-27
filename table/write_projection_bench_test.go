@@ -117,19 +117,19 @@ func BenchmarkWriteRecordsNestedInput(b *testing.B) {
 		var typ iceberg.Type
 		switch i % 3 {
 		case 0:
-			typ = &iceberg.StructType{FieldList: []iceberg.NestedField{
-				{ID: id(), Name: "a", Type: iceberg.PrimitiveTypes.Int64},
-				{ID: id(), Name: "b", Type: iceberg.PrimitiveTypes.String},
-			}}
+			typ = iceberg.NewStructType(
+				iceberg.NestedField{ID: id(), Name: "a", Type: iceberg.PrimitiveTypes.Int64},
+				iceberg.NestedField{ID: id(), Name: "b", Type: iceberg.PrimitiveTypes.String},
+			)
 		case 1:
-			typ = &iceberg.ListType{ElementID: id(), Element: &iceberg.StructType{FieldList: []iceberg.NestedField{
-				{ID: id(), Name: "a", Type: iceberg.PrimitiveTypes.Int64},
-			}}}
+			typ = iceberg.NewListType(id(), iceberg.NewStructType(
+				iceberg.NestedField{ID: id(), Name: "a", Type: iceberg.PrimitiveTypes.Int64},
+			), false)
 		default:
-			typ = &iceberg.MapType{
-				KeyID: id(), KeyType: iceberg.PrimitiveTypes.String,
-				ValueID: id(), ValueType: iceberg.PrimitiveTypes.Int64,
-			}
+			typ = iceberg.NewMapType(
+				id(), iceberg.PrimitiveTypes.String,
+				id(), iceberg.PrimitiveTypes.Int64, false,
+			)
 		}
 		fields = append(fields, iceberg.NestedField{ID: i + 1, Name: fmt.Sprintf("col_%d", i), Type: typ})
 	}

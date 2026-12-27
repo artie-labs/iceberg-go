@@ -18,6 +18,7 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -113,7 +114,7 @@ func (r *stagedReplay) replay(ctx context.Context, fresh Metadata, fs io.WriteFi
 			if err != nil {
 				return out, orphaned, err
 			}
-			head := b.currentSnapshotForRef(r.branch)
+			head := b.currentSnapshotForRef(cmp.Or(su.targetBranch, r.branch))
 			next, err := rebuildStagedSnapshot(ctx, su, state, head, fs, attempt, chainRebuilt)
 			if err != nil {
 				return out, orphaned, err

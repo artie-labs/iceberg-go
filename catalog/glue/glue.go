@@ -290,6 +290,10 @@ func (c *Catalog) Close() error { return c.reporter.Close() }
 // This function will create the metadata file in S3 using the catalog and table properties,
 // to determine the bucket and key for the metadata location.
 func (c *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
+	if err := internal.RejectUnsupportedCreateOpts(opts...); err != nil {
+		return nil, err
+	}
+
 	// A missing namespace is reported before touching Glue, matching the contract
 	// callers rely on (an identifier without a database is not a missing table).
 	if len(identifier) < 2 {

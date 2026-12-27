@@ -39,9 +39,9 @@ var pageIndexTestSchema = iceberg.NewSchema(0,
 	iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: true},
 	iceberg.NestedField{ID: 3, Name: "opt", Type: iceberg.PrimitiveTypes.Int32},
 	iceberg.NestedField{ID: 4, Name: "dec", Type: iceberg.MustDecimalTypeOf(9, 2), Required: true},
-	iceberg.NestedField{ID: 5, Name: "s", Required: true, Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
-		{ID: 6, Name: "inner", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-	}}},
+	iceberg.NestedField{ID: 5, Name: "s", Required: true, Type: iceberg.NewStructType(
+		iceberg.NestedField{ID: 6, Name: "inner", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)},
 )
 
 func fieldIDMeta(id int) arrow.Metadata {

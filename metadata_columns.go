@@ -97,7 +97,7 @@ func SchemaWithRowPositionColumns(s *Schema, filePath, rowPos bool) *Schema {
 		fields = append(fields, RowPosition())
 	}
 
-	return NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs, fields...)
+	return NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs(), fields...)
 }
 
 // IsReservedFieldID reports whether fieldID falls in the range the spec reserves
@@ -200,7 +200,7 @@ func SchemaWithRowLineageColumns(s *Schema, rowID, lastUpdatedSeq bool) *Schema 
 		fields = append(fields, LastUpdatedSequenceNumber())
 	}
 
-	return NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs, fields...)
+	return NewSchemaWithIdentifiers(s.ID, s.identifierFieldIDs, fields...)
 }
 
 // SchemaWithRowID returns a new schema with only the _row_id metadata column

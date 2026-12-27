@@ -21,11 +21,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"iter"
-	"maps"
-	"slices"
 	"strings"
 
 	"github.com/artie-labs/iceberg-go"
@@ -354,8 +351,8 @@ func (u *upgradeFormatVersionUpdate) Apply(builder *MetadataBuilder) error {
 
 type addSchemaUpdate struct {
 	baseUpdate
-	Schema  *iceberg.Schema `json:"schema"`
-	initial bool
+	Schema       *iceberg.Schema `json:"schema"`
+	LastColumnID *int            `json:"last-column-id,omitempty"`
 }
 
 // NewAddSchemaUpdate creates a new update that adds the given schema and updates the lastColumnID based on the schema.
@@ -366,7 +363,25 @@ func NewAddSchemaUpdate(schema *iceberg.Schema) *addSchemaUpdate {
 	}
 }
 
+// NewAddSchemaUpdateWithLastColumnID creates a new add-schema update carrying
+// the optional deprecated last-column-id field on the wire. Note that standard
+// Iceberg REST servers (and addSchemaUpdate.Apply) ignore this deprecated field
+// and derive last-column-id from the schema's highest field ID; use
+// MetadataBuilder.AddSchemaWithLastColumnID or SetLastColumnID for direct
+// local/catalog-side metadata construction.
+func NewAddSchemaUpdateWithLastColumnID(schema *iceberg.Schema, lastColumnID int) *addSchemaUpdate {
+	return &addSchemaUpdate{
+		baseUpdate:   baseUpdate{ActionName: UpdateAddSchema},
+		Schema:       schema,
+		LastColumnID: &lastColumnID,
+	}
+}
+
 func (u *addSchemaUpdate) Apply(builder *MetadataBuilder) error {
+	if u.Schema == nil {
+		return fmt.Errorf("%w: update %q requires field %q", iceberg.ErrInvalidArgument, UpdateAddSchema, "schema")
+	}
+
 	return builder.AddSchema(u.Schema)
 }
 
@@ -445,12 +460,9 @@ type addSortOrderUpdate struct {
 	// above, none are exempt at Apply: CheckCompatibility still requires every
 	// source ID to resolve in the current schema, so this only defers the error.
 	SortOrder *UnboundSortOrder `json:"sort-order"`
-	initial   bool
 }
 
 // NewAddSortOrderUpdate creates a new update that adds the given sort order to the table metadata.
-// If the initial flag is set to true, the sort order is considered the initial sort order of the table,
-// and all previously added sort orders in the metadata builder are removed.
 func NewAddSortOrderUpdate(sortOrder *SortOrder) *addSortOrderUpdate {
 	upd := &addSortOrderUpdate{
 		baseUpdate: baseUpdate{ActionName: UpdateAddSortOrder},
@@ -508,6 +520,10 @@ type addSnapshotUpdate struct {
 
 	// written records the manifests the producer wrote for this snapshot.
 	written *writtenManifests
+
+	// targetBranch overrides the transaction's default commit branch during
+	// staged replay when a snapshot targets another branch (e.g. MergeBranch).
+	targetBranch string
 }
 
 // NewAddSnapshotUpdate creates a new update that adds the given snapshot to the table metadata.
@@ -647,8 +663,10 @@ func (u *removePropertiesUpdate) Apply(builder *MetadataBuilder) error {
 
 type removeSnapshotsUpdate struct {
 	baseUpdate
-	SnapshotIDs []int64 `json:"snapshot-ids"`
-	postCommit  bool
+	SnapshotIDs       []int64 `json:"snapshot-ids"`
+	postCommit        bool
+	metadataOnly      bool
+	collectCandidates bool
 
 	// Includes snapshots and statistics staged before this removal.
 	// Nil falls back to preTable.
@@ -681,145 +699,18 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 
 // Removals can share files. Collect all candidates before deleting any files.
 func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removals ...*removeSnapshotsUpdate) error {
-	cleansUp := func(u *removeSnapshotsUpdate) bool { return u.postCommit }
-	if !slices.ContainsFunc(removals, cleansUp) || postTable == nil || !IsGCEnabled(postTable.Properties()) {
-		return nil
-	}
-
-	prefs, err := preTable.FS(ctx)
-	if err != nil {
-		return err
-	}
-
-	filesToDelete := make(map[string]struct{})
-
-	var expired []*Snapshot
-	for _, u := range removals {
-		if !u.postCommit {
-			continue
-		}
-		snaps, err := u.expiredSnapshots(preTable, postTable, filesToDelete)
-		if err != nil {
-			return err
-		}
-		expired = append(expired, snaps...)
-	}
-
-	// Preload retained manifest lists once so the live-data-file pass below can walk them without re-fetching.
-	retainedSnapshots := postTable.Metadata().Snapshots()
-	retainedManifests := make(map[string]struct{})
-	retainedSnapshotManifests := make([]iceberg.ManifestFile, 0, len(retainedSnapshots))
-	for _, snap := range retainedSnapshots {
-		mans, err := snap.Manifests(ctx, prefs)
-		if err != nil {
-			return err
-		}
-		for _, man := range mans {
-			manPath := man.FilePath()
-			if _, ok := retainedManifests[manPath]; !ok {
-				retainedManifests[manPath] = struct{}{}
-				retainedSnapshotManifests = append(retainedSnapshotManifests, man)
-			}
-		}
-	}
-
-	// Open each orphaned manifest at most once: skip manifests that
-	// retained snapshots still reference, and dedupe across expired
-	// snapshots that share manifests by reference.
-	visitedManifests := make(map[string]struct{})
-
-	for _, snap := range expired {
-		mans, err := snap.Manifests(ctx, prefs)
-		if err != nil {
-			return err
-		}
-
-		for _, man := range mans {
-			manPath := man.FilePath()
-
-			if _, ok := retainedManifests[manPath]; ok {
-				continue
-			}
-			if _, ok := visitedManifests[manPath]; ok {
-				continue
-			}
-			visitedManifests[manPath] = struct{}{}
-
-			filesToDelete[manPath] = struct{}{}
-
-			for entry, err := range man.Entries(ctx, prefs, false) {
-				if err != nil {
-					return err
-				}
-				filesToDelete[entry.DataFile().FilePath()] = struct{}{}
-			}
-		}
-	}
-
-	// Keep files still referenced (non-DELETED) by retained manifests,
-	// including data files carried forward as EXISTING by manifest merges.
-	if len(filesToDelete) > 0 {
-		for _, man := range retainedSnapshotManifests {
-			for entry, err := range man.Entries(ctx, prefs, false) {
-				if err != nil {
-					return err
-				}
-				if entry.Status() != iceberg.EntryStatusDELETED {
-					delete(filesToDelete, entry.DataFile().FilePath())
-				}
-			}
-		}
-	}
-
-	for sf := range postTable.Metadata().Statistics() {
-		delete(filesToDelete, sf.StatisticsPath)
-	}
-
-	for psf := range postTable.Metadata().PartitionStatistics() {
-		delete(filesToDelete, psf.StatisticsPath)
-	}
-
-	if len(filesToDelete) == 0 {
-		return nil
-	}
-
-	paths := slices.Collect(maps.Keys(filesToDelete))
-
-	// Try bulk delete first; on failure fall through to per-file delete.
-	if bulk, ok := prefs.(io.BulkRemovableIO); ok {
-		deleted, err := bulk.DeleteFiles(ctx, paths)
-		if err == nil {
-			return nil
-		}
-
-		// Remove successfully deleted files so the fallback loop
-		// only retries what the bulk call missed.
-		deletedSet := make(map[string]struct{}, len(deleted))
-		for _, d := range deleted {
-			deletedSet[d] = struct{}{}
-		}
-
-		paths = slices.DeleteFunc(paths, func(s string) bool {
-			_, ok := deletedSet[s]
-
-			return ok
-		})
-	}
-
-	var res error
-
-	for _, f := range paths {
-		if err := prefs.Remove(ctx, f); err != nil {
-			res = errors.Join(res, err)
-		}
-	}
-
-	return res
+	return postCommitRemoveSnapshots(ctx, preTable, postTable, nil, nil, removals...)
 }
 
-// expiredSnapshots also adds the expired snapshots' manifest lists and
-// statistics paths to files.
-func (u *removeSnapshotsUpdate) expiredSnapshots(preTable, postTable *Table, files map[string]struct{}) ([]*Snapshot, error) {
+// expiredSnapshotsStructured resolves the snapshots removed by u that are no
+// longer present in postTable, recording their IDs, manifest lists, and
+// statistics paths into the caller-supplied sets.
+func (u *removeSnapshotsUpdate) expiredSnapshotsStructured(
+	preTable, postTable *Table,
+	expiredIDs map[int64]struct{},
+	manifestLists map[string]struct{},
+	statistics map[string]struct{},
+) ([]*Snapshot, error) {
 	planned := u.expired
 	if planned == nil {
 		pre := preTable.Metadata()
@@ -835,13 +726,16 @@ func (u *removeSnapshotsUpdate) expiredSnapshots(preTable, postTable *Table, fil
 		if !ok {
 			return nil, fmt.Errorf("missing snapshot %d", id)
 		}
+		expiredIDs[id] = struct{}{}
 		// V1 snapshots may embed manifests and have no manifest list.
-		// Never pass an empty path to the FileIO removal callback.
+		// Never record an empty path as a deletion candidate.
 		if snap.ManifestList != "" {
-			files[snap.ManifestList] = struct{}{}
+			manifestLists[snap.ManifestList] = struct{}{}
 		}
 		for _, path := range snap.statisticsPaths {
-			files[path] = struct{}{}
+			if path != "" {
+				statistics[path] = struct{}{}
+			}
 		}
 		snaps = append(snaps, &snap.Snapshot)
 	}
