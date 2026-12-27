@@ -80,10 +80,10 @@ func (t Table) WriteStatistics(ctx context.Context, snapshotID int64, columns ..
 	updated, err := tx.Commit(ctx)
 	if err != nil && updated == nil {
 		// Only a definite failure means nothing references the file. After an
-		// unknown-state failure the catalog may have accepted the commit. This
-		// relies on doCommit wrapping every ambiguous failure in
-		// commitStateUnknownError.
-		if _, unknown := errors.AsType[*commitStateUnknownError](err); !unknown {
+		// unknown-state or throttled failure the catalog may have accepted the
+		// commit. This relies on doCommit wrapping every other ambiguous
+		// failure in commitStateUnknownError.
+		if _, unknown := errors.AsType[*commitStateUnknownError](err); !unknown && !errors.Is(err, ErrCommitThrottled) {
 			_ = wfs.Remove(context.WithoutCancel(ctx), statsFile.StatisticsPath)
 		}
 	}
