@@ -39,8 +39,8 @@ import (
 	"github.com/artie-labs/iceberg-go/config"
 	"github.com/artie-labs/iceberg-go/internal"
 
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -83,7 +83,7 @@ func (s *FanoutWriterTestSuite) createCustomTestRecord(arrSchema *arrow.Schema, 
 
 			switch t := val.(type) {
 			case uuid.UUID:
-				field.(*extensions.UUIDBuilder).Append(t)
+				field.(*extensions.UUIDBuilder).AppendBytes(t)
 			case []byte:
 				switch builder := field.(type) {
 				case *array.BinaryBuilder:
@@ -2129,8 +2129,8 @@ func (s *FanoutWriterTestSuite) TestBoundPartitionTransformsMatchArrowValues() {
 			transform:  iceberg.BucketTransform{NumBuckets: 16},
 			build: func() arrow.Array {
 				builder := extensions.NewUUIDBuilder(s.mem)
-				builder.Append(uuid.MustParse("12345678-9abc-def0-1234-56789abcdef0"))
-				builder.Append(uuid.MustParse("fedcba98-7654-3210-fedc-ba9876543210"))
+				builder.AppendBytes(uuid.MustParse("12345678-9abc-def0-1234-56789abcdef0"))
+				builder.AppendBytes(uuid.MustParse("fedcba98-7654-3210-fedc-ba9876543210"))
 				result := builder.NewArray()
 				builder.Release()
 
@@ -2425,7 +2425,7 @@ func (s *FanoutWriterTestSuite) createComprehensiveTestRecord() arrow.RecordBatc
 			bldr.Field(2).(*array.Time64Builder).Append(arrow.Time64(time.Duration(i * 1_000_000)))
 			bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
 			bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
-			bldr.Field(5).(*extensions.UUIDBuilder).Append(uuid.New())
+			bldr.Field(5).(*extensions.UUIDBuilder).AppendBytes(uuid.New())
 			bldr.Field(6).(*array.Date32Builder).Append(arrow.Date32(20000 + i))
 		} else {
 			for j := 1; j <= 6; j++ {

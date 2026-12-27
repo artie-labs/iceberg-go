@@ -713,6 +713,30 @@ func TestDeleteRowMatcher(t *testing.T) {
 			})
 		}
 	})
+	t.Run("CleanupStagedFiles removes the manifests of a replacement", func(t *testing.T) {
+		tbl := newTable(t, "2")
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(1)), nil))
+		tbl, err := txn.Commit(ctx)
+		require.NoError(t, err)
+		tasks, err := tbl.Scan().PlanFiles(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, tasks[0].DeleteFiles)
+
+		manifests := filepath.Join(strings.TrimPrefix(tbl.Location(), "file://"), "metadata", "*.avro")
+		before, err := filepath.Glob(manifests)
+		require.NoError(t, err)
+		txn = tbl.NewTransaction()
+		require.NoError(t, txn.ReplaceFiles(ctx, []iceberg.DataFile{tasks[0].File}, nil, tasks[0].DeleteFiles, nil))
+		staged, err := filepath.Glob(manifests)
+		require.NoError(t, err)
+		require.Greater(t, len(staged), len(before))
+
+		require.NoError(t, txn.CleanupStagedFiles(ctx))
+		after, err := filepath.Glob(manifests)
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+	})
 	t.Run("CleanupStagedFiles removes uncommitted and conflicted files but preserves uncertain or committed files", func(t *testing.T) {
 		tbl := newTable(t, "2")
 		location := strings.TrimPrefix(tbl.Location(), "file://")

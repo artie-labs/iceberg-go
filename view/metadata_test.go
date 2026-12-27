@@ -27,8 +27,8 @@ import (
 
 	"github.com/artie-labs/iceberg-go"
 	iceinternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

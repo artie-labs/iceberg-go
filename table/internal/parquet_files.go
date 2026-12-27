@@ -48,9 +48,9 @@ import (
 	parquetschema "github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/geoarrow/geoarrow-go"
-	"github.com/google/uuid"
 )
 
 const (
@@ -1826,7 +1826,7 @@ func (w *wrappedUUIDStats) HasMinMax() bool {
 
 func (w *wrappedUUIDStats) Min() uuid.UUID {
 	if !w.HasMinMax() {
-		return uuid.Nil
+		return uuid.UUID{}
 	}
 
 	uid, err := uuid.FromBytes(w.FixedLenByteArrayStatistics.Min())
@@ -1839,7 +1839,7 @@ func (w *wrappedUUIDStats) Min() uuid.UUID {
 
 func (w *wrappedUUIDStats) Max() uuid.UUID {
 	if !w.HasMinMax() {
-		return uuid.Nil
+		return uuid.UUID{}
 	}
 
 	uid, err := uuid.FromBytes(w.FixedLenByteArrayStatistics.Max())

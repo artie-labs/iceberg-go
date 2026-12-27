@@ -22,8 +22,8 @@ import (
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -138,7 +138,7 @@ func TestNewMetadataPreservingIDs_Defaults(t *testing.T) {
 	parsed := reparse(t, meta)
 	assert.Equal(t, 2, parsed.FormatVersion())
 	assert.NotContains(t, parsed.Properties(), table.PropertyFormatVersion)
-	assert.NotEqual(t, uuid.Nil, parsed.TableUUID())
+	assert.NotEqual(t, uuid.UUID{}, parsed.TableUUID())
 	assert.Equal(t, 2, parsed.LastColumnID())
 	assert.Equal(t, 999, *parsed.LastPartitionSpecID())
 	spec := parsed.PartitionSpec()

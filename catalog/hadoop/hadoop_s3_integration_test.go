@@ -29,10 +29,10 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
 	"github.com/artie-labs/iceberg-go/catalog/hadoop"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	icebergio "github.com/artie-labs/iceberg-go/io"
 	_ "github.com/artie-labs/iceberg-go/io/gocloud"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -47,7 +47,7 @@ type HadoopS3IntegrationSuite struct {
 
 func (s *HadoopS3IntegrationSuite) SetupTest() {
 	s.ctx = context.Background()
-	s.warehouse = fmt.Sprintf("s3a://warehouse/hadoop-s3/%s", uuid.NewString())
+	s.warehouse = fmt.Sprintf("s3a://warehouse/hadoop-s3/%s", uuid.New().String())
 	s.props = iceberg.Properties{
 		"allow-unsafe-commits":      "true",
 		icebergio.S3Region:          "local",

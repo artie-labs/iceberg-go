@@ -34,9 +34,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -202,7 +202,7 @@ func (c *cloneTestCatalog) CommitTable(_ context.Context, ident table.Identifier
 	if err != nil {
 		return nil, "", err
 	}
-	nextLoc := fmt.Sprintf("%s/metadata/%05d-%s.metadata.json", nextMeta.Location(), time.Now().UnixNano(), uuid.NewString())
+	nextLoc := fmt.Sprintf("%s/metadata/%05d-%s.metadata.json", nextMeta.Location(), time.Now().UnixNano(), uuid.New().String())
 	nextTbl := table.New(ident, nextMeta, nextLoc, func(context.Context) (iceio.IO, error) {
 		return c.io, nil
 	}, c)
@@ -990,7 +990,7 @@ func TestCloneSnapshot_ExpiringCloneKeepsSourceFiles(t *testing.T) {
 	dst, err = dst.Delete(t.Context(), iceberg.AlwaysTrue{}, nil)
 	require.NoError(t, err)
 	expire := dst.NewTransaction()
-	expireErr := expire.ExpireSnapshots(table.WithExpireSnapshotIDs(*res.ClonedSnapshotID))
+	expireErr := expire.ExpireSnapshots(t.Context(), table.WithExpireSnapshotIDs(*res.ClonedSnapshotID))
 	if expireErr == nil {
 		_, err = expire.Commit(t.Context())
 		require.NoError(t, err)

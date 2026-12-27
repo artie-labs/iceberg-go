@@ -41,12 +41,12 @@ import (
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/catalog"
 	"github.com/artie-labs/iceberg-go/internal/remotesigning"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/metrics"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/artie-labs/iceberg-go/udf"
 	"github.com/artie-labs/iceberg-go/view"
-	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 	"golang.org/x/sync/semaphore"
@@ -151,8 +151,8 @@ const (
 )
 
 func init() {
-	reg := catalog.RegistrarFunc(func(ctx context.Context, name string, p iceberg.Properties) (catalog.Catalog, error) {
-		return newCatalogFromProps(ctx, name, p.Get("uri", ""), p)
+	reg := catalog.IORegistryRegistrarFunc(func(ctx context.Context, name string, p iceberg.Properties, registry *iceio.Registry) (catalog.Catalog, error) {
+		return newCatalogFromProps(ctx, name, p.Get("uri", ""), p, WithIORegistry(registry))
 	})
 
 	catalog.MustRegister(string(catalog.REST), reg)
@@ -359,18 +359,7 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// Authorization header by supplying its own. Do not reorder this before the
 	// default-header loop.
 	if s.authManager != nil && toCatalog && r.Context().Value(skipOAuth) == nil {
-		var (
-			k, v string
-			err  error
-		)
-		// Prefer the context-aware path so the request deadline also bounds auth,
-		// falling back to the context-free method for managers that do not
-		// implement ContextAuthManager.
-		if cm, ok := s.authManager.(ContextAuthManager); ok {
-			k, v, err = cm.AuthHeaderWithContext(r.Context())
-		} else {
-			k, v, err = s.authManager.AuthHeader()
-		}
+		k, v, err := s.authManager.AuthHeader(r.Context())
 		if err != nil {
 			return nil, err
 		}
@@ -388,7 +377,16 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 
-	return s.RoundTripper.RoundTrip(r)
+	redirect, _ := r.Context().Value(redirectResponseKey{}).(*atomic.Bool)
+	if redirect != nil {
+		redirect.Store(false)
+	}
+	resp, err := s.RoundTripper.RoundTrip(r)
+	if redirect != nil && err == nil && (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) {
+		redirect.Store(true)
+	}
+
+	return resp, err
 }
 
 // suppressHeadersKey carries the set of session-default header keys (canonical
@@ -402,7 +400,8 @@ type suppressHeadersKey struct{}
 type reqConfig struct {
 	headers           map[string]string
 	suppressHeaders   []string
-	idempotencyKey    bool
+	idempotency       *idempotencyPolicy
+	commit            bool
 	errorTypeOverride map[string]error
 	allowNoContent    bool
 	requireBody       bool
@@ -417,7 +416,7 @@ type reqConfig struct {
 type reqOption func(*reqConfig)
 
 func (r *Catalog) mutationHeaders() reqOption {
-	return func(c *reqConfig) { c.idempotencyKey = r.idempotencyKeyLifetime != nil }
+	return withIdempotency(r.idempotencyKeyLifetime, nil, nil)
 }
 
 // withHeaders sets per-request headers, merging with any already set so options
@@ -526,10 +525,12 @@ func suppressedHeadersFrom(ctx context.Context) map[string]struct{} {
 func do[T any](ctx context.Context, method string, baseURI *url.URL, path []string, cl *http.Client, override map[int]error, opts ...reqOption) (ret T, err error) {
 	cfg := newReqConfig(opts)
 
-	var (
-		req *http.Request
-		rsp *http.Response
-	)
+	var rsp *http.Response
+
+	kc, err := newKeyedCall(&cfg)
+	if err != nil {
+		return ret, err
+	}
 
 	u := baseURI.JoinPath(path...)
 	if len(cfg.queryParams) > 0 {
@@ -543,14 +544,15 @@ func do[T any](ctx context.Context, method string, baseURI *url.URL, path []stri
 	}
 	uri := u.String()
 	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)
-	if req, err = http.NewRequestWithContext(ctx, method, uri, nil); err != nil {
-		return ret, err
-	}
-	if err = setRequestHeaders(req, cfg); err != nil {
-		return ret, err
-	}
+	rsp, err = send(ctx, cl, kc, &cfg, override, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, method, uri, nil)
+		if err == nil {
+			setRequestHeaders(req, cfg.headers)
+		}
 
-	if rsp, err = cl.Do(req); err != nil {
+		return req, err
+	})
+	if err != nil {
 		return ret, err
 	}
 	defer func() {
@@ -603,10 +605,14 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 	cfg := newReqConfig(opts)
 
 	var (
-		req  *http.Request
 		rsp  *http.Response
 		data []byte
 	)
+
+	kc, err := newKeyedCall(&cfg)
+	if err != nil {
+		return ret, err
+	}
 
 	uri := baseURI.JoinPath(path...).String()
 	data, err = json.Marshal(payload)
@@ -615,15 +621,14 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 	}
 
 	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)
-	req, err = http.NewRequestWithContext(ctx, http.MethodPost, uri, bytes.NewReader(data))
-	if err != nil {
-		return ret, err
-	}
-	if err = setRequestHeaders(req, cfg); err != nil {
-		return ret, err
-	}
+	rsp, err = send(ctx, cl, kc, &cfg, override, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, bytes.NewReader(data))
+		if err == nil {
+			setRequestHeaders(req, cfg.headers)
+		}
 
-	rsp, err = cl.Do(req)
+		return req, err
+	})
 	if err != nil {
 		return ret, err
 	}
@@ -642,7 +647,7 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 
 	if rsp.ContentLength == 0 {
 		if cfg.requireBody {
-			return ret, fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, req.Method, req.URL.Path)
+			return ret, fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, rsp.Request.Method, rsp.Request.URL.Path)
 		}
 
 		return ret, err
@@ -681,19 +686,10 @@ func rejectTrailingJSON(decoder *json.Decoder) error {
 	return nil
 }
 
-func setRequestHeaders(req *http.Request, cfg reqConfig) error {
-	for k, v := range cfg.headers {
+func setRequestHeaders(req *http.Request, headers map[string]string) {
+	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	if cfg.idempotencyKey {
-		key, err := idempotencyHeaderValue(nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set(headerIdempotencyKey, key)
-	}
-
-	return nil
 }
 
 func handleNon200(rsp *http.Response, override map[int]error, typeOverride map[string]error) error {
@@ -983,10 +979,14 @@ type Catalog struct {
 	scanPlanningMismatchWarned atomic.Bool
 }
 
-func newCatalogFromProps(ctx context.Context, name string, uri string, p iceberg.Properties) (*Catalog, error) {
+func newCatalogFromProps(ctx context.Context, name string, uri string, p iceberg.Properties, opts ...Option) (*Catalog, error) {
 	var ops options
 	if err := fromProps(p, &ops); err != nil {
 		return nil, err
+	}
+
+	for _, opt := range opts {
+		opt(&ops)
 	}
 
 	r := &Catalog{name: name}
@@ -1835,7 +1835,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 		// high-water marks or non-sequential IDs fail without staging an orphan table.
 		precheckMeta, err := table.NewStagedMetadataFromSource(
 			cfg.SourceMetadata,
-			"iceberg-staged-precheck://"+uuid.NewString(),
+			"iceberg-staged-precheck://"+uuid.New().String(),
 			table.WithPreservedProperties(cfg.Properties),
 		)
 		if err != nil {
@@ -1871,7 +1871,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 			reqSchema,
 			reqSpec,
 			reqOrder,
-			"iceberg-staged-precheck://"+uuid.NewString(),
+			"iceberg-staged-precheck://"+uuid.New().String(),
 			cfg.Properties,
 			table.WithPreservedFormatVersion(precheckVersion),
 		)
@@ -1936,7 +1936,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 	switch {
 	case cfg.SourceMetadata != nil:
 		freshUUID := ret.Metadata.TableUUID()
-		if freshUUID == uuid.Nil || freshUUID == cfg.SourceMetadata.TableUUID() {
+		if freshUUID == (uuid.UUID{}) || freshUUID == cfg.SourceMetadata.TableUUID() {
 			freshUUID = uuid.New()
 		}
 		// Check the server's own properties too, since a caller's property can
@@ -1974,7 +1974,7 @@ func (r *Catalog) createTable(ctx context.Context, identifier table.Identifier, 
 
 	case cfg.PreserveIDs:
 		freshUUID := ret.Metadata.TableUUID()
-		if freshUUID == uuid.Nil {
+		if freshUUID == (uuid.UUID{}) {
 			freshUUID = uuid.New()
 		}
 		mergedProps := unreservedProperties(ret.Metadata)
@@ -2240,7 +2240,7 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 			http.StatusBadGateway:          ErrCommitStateUnknown,
 			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
 			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		}, r.mutationHeaders())
+		}, r.mutationHeaders(), withCommitState())
 	if err != nil {
 		return nil, "", err
 	}
@@ -2331,7 +2331,7 @@ func (r *Catalog) CommitTransaction(ctx context.Context, commits []table.TableCo
 			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
 		},
 		allowNoContent(),
-		r.mutationHeaders())
+		r.mutationHeaders(), withCommitState())
 
 	return err
 }
@@ -2488,7 +2488,7 @@ func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requi
 			http.StatusBadGateway:          ErrCommitStateUnknown,
 			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
 			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		}, r.mutationHeaders())
+		}, r.mutationHeaders(), withCommitState())
 	if err != nil {
 		return nil, err
 	}

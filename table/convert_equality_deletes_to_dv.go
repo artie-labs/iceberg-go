@@ -24,9 +24,9 @@ import (
 	"sync"
 
 	"github.com/artie-labs/iceberg-go"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/table/dv"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // equalityDeletePositionBuffer accumulates matched positions for one data file.
@@ -385,7 +385,7 @@ func (t *Transaction) ConvertEqualityDeletesToDeletionVectors(ctx context.Contex
 		result.AddedDeletionVectors = len(deletionVectors)
 	}
 
-	if err := t.replaceFiles(ctx, nil, nil, deleteFilesToRemove, nil, additions, nil,
+	if err := t.replaceFiles(ctx, nil, nil, nil, deleteFilesToRemove, nil, additions, nil,
 		withRewriteSemantics(), withEqualityDeleteToDVConversion(), WithoutAutoNameMapping()); err != nil {
 		return nil, err
 	}

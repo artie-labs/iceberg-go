@@ -38,11 +38,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/scalar"
 	"github.com/artie-labs/iceberg-go"
 	iceberginternal "github.com/artie-labs/iceberg-go/internal"
+	"github.com/artie-labs/iceberg-go/internal/uuid"
 	"github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table/dv"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
 	"github.com/artie-labs/iceberg-go/table/internal/substrait"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
