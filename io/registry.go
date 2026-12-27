@@ -34,7 +34,7 @@ import (
 // SchemeFactory creates an IO implementation for a URI and its properties.
 // On success, return a non-nil IO implementation. [Registry.LoadFS] returns
 // [ErrNilFileIO] when a factory returns a nil interface and no error.
-
+//
 // Factories registered for the empty scheme receive the original location in
 // parsed.Path; host, query, and fragment fields remain unset, and percent
 // escapes remain literal.

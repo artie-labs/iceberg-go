@@ -864,7 +864,9 @@ func dvPartitionKey(df iceberg.DataFile) (string, error) {
 
 // validateDeletesMatchDataFile rejects a delete in dels, each scoped to
 // data, whose partition spec or partition differs from data's. The spec
-// requires them to match, and a mismatch would commit a table whose scans fail.
+// requires them to match. Scans match deletion vectors by path alone, so a
+// mismatched DV would otherwise commit and be applied, and a mismatched v2
+// position delete would commit a table whose scans fail.
 func validateDeletesMatchDataFile(data iceberg.DataFile, dels []iceberg.DataFile) error {
 	if len(dels) == 0 {
 		return nil

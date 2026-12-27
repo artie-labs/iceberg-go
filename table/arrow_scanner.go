@@ -1911,20 +1911,32 @@ func (as *arrowScan) emptyBatchSchema() (*arrow.Schema, error) {
 // filters. A pruned projection might omit every old child of the containing
 // struct, losing the parent's null bitmap. Reading the complete physical
 // schema preserves that validity so logical defaults can be applied correctly.
-// This path reads every physical column and skips cached Parquet filter plans,
+// This path reads every column of the file and skips cached Parquet filter plans,
 // including row-group statistics, bloom-filter, and dictionary pruning. Wide
 // files therefore read more column data and scan more row groups.
-func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvariants) (*iceberg.Schema, error) {
+func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvariants) (*iceberg.Schema, []int, error) {
 	physical, err := rdr.Schema()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	opts := invariants.arrowToIcebergOptions()
+	schema, err := dataFileSchemaToIceberg(physical, opts)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	return ArrowSchemaToIcebergWithOptions(physical, ArrowToIcebergOptions{
-		NameMapping:     invariants.nameMapping,
-		TableSchema:     invariants.tableSchema,
-		TableProperties: invariants.tableProperties,
-	})
+	// Prune by ID, as every other read does: in a file with only some field IDs, a column without one is absent.
+	ids := set[int]{}
+	for _, field := range schema.Fields() {
+		collectLeafIDs(field.Type, field.ID, ids)
+	}
+	pruned, colIndices, err := rdr.PrunedSchema(ids, invariants.nameMapping)
+	if err != nil {
+		return nil, nil, err
+	}
+	schema, err = dataFileSchemaToIceberg(pruned, opts)
+
+	return schema, colIndices, err
 }
 
 func (as *arrowScan) prepareToRead(
@@ -3427,11 +3439,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		return err
 	}
 	if needsLogicalDefaultFilter {
-		iceSchema, err = fullPhysicalReadSchema(rdr, invariants)
+		iceSchema, colIndices, err = fullPhysicalReadSchema(rdr, invariants)
 		if err != nil {
 			return err
 		}
-		colIndices = nil
 	}
 	// A task with its own residual filter cannot share the plans cached by file schema either.
 	filterPlans, err = as.cachedFilterPlansForTask(
@@ -3653,9 +3664,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 			defer r.Release()
 
 			return projectToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
-				IncludeFieldIDs: true,
-				UseLargeTypes:   as.useLargeTypes,
-				TableProperties: invariants.tableProperties,
+				DowncastTimestamp: true,
+				IncludeFieldIDs:   true,
+				UseLargeTypes:     as.useLargeTypes,
+				TableProperties:   invariants.tableProperties,
 			}, nil, logicalDefaultConstants)
 		})
 		readSchema = outputSchema
@@ -3778,11 +3790,10 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return err
 	}
 	if needsLogicalDefaultFilter {
-		iceSchema, err = fullPhysicalReadSchema(rdr, invariants)
+		iceSchema, colIndices, err = fullPhysicalReadSchema(rdr, invariants)
 		if err != nil {
 			return err
 		}
-		colIndices = nil
 	}
 	filterPlans, err = as.cachedFilterPlansForTask(
 		task.Value.File, iceSchema, filters.folded || needsLogicalDefaultFilter)
@@ -3837,9 +3848,10 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 			defer r.Release()
 
 			return projectToRequestedSchema(ctx, logicalWithPos, physicalWithPos, r, SchemaOptions{
-				IncludeFieldIDs: true,
-				UseLargeTypes:   as.useLargeTypes,
-				TableProperties: invariants.tableProperties,
+				DowncastTimestamp: true,
+				IncludeFieldIDs:   true,
+				UseLargeTypes:     as.useLargeTypes,
+				TableProperties:   invariants.tableProperties,
 			}, nil, logicalConstants)
 		})
 		enrichedIcebergSchema = logicalWithPos
@@ -3927,7 +3939,7 @@ func matchDeleteRows(ctx context.Context, matcher *deleteRowMatcher, tableSchema
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
-		asTable, err := projectToRequestedSchema(ctx, tableSchema, fileSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: useLargeTypes}, nil, partitionConstants)
+		asTable, err := projectToRequestedSchema(ctx, tableSchema, fileSchema, r, SchemaOptions{DowncastTimestamp: true, IncludeFieldIDs: true, UseLargeTypes: useLargeTypes}, nil, partitionConstants)
 		if err != nil {
 			return nil, err
 		}
