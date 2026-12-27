@@ -463,9 +463,8 @@ type addedDeletePartitions struct {
 // dropped, every manifest of an unpartitioned or missing spec is kept, and a
 // manifest of a partitioned spec is dropped when its partition summaries
 // cannot contain one of the deletes' partitions. Missing or inconclusive
-// summaries are kept. The summary check is deleteManifestEvaluator, the same
-// one copy-on-write uses, so more than inPredicateLimit distinct partitions
-// keeps every manifest of that spec.
+// summaries are kept. More than inPredicateLimit distinct partitions keeps
+// every manifest of that spec.
 //
 // A delete that names a data file is matched by path. The caller reads the
 // dropped manifests when such a file is not in the kept ones.
