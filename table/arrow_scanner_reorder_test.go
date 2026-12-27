@@ -24,6 +24,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -600,17 +601,14 @@ func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {
 		}()
 
 		synctest.Wait()
-		// With 1 batch per file, unblocked workers fill the records channel
-		// (numWorkers) and the writer pipeline (recordBatchBufferSize + 2),
-		// then block with their next batch in hand before closing those files.
-		if got, want := gateIO.gatedCloses(), numWorkers+recordBatchBufferSize+2; got != want {
-			t.Errorf("%d tasks fully read while task 0 was gated in Open and writer was gated in Create, want workers + recordBatchBufferSize + 2 = %d", got, want)
+		if got, want := gateIO.gatedCloses(), (numWorkers-1)*maxInFlightTasksPerWorker; got != want {
+			t.Errorf("%d tasks fully read while task 0 was gated in Open, want (workers - 1) x maxInFlightTasksPerWorker = %d", got, want)
 		}
 
 		gateIO.release()
 		synctest.Wait()
-		if got, want := gateIO.gatedCloses(), numWorkers+recordBatchBufferSize+2; got != want {
-			t.Errorf("%d tasks fully read while the writer was gated in Create, want workers + recordBatchBufferSize + 2 = %d", got, want)
+		if got, want := gateIO.gatedCloses(), numWorkers*maxInFlightTasksPerWorker+recordBatchBufferSize+2; got != want {
+			t.Errorf("%d tasks fully read while the writer was gated in Create, want workers x maxInFlightTasksPerWorker + recordBatchBufferSize + 2 = %d", got, want)
 		}
 
 		gateIO.releaseCreate()
@@ -622,5 +620,40 @@ func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {
 		}
 		require.Equal(t, int64(files*rowsPerFile), rows)
 		mem.AssertSize(t, 0)
+	})
+}
+
+// Bin-pack compaction writes rows in input order even when a later file is read first. Mixed files would widen the
+// bounds of every row group, so scans could skip fewer of them.
+func TestBinPackCompactionKeepsInputOrder(t *testing.T) {
+	const files, rowsPerFile = 8, 16
+	synctest.Test(t, func(t *testing.T) {
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, filepath.ToSlash(t.TempDir()), files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+
+		var result CompactionGroupResult
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			result, err = ExecuteCompactionGroup(t.Context(), tbl, CompactionTaskGroup{Tasks: tasks}, WithCompactionScanConcurrency(files))
+		}()
+		synctest.Wait()
+		gateIO.release()
+		<-done
+		require.NoError(t, err)
+		require.Len(t, result.NewDataFiles, 1)
+
+		_, records, err := tbl.Scan().ReadTasks(t.Context(), []FileScanTask{{File: result.NewDataFiles[0], Length: result.NewDataFiles[0].FileSizeBytes()}})
+		require.NoError(t, err)
+		var ids []int64
+		for record, err := range records {
+			require.NoError(t, err)
+			ids = append(ids, record.Column(0).(*array.Int64).Int64Values()...)
+			record.Release()
+		}
+		require.Len(t, ids, files*rowsPerFile)
+		require.True(t, slices.IsSorted(ids), "rows of different input files are mixed")
 	})
 }
