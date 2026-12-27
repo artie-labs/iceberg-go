@@ -483,7 +483,9 @@ func (w *writerFactory) startRollingDataWriter(ctx context.Context, partition st
 		cancel:          cancel,
 		token:           token,
 	}
-	writer.lastUsed.Store(w.useClock.Add(1))
+	if w.maxLive > 0 {
+		writer.lastUsed.Store(w.useClock.Add(1))
+	}
 
 	writer.wg.Add(1)
 	go writer.stream(outputDataFilesCh)
