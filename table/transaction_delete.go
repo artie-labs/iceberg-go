@@ -1079,11 +1079,10 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 			return nil, err
 		}
 
-		fileCtx := ctx
+		// The drop check and the rewrite share one read of the file's footer.
+		fileCtx := tblutils.WithParquetMetadataCache(ctx)
 		// Rewriting a file that would lose no row would copy it unchanged.
 		if dropCheck != nil {
-			// The check and the rewrite share one read of the file's footer.
-			fileCtx = tblutils.WithParquetMetadataCache(ctx)
 			drops, err := dropCheck.dropsRows(fileCtx, task)
 			if err != nil {
 				return nil, fmt.Errorf("failed to check file %s for matching rows: %w", task.File.FilePath(), err)

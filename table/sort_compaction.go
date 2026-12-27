@@ -202,10 +202,8 @@ func (c rowComparator) compare(a arrow.RecordBatch, i int, b arrow.RecordBatch, 
 		k := &c[n]
 		// This runs per row of a merge, so top-level columns skip the path walk.
 		x, y := a.Column(k.path[0]), b.Column(k.path[0])
-		var xNull, yNull bool
-		if len(k.path) == 1 {
-			xNull, yNull = x.IsNull(i), y.IsNull(j)
-		} else {
+		xNull, yNull := x.IsNull(i), y.IsNull(j)
+		if len(k.path) > 1 {
 			x, xNull = k.leaf(a, i)
 			y, yNull = k.leaf(b, j)
 		}
