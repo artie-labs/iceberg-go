@@ -397,8 +397,17 @@ func (s *Schema) AsStruct() StructType { return newStructType(s.fields) }
 // UnmarshalJSON changes its fields.
 func (s *Schema) structView() StructType { return StructType{p: &s.structType} }
 
-func (s *Schema) NumFields() int          { return len(s.fields) }
-func (s *Schema) Field(i int) NestedField { return s.fields[i].detached() }
+func (s *Schema) NumFields() int { return len(s.fields) }
+
+func (s *Schema) Field(i int) (f NestedField) {
+	// This is detached written out, so that Go can inline Field.
+	f = s.fields[i]
+	if f.InitialDefault != nil || f.WriteDefault != nil {
+		f.cloneDefaults()
+	}
+
+	return
+}
 
 // Fields returns a copy of the schema's top-level fields. Use NumFields and
 // Field, or All, to read them without copying the slice.
@@ -408,8 +417,8 @@ func (s *Schema) Fields() []NestedField { return detachFields(s.fields) }
 // positions. It does not copy the field list.
 func (s *Schema) All() iter.Seq2[int, NestedField] {
 	return func(yield func(int, NestedField) bool) {
-		for i, f := range s.fields {
-			if !yield(i, f.detached()) {
+		for i := range s.fields {
+			if !yield(i, s.fields[i].detached()) {
 				return
 			}
 		}

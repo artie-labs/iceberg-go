@@ -626,12 +626,13 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 // detached returns n with its container defaults ([]any, map[string]any and
 // byte slices) copied, so the caller cannot change a default owned by a type
 // or schema. Scalar defaults are returned as they are, without allocating.
-func (n NestedField) detached() NestedField {
-	if n.InitialDefault != nil || n.WriteDefault != nil {
-		n.cloneDefaults()
+func (n *NestedField) detached() (out NestedField) {
+	out = *n
+	if out.InitialDefault != nil || out.WriteDefault != nil {
+		out.cloneDefaults()
 	}
 
-	return n
+	return
 }
 
 func (n *NestedField) cloneDefaults() {
@@ -646,8 +647,8 @@ func detachFields(fields []NestedField) []NestedField {
 		return nil
 	}
 	out := make([]NestedField, len(fields))
-	for i, f := range fields {
-		out[i] = f.detached()
+	for i := range fields {
+		out[i] = fields[i].detached()
 	}
 
 	return out
@@ -757,14 +758,23 @@ func (s StructType) Equals(other Type) bool {
 func (s StructType) NumFields() int { return len(s.fieldList()) }
 
 // Field returns the i-th field of the struct. It panics if i is out of range.
-func (s StructType) Field(i int) NestedField { return s.fieldList()[i].detached() }
+func (s StructType) Field(i int) (f NestedField) {
+	// This is detached written out, so that Go can inline Field.
+	f = s.p.fields[i]
+	if f.InitialDefault != nil || f.WriteDefault != nil {
+		f.cloneDefaults()
+	}
+
+	return
+}
 
 // All returns an iterator over the struct's fields and their positions. It
 // does not copy the field list.
 func (s StructType) All() iter.Seq2[int, NestedField] {
 	return func(yield func(int, NestedField) bool) {
-		for i, f := range s.fieldList() {
-			if !yield(i, f.detached()) {
+		fields := s.fieldList()
+		for i := range fields {
+			if !yield(i, fields[i].detached()) {
 				return
 			}
 		}

@@ -2572,12 +2572,13 @@ func computeStatsPlan(sc *iceberg.Schema, props iceberg.Properties) (result map[
 	}
 
 	resultCount := 0
-	for _, field := range sc.All() {
-		resultCount += statsPlanFieldCount(field)
+	for i := range sc.NumFields() {
+		resultCount += statsPlanFieldCount(sc.Field(i))
 	}
 
 	result = make(map[int]tblutils.StatisticsCollector, resultCount)
-	for _, field := range sc.All() {
+	for i := range sc.NumFields() {
+		field := sc.Field(i)
 		collectStatsPlanField(visitor, result, field, strings.Contains(field.Name, "."))
 	}
 
