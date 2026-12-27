@@ -1079,9 +1079,12 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 			return nil, err
 		}
 
+		fileCtx := ctx
 		// Rewriting a file that would lose no row would copy it unchanged.
 		if dropCheck != nil {
-			drops, err := dropCheck.dropsRows(ctx, task)
+			// The check and the rewrite share one read of the file's footer.
+			fileCtx = tblutils.WithParquetMetadataCache(ctx)
+			drops, err := dropCheck.dropsRows(fileCtx, task)
 			if err != nil {
 				return nil, fmt.Errorf("failed to check file %s for matching rows: %w", task.File.FilePath(), err)
 			}
@@ -1104,7 +1107,7 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 			commitUUID:      rewriteUUID,
 			concurrency:     concurrency,
 		}
-		rewrittenFiles, rewrote, err := t.rewriteSingleFile(ctx, args)
+		rewrittenFiles, rewrote, err := t.rewriteSingleFile(fileCtx, args)
 		if err != nil {
 			_, removeErr := removeStagedPaths(context.WithoutCancel(ctx), wfs, writtenPaths)
 
@@ -1126,6 +1129,9 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 
 	return removedFiles, nil
 }
+
+// dropCheckBatchSize is small because a check stops at the first dropped row.
+const dropCheckBatchSize = 8192
 
 // rewriteDropCheck tells whether rewriting a file would drop any of its rows.
 // It evaluates the filter the way [Transaction.rewriteSingleFile] does for that file, so both agree on the rows that go.
@@ -1262,6 +1268,7 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 		projectedSchema: c.dropProjection,
 		boundRowFilter:  c.dropFilter,
 		caseSensitive:   c.caseSensitive,
+		arrowBatchSize:  dropCheckBatchSize,
 		rowLimit:        1,
 		concurrency:     c.concurrency,
 	}
@@ -1297,6 +1304,7 @@ func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileSca
 		boundRowFilter:  iceberg.AlwaysTrue{},
 		rowGroupFilter:  c.dropFilter,
 		caseSensitive:   c.caseSensitive,
+		arrowBatchSize:  dropCheckBatchSize,
 		rowLimit:        -1,
 		concurrency:     c.concurrency,
 	}
