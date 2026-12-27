@@ -24,12 +24,14 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/artie-labs/iceberg-go/io/gocloud/blobfs"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"gocloud.dev/blob"
 	"gocloud.dev/gcerrors"
 	"golang.org/x/sync/errgroup"
@@ -242,7 +244,47 @@ func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucket string,
 	return deleted, errors.Join(errs...)
 }
 
+// deleteObjectsBatch deletes at most s3DeleteObjectsMaxKeys keys. S3 can answer 200 and still refuse single keys with
+// SlowDown or InternalError, which the client does not retry. Those keys are sent again, as often and with the same
+// waits as the client's own retries.
 func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, keys []string) ([]string, error) {
+	retryer := client.Options().Retryer
+	var deleted []string
+	var errs []error
+	for attempt := 1; ; attempt++ {
+		done, refused, err := deleteObjectsOnce(ctx, client, bucket, keys)
+		deleted = append(deleted, done...)
+		errs = append(errs, err)
+		if len(refused) == 0 {
+			return deleted, errors.Join(errs...)
+		}
+
+		refusedErr := &smithy.GenericAPIError{Code: aws.ToString(refused[0].Code), Message: aws.ToString(refused[0].Message)}
+		keys = make([]string, len(refused))
+		for i, e := range refused {
+			keys[i] = *e.Key
+		}
+		if attempt < retryer.MaxAttempts() {
+			delay, err := retryer.RetryDelay(attempt, refusedErr)
+			if err == nil {
+				select {
+				case <-ctx.Done():
+				case <-time.After(delay):
+					continue
+				}
+			}
+		}
+		for _, e := range refused {
+			errs = append(errs, fmt.Errorf("failed to delete %s: %s", *e.Key, formatDeleteErrorDetail(e)))
+		}
+
+		return deleted, errors.Join(append(errs, ctx.Err())...)
+	}
+}
+
+// deleteObjectsOnce sends one DeleteObjects request. It returns the keys that are gone, the keys S3 refused with an
+// error worth retrying, and an error for the others.
+func deleteObjectsOnce(ctx context.Context, client *s3.Client, bucket string, keys []string) ([]string, []s3types.Error, error) {
 	objects := make([]s3types.ObjectIdentifier, len(keys))
 	for i, key := range keys {
 		objects[i] = s3types.ObjectIdentifier{Key: aws.String(key)}
@@ -256,11 +298,11 @@ func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, k
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to delete %d objects from bucket %q: %w", len(keys), bucket, err)
+		return nil, nil, fmt.Errorf("failed to delete %d objects from bucket %q: %w", len(keys), bucket, err)
 	}
 
 	if out == nil || len(out.Errors) == 0 {
-		return keys, nil
+		return keys, nil, nil
 	}
 
 	batchSet := make(map[string]struct{}, len(keys))
@@ -269,6 +311,7 @@ func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, k
 	}
 
 	failed := make(map[string]struct{}, len(out.Errors))
+	var refused []s3types.Error
 	var errs []error
 	unknownKeyFailure := false
 
@@ -294,11 +337,16 @@ func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, k
 		}
 
 		failed[key] = struct{}{}
+		if code := aws.ToString(e.Code); code == "SlowDown" || code == "InternalError" || code == "ServiceUnavailable" {
+			refused = append(refused, e)
+
+			continue
+		}
 		errs = append(errs, fmt.Errorf("failed to delete %s: %s", key, detail))
 	}
 
 	if unknownKeyFailure {
-		return nil, errors.Join(errs...)
+		return nil, nil, errors.Join(errs...)
 	}
 
 	deleted := make([]string, 0, len(keys)-len(failed))
@@ -308,7 +356,7 @@ func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, k
 		}
 	}
 
-	return deleted, errors.Join(errs...)
+	return deleted, refused, errors.Join(errs...)
 }
 
 func formatDeleteErrorDetail(e s3types.Error) string {

@@ -255,6 +255,51 @@ func TestS3BulkDeleteResponses(t *testing.T) {
 	}
 }
 
+func TestS3BulkDeleteRetriesRefusedKeys(t *testing.T) {
+	t.Parallel()
+
+	refuse := func(key, code string) string {
+		return `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+			`<Error><Key>` + key + `</Key><Code>` + code + `</Code></Error></DeleteResult>`
+	}
+	a, b := "s3://test-bucket/data/a.parquet", "s3://test-bucket/data/b.parquet"
+	for _, code := range []string{"SlowDown", "InternalError"} {
+		t.Run(code+" once", func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			fake := newFakeS3DeleteServer(t, func(w http.ResponseWriter, _ *http.Request, keys []string) {
+				w.Header().Set("Content-Type", "application/xml")
+				if calls.Add(1) == 1 {
+					_, _ = w.Write([]byte(refuse("data/b.parquet", code)))
+
+					return
+				}
+				assert.Equal(t, []string{"data/b.parquet"}, keys, "only the refused key is sent again")
+				_, _ = w.Write([]byte(emptyDeleteResultXML))
+			})
+
+			deleted, err := loadTestS3FileIO(t, fake.srv.URL, nil).DeleteFiles(t.Context(), []string{a, b})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{a, b}, deleted)
+			assert.EqualValues(t, 2, calls.Load())
+		})
+	}
+	t.Run("SlowDown every time", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		fake := newFakeS3DeleteServer(t, func(w http.ResponseWriter, _ *http.Request, _ []string) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(refuse("data/b.parquet", "SlowDown")))
+		})
+
+		deleted, err := loadTestS3FileIO(t, fake.srv.URL, nil).DeleteFiles(t.Context(), []string{a, b})
+		require.ErrorContains(t, err, "failed to delete data/b.parquet: SlowDown")
+		assert.Equal(t, []string{a}, deleted)
+		assert.EqualValues(t, 3, calls.Load())
+	})
+}
+
 func TestS3BulkDeleteFallbackKeys(t *testing.T) {
 	t.Parallel()
 
