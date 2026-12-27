@@ -2527,7 +2527,11 @@ func (m *strictMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.Lit
 }
 
 func (m *strictMetricsEval) VisitNotStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
-	fieldID := t.Ref().Field().ID
+	field := t.Ref().Field()
+	fieldID := field.ID
+	if m.sqlNulls && m.mayContainNulls(field) {
+		return rowsMightNotMatch
+	}
 	if m.containsNullsOnly(fieldID) {
 		return rowsMustMatch
 	}
