@@ -715,7 +715,7 @@ func executeCompactionGroup(ctx context.Context, tbl *Table, branch string, grou
 		}
 	}
 
-	var scanOpts []ScanOption
+	scanOpts := []ScanOption{WithCompleteFieldIDs()}
 	if cfg.scanConcurrency > 0 {
 		scanOpts = append(scanOpts, WithMaxConcurrency(cfg.scanConcurrency))
 	}

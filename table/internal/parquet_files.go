@@ -4194,6 +4194,12 @@ func absentWithoutID(f arrow.Field) bool {
 	return false
 }
 
+// HasPartialFieldIDs reports whether the file schema has field IDs but not on
+// every field, so that a scan reads some of its columns as null.
+func HasPartialFieldIDs(sc *arrow.Schema) bool {
+	return HasAnyFieldID(sc) && !DropFieldsWithoutIDs(sc).Equal(sc)
+}
+
 // DropFieldsWithoutIDs removes from the schema of a file that has field IDs
 // every field that is absent because of a missing ID, at any depth. A list or
 // map is removed as a whole when its element, key or value is.

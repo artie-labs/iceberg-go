@@ -381,29 +381,59 @@ func TestScanEqualityDeleteFileWithPartialFieldIDsMissingKey(t *testing.T) {
 	require.ErrorContains(t, err, "equality field ID 1 (id) not found")
 }
 
-// A copy-on-write delete rewrites the file from what a scan reads, so the
-// absent fields are written as null and the values the file held are gone.
-func TestCopyOnWriteDeleteOfDataFileWithPartialFieldIDs(t *testing.T) {
-	ctx := t.Context()
-	tbl := newPartialFieldIDsTable(t)
-	original := tbl.Location() + "/data/partial.parquet"
+// A rewrite writes what a scan reads, so it would replace the values of the
+// fields without an ID with nulls. It fails and leaves the file in place.
+func TestRewriteOfDataFileWithPartialFieldIDs(t *testing.T) {
+	deleteWhere := func(filter iceberg.BooleanExpression) func(*testing.T, *table.Table) error {
+		return func(t *testing.T, tbl *table.Table) error {
+			return tbl.NewTransaction().Delete(t.Context(), filter, nil)
+		}
+	}
+	compact := func(opts ...table.CompactionGroupOption) func(*testing.T, *table.Table) error {
+		return func(t *testing.T, tbl *table.Table) error {
+			tasks, err := tbl.Scan().PlanFiles(t.Context())
+			require.NoError(t, err)
+			require.Len(t, tasks, 1)
+			_, err = table.ExecuteCompactionGroup(t.Context(), tbl, table.CompactionTaskGroup{Tasks: tasks}, opts...)
 
-	tx := tbl.NewTransaction()
-	require.NoError(t, tx.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
-	tbl, err := tx.Commit(ctx)
+			return err
+		}
+	}
+	sortOrder, err := table.NewSortOrder(1, []table.SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst,
+	}})
 	require.NoError(t, err)
 
-	require.JSONEq(t, `[
-		{"id":1,"name":"alpha","location":{"lat":40.7128,"lon":-74.006},"tags":null,"props":null,"added":null,"extra":null,"orphan":null,"items":null},
-		{"id":3,"name":"charlie","location":{"lat":51.5074,"lon":-0.1278},"tags":null,"props":null,"added":null,"extra":null,"orphan":null,"items":null}
-	]`, scanToJSON(t, tbl.Scan()))
+	for _, tt := range []struct {
+		name    string
+		rewrite func(*testing.T, *table.Table) error
+	}{
+		{"copy-on-write delete of one row", deleteWhere(iceberg.EqualTo(iceberg.Reference("id"), int64(2)))},
+		{"copy-on-write delete where an absent column is null", deleteWhere(iceberg.IsNull(iceberg.Reference("extra")))},
+		{"compaction", compact()},
+		{"sort compaction", compact(table.WithCompactionSortOrder(sortOrder))},
+		{"scan for a caller that writes the rows back", func(t *testing.T, tbl *table.Table) error {
+			_, err := tbl.Scan(table.WithSelectedFields("id"), table.WithCompleteFieldIDs()).ToArrowTable(t.Context())
 
-	tasks, err := tbl.Scan().PlanFiles(ctx)
-	require.NoError(t, err)
-	require.Len(t, tasks, 1)
-	rewritten := tasks[0].File
-	require.NotEqual(t, original, rewritten.FilePath())
-	// "extra" held x1 and x3 in the original file.
-	require.EqualValues(t, 2, rewritten.NullValueCounts()[7])
-	require.EqualValues(t, 0, rewritten.NullValueCounts()[1])
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.rewrite(t, newPartialFieldIDsTable(t))
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, "only some of its fields have a field ID")
+		})
+	}
+
+	t.Run("copy-on-write delete that matches no row keeps the file", func(t *testing.T) {
+		tbl := newPartialFieldIDsTable(t)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("name"), "nobody"), nil))
+		after, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		tasks, err := after.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		require.Equal(t, tbl.Location()+"/data/partial.parquet", tasks[0].File.FilePath())
+	})
 }
