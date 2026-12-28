@@ -302,6 +302,7 @@ func (c *remoteSigningClient) sign(ctx context.Context, payload remoteSignReques
 	if resp.StatusCode != http.StatusOK {
 		return remoteSignResponse{}, &remoteSigningError{
 			err:       fmt.Errorf("remote S3 signing failed: HTTP %d", resp.StatusCode),
+			status:    resp.StatusCode,
 			retryable: resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500,
 		}
 	}
@@ -376,7 +377,9 @@ func hasRemoteSigningChecksum(input any) bool {
 func noSigningRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 type remoteSigningError struct {
-	err       error
+	err error
+	// status is the signer's HTTP status when it refused to sign, 0 otherwise.
+	status    int
 	retryable bool
 }
 
