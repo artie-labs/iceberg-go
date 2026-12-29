@@ -198,8 +198,8 @@ func deleteFallbackKeys(ctx context.Context, bucket *blob.Bucket, keys []string)
 	return deleted, errors.Join(errs...)
 }
 
-// deleteObjectsBatches deletes keys with DeleteObjects. Some S3-compatible stores reject that request itself: the keys
-// of a rejected batch are then deleted one by one.
+// deleteObjectsBatches deletes keys with DeleteObjects. Some S3-compatible stores and remote signers reject that request
+// itself: the keys of a rejected batch are then deleted one by one.
 func deleteObjectsBatches(ctx context.Context, client *s3.Client, bucketName string, bucket *blob.Bucket, keys []string) ([]string, error) {
 	type batchResult struct {
 		deleted []string
@@ -297,14 +297,20 @@ func deleteObjectsBatch(ctx context.Context, client *s3.Client, bucket string, k
 	}
 }
 
-// rejectsBulkDelete reports whether the store refused a whole DeleteObjects request. Throttling and a missing bucket are
-// left out: deleting key by key does not help there.
+// rejectsBulkDelete reports whether the store, or the remote signer, refused a whole DeleteObjects request. Throttling
+// and a missing bucket are left out: deleting key by key does not help there.
 func rejectsBulkDelete(err error) bool {
+	var code int
 	var respErr *awshttp.ResponseError
-	if !errors.As(err, &respErr) {
-		return false
+	var signErr *remoteSigningError
+	switch {
+	// The SDK wraps a signer's refusal in a response error without a status, so look for the signer's first.
+	case errors.As(err, &signErr):
+		code = signErr.status
+	case errors.As(err, &respErr):
+		code = respErr.HTTPStatusCode()
 	}
-	switch code := respErr.HTTPStatusCode(); code {
+	switch code {
 	case http.StatusNotFound, http.StatusRequestTimeout, http.StatusTooManyRequests:
 		return false
 	default:
