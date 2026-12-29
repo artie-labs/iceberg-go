@@ -105,8 +105,10 @@ func (m *MultiTableTransaction) AddTransaction(tx *table.Transaction) error {
 
 // Commit extracts pending changes from all added transactions and
 // commits them atomically. On success, all transactions are marked
-// as committed. On a definite conflict ([table.ErrCommitFailed]), no
-// transactions are marked committed so staged files may be cleaned up.
+// as committed. On a conflict ([table.ErrCommitFailed]), no transactions
+// are marked committed. A catalog can apply a commit and still report a
+// conflict, so [table.Transaction.CleanupStagedFiles] checks each table
+// before it deletes staged files.
 // A throttled commit ([table.ErrCommitThrottled]) is treated as uncertain
 // and does not resume: reload the tables to check whether it landed.
 // On any other failure whose catalog outcome is uncertain, all
@@ -133,6 +135,7 @@ func (m *MultiTableTransaction) Commit(ctx context.Context) error {
 	}
 
 	commits := make([]table.TableCommit, 0, len(m.txns))
+	submitted := make([]*table.Transaction, 0, len(m.txns))
 	names := make([]string, 0, len(m.txns))
 	for i, tx := range m.txns {
 		tc, err := tx.TableCommit()
@@ -145,6 +148,7 @@ func (m *MultiTableTransaction) Commit(ctx context.Context) error {
 		}
 
 		commits = append(commits, tc)
+		submitted = append(submitted, tx)
 		names = append(names, m.tableNames[i])
 	}
 
@@ -154,6 +158,10 @@ func (m *MultiTableTransaction) Commit(ctx context.Context) error {
 				m.committed = true
 				for _, tx := range m.txns {
 					tx.MarkCommitted()
+				}
+			} else {
+				for i, tx := range submitted {
+					tx.MarkConflicted(commits[i])
 				}
 			}
 

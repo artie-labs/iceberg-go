@@ -656,19 +656,14 @@ func TestDoCommit_OrphanCleanedOnCommitDiverged(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	wfs, meta := newMemIOWithRetryMeta(t, spec)
 
-	// freshMeta has a snapshot on MainBranch so validators run on the retry attempt.
-	freshID := int64(42)
-	freshMeta := newConflictTestMetadataWithProps(t, &freshID, iceberg.Properties{
-		CommitNumRetriesKey:          "3",
-		CommitMinRetryWaitMsKey:      "1",
-		CommitMaxRetryWaitMsKey:      "2",
-		CommitTotalRetryTimeoutMsKey: "60000",
-	})
-	freshBuilder, err := MetadataBuilderFromBase(freshMeta, "")
-	require.NoError(t, err)
-	require.NoError(t, freshBuilder.SetUUID(meta.TableUUID()))
-	freshMeta, err = freshBuilder.Build()
-	require.NoError(t, err)
+	// freshMeta has a peer's snapshot on MainBranch, so validators run on the
+	// retry attempt. A first commit has no parent, so nothing proves that it did
+	// not land: meta has a head too.
+	peers := &progressingRebuildCatalog{metadata: meta, wfs: wfs, location: "mem://default/table-location", branch: MainBranch}
+	peers.graftPeer()
+	meta = peers.metadata
+	peers.graftPeer()
+	freshMeta := peers.metadata
 
 	tbl := newOCCTable(t, meta, wfs, nil)
 	txn := tbl.NewTransaction()
@@ -783,10 +778,10 @@ func (c *cancelAfterCommitCatalog) CommitTable(ctx context.Context, ident Identi
 }
 
 // TestDoCommit_OrphanCleanedOnCancellation verifies that orphan cleanup does
-// not inherit the caller's cancellation: when doCommit exits because ctx was
-// canceled, an IO that honors ctx on Remove must still remove the manifest
-// lists its rebuilds wrote, while the caller's staged list is kept for a
-// re-commit.
+// not inherit the caller's cancellation: when ctx is canceled during a commit
+// the catalog rejects, an IO that honors ctx on Remove must still remove the
+// manifest lists the rebuilds wrote, while the caller's staged list is kept
+// for a re-commit.
 func TestDoCommit_OrphanCleanedOnCancellation(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	mem, meta := newMemIOWithRetryMeta(t, spec)
@@ -804,14 +799,14 @@ func TestDoCommit_OrphanCleanedOnCancellation(t *testing.T) {
 	filesBefore := slices.Sorted(maps.Keys(mem.files))
 
 	// The first failure triggers a rebuild that writes a new manifest list;
-	// the context is canceled during the second attempt, so doCommit exits
-	// on the cancellation with orphan cleanup still enabled.
+	// the context is canceled during the second attempt, which the catalog
+	// rejects, so orphan cleanup stays enabled.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cat := &cancelAfterCommitCatalog{
 		sequentialCatalog: &sequentialCatalog{
 			metadata: meta,
-			errs:     []error{ErrCommitFailed, ErrCommitFailed},
+			errs:     []error{ErrCommitFailed, ErrCommitRejected},
 		},
 		cancelAfter: 2,
 		cancel:      cancel,
@@ -819,10 +814,35 @@ func TestDoCommit_OrphanCleanedOnCancellation(t *testing.T) {
 	tbl = newOCCTable(t, meta, wfs, cat)
 
 	_, err = tbl.doCommit(ctx, updates, reqs, withCommitBranch(MainBranch))
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ErrCommitRejected)
+	require.Error(t, ctx.Err())
 
 	assert.Equal(t, filesBefore, slices.Sorted(maps.Keys(mem.files)),
 		"rebuilt manifest lists must be removed even when the commit ends on cancellation, and the staged list kept")
+}
+
+// A canceled context leaves the last conflict unchecked, so its files stay.
+func TestDoCommit_ConflictFilesKeptOnCancellation(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	wfs, meta := newMemIOWithRetryMeta(t, spec)
+	txn := newOCCTable(t, meta, wfs, nil).NewTransaction()
+	sp := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp.appendDataFile(newTestDataFile(t, spec, "mem://default/table-location/data/f.parquet", nil))
+	updates, reqs, err := sp.commit(t.Context())
+	require.NoError(t, err)
+	filesBefore := len(wfs.files)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cat := &cancelAfterCommitCatalog{
+		sequentialCatalog: &sequentialCatalog{metadata: meta, errs: []error{ErrCommitFailed, ErrCommitFailed, ErrCommitFailed}},
+		cancelAfter:       2,
+		cancel:            cancel,
+	}
+	_, err = newOCCTable(t, meta, wfs, cat).doCommit(ctx, updates, reqs, withCommitBranch(MainBranch))
+	require.Error(t, err)
+	require.Error(t, ctx.Err())
+	assert.Greater(t, len(wfs.files), filesBefore, "the rebuilt manifest list may be live")
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,6 +1039,17 @@ func TestDoCommit_RetryProgressesFreshMeta(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	wfs, meta := newMemIOWithRetryMeta(t, spec)
 
+	cat := &progressingRebuildCatalog{
+		metadata:  meta,
+		wfs:       wfs,
+		location:  "mem://default/table-location",
+		branch:    MainBranch,
+		failTimes: 2, // 2 fails + 1 success = 3 CommitTable calls
+	}
+	// A first commit has no parent, so nothing proves that it did not land.
+	cat.graftPeer()
+	meta = cat.metadata
+
 	// Build a real producer commit (with a real rebuildManifestList closure).
 	tbl := newOCCTable(t, meta, wfs, nil)
 	txn := tbl.NewTransaction()
@@ -1032,13 +1063,6 @@ func TestDoCommit_RetryProgressesFreshMeta(t *testing.T) {
 	require.Contains(t, wfs.files, originalManifestList,
 		"producer must persist the attempt-0 manifest list before doCommit runs")
 
-	cat := &progressingRebuildCatalog{
-		metadata:  meta,
-		wfs:       wfs,
-		location:  "mem://default/table-location",
-		branch:    MainBranch,
-		failTimes: 2, // 2 fails + 1 success = 3 CommitTable calls
-	}
 	tbl = newOCCTable(t, meta, wfs, cat)
 
 	_, err = tbl.doCommit(context.Background(), updates, reqs, withCommitBranch(MainBranch))
@@ -1090,13 +1114,13 @@ func TestDoCommit_RetryProgressesFreshMeta(t *testing.T) {
 		"attempt-2 rebuild seq must equal freshMeta.LastSequenceNumber()+1 from its LoadTable")
 
 	// (e) Fix 2 — summary chains on top of an evolving freshParent.
-	// 2 peer commits (each contributing total-data-files=1, then =2) +
-	// this producer's 1 file → final total-data-files == 3.
+	// The head's file + 2 peer commits' files + this producer's 1 file →
+	// final total-data-files == 4.
 	require.NotNil(t, cat.committedSnapshot, "committed snapshot must be captured")
 	require.NotNil(t, cat.committedSnapshot.Summary)
 	gotDataFiles := cat.committedSnapshot.Summary.Properties.GetInt("total-data-files", -1)
-	require.Equal(t, 3, gotDataFiles,
-		"committed total-data-files must = peer cumulative (2) + producer (1) = 3; "+
+	require.Equal(t, 4, gotDataFiles,
+		"committed total-data-files must = peer cumulative (3) + producer (1) = 4; "+
 			"a regression that ignored freshParent.Summary would publish 1")
 
 	// (f) Fix 6 — defer cleanup: the live committed manifest list is
@@ -1402,6 +1426,9 @@ func TestTransactionCommit_CommittableAfterTransientFailureFollowingRebuild(t *t
 			cat := &progressingRebuildCatalog{
 				metadata: meta, wfs: wfs, location: "mem://default/table-location", branch: MainBranch, failTimes: 2,
 			}
+			// A first commit has no parent, so nothing proves that it did not land.
+			cat.graftPeer()
+			meta = cat.metadata
 			tt.setup(cat, cancel)
 			tbl := newOCCTable(t, meta, wfs, cat)
 
@@ -1424,13 +1451,16 @@ func TestTransactionCommit_CommittableAfterTransientFailureFollowingRebuild(t *t
 			require.EqualError(t, err, tt.message)
 			require.NotErrorIs(t, err, ErrTransactionUnusable)
 			require.Equal(t, int32(2), cat.commitTableCalls.Load(), "the failure must follow a rebuilt attempt")
-			assertOnlyManifestList(t, wfs, staged)
+			// No refresh checked whether the rebuilt attempt landed.
+			unchecked := cat.observedManifestLists[1]
+			require.NotEqual(t, staged, unchecked)
+			assertOnlyManifestList(t, wfs, staged, unchecked)
 
 			committed, err := tx.Commit(t.Context())
 			require.NoError(t, err)
 			assert.Equal(t, int32(3), cat.commitTableCalls.Load())
 			require.NotNil(t, committed.CurrentSnapshot().ParentSnapshotID)
-			assert.Equal(t, int64(9_002), *committed.CurrentSnapshot().ParentSnapshotID, "the resume must rebase onto the peers")
+			assert.Equal(t, int64(9_003), *committed.CurrentSnapshot().ParentSnapshotID, "the resume must rebase onto the peers")
 			_, stillExists := wfs.files[staged]
 			assert.False(t, stillExists, "the staged list is deleted once the commit lands")
 			_, live := wfs.files[committed.CurrentSnapshot().ManifestList]
@@ -1450,6 +1480,9 @@ func TestTransactionCommit_BusyTableWithRetriesDisabledResumesUntilItLands(t *te
 	cat := &progressingRebuildCatalog{
 		metadata: meta, wfs: wfs, location: "mem://default/table-location", branch: MainBranch, failTimes: 2,
 	}
+	// A first commit has no parent, so nothing proves that it did not land.
+	cat.graftPeer()
+	meta = cat.metadata
 	tbl := newOCCTable(t, meta, wfs, cat)
 
 	tx := tbl.NewTransaction()
@@ -1475,8 +1508,8 @@ func TestTransactionCommit_BusyTableWithRetriesDisabledResumesUntilItLands(t *te
 	assert.Equal(t, int32(3), cat.commitTableCalls.Load(), "each Commit submits once with retries disabled")
 	head := committed.CurrentSnapshot()
 	require.NotNil(t, head.ParentSnapshotID)
-	assert.Equal(t, int64(9_002), *head.ParentSnapshotID, "the last resume must rebase onto both peers")
-	assert.Equal(t, "3", head.Summary.Properties["total-data-files"], "both peers' files and ours")
+	assert.Equal(t, int64(9_003), *head.ParentSnapshotID, "the last resume must rebase onto both peers")
+	assert.Equal(t, "4", head.Summary.Properties["total-data-files"], "the first file, both peers' files and ours")
 	assertOnlyManifestList(t, wfs, head.ManifestList)
 }
 
@@ -1486,13 +1519,18 @@ func TestTransactionCommit_AbandonedAfterFailureLeavesOnlyStagedFiles(t *testing
 	cat := &progressingRebuildCatalog{
 		metadata: meta, wfs: wfs, location: "mem://default/table-location", branch: MainBranch, failTimes: 99,
 	}
+	// A first commit has no parent, so nothing proves that it did not land.
+	cat.graftPeer()
+	meta = cat.metadata
 	tbl := newOCCTable(t, meta, wfs, cat)
 
 	tx := tbl.NewTransaction()
 	require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{
 		newTestDataFile(t, spec, "mem://default/table-location/data/f.parquet", nil),
 	}, nil))
-	before := slices.Sorted(maps.Keys(wfs.files))
+	before := slices.DeleteFunc(slices.Sorted(maps.Keys(wfs.files)), func(path string) bool {
+		return strings.HasPrefix(filepath.Base(path), "peer-")
+	})
 
 	_, err := tx.Commit(t.Context())
 	require.ErrorIs(t, err, ErrCommitFailed)

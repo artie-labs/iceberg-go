@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -502,4 +504,97 @@ func TestMultiTableTransactionAbortedAndUncertainCommit(t *testing.T) {
 		_, tcErr = tx.TableCommit()
 		assert.ErrorContains(t, tcErr, "aborted")
 	})
+}
+
+// conflictCatalog reports a conflict for every multi-table commit, after
+// applying it if lands is set.
+type conflictCatalog struct {
+	fullStubCatalog
+	metadata map[string]table.Metadata
+	lands    bool
+	loadErr  error
+}
+
+func (c *conflictCatalog) table(ident table.Identifier) *table.Table {
+	return table.New(ident, c.metadata[ident[len(ident)-1]], "", func(context.Context) (iceio.IO, error) {
+		return iceio.LocalFS{}, nil
+	}, c)
+}
+
+func (c *conflictCatalog) LoadTable(_ context.Context, ident table.Identifier) (*table.Table, error) {
+	if c.loadErr != nil {
+		return nil, c.loadErr
+	}
+
+	return c.table(ident), nil
+}
+
+func (c *conflictCatalog) CommitTransaction(_ context.Context, commits []table.TableCommit) error {
+	for _, commit := range commits {
+		if !c.lands {
+			break
+		}
+		name := commit.Identifier[len(commit.Identifier)-1]
+		meta, err := table.UpdateTableMetadata(c.metadata[name], commit.Updates, "")
+		if err != nil {
+			return err
+		}
+		c.metadata[name] = meta
+	}
+
+	return table.ErrCommitFailed
+}
+
+func TestMultiTableTransactionConflictCleanup(t *testing.T) {
+	for _, lands := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lands=%t", lands), func(t *testing.T) {
+			cat := &conflictCatalog{metadata: map[string]table.Metadata{}, lands: lands}
+			mtx, err := NewMultiTableTransaction(cat)
+			require.NoError(t, err)
+			schema := iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true})
+
+			var txns []*table.Transaction
+			var dirs []string
+			for _, name := range []string{"t1", "t2"} {
+				dir := filepath.ToSlash(t.TempDir())
+				cat.metadata[name], err = table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, dir,
+					iceberg.Properties{table.PropertyFormatVersion: "2"})
+				require.NoError(t, err)
+				file, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+					dir+"/data/f.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 1)
+				require.NoError(t, err)
+				tx := cat.table(table.Identifier{"db", name}).NewTransaction()
+				require.NoError(t, tx.AddDataFiles(t.Context(), []iceberg.DataFile{file.Build()}, nil))
+				require.NoError(t, mtx.AddTransaction(tx))
+				txns, dirs = append(txns, tx), append(dirs, dir)
+			}
+			require.ErrorIs(t, mtx.Commit(t.Context()), table.ErrCommitFailed)
+
+			for i, tx := range txns {
+				staged := avroFiles(t, dirs[i])
+				require.Len(t, staged, 2, "a manifest list and a manifest")
+
+				cat.loadErr = errors.New("simulated load failure")
+				require.ErrorIs(t, tx.CleanupStagedFiles(t.Context()), cat.loadErr)
+				assert.Equal(t, staged, avroFiles(t, dirs[i]))
+
+				cat.loadErr = nil
+				require.NoError(t, tx.CleanupStagedFiles(t.Context()))
+				if lands {
+					assert.Equal(t, staged, avroFiles(t, dirs[i]), "the table uses these files")
+				} else {
+					assert.Empty(t, avroFiles(t, dirs[i]))
+				}
+			}
+		})
+	}
+}
+
+func avroFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "metadata", "*.avro"))
+	require.NoError(t, err)
+
+	return files
 }
