@@ -3883,6 +3883,11 @@ func checkRowGroupBloomFilters(
 				break
 			}
 		}
+		// Otherwise the filter's buffer and its file's reader stay in memory until
+		// a garbage collection, which adds up to gigabytes over many files.
+		if r, ok := bf.(interface{ Release() }); ok {
+			r.Release()
+		}
 
 		if !anyFound {
 			return false, nil

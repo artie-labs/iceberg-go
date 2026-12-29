@@ -645,27 +645,38 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 		return nil, errors.New("fs cannot be nil when table has snapshots")
 	}
 
-	// Pass 1: Read manifest lists (lightweight) to collect unique manifests.
-	// Each snapshot writes only to its own result slot, so the reads can run in
-	// parallel without locking or changing the order used for deduplication.
-	manifestLists := make([][]iceberg.ManifestFile, len(snapshots))
+	// Pass 1: Read manifest lists in parallel to collect unique manifests. A list can name thousands of manifests, most
+	// of them also in the previous snapshot's list, so each list is dropped once its new manifests are recorded. Keeping
+	// them all would take memory for every snapshot times every manifest in it.
+	var mu sync.Mutex
+	uniqueManifests := make(map[string]iceberg.ManifestFile)
 	listGroup, listCtx := errgroup.WithContext(ctx)
 	listGroup.SetLimit(max(1, min(maxConcurrency, len(snapshots))))
-	for i := range snapshots {
+	for _, snapshot := range snapshots {
+		if snapshot.ManifestList != "" {
+			referenced[snapshot.ManifestList] = false
+		}
+
 		listGroup.Go(func() error {
 			if err := listCtx.Err(); err != nil {
 				return err
 			}
 
-			manifestFiles, err := snapshots[i].Manifests(ctx, fs)
+			manifestFiles, err := snapshot.Manifests(ctx, fs)
 			if err != nil {
-				return fmt.Errorf("failed to read manifests for snapshot %d: %w", snapshots[i].SnapshotID, err)
+				return fmt.Errorf("failed to read manifests for snapshot %d: %w", snapshot.SnapshotID, err)
 			}
 			if err := listCtx.Err(); err != nil {
 				return err
 			}
 
-			manifestLists[i] = manifestFiles
+			mu.Lock()
+			defer mu.Unlock()
+			for _, manifest := range manifestFiles {
+				if _, ok := uniqueManifests[manifest.FilePath()]; !ok {
+					uniqueManifests[manifest.FilePath()] = manifest
+				}
+			}
 
 			return nil
 		})
@@ -673,20 +684,8 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 	if err := listGroup.Wait(); err != nil {
 		return nil, err
 	}
-
-	uniqueManifests := make(map[string]iceberg.ManifestFile)
-	for i, snapshot := range snapshots {
-		if snapshot.ManifestList != "" {
-			referenced[snapshot.ManifestList] = false
-		}
-
-		for _, manifest := range manifestLists[i] {
-			path := manifest.FilePath()
-			if _, ok := uniqueManifests[path]; !ok {
-				uniqueManifests[path] = manifest
-				referenced[path] = false
-			}
-		}
+	for path := range uniqueManifests {
+		referenced[path] = false
 	}
 
 	if len(uniqueManifests) == 0 {
@@ -694,7 +693,6 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 	}
 
 	// Pass 2: Read entries from each unique manifest in parallel.
-	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(min(maxConcurrency, len(uniqueManifests)), 1))
 	for _, m := range uniqueManifests {
