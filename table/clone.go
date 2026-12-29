@@ -250,6 +250,7 @@ func (w *cloneManifestBatchWriter) open() error {
 		w.schema,
 		w.dstSnapshotID,
 		iceberg.WithManifestWriterContent(w.content),
+		iceberg.WithManifestWriterKeepRowIDs(),
 	)
 	if err != nil {
 		return errors.Join(err, out.Close())

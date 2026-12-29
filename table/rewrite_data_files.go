@@ -23,8 +23,8 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"iter"
-	"log/slog"
 	"maps"
+	"slices"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/artie-labs/iceberg-go"
@@ -141,8 +141,8 @@ type CompactionTaskGroup struct {
 //
 // A distributed coordinator aggregates results from N workers and
 // applies them to a [RewriteFiles] builder via [RewriteFiles.ApplyResult]
-// to commit a single atomic snapshot. Each field is plain data
-// ([]iceberg.DataFile values plus scalars) — callers serialize the
+// to commit a single atomic snapshot. Each field is plain data.
+// Callers serialize the
 // contained DataFiles across process boundaries themselves; the
 // typical pattern is to have the worker write a manifest containing
 // the new files and ship the manifest path to the coordinator, which
@@ -175,6 +175,15 @@ type CompactionGroupResult struct {
 	// BytesAfter is the sum of [iceberg.DataFile.FileSizeBytes] across
 	// NewDataFiles.
 	BytesAfter int64
+
+	// PreservedRowLineage reports that the worker handled v3 row lineage,
+	// preserving existing values or allowing legacy rows to inherit new ones.
+	// Preserve it when transferring results to a coordinator.
+	PreservedRowLineage bool
+
+	// SourceRowLineage records the effective lineage used to read each v3
+	// source file, keyed by file path. Preserve it with the worker result.
+	SourceRowLineage map[string]CompactionSourceRowLineage
 }
 
 // RewriteDataFilesOptions bundles the per-rewrite knobs for
@@ -529,6 +538,9 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 	if err != nil {
 		return nil, err
 	}
+	if err := validateCompactionPlanLineage(ctx, staged.Table, t.branch, groups); err != nil {
+		return nil, err
+	}
 
 	result := &RewriteResult{}
 	rewrite := t.NewRewrite(opts.SnapshotProps)
@@ -559,7 +571,7 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 		}
 	}
 
-	results, err := executeCompactionGroups(ctx, staged.Table, nonEmpty, opts.MaxConcurrentFileGroupRewrites, opts.GroupOptions)
+	results, err := executeCompactionGroups(ctx, staged.Table, t.branch, nonEmpty, opts.MaxConcurrentFileGroupRewrites, opts.GroupOptions)
 	if err != nil {
 		fs, fsErr := staged.fsF(context.WithoutCancel(ctx))
 		if fsErr == nil {
@@ -648,12 +660,21 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 // source file in full; partial ranges or residual filters would otherwise
 // silently discard rows when the original task is replaced.
 //
+// On a v3 table, each task must carry its inherited data sequence number.
+// Once the table has assigned row IDs, standalone workers also require the
+// inherited first row ID. Use a local scan plan where the catalog allows it
+// and preserve [CompactionGroupResult.SourceRowLineage] in worker results.
+//
 // In-process callers should prefer [Transaction.RewriteDataFiles],
 // which drives this and the commit step in one call.
 //
 // Tunables are exposed via [CompactionGroupOption]. Bin-pack groups from
 // older specs use the fanout writer to split rows by the current spec.
 func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTaskGroup, opts ...CompactionGroupOption) (CompactionGroupResult, error) {
+	return executeCompactionGroup(ctx, tbl, "", group, opts...)
+}
+
+func executeCompactionGroup(ctx context.Context, tbl *Table, branch string, group CompactionTaskGroup, opts ...CompactionGroupOption) (CompactionGroupResult, error) {
 	if len(group.Tasks) == 0 {
 		return CompactionGroupResult{PartitionKey: group.PartitionKey}, nil
 	}
@@ -694,7 +715,7 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		}
 	}
 
-	var scanOpts []ScanOption
+	scanOpts := []ScanOption{WithCompleteFieldIDs()}
 	if cfg.scanConcurrency > 0 {
 		scanOpts = append(scanOpts, WithMaxConcurrency(cfg.scanConcurrency))
 	}
@@ -702,36 +723,16 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		scanOpts = append(scanOpts, WithArrowBatchSize(cfg.arrowBatchSize))
 	}
 
-	// Preserve row lineage only when every source file in the group carries
-	// it. A mixed group (some files with FirstRowID, some without — e.g.
-	// legacy files on a v3 table) would otherwise produce one output where
-	// post-lineage rows have explicit _row_id values and pre-lineage rows
-	// have nulls, which violates the per-file uniqueness/coverage
-	// invariant the v3 spec requires. Row IDs are assigned lazily during
-	// the first v3 manifest-list write after a v1/v2->v3 upgrade, so mixed
-	// groups are expected during migration; for now we degrade gracefully
-	// and do not preserve lineage for the surviving rows.
-	preserveLineage := tbl.metadata.FormatVersion() >= 3 && allTasksHaveRowLineage(group.Tasks)
+	if err := validateCompactionRowLineage(tbl.metadata, branch, group.Tasks); err != nil {
+		return CompactionGroupResult{}, err
+	}
+	isV3 := tbl.metadata.FormatVersion() >= 3
+	// Before the first v3 snapshot on a branch, both lineage columns are
+	// null. Omit them so rewritten legacy rows inherit the output file's
+	// first row ID and sequence number. Validation above rejects mixed groups.
+	preserveLineage := isV3 && group.Tasks[0].FirstRowID != nil
 	if preserveLineage {
 		scanOpts = append(scanOpts, WithRowLineage())
-	} else if tbl.metadata.FormatVersion() >= 3 {
-		// Drop lineage for the whole mixed group. Warn only when at least one
-		// source file already carried lineage; all-legacy groups fall through
-		// silently because there is no lineage to lose.
-		var lineageFiles, legacyFiles int
-		for _, t := range group.Tasks {
-			if t.FirstRowID != nil {
-				lineageFiles++
-			} else {
-				legacyFiles++
-			}
-		}
-		if lineageFiles > 0 {
-			slog.Warn("compaction group has mixed row lineage; dropping _row_id on output",
-				"partition_key", group.PartitionKey,
-				"lineage_files", lineageFiles,
-				"legacy_files", legacyFiles)
-		}
 	}
 
 	arrowSchema, records, err := strategy.records(ctx, tbl.Scan(scanOpts...), group.Tasks)
@@ -791,8 +792,19 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 	}
 
 	oldFiles := make([]iceberg.DataFile, 0, len(group.Tasks))
+	var sourceLineage map[string]CompactionSourceRowLineage
+	if isV3 {
+		sourceLineage = make(map[string]CompactionSourceRowLineage, len(group.Tasks))
+	}
 	for _, task := range group.Tasks {
 		oldFiles = append(oldFiles, task.File)
+		if isV3 {
+			lineage := CompactionSourceRowLineage{DataSequenceNumber: *task.DataSequenceNumber}
+			if task.FirstRowID != nil {
+				lineage.FirstRowID = new(*task.FirstRowID)
+			}
+			sourceLineage[task.File.FilePath()] = lineage
+		}
 	}
 
 	return CompactionGroupResult{
@@ -803,13 +815,15 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		SafeDeletionVectors: CollectSafeDeletionVectors(group.Tasks),
 		BytesBefore:         group.TotalSizeBytes,
 		BytesAfter:          bytesAfter,
+		PreservedRowLineage: isV3,
+		SourceRowLineage:    sourceLineage,
 	}, nil
 }
 
-// executeCompactionGroups runs ExecuteCompactionGroup for each group, at most
+// executeCompactionGroups runs executeCompactionGroup for each group, at most
 // n at a time, and returns the results in input order. On error it still
 // returns every slot, so the caller can remove the files the groups wrote.
-func executeCompactionGroups(ctx context.Context, tbl *Table, groups []CompactionTaskGroup, n int, opts []CompactionGroupOption) ([]CompactionGroupResult, error) {
+func executeCompactionGroups(ctx context.Context, tbl *Table, branch string, groups []CompactionTaskGroup, n int, opts []CompactionGroupOption) ([]CompactionGroupResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -823,29 +837,13 @@ func executeCompactionGroups(ctx context.Context, tbl *Table, groups []Compactio
 				return err
 			}
 			var err error
-			results[i], err = ExecuteCompactionGroup(gctx, tbl, group, opts...)
+			results[i], err = executeCompactionGroup(gctx, tbl, branch, group, opts...)
 
 			return err
 		})
 	}
 
 	return results, g.Wait()
-}
-
-// allTasksHaveRowLineage returns true iff every task in the group has a
-// non-nil FirstRowID — i.e. every source file already carries v3 row lineage.
-// It returns false for an empty task slice.
-func allTasksHaveRowLineage(tasks []FileScanTask) bool {
-	if len(tasks) == 0 {
-		return false
-	}
-	for _, t := range tasks {
-		if t.FirstRowID == nil {
-			return false
-		}
-	}
-
-	return true
 }
 
 // rewriteDataFilesPartial executes groups and commits them in durable batches.
@@ -909,6 +907,7 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		replaceOpts = append(replaceOpts, withDataSequenceNumber(start.SequenceNumber))
 	}
 	failedCommits := 0
+	var assignedLineage map[string]CompactionSourceRowLineage
 
 	for batchStart := 0; batchStart < len(pendingGroups); batchStart += groupsPerCommit {
 		if err := ctx.Err(); err != nil {
@@ -970,7 +969,15 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			return cause
 		}
 
-		results, err := executeCompactionGroups(ctx, current, batchGroups, opts.MaxConcurrentFileGroupRewrites, opts.GroupOptions)
+		if assignedLineage != nil {
+			for i, group := range batchGroups {
+				batchGroups[i], err = refreshCompactionRowIDs(group, assignedLineage)
+				if err != nil {
+					return result, cleanupBatch(err)
+				}
+			}
+		}
+		results, err := executeCompactionGroups(ctx, current, t.branch, batchGroups, opts.MaxConcurrentFileGroupRewrites, opts.GroupOptions)
 		if err != nil {
 			return result, cleanupBatch(err, results...)
 		}
@@ -1025,12 +1032,14 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		}
 		newDataFiles := make([]iceberg.DataFile, 0)
 		oldDataFiles := make([]iceberg.DataFile, 0, len(rewrittenFiles))
+		sourceLineage := make(map[string]CompactionSourceRowLineage)
 		for _, gr := range batchResults {
 			oldDataFiles = append(oldDataFiles, gr.OldDataFiles...)
 			newDataFiles = append(newDataFiles, gr.NewDataFiles...)
+			maps.Copy(sourceLineage, gr.SourceRowLineage)
 		}
 		if err := groupTxn.ReplaceFiles(ctx, oldDataFiles, newDataFiles, deletesToRemove,
-			props, replaceOpts...); err != nil {
+			props, append(slices.Clone(replaceOpts), withCompactionSourceRowLineage(sourceLineage))...); err != nil {
 			return result, cleanupBatch(fmt.Errorf("stage partial rewrite batch: %w", err))
 		}
 
@@ -1073,7 +1082,25 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			continue
 		}
 
+		previousParent := latestSnapshotForBranch(current.metadata, t.branch)
 		recordCommittedRewriteBatch(result, next, batchResults, deadPositionDeletes, safeDVs, &current, t)
+		if batchEnd < len(pendingGroups) && previousParent != nil && previousParent.FirstRowID == nil {
+			newHead := latestSnapshotForBranch(next.metadata, t.branch)
+			if newHead != nil && newHead.FirstRowID != nil {
+				paths := make(map[string]struct{})
+				for _, group := range pendingGroups[batchEnd:] {
+					for _, task := range group.Tasks {
+						if task.File != nil && task.FirstRowID == nil {
+							paths[task.File.FilePath()] = struct{}{}
+						}
+					}
+				}
+				assignedLineage, err = readCompactionSourceLineage(ctx, fs, newHead, paths)
+				if err != nil {
+					return result, fmt.Errorf("read first row IDs assigned by compaction: %w", err)
+				}
+			}
+		}
 	}
 
 	return result, nil

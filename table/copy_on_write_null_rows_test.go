@@ -83,10 +83,16 @@ func TestCopyOnWriteDeleteKeepsRowsWhereFilterIsNull(t *testing.T) {
 				require.Equal(t, c.want, ids)
 
 				// the NULL row keeps the file from being deleted whole, so
-				// the file must have been rewritten rather than dropped
+				// the file must have been rewritten rather than dropped,
+				// unless no row matched and the file was kept as it is
 				summary := tbl.CurrentSnapshot().Summary.Properties
-				require.Equal(t, "1", summary["deleted-data-files"])
-				require.Equal(t, "1", summary["added-data-files"])
+				if len(c.want) == 4 {
+					require.Empty(t, summary["deleted-data-files"])
+					require.Empty(t, summary["added-data-files"])
+				} else {
+					require.Equal(t, "1", summary["deleted-data-files"])
+					require.Equal(t, "1", summary["added-data-files"])
+				}
 			})
 		}
 	}
@@ -286,6 +292,44 @@ func TestCopyOnWriteDeleteDropsFileByPrefixBounds(t *testing.T) {
 			ids := scanIDs(t, tbl)
 			slices.Sort(ids)
 			require.Equal(t, c.want, ids)
+		})
+	}
+}
+
+// A delete that fails on one file must not leave behind the files it already
+// rewrote. Each file fails in turn, because the order of the files isn't fixed.
+func TestCopyOnWriteDeleteRemovesRewrittenFilesOnFailure(t *testing.T) {
+	for i, name := range []string{"first file missing", "second file missing"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl := newCopyOnWriteNullRowsTable(t, "2")
+			arrowSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+			require.NoError(t, err)
+			data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+				`[{"id":5,"age":30,"name":"e"},{"id":6,"age":50,"name":"f"}]`,
+			})
+			require.NoError(t, err)
+			defer data.Release()
+			rdr := array.NewTableReader(data, -1)
+			defer rdr.Release()
+			tbl, err = tbl.Append(ctx, rdr, nil)
+			require.NoError(t, err)
+
+			paths := dataFilePaths(t, tbl)
+			require.Len(t, paths, 2)
+			missing := strings.TrimPrefix(paths[i], "file://")
+			require.NoError(t, os.Remove(missing))
+			files := filepath.Join(filepath.Dir(missing), "*.parquet")
+			before, err := filepath.Glob(files)
+			require.NoError(t, err)
+			require.Len(t, before, 1)
+
+			err = tbl.NewTransaction().Delete(ctx, iceberg.EqualTo(iceberg.Reference("age"), int64(30)), nil)
+			require.ErrorIs(t, err, os.ErrNotExist)
+
+			after, err := filepath.Glob(files)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
 		})
 	}
 }

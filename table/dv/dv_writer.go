@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 
 	"github.com/artie-labs/iceberg-go"
@@ -39,6 +40,14 @@ const minParallelDVBytes = 8 << 10
 // Metadata.PartitionSpecByID. Returns nil if the id is not known.
 type SpecResolver func(specID int32) *iceberg.PartitionSpec
 
+// PreviousDeletesLoader returns the positions already deleted in a data file
+// and the delete files the new deletion vector replaces. Delete files that
+// readers stop applying once the data file has a deletion vector, such as v2
+// position deletes, may be left out. A nil bitmap means the file has no
+// previous deletes, and files must then be empty. The returned bitmap is
+// read-only; the writer copies it.
+type PreviousDeletesLoader func(ctx context.Context, dataFilePath string) (*RoaringPositionBitmap, []iceberg.DataFile, error)
+
 // dvEntry holds the per-data-file state a DV manifest entry needs. specID and
 // partitionData come from the data file's own manifest entry; the spec itself
 // is resolved at Flush time via the writer's SpecResolver, matching how the
@@ -53,10 +62,12 @@ type dvEntry struct {
 // a single Puffin file containing one deletion-vector-v1 blob per data file.
 // The returned DataFile entries are ready for RowDelta.AddDeletes().
 type DVWriter struct {
-	fs       iceio.WriteFileIO
-	specByID SpecResolver
-	entries  map[string]*dvEntry
-	order    []string
+	fs           iceio.WriteFileIO
+	specByID     SpecResolver
+	loadPrevious PreviousDeletesLoader
+	rewritten    []iceberg.DataFile
+	entries      map[string]*dvEntry
+	order        []string
 }
 
 // NewDVWriter creates a DVWriter backed by the given writable filesystem.
@@ -70,6 +81,17 @@ func NewDVWriter(fs iceio.WriteFileIO, specByID SpecResolver) *DVWriter {
 		specByID: specByID,
 		entries:  make(map[string]*dvEntry),
 	}
+}
+
+// NewDVWriterWithPreviousDeletes creates a DVWriter whose Flush merges each
+// data file's previous deletes, returned by loader, into its new deletion
+// vector. A deletion vector replaces the data file's previous one, so it must
+// carry the old positions forward.
+func NewDVWriterWithPreviousDeletes(fs iceio.WriteFileIO, specByID SpecResolver, loader PreviousDeletesLoader) *DVWriter {
+	w := NewDVWriter(fs, specByID)
+	w.loadPrevious = loader
+
+	return w
 }
 
 func (w *DVWriter) getOrCreateEntry(dataFilePath string, specID int32, partitionData map[int]any) *dvEntry {
@@ -189,9 +211,30 @@ func (w *DVWriter) Load(dataFilePath string, bitmap *RoaringPositionBitmap, spec
 // The location parameter is the full path (including filename) for the
 // Puffin file to create. The caller is responsible for generating a unique
 // path within the table's metadata directory.
+//
+// When a previous-deletes loader is configured, Flush first merges each data
+// file's previous deletes into its new deletion vector. A loader error aborts
+// Flush before any file is written. The merged delete files are available
+// from RewrittenDeletes afterwards.
 func (w *DVWriter) Flush(ctx context.Context, location string) ([]iceberg.DataFile, error) {
+	w.rewritten = nil
 	if len(w.entries) == 0 {
 		return nil, nil
+	}
+
+	var rewritten []iceberg.DataFile
+	if w.loadPrevious != nil {
+		for _, dataFilePath := range w.order {
+			prev, files, err := w.loadPrevious(ctx, dataFilePath)
+			if err != nil {
+				return nil, fmt.Errorf("load previous deletes for %s: %w", dataFilePath, err)
+			}
+			if prev == nil && len(files) > 0 {
+				return nil, fmt.Errorf("load previous deletes for %s: loader returned delete files without positions", dataFilePath)
+			}
+			w.entries[dataFilePath].bitmap.Or(prev)
+			rewritten = append(rewritten, files...)
+		}
 	}
 
 	blobs := make([][]byte, len(w.order))
@@ -316,6 +359,14 @@ func (w *DVWriter) Flush(ctx context.Context, location string) ([]iceberg.DataFi
 
 	w.entries = make(map[string]*dvEntry)
 	w.order = nil
+	w.rewritten = rewritten
 
 	return dataFiles, nil
+}
+
+// RewrittenDeletes returns the delete files the previous-deletes loader
+// reported for the last Flush, which its deletion vectors replace. Pass them to
+// RowDelta.RemoveDeletes so they are removed in the same commit.
+func (w *DVWriter) RewrittenDeletes() []iceberg.DataFile {
+	return slices.Clone(w.rewritten)
 }

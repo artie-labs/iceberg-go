@@ -123,13 +123,13 @@ func TestArrowScanRowLimitBatchSize(t *testing.T) {
 		filter         iceberg.BooleanExpression
 		limit          int64
 		arrowBatchSize int
-		wantBatchSize  string
+		wantBatchSize  int64
 		want           []int64
 	}{
-		{name: "tiny limit uses the floor", tasks: twoFiles, limit: 10, wantBatchSize: "1024", want: valueRange(0, 10)},
-		{name: "limit smaller than a batch", tasks: twoFiles, limit: 3000, wantBatchSize: "4096", want: valueRange(0, 3000)},
-		{name: "limit spanning files", tasks: twoFiles, limit: 6000, wantBatchSize: "8192", want: valueRange(0, 6000)},
-		{name: "split tasks", tasks: splitTasks, limit: 2600, wantBatchSize: "4096", want: valueRange(0, 2600)},
+		{name: "tiny limit uses the floor", tasks: twoFiles, limit: 10, wantBatchSize: 1024, want: valueRange(0, 10)},
+		{name: "limit smaller than a batch", tasks: twoFiles, limit: 3000, wantBatchSize: 4096, want: valueRange(0, 3000)},
+		{name: "limit spanning files", tasks: twoFiles, limit: 6000, wantBatchSize: 8192, want: valueRange(0, 6000)},
+		{name: "split tasks", tasks: splitTasks, limit: 2600, wantBatchSize: 4096, want: valueRange(0, 2600)},
 		{name: "explicit batch size kept", tasks: twoFiles, limit: 3000, arrowBatchSize: 4000, want: valueRange(0, 3000)},
 		{name: "deletes keep configured size", tasks: withDeletes, limit: 3000, want: deletedValues},
 		{name: "row filter keeps configured size", tasks: twoFiles, filter: valueFilter, limit: 3000, want: valueRange(0, 3000)},
@@ -164,7 +164,11 @@ func TestArrowScanRowLimitBatchSize(t *testing.T) {
 				rec.Release()
 			}
 
-			require.Equal(t, tc.wantBatchSize, scan.limitedReadProps[ParquetBatchSizeKey])
+			var batchSize int64
+			if scan.limitedReadConfig != nil {
+				batchSize = scan.limitedReadConfig.BatchSize
+			}
+			require.Equal(t, tc.wantBatchSize, batchSize)
 			require.Equal(t, tc.want, got)
 		})
 	}

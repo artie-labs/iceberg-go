@@ -22,6 +22,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"sync"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/io"
@@ -294,96 +295,125 @@ func collectDeletionCandidatesWithIO(
 		return out, nil
 	}
 
-	// Preload retained manifest lists once so the live-file pass below can walk
-	// them without re-fetching. Retained snapshots cover every surviving
-	// snapshot across main, non-main branches, tags, and unreferenced snapshots.
+	// Load the retained and expired manifest lists. Retained snapshots cover
+	// every surviving snapshot across main, non-main branches, tags, and
+	// unreferenced snapshots.
 	retainedSnapshots := postTable.Metadata().Snapshots()
-	retainedManifests := make(map[string]struct{})
-	retainedSnapshotManifests := make([]iceberg.ManifestFile, 0, len(retainedSnapshots))
 	for _, snap := range retainedSnapshots {
-		if snap.ManifestList != "" {
-			delete(manifestListSet, snap.ManifestList)
+		delete(manifestListSet, snap.ManifestList)
+	}
+	retained := make(map[string]iceberg.ManifestFile)
+	orphaned := make(map[string]iceberg.ManifestFile)
+	var mu sync.Mutex
+	err := runBounded(ctx, expireFilesConcurrency, len(retainedSnapshots)+len(expired), func(ctx context.Context, i int) error {
+		snap, manifests := (*Snapshot)(nil), retained
+		if i < len(retainedSnapshots) {
+			snap = &retainedSnapshots[i]
+		} else {
+			snap, manifests = expired[i-len(retainedSnapshots)], orphaned
 		}
 		mans, err := snap.Manifests(ctx, prefs)
 		if err != nil {
-			return DeletionCandidates{}, err
+			return err
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		for _, man := range mans {
-			manPath := man.FilePath()
-			if manPath == "" {
-				continue
-			}
-			if _, ok := retainedManifests[manPath]; !ok {
-				retainedManifests[manPath] = struct{}{}
-				retainedSnapshotManifests = append(retainedSnapshotManifests, man)
+			if path := man.FilePath(); path != "" {
+				manifests[path] = man
 			}
 		}
-	}
 
-	// Open each orphaned manifest at most once: skip manifests that retained
-	// snapshots still reference, and dedupe across expired snapshots that share
-	// manifests by reference.
-	manifestSet := make(map[string]struct{})
+		return nil
+	})
+	if err != nil {
+		return DeletionCandidates{}, err
+	}
+	maps.DeleteFunc(orphaned, func(path string, _ iceberg.ManifestFile) bool {
+		_, ok := retained[path]
+
+		return ok
+	})
+
+	// Each orphaned manifest is opened once, however many expired snapshots share it.
 	dataFileSet := make(map[string]struct{})
 	deleteFileSet := make(map[string]struct{})
-	visitedManifests := make(map[string]struct{})
-
-	for _, snap := range expired {
-		mans, err := snap.Manifests(ctx, prefs)
-		if err != nil {
-			return DeletionCandidates{}, err
-		}
-
-		for _, man := range mans {
-			manPath := man.FilePath()
-			if manPath == "" {
+	orphanedManifests := slices.Collect(maps.Values(orphaned))
+	err = runBounded(ctx, expireFilesConcurrency, len(orphanedManifests), func(ctx context.Context, i int) error {
+		var dataPaths, deletePaths []string
+		for entry, err := range iceberg.EntriesWithProjection(ctx, prefs, orphanedManifests[i], false, iceberg.ManifestEntryProjection{}) {
+			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			df := entry.DataFile()
+			path := df.FilePath()
+			if path == "" {
 				continue
 			}
-			if _, ok := retainedManifests[manPath]; ok {
-				continue
-			}
-			if _, ok := visitedManifests[manPath]; ok {
-				continue
-			}
-			visitedManifests[manPath] = struct{}{}
-			manifestSet[manPath] = struct{}{}
-
-			for entry, err := range man.Entries(ctx, prefs, false) {
-				if err != nil {
-					return DeletionCandidates{}, err
-				}
-				df := entry.DataFile()
-				path := df.FilePath()
-				if path == "" {
-					continue
-				}
-				switch df.ContentType() {
-				case iceberg.EntryContentData:
-					dataFileSet[path] = struct{}{}
-				default:
-					// Position delete files (including v3 deletion vectors) and equality delete files.
-					deleteFileSet[path] = struct{}{}
-				}
+			if df.ContentType() == iceberg.EntryContentData {
+				dataPaths = append(dataPaths, path)
+			} else {
+				// Position delete files (including v3 deletion vectors) and equality delete files.
+				deletePaths = append(deletePaths, path)
 			}
 		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, path := range dataPaths {
+			dataFileSet[path] = struct{}{}
+		}
+		for _, path := range deletePaths {
+			deleteFileSet[path] = struct{}{}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return DeletionCandidates{}, err
 	}
 
 	// Strictly exclude files still referenced (non-DELETED) by any retained
 	// manifest, including data files carried forward as EXISTING by manifest
-	// merges and shared v3 deletion-vector Puffin files.
+	// merges and shared v3 deletion-vector Puffin files. Scan every retained
+	// manifest: external writers may report zero counts on live manifests.
 	if len(dataFileSet) > 0 || len(deleteFileSet) > 0 || len(statisticsSet) > 0 {
-		for _, man := range retainedSnapshotManifests {
-			for entry, err := range man.Entries(ctx, prefs, false) {
+		live := make(map[string]struct{})
+		retainedManifests := slices.Collect(maps.Values(retained))
+		err = runBounded(ctx, expireFilesConcurrency, len(retainedManifests), func(ctx context.Context, i int) error {
+			var paths []string
+			for entry, err := range iceberg.EntriesWithProjection(ctx, prefs, retainedManifests[i], true, iceberg.ManifestEntryProjection{}) {
 				if err != nil {
-					return DeletionCandidates{}, err
+					return err
 				}
-				if entry.Status() != iceberg.EntryStatusDELETED {
-					path := entry.DataFile().FilePath()
-					delete(dataFileSet, path)
-					delete(deleteFileSet, path)
-					delete(statisticsSet, path)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				path := entry.DataFile().FilePath()
+				_, isData := dataFileSet[path]
+				_, isDelete := deleteFileSet[path]
+				_, isStatistics := statisticsSet[path]
+				if isData || isDelete || isStatistics {
+					paths = append(paths, path)
 				}
 			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, path := range paths {
+				live[path] = struct{}{}
+			}
+
+			return nil
+		})
+		if err != nil {
+			return DeletionCandidates{}, err
+		}
+		for path := range live {
+			delete(dataFileSet, path)
+			delete(deleteFileSet, path)
+			delete(statisticsSet, path)
 		}
 	}
 
@@ -402,7 +432,7 @@ func collectDeletionCandidatesWithIO(
 	out.ExpiredSnapshotIDs = sortedInt64Keys(expiredIDSet)
 	out.DataFiles = sortedStringKeys(dataFileSet)
 	out.DeleteFiles = sortedStringKeys(deleteFileSet)
-	out.ManifestFiles = sortedStringKeys(manifestSet)
+	out.ManifestFiles = slices.Sorted(maps.Keys(orphaned))
 	out.ManifestListFiles = sortedStringKeys(manifestListSet)
 	out.StatisticsFiles = sortedStringKeys(statisticsSet)
 
@@ -414,12 +444,15 @@ func deleteCandidateFiles(ctx context.Context, prefs io.IO, candidates DeletionC
 	if len(paths) == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Try bulk delete first; on failure fall through to per-file delete.
 	if bulk, ok := prefs.(io.BulkRemovableIO); ok {
 		deleted, err := bulk.DeleteFiles(ctx, paths)
-		if err == nil {
-			return nil
+		if err == nil || ctx.Err() != nil {
+			return err
 		}
 
 		// Remove successfully deleted files so the fallback loop
@@ -434,10 +467,16 @@ func deleteCandidateFiles(ctx context.Context, prefs io.IO, candidates DeletionC
 
 			return ok
 		})
+		if len(paths) == 0 {
+			return err
+		}
 	}
 
 	var res error
 	for _, f := range paths {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(res, err)
+		}
 		if err := prefs.Remove(ctx, f); err != nil {
 			res = errors.Join(res, err)
 		}

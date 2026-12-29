@@ -398,7 +398,8 @@ func TestExpireSnapshotsMetadataOnlyReportsAllCandidateTypesWithZeroRemoves(t *t
 		callCount int
 	)
 	tx := tbl.NewTransaction()
-	require.NoError(t, tx.ExpireSnapshots(t.Context(),
+	require.NoError(t, tx.ExpireSnapshots(
+		t.Context(),
 		WithOlderThan(0),
 		WithRetainLast(1),
 		WithMetadataOnly(),
@@ -555,7 +556,8 @@ func TestExpireSnapshotsMetadataOnlyExcludesFilesReferencedByRetainedBranchesAnd
 
 	var got DeletionCandidates
 	tx := tbl.NewTransaction()
-	require.NoError(t, tx.ExpireSnapshots(t.Context(),
+	require.NoError(t, tx.ExpireSnapshots(
+		t.Context(),
 		WithOlderThan(0),
 		WithRetainLast(1),
 		WithMetadataOnly(),
@@ -655,7 +657,8 @@ func TestExpireSnapshotsMetadataOnlyWorksWhenGCDisabled(t *testing.T) {
 		// Metadata-only ExpireSnapshots succeeds cleanly even with gc.enabled=false.
 		var got DeletionCandidates
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(t.Context(),
+		require.NoError(t, tx.ExpireSnapshots(
+			t.Context(),
 			WithOlderThan(0),
 			WithRetainLast(1),
 			WithMetadataOnly(),
@@ -687,7 +690,8 @@ func TestExpireSnapshotsMetadataOnlyWorksWhenGCDisabled(t *testing.T) {
 
 			var got DeletionCandidates
 			tx := guardedTbl.NewTransaction()
-			require.NoError(t, tx.ExpireSnapshots(t.Context(),
+			require.NoError(t, tx.ExpireSnapshots(
+				t.Context(),
 				WithOlderThan(0),
 				WithRetainLast(1),
 				WithMetadataOnly(),
@@ -858,7 +862,8 @@ func TestExpireSnapshotsMetadataOnlyNoOpEmitsEmptyCandidatesWithoutTouchingMetad
 		called := 0
 		var got DeletionCandidates
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(t.Context(),
+		require.NoError(t, tx.ExpireSnapshots(
+			t.Context(),
 			WithOlderThan(time.Hour),
 			WithRetainLast(10),
 			WithMetadataOnly(),
@@ -893,7 +898,8 @@ func TestExpireSnapshotsMetadataOnlyNoOpEmitsEmptyCandidatesWithoutTouchingMetad
 			called := 0
 			var got DeletionCandidates
 			tx := guardedTbl.NewTransaction()
-			require.NoError(t, tx.ExpireSnapshots(t.Context(),
+			require.NoError(t, tx.ExpireSnapshots(
+				t.Context(),
 				WithOlderThan(0),
 				WithRetainLast(1),
 				WithMetadataOnly(),
@@ -943,13 +949,15 @@ func TestExpireSnapshotsMetadataOnlyMultiCommitRollbackAndRetry(t *testing.T) {
 		txn := newThreeSnapshotTxn(t, guardIO, list1, list2, list3)
 		var got DeletionCandidates
 		require.NoError(t, txn.SetProperties(iceberg.Properties{"note": "multi-op"}))
-		require.NoError(t, txn.ExpireSnapshots(t.Context(),
+		require.NoError(t, txn.ExpireSnapshots(
+			t.Context(),
 			WithOlderThan(0),
 			WithRetainLast(2),
 			WithMetadataOnly(),
 			WithDeletionCandidateConsumer(func(c DeletionCandidates) { got = c }),
 		))
-		require.NoError(t, txn.ExpireSnapshots(t.Context(),
+		require.NoError(t, txn.ExpireSnapshots(
+			t.Context(),
 			WithOlderThan(0),
 			WithRetainLast(1),
 			WithMetadataOnly(),
@@ -981,7 +989,8 @@ func TestExpireSnapshotsMetadataOnlyMultiCommitRollbackAndRetry(t *testing.T) {
 			var got DeletionCandidates
 			tx := guardedTbl.NewTransaction()
 			require.NoError(t, tx.RollbackToSnapshot(s1))
-			require.NoError(t, tx.ExpireSnapshots(t.Context(),
+			require.NoError(t, tx.ExpireSnapshots(
+				t.Context(),
 				WithOlderThan(0),
 				WithRetainLast(1),
 				WithMetadataOnly(),
@@ -1013,7 +1022,8 @@ func TestExpireSnapshotsMetadataOnlyMultiCommitRollbackAndRetry(t *testing.T) {
 
 			var got DeletionCandidates
 			tx := guardedTbl.NewTransaction()
-			require.NoError(t, tx.ExpireSnapshots(t.Context(),
+			require.NoError(t, tx.ExpireSnapshots(
+				t.Context(),
 				WithOlderThan(0),
 				WithRetainLast(1),
 				WithMetadataOnly(),
@@ -1080,7 +1090,8 @@ func TestExpireSnapshotsMetadataOnlyMultiCommitRollbackAndRetry(t *testing.T) {
 
 		called := false
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(t.Context(),
+		require.NoError(t, tx.ExpireSnapshots(
+			t.Context(),
 			WithOlderThan(0),
 			WithRetainLast(1),
 			WithMetadataOnly(),
@@ -1116,7 +1127,8 @@ func TestExpireSnapshotsCandidateFailureStillRunsCleanup(t *testing.T) {
 	txn := newThreeSnapshotTxn(t, tio, list1, list2, list3)
 	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2)))
 	called := false
-	require.NoError(t, txn.ExpireSnapshots(t.Context(),
+	require.NoError(t, txn.ExpireSnapshots(
+		t.Context(),
 		WithOlderThan(0),
 		WithRetainLast(1),
 		WithPostCommit(false),
@@ -1235,7 +1247,8 @@ func TestExpireSnapshotsMetadataOnlyOptionValidationAndHelpers(t *testing.T) {
 
 		// Manifest list files don't even exist in tio; without a consumer,
 		// metadata-only expiration should commit cleanly without opening them.
-		require.NoError(t, txn.ExpireSnapshots(t.Context(),
+		require.NoError(t, txn.ExpireSnapshots(
+			t.Context(),
 			WithOlderThan(0),
 			WithRetainLast(1),
 			WithMetadataOnly(),

@@ -35,10 +35,47 @@ const (
 
 	ParquetMaxUncompressedPageSizeBytesKey           = "read.parquet.max-uncompressed-page-size-bytes"
 	ParquetMaxUncompressedPageSizeBytesDefault int64 = 1024 * 1024 * 1024
+
+	ParquetPageStreamingEnabledKey     = "read.parquet.page-streaming-enabled"
+	ParquetPageStreamingEnabledDefault = false
+
+	ParquetBufferedStreamEnabledKey     = "read.parquet.buffered-stream-enabled"
+	ParquetBufferedStreamEnabledDefault = false
+
+	ParquetBufferSizeBytesKey     = "read.parquet.buffer-size-bytes"
+	ParquetBufferSizeBytesDefault = parquet.DefaultBufSize
+
+	ParquetPreAllocBinaryDataKey     = "read.parquet.pre-alloc-binary-data"
+	ParquetPreAllocBinaryDataDefault = false
 )
 
-func parquetPageLimit(props iceberg.Properties, key string, fallback int64) (int64, error) {
-	raw, ok := props[key]
+// ParquetReadConfig holds the parsed Parquet reader settings for a scan or
+// delete operation so individual file and row-group opens do not re-parse
+// table properties.
+type ParquetReadConfig struct {
+	MaxCompressedPageSize   int64
+	MaxUncompressedPageSize int64
+	PageStreamingEnabled    bool
+	BufferedStreamEnabled   bool
+	BufferSize              int64
+	PreAllocBinaryData      bool
+	CoalesceReads           bool
+	LateMaterialization     bool
+	PageIndexRead           bool
+	BatchSize               int64
+}
+
+func lookupParquetProperty(base, options iceberg.Properties, key string) (string, bool) {
+	if raw, ok := options[key]; ok {
+		return raw, true
+	}
+	raw, ok := base[key]
+
+	return raw, ok
+}
+
+func parquetPositiveInt32(base, options iceberg.Properties, key string, fallback int64) (int64, error) {
+	raw, ok := lookupParquetProperty(base, options, key)
 	if !ok {
 		return fallback, nil
 	}
@@ -51,36 +88,125 @@ func parquetPageLimit(props iceberg.Properties, key string, fallback int64) (int
 	return limit, nil
 }
 
-// ValidateParquetReadProperties rejects invalid explicit read options before a
-// scan or delete starts reader goroutines. Parquet page sizes are signed int32.
-func ValidateParquetReadProperties(props iceberg.Properties) error {
-	for _, key := range []string{ParquetCoalesceReadsKey, ParquetPreallocBinaryKey, ParquetLateMaterializationKey, ParquetPageIndexReadKey} {
-		if raw, ok := props[key]; ok {
-			if _, err := strconv.ParseBool(raw); err != nil {
-				return fmt.Errorf("%w: %s must be a boolean, got %q", iceberg.ErrInvalidArgument, key, raw)
-			}
-		}
+func parquetReadBool(base, options iceberg.Properties, key string, fallback bool) (bool, error) {
+	raw, ok := lookupParquetProperty(base, options, key)
+	if !ok {
+		return fallback, nil
 	}
-	if _, err := parquetPageLimit(props, ParquetMaxCompressedPageSizeBytesKey, ParquetMaxCompressedPageSizeBytesDefault); err != nil {
-		return err
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%w: %s must be a boolean, got %q",
+			iceberg.ErrInvalidArgument, key, raw)
 	}
-	_, err := parquetPageLimit(props, ParquetMaxUncompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesDefault)
 
-	return err
+	return v, nil
 }
 
-func newParquetReaderProperties(ctx context.Context, mem memory.Allocator) (*parquet.ReaderProperties, error) {
-	props := parquet.NewReaderProperties(mem)
-	tableProps := TablePropertiesFromContext(ctx)
-	var err error
-	props.MaxCompressedPageSize, err = parquetPageLimit(tableProps, ParquetMaxCompressedPageSizeBytesKey, ParquetMaxCompressedPageSizeBytesDefault)
-	if err != nil {
-		return nil, err
-	}
-	props.MaxUncompressedPageSize, err = parquetPageLimit(tableProps, ParquetMaxUncompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesDefault)
-	if err != nil {
-		return nil, err
+func parquetBatchSize(base, options iceberg.Properties) int64 {
+	if options.Get(ParquetBatchSizeKey, "") != "" {
+		return int64(options.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault))
 	}
 
-	return props, nil
+	return int64(base.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault))
+}
+
+func defaultParquetReadConfig() ParquetReadConfig {
+	return ParquetReadConfig{
+		MaxCompressedPageSize:   ParquetMaxCompressedPageSizeBytesDefault,
+		MaxUncompressedPageSize: ParquetMaxUncompressedPageSizeBytesDefault,
+		PageStreamingEnabled:    ParquetPageStreamingEnabledDefault,
+		BufferedStreamEnabled:   ParquetBufferedStreamEnabledDefault,
+		BufferSize:              ParquetBufferSizeBytesDefault,
+		PreAllocBinaryData:      ParquetPreAllocBinaryDataDefault,
+		CoalesceReads:           ParquetCoalesceReadsDefault,
+		LateMaterialization:     ParquetLateMaterializationDefault,
+		PageIndexRead:           ParquetPageIndexReadDefault,
+		BatchSize:               ParquetBatchSizeDefault,
+	}
+}
+
+// ParseParquetReadConfig parses Parquet read settings from props.
+func ParseParquetReadConfig(props iceberg.Properties) (ParquetReadConfig, error) {
+	return ParseParquetReadConfigWithOverrides(props, nil)
+}
+
+// ParseParquetReadConfigWithOverrides parses Parquet read settings from base
+// with any Parquet read properties present in options taking precedence,
+// without cloning base.
+func ParseParquetReadConfigWithOverrides(base, options iceberg.Properties) (ParquetReadConfig, error) {
+	var (
+		cfg ParquetReadConfig
+		err error
+	)
+	cfg.MaxCompressedPageSize, err = parquetPositiveInt32(base, options, ParquetMaxCompressedPageSizeBytesKey, ParquetMaxCompressedPageSizeBytesDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.MaxUncompressedPageSize, err = parquetPositiveInt32(base, options, ParquetMaxUncompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.PageStreamingEnabled, err = parquetReadBool(base, options, ParquetPageStreamingEnabledKey, ParquetPageStreamingEnabledDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.BufferedStreamEnabled, err = parquetReadBool(base, options, ParquetBufferedStreamEnabledKey, ParquetBufferedStreamEnabledDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.BufferSize, err = parquetPositiveInt32(base, options, ParquetBufferSizeBytesKey, ParquetBufferSizeBytesDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	// The older ParquetPreallocBinaryKey applies when ParquetPreAllocBinaryDataKey is unset.
+	preAlloc, err := parquetReadBool(base, options, ParquetPreallocBinaryKey, ParquetPreAllocBinaryDataDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.PreAllocBinaryData, err = parquetReadBool(base, options, ParquetPreAllocBinaryDataKey, preAlloc)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.CoalesceReads, err = parquetReadBool(base, options, ParquetCoalesceReadsKey, ParquetCoalesceReadsDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.LateMaterialization, err = parquetReadBool(base, options, ParquetLateMaterializationKey, ParquetLateMaterializationDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.PageIndexRead, err = parquetReadBool(base, options, ParquetPageIndexReadKey, ParquetPageIndexReadDefault)
+	if err != nil {
+		return ParquetReadConfig{}, err
+	}
+	cfg.BatchSize = parquetBatchSize(base, options)
+
+	return cfg, nil
+}
+
+type parquetReadConfigContextKey struct{}
+
+// WithParquetReadConfig returns a new context with the pre-parsed Parquet read
+// configuration attached.
+func WithParquetReadConfig(ctx context.Context, cfg ParquetReadConfig) context.Context {
+	return context.WithValue(ctx, parquetReadConfigContextKey{}, cfg)
+}
+
+func parquetReadConfigFromContext(ctx context.Context) ParquetReadConfig {
+	if cfg, ok := ctx.Value(parquetReadConfigContextKey{}).(ParquetReadConfig); ok {
+		return cfg
+	}
+
+	return defaultParquetReadConfig()
+}
+
+func (c ParquetReadConfig) readerProperties(mem memory.Allocator) *parquet.ReaderProperties {
+	props := parquet.NewReaderProperties(mem)
+	props.MaxCompressedPageSize = c.MaxCompressedPageSize
+	props.MaxUncompressedPageSize = c.MaxUncompressedPageSize
+	props.PageStreamingEnabled = c.PageStreamingEnabled
+	props.BufferedStreamEnabled = c.BufferedStreamEnabled
+	props.BufferSize = c.BufferSize
+
+	return props
 }

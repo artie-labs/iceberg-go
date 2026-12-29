@@ -89,7 +89,7 @@ func (s *RollingDataWriterTestSuite) TestQueuedBytesBudgetBlocksProducers() {
 	outputCh := make(chan iceberg.DataFile, batches)
 	var writers []*RollingDataWriter
 	for _, part := range []string{"a", "b"} {
-		w, err := factory.getOrCreateRollingDataWriter(s.ctx, part, nil, outputCh, factory.currentSpec)
+		w, err := factory.getOrCreateRollingDataWriter(s.ctx, part, map[int]any{1000: part}, outputCh, factory.currentSpec)
 		s.Require().NoError(err)
 		writers = append(writers, w)
 	}
@@ -250,7 +250,7 @@ func feedGatedWriters(b *testing.B, sc *arrow.Schema, budget string, partitions,
 	out := make(chan iceberg.DataFile, batches)
 	writers := make([]*RollingDataWriter, partitions)
 	for i := range writers {
-		w, err := factory.getOrCreateRollingDataWriter(context.Background(), strconv.Itoa(i), nil, out, factory.currentSpec)
+		w, err := factory.getOrCreateRollingDataWriter(context.Background(), strconv.Itoa(i), map[int]any{1000: int32(i)}, out, factory.currentSpec)
 		require.NoError(b, err)
 		writers[i] = w
 	}
@@ -327,7 +327,7 @@ func BenchmarkQueuedBytesBudgetSlicedInput(b *testing.B) {
 					iceberg.Properties{WriteMaxQueuedBytesKey: budget})
 				out := make(chan iceberg.DataFile, partitions)
 				for i := range parentRows / sliceRows {
-					w, err := factory.getOrCreateRollingDataWriter(context.Background(), strconv.Itoa(i%partitions), nil, out, factory.currentSpec)
+					w, err := factory.getOrCreateRollingDataWriter(context.Background(), strconv.Itoa(i%partitions), map[int]any{1000: int32(i % partitions)}, out, factory.currentSpec)
 					require.NoError(b, err)
 					slice := parent.NewSlice(int64(i*sliceRows), int64((i+1)*sliceRows))
 					err = w.Add(slice)

@@ -24,6 +24,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -619,5 +620,40 @@ func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {
 		}
 		require.Equal(t, int64(files*rowsPerFile), rows)
 		mem.AssertSize(t, 0)
+	})
+}
+
+// Bin-pack compaction writes rows in input order even when a later file is read first. Mixed files would widen the
+// bounds of every row group, so scans could skip fewer of them.
+func TestBinPackCompactionKeepsInputOrder(t *testing.T) {
+	const files, rowsPerFile = 8, 16
+	synctest.Test(t, func(t *testing.T) {
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, filepath.ToSlash(t.TempDir()), files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+
+		var result CompactionGroupResult
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			result, err = ExecuteCompactionGroup(t.Context(), tbl, CompactionTaskGroup{Tasks: tasks}, WithCompactionScanConcurrency(files))
+		}()
+		synctest.Wait()
+		gateIO.release()
+		<-done
+		require.NoError(t, err)
+		require.Len(t, result.NewDataFiles, 1)
+
+		_, records, err := tbl.Scan().ReadTasks(t.Context(), []FileScanTask{{File: result.NewDataFiles[0], Length: result.NewDataFiles[0].FileSizeBytes()}})
+		require.NoError(t, err)
+		var ids []int64
+		for record, err := range records {
+			require.NoError(t, err)
+			ids = append(ids, record.Column(0).(*array.Int64).Int64Values()...)
+			record.Release()
+		}
+		require.Len(t, ids, files*rowsPerFile)
+		require.True(t, slices.IsSorted(ids), "rows of different input files are mixed")
 	})
 }
