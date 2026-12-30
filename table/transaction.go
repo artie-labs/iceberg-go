@@ -1542,18 +1542,14 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		updater.appendDataFile(dataFile)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
-	if err != nil {
-		return err
-	}
-
+	var validator conflictValidatorFunc
 	if len(filesToAdd) > 0 {
 		// A replacement gets a newer data sequence number, so it would stop a
 		// concurrent equality delete from applying to the old file's rows.
-		planning.validators = append(planning.validators, rewriteValidator(markedForDeletion, nil))
+		validator = rewriteValidator(markedForDeletion, nil)
 	}
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.commitRewrite(ctx, base, s, updater, false, validator)
 }
 
 type partitionValidationField struct {
@@ -1954,6 +1950,7 @@ type dataFileCfg struct {
 	rewriteFromSnapshotID        *int64
 	equalityDeleteToDVConversion bool
 	dataSequenceNumber           *int64
+	rewritePlan                  *rewritePlan
 	// Keep dataFileCfg comparable because it is part of WriteOption's signature.
 	compactionSourceRowLineage *map[string]CompactionSourceRowLineage
 }
@@ -1985,6 +1982,19 @@ func withCompactionSourceRowLineage(lineage map[string]CompactionSourceRowLineag
 func withRewriteSemantics() WriteOption {
 	return func(cfg *dataFileCfg) {
 		cfg.rewriteSemantics = true
+	}
+}
+
+// rewritePlan is a planning transaction that the caller already validated its
+// files against, with the staged metadata it was copied from.
+type rewritePlan struct {
+	base     *MetadataBuilder
+	planning *Transaction
+}
+
+func withRewritePlan(plan *rewritePlan) WriteOption {
+	return func(cfg *dataFileCfg) {
+		cfg.rewritePlan = plan
 	}
 }
 
@@ -2206,11 +2216,14 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		return err
 	}
 
-	meta := planning.meta
 	var cfg dataFileCfg
 	for _, o := range opts {
 		o(&cfg)
 	}
+	if cfg.rewritePlan != nil {
+		base, planning = cfg.rewritePlan.base, cfg.rewritePlan.planning
+	}
+	meta := planning.meta
 	if cfg.dataSequenceNumber != nil && *cfg.dataSequenceNumber > meta.nextSequenceNumber() {
 		return fmt.Errorf("%w: data sequence number %d cannot be greater than new snapshot sequence number %d",
 			ErrInvalidOperation, *cfg.dataSequenceNumber, meta.nextSequenceNumber())

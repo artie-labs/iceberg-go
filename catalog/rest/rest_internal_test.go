@@ -2010,7 +2010,7 @@ func TestCommitFirstDialFailureHasKnownState(t *testing.T) {
 	require.NoError(t, err)
 	transport := &http.Transport{Proxy: nil}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: &sessionTransport{RoundTripper: transport}}
 
 	_, err = doPost[struct{}, struct{}](context.Background(), baseURI, []string{"commit"},
 		struct{}{}, client, nil, withHeaders(map[string]string{"Idempotency-Key": "some-key"}),

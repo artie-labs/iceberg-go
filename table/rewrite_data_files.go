@@ -1068,6 +1068,44 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	}
 	failedCommits := 0
 	var assignedLineage map[string]CompactionSourceRowLineage
+	// The first v3 snapshot gives the remaining source files their row IDs.
+	readAssignedLineage := func(fs iceio.IO, previousParent *Snapshot, next *Table, remaining []CompactionTaskGroup) error {
+		if len(remaining) == 0 || previousParent == nil || previousParent.FirstRowID != nil {
+			return nil
+		}
+		newHead := latestSnapshotForBranch(next.metadata, t.branch)
+		if newHead == nil || newHead.FirstRowID == nil {
+			return nil
+		}
+		paths := make(map[string]struct{})
+		for _, group := range remaining {
+			for _, task := range group.Tasks {
+				if task.File != nil && task.FirstRowID == nil {
+					paths[task.File.FilePath()] = struct{}{}
+				}
+			}
+		}
+		var err error
+		assignedLineage, err = readCompactionSourceLineage(ctx, fs, newHead, paths)
+		if err != nil {
+			return fmt.Errorf("read first row IDs of the remaining compaction sources: %w", err)
+		}
+
+		return nil
+	}
+	refreshAfterFailure := func(fs iceio.IO, batchNum int, remaining []CompactionTaskGroup) error {
+		if len(remaining) == 0 {
+			return nil
+		}
+		refreshed := *current
+		if err := refreshed.Refresh(ctx); err != nil {
+			return fmt.Errorf("refresh table after failed partial rewrite batch %d: %w", batchNum, err)
+		}
+		previousParent := latestSnapshotForBranch(current.metadata, t.branch)
+		current = &refreshed
+
+		return readAssignedLineage(fs, previousParent, current, remaining)
+	}
 
 	for batchStart := 0; batchStart < len(pendingGroups); batchStart += groupsPerCommit {
 		if err := ctx.Err(); err != nil {
@@ -1107,6 +1145,12 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
 				return result, fmt.Errorf("reject partial rewrite batch %d: %w (maximum failed commits reached)",
 					batchNum, err)
+			}
+			// The full history could not be loaded for a stale metadata revision.
+			if current.snapshotHistoryRefsOnly {
+				if err := refreshAfterFailure(fs, batchNum, pendingGroups[batchEnd:]); err != nil {
+					return result, err
+				}
 			}
 
 			continue
@@ -1236,13 +1280,8 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 					batchNum, err)
 			}
 
-			if batchEnd < len(pendingGroups) {
-				refreshed := *current
-				if refreshErr := refreshed.Refresh(ctx); refreshErr != nil {
-					return result, fmt.Errorf("refresh table after failed partial rewrite batch %d: %w",
-						batchNum, refreshErr)
-				}
-				current = &refreshed
+			if err := refreshAfterFailure(fs, batchNum, pendingGroups[batchEnd:]); err != nil {
+				return result, err
 			}
 
 			continue
@@ -1250,22 +1289,8 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 
 		previousParent := latestSnapshotForBranch(current.metadata, t.branch)
 		recordCommittedRewriteBatch(result, next, batchResults, deadPositionDeletes, safeDVs, &current, t)
-		if batchEnd < len(pendingGroups) && previousParent != nil && previousParent.FirstRowID == nil {
-			newHead := latestSnapshotForBranch(next.metadata, t.branch)
-			if newHead != nil && newHead.FirstRowID != nil {
-				paths := make(map[string]struct{})
-				for _, group := range pendingGroups[batchEnd:] {
-					for _, task := range group.Tasks {
-						if task.File != nil && task.FirstRowID == nil {
-							paths[task.File.FilePath()] = struct{}{}
-						}
-					}
-				}
-				assignedLineage, err = readCompactionSourceLineage(ctx, fs, newHead, paths)
-				if err != nil {
-					return result, fmt.Errorf("read first row IDs assigned by compaction: %w", err)
-				}
-			}
+		if err := readAssignedLineage(fs, previousParent, next, pendingGroups[batchEnd:]); err != nil {
+			return result, err
 		}
 	}
 

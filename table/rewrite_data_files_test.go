@@ -2801,3 +2801,44 @@ func TestRewriteDataFiles_PartialProgressRefreshCatchesPeerDeleteForLaterBatch(t
 	require.NoError(t, err)
 	assertRowCount(t, final, 3)
 }
+
+func TestPartialCompactionContinuesAfterFailedBatch(t *testing.T) {
+	t.Run("stale metadata revision of a refs-only table", func(t *testing.T) {
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id":5}]`)
+		latest = appendRows(t, latest, `[{"id":6}]`)
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(t.Context(), planned.Identifier())
+		require.NoError(t, err)
+		tx := limited.NewTransaction()
+		appendRows(t, latest, `[{"id":7}]`)
+
+		result, err := tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{PartialProgress: true, MaxCommits: 2})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.ErrorContains(t, result.FailedGroups[0].Err, "metadata revision")
+		require.Len(t, result.CompletedGroups, 1)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7}, scanIDs(t, result.Table))
+	})
+
+	t.Run("peer commits the first v3 snapshot", func(t *testing.T) {
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		tx := planned.NewTransaction()
+		require.NoError(t, tx.UpgradeFormatVersion(3))
+		require.NoError(t, tx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+		upgraded, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		cat.beforeCommit = func() { appendRows(t, upgraded, `[{"id":7}]`) }
+
+		result, err := upgraded.NewTransaction().RewriteDataFiles(t.Context(), groups,
+			table.RewriteDataFilesOptions{PartialProgress: true, MaxCommits: 3})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+		require.Len(t, result.CompletedGroups, 2)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7}, scanIDs(t, result.Table))
+	})
+}

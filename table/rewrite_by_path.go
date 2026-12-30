@@ -216,7 +216,7 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 		return err
 	}
 
-	rewrite := planning.NewRewrite(snapshotProps)
+	rewrite := t.NewRewrite(snapshotProps)
 	for _, df := range removed {
 		rewrite.DeleteFile(df)
 	}
@@ -251,12 +251,9 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 	})
 
 	rewrite.skipReplacementPathTracking = true
-	if err := rewrite.Commit(ctx); err != nil {
-		return err
-	}
 	planning.addValidator(validator)
 
-	return t.publishPlanning(base, planning, nil, nil)
+	return rewrite.commit(ctx, withRewritePlan(&rewritePlan{base: base, planning: planning}))
 }
 
 // completePathRewriteMetricTotals sums only columns reported by every file.
