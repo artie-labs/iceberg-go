@@ -142,6 +142,61 @@ func TestRemoteSigningFileIO(t *testing.T) {
 	require.NotNil(t, shared.Credentials)
 }
 
+func TestRemoteSigningBulkDeleteRefusedBySigner(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		status int
+		perKey bool
+	}{
+		{status: http.StatusBadRequest, perKey: true},
+		{status: http.StatusForbidden, perKey: true},
+		{status: http.StatusNotImplemented, perKey: true},
+		{status: http.StatusTooManyRequests},
+		{status: http.StatusServiceUnavailable},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			t.Parallel()
+			var single atomic.Int32
+			storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// The per-key delete first checks that the object exists.
+				if r.Method == http.MethodDelete {
+					single.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			t.Cleanup(storage.Close)
+			signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req remoteSignRequest
+				if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+					return
+				}
+				if req.Method == http.MethodPost {
+					w.WriteHeader(tc.status)
+
+					return
+				}
+				_ = json.NewEncoder(w).Encode(remoteSignResponse{URI: req.URI, Headers: http.Header{"Authorization": {"signature"}}})
+			}))
+			t.Cleanup(signer.Close)
+
+			uris := []string{"s3://test-bucket/data/a.parquet", "s3://test-bucket/data/b.parquet"}
+			deleted, err := loadTestS3FileIO(t, storage.URL, map[string]string{
+				io.S3RemoteSigningEnabled: "true", remotesigning.EndpointProperty: signer.URL,
+			}).DeleteFiles(t.Context(), uris)
+			if !tc.perKey {
+				require.Error(t, err)
+				assert.Empty(t, deleted)
+				assert.Zero(t, single.Load())
+
+				return
+			}
+			require.NoError(t, err)
+			assert.ElementsMatch(t, uris, deleted)
+			assert.EqualValues(t, 2, single.Load())
+		})
+	}
+}
+
 func remoteSigningSDKClient(t *testing.T, storage *httptest.Server, signer string, attempts int) *s3.Client {
 	t.Helper()
 	cfg := aws.Config{Region: "us-west-2", HTTPClient: storage.Client(), Retryer: func() aws.Retryer {

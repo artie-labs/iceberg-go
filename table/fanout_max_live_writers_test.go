@@ -335,10 +335,14 @@ func TestFanoutMaxLiveWritersDeletes(t *testing.T) {
 		}, nil)
 		records := func(yield func(arrow.RecordBatch, error) bool) {
 			for pass := range passes {
+				// Start each pass at another partition. Workers visit partitions in
+				// row order, so passes that run in step would share every writer
+				// and never evict one.
+				start := pass * partitions / passes
 				bldr := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
 				for i := range partitions * rowsPerBatch {
 					bldr.Field(0).(*array.Int64Builder).Append(int64(pass*partitions*rowsPerBatch + i))
-					bldr.Field(1).(*array.Int32Builder).Append(int32(i % partitions))
+					bldr.Field(1).(*array.Int32Builder).Append(int32((start + i) % partitions))
 				}
 				rec := bldr.NewRecordBatch()
 				bldr.Release()
