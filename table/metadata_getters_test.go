@@ -175,9 +175,13 @@ func TestMetadataSchemaGetterCopiesNestedValues(t *testing.T) {
 		CurrentSchemaID: schema.ID,
 		SchemaList:      []*iceberg.Schema{schema},
 	}
-	originalFields := schema.Fields()
+	originalID, originalFields := schema.ID, schema.Fields()
 
 	cloned := metadata.CurrentSchema()
+	require.NotSame(t, schema, cloned)
+	cloned.ID = 99
+	require.Equal(t, originalID, metadata.CurrentSchema().ID)
+
 	fields := cloned.Fields()
 	payload := fields[0].Type.(iceberg.StructType)
 	payload.Field(1).Type.(iceberg.ListType).Element().(iceberg.StructType).Field(0).InitialDefault.([]any)[0].(map[string]any)["bytes"].([]byte)[0] = 99

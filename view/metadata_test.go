@@ -1038,8 +1038,11 @@ func TestCloneSchemaCopiesNestedValues(t *testing.T) {
 	)
 
 	cloned := cloneSchema(schema)
-	cloned.Fields()[0].Name = "changed"
+	require.NotSame(t, schema, cloned)
+	assert.True(t, schema.Equals(cloned))
+	cloned.ID = 99
 
+	assert.Equal(t, 1, schema.ID)
 	assert.Equal(t, "struct", schema.Field(0).Name)
 	originalStruct := schema.Field(0).Type.(iceberg.StructType)
 	assert.Equal(t, "nested", originalStruct.Field(0).Name)

@@ -2412,3 +2412,86 @@ func TestSchemaMarshalJSONConcurrentLazyLookups(t *testing.T) {
 		assert.Nil(t, schema.IdentifierFieldIDs())
 	}
 }
+
+type structKeeper struct {
+	iceberg.SchemaVisitor[int]
+	kept iceberg.StructType
+}
+
+func (k *structKeeper) Schema(*iceberg.Schema, int) int { return 0 }
+func (k *structKeeper) Struct(st iceberg.StructType, _ []int) int {
+	k.kept = st
+
+	return 0
+}
+func (k *structKeeper) Field(iceberg.NestedField, int) int  { return 0 }
+func (k *structKeeper) Primitive(iceberg.PrimitiveType) int { return 0 }
+
+type preOrderStructKeeper struct {
+	iceberg.PreOrderSchemaVisitor[int]
+	kept iceberg.StructType
+}
+
+func (k *preOrderStructKeeper) Schema(_ *iceberg.Schema, st func() int) int { return st() }
+func (k *preOrderStructKeeper) Struct(st iceberg.StructType, _ []func() int) int {
+	k.kept = st
+
+	return 0
+}
+
+type partnerStructKeeper struct {
+	iceberg.SchemaWithPartnerVisitor[int, int]
+	kept iceberg.StructType
+}
+
+func (k *partnerStructKeeper) Schema(*iceberg.Schema, int, int) int { return 0 }
+func (k *partnerStructKeeper) Struct(st iceberg.StructType, _ int, _ []int) int {
+	k.kept = st
+
+	return 0
+}
+func (k *partnerStructKeeper) Field(iceberg.NestedField, int, int) int  { return 0 }
+func (k *partnerStructKeeper) Primitive(iceberg.PrimitiveType, int) int { return 0 }
+
+type zeroPartner struct{ iceberg.PartnerAccessor[int] }
+
+func (zeroPartner) SchemaPartner(int) int             { return 0 }
+func (zeroPartner) FieldPartner(int, int, string) int { return 0 }
+
+// A struct type is immutable, so one that a visitor keeps must not change when
+// the visited schema is decoded into again.
+func TestVisitedStructOutlivesSchemaDecode(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		visit func(*iceberg.Schema) (iceberg.StructType, error)
+	}{
+		{"Visit", func(sc *iceberg.Schema) (iceberg.StructType, error) {
+			k := &structKeeper{}
+			_, err := iceberg.Visit(sc, k)
+
+			return k.kept, err
+		}},
+		{"PreOrderVisit", func(sc *iceberg.Schema) (iceberg.StructType, error) {
+			k := &preOrderStructKeeper{}
+			_, err := iceberg.PreOrderVisit(sc, k)
+
+			return k.kept, err
+		}},
+		{"VisitSchemaWithPartner", func(sc *iceberg.Schema) (iceberg.StructType, error) {
+			k := &partnerStructKeeper{}
+			_, err := iceberg.VisitSchemaWithPartner(sc, 0, k, zeroPartner{})
+
+			return k.kept, err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "before", Type: iceberg.PrimitiveTypes.String})
+			kept, err := tt.visit(sc)
+			require.NoError(t, err)
+
+			require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[{"id":2,"name":"after","type":"int","required":false}]}`), sc))
+			require.Equal(t, "after", sc.Field(0).Name)
+			require.Equal(t, "before", kept.Field(0).Name)
+		})
+	}
+}

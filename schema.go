@@ -393,10 +393,6 @@ func (s *Schema) Type() string { return "struct" }
 // then be used as a Type. It shares the schema's fields, which cannot change.
 func (s *Schema) AsStruct() StructType { return newStructType(s.fields) }
 
-// structView is AsStruct without the allocation, for visits. Do not keep it:
-// UnmarshalJSON changes its fields.
-func (s *Schema) structView() StructType { return StructType{p: &s.structType} }
-
 func (s *Schema) NumFields() int { return len(s.fields) }
 
 func (s *Schema) Field(i int) (f NestedField) {
@@ -876,7 +872,7 @@ func Visit[T any](sc *Schema, visitor SchemaVisitor[T]) (res T, err error) {
 		}
 	}()
 
-	return visitor.Schema(sc, visitStruct(sc.structView(), visitor)), nil
+	return visitor.Schema(sc, visitStruct(sc.AsStruct(), visitor)), nil
 }
 
 func visitStruct[T any](obj StructType, visitor SchemaVisitor[T]) T {
@@ -1048,7 +1044,7 @@ func PreOrderVisit[T any](sc *Schema, visitor PreOrderSchemaVisitor[T]) (res T, 
 	}()
 
 	return visitor.Schema(sc, func() T {
-		return visitStructPreOrder(sc.structView(), visitor)
+		return visitStructPreOrder(sc.AsStruct(), visitor)
 	}), nil
 }
 
@@ -1798,7 +1794,7 @@ func VisitSchemaWithPartner[T, P any](sc *Schema, partner P, visitor SchemaWithP
 
 	structPartner := accessor.SchemaPartner(partner)
 
-	return visitor.Schema(sc, partner, visitStructWithPartner(sc.structView(), structPartner, visitor, accessor)), nil
+	return visitor.Schema(sc, partner, visitStructWithPartner(sc.AsStruct(), structPartner, visitor, accessor)), nil
 }
 
 func visitStructWithPartner[T, P any](st StructType, partner P, visitor SchemaWithPartnerVisitor[T, P], accessor PartnerAccessor[P]) T {
