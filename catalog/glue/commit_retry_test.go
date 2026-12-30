@@ -43,6 +43,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/glue/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/require"
 )
@@ -367,6 +368,11 @@ func TestGlueCommitTableRetryState(t *testing.T) {
 				require.ErrorIs(t, err, table.ErrCommitFailed)
 			case "unknown":
 				assertUnknownCommitErr(t, err, tc.wantSubstr)
+				if tc.fault == faultAll500 {
+					require.ErrorAs(t, err, new(*types.InternalServiceException))
+				} else {
+					require.ErrorAs(t, err, new(*types.ConcurrentModificationException))
+				}
 			}
 			require.Equal(t, tc.wantGets, srv.gets.Load())
 			require.Equal(t, tc.wantUpdates, srv.writes.Load())

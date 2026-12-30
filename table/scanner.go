@@ -565,6 +565,9 @@ type Scan struct {
 
 	deleteBitmapCache *DeleteBitmapCache
 
+	// completeFieldIDs is set by WithCompleteFieldIDs.
+	completeFieldIDs bool
+
 	// dictionaryColumns holds the names given to WithDictionaryColumns,
 	// resolved to field IDs only when the scan reads.
 	dictionaryColumns []string
@@ -2620,6 +2623,7 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		arrowBatchSize:     scan.arrowBatchSize,
 		deleteBitmapCache:  scan.deleteBitmapCache,
 		dictionaryFieldIDs: dictionaryFieldIDs,
+		completeFieldIDs:   scan.completeFieldIDs,
 	}, readTasks, releasePlanIO, nil
 }
 

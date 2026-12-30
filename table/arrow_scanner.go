@@ -1585,6 +1585,9 @@ type arrowScan struct {
 
 	dictionaryFieldIDs set[int]
 
+	// completeFieldIDs, when set, fails the read of a data file in which only some fields have a field ID.
+	completeFieldIDs bool
+
 	// added is nil for a normal scan. A changelog deleted-row read sets it so
 	// rows matched by that snapshot's new deletes are kept.
 	added *addedDeleteState
@@ -2066,6 +2069,17 @@ func (as *arrowScan) prepareToRead(
 			_ = reader.Close()
 		}
 	}(rdr)
+
+	if as.completeFieldIDs {
+		fileSchema, err := rdr.Schema()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if tblutils.HasPartialFieldIDs(fileSchema) {
+			return nil, nil, nil, fmt.Errorf("%w: cannot rewrite %s: only some of its fields have a field ID, and the others would be written as null",
+				iceberg.ErrInvalidSchema, file.FilePath())
+		}
+	}
 
 	// Each reader needs this, including those that reuse a cached plan.
 	// Readers without dictionary support fall back to the projection's encode.

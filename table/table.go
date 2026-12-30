@@ -1758,6 +1758,16 @@ func WithArrowBatchSize(n int) ScanOption {
 	}
 }
 
+// WithCompleteFieldIDs makes the scan fail on a data file in which only some
+// fields have a field ID. Such a file otherwise reads the fields without one as
+// null. Use it when the rows are written back to the table, because the nulls
+// would then replace the values that the file holds.
+func WithCompleteFieldIDs() ScanOption {
+	return func(scan *Scan) {
+		scan.completeFieldIDs = true
+	}
+}
+
 // WithDictionaryColumns returns the named string and binary columns as Arrow
 // dictionary arrays. Names may be dotted paths to nested fields. They are
 // resolved when the scan reads, against the schema it reads with, honoring

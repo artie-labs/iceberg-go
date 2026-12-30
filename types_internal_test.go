@@ -41,11 +41,18 @@ func TestNestedTypeConstructorsMatchLiterals(t *testing.T) {
 		{"struct", NewStructType(fields...), newStructType(fields)},
 		{"empty struct", NewStructType(), StructType{}},
 		{"empty non-nil struct", NewStructType([]NestedField{}...), newStructType([]NestedField{})},
-		{"list", NewListType(3, PrimitiveTypes.Int64, true), NewListType(3, PrimitiveTypes.Int64, true)},
+		{
+			"list",
+			NewListType(3, PrimitiveTypes.Int64, true),
+			ListType{p: &listType{elementID: 3, element: PrimitiveTypes.Int64, elementRequired: true}},
+		},
 		{
 			"map",
-			NewMapType(4, PrimitiveTypes.String, 5, PrimitiveTypes.Float64, false),
-			NewMapType(4, PrimitiveTypes.String, 5, PrimitiveTypes.Float64, false),
+			NewMapType(4, PrimitiveTypes.String, 5, PrimitiveTypes.Float64, true),
+			MapType{p: &mapType{
+				keyID: 4, keyType: PrimitiveTypes.String,
+				valueID: 5, valueType: PrimitiveTypes.Float64, valueRequired: true,
+			}},
 		},
 	}
 

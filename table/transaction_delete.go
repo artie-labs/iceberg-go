@@ -1505,15 +1505,16 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 	}
 
 	scanner := &arrowScan{
-		metadata:        args.builtMeta,
-		fs:              args.fs,
-		scanSchema:      meta.CurrentSchema(),
-		projectedSchema: projectedSchema,
-		boundRowFilter:  scanFilter,
-		rowGroupFilter:  rowGroupFilter,
-		caseSensitive:   args.caseSensitive,
-		rowLimit:        -1, // No limit
-		concurrency:     args.concurrency,
+		metadata:         args.builtMeta,
+		fs:               args.fs,
+		scanSchema:       meta.CurrentSchema(),
+		projectedSchema:  projectedSchema,
+		boundRowFilter:   scanFilter,
+		rowGroupFilter:   rowGroupFilter,
+		caseSensitive:    args.caseSensitive,
+		rowLimit:         -1, // No limit
+		concurrency:      args.concurrency,
+		completeFieldIDs: true,
 	}
 
 	arrowSchema, recordIter, err := scanner.GetRecords(ctx, []FileScanTask{args.task})

@@ -2712,6 +2712,31 @@ func TestFullyDeletedRowGroupPruning(t *testing.T) {
 	})
 }
 
+// TestBloomFilterBuffersReleased verifies that a checked bloom filter's buffer
+// goes back to the allocator right away. Left to the garbage collector, a scan
+// of many files holds one filter per row group it checked.
+func TestBloomFilterBuffersReleased(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	rdr, err := file.NewParquetReader(bytes.NewReader(buildBloomTestParquet(t, 100)),
+		file.WithReadProps(parquet.NewReaderProperties(mem)))
+	require.NoError(t, err)
+	defer rdr.Close()
+
+	checker := internal.NewRowGroupChecker(&internal.ParquetRowGroupTester{
+		BloomPreds: []internal.RowGroupBloomPred{
+			{FieldID: 1, PhysBytes: [][]byte{int32PhysBytes(50)}}, // 50 is in RG0
+		},
+	}, rdr, []int{0})
+
+	before := mem.CurrentAlloc()
+	for rg, want := range []bool{true, false} {
+		keep, err := checker.Keep(rg)
+		require.NoError(t, err)
+		assert.Equal(t, want, keep)
+		assert.Equal(t, before, mem.CurrentAlloc(), "row group %d's bloom filter is still allocated", rg)
+	}
+}
+
 // TestBloomFilterRowGroupPruning verifies that ParquetRowGroupTester's bloom
 // filter pass correctly skips row groups that definitively do not contain a
 // queried value, while keeping row groups where the value is present.

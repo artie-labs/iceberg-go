@@ -2860,8 +2860,7 @@ func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, curre
 	// treats its fields without one as absent. Column metrics cannot be keyed
 	// for such fields, and metrics keyed by name would prune rows that the
 	// scan reads as null, so the file is rejected instead of registered.
-	fileHasIDs := tblutils.HasAnyFieldID(arrSchema)
-	if fileHasIDs && !tblutils.DropFieldsWithoutIDs(arrSchema).Equal(arrSchema) {
+	if tblutils.HasPartialFieldIDs(arrSchema) {
 		panic(fmt.Errorf("%w: cannot add %s: only some of its fields have a field ID",
 			iceberg.ErrInvalidSchema, filePath))
 	}
@@ -2870,7 +2869,7 @@ func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, curre
 	}
 
 	pathToIDSchema := currentSchema
-	if fileHasIDs {
+	if tblutils.HasAnyFieldID(arrSchema) {
 		pathToIDSchema = must(ArrowSchemaToIcebergWithOptions(arrSchema, ArrowToIcebergOptions{
 			TableSchema:     currentSchema,
 			TableProperties: props,

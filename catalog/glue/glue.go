@@ -99,7 +99,9 @@ const (
 )
 
 // ErrCommitStateUnknown is returned when CommitTable cannot determine whether
-// an ambiguous Glue write landed.
+// an ambiguous Glue write landed. The error also wraps Glue's own error, which
+// can be a conflict. Check for ErrCommitStateUnknown first: the write may have
+// landed, so a retry can apply it twice.
 var ErrCommitStateUnknown = errors.New("commit state unknown")
 
 var (
@@ -707,16 +709,17 @@ func isOperationTimeoutException(err error) bool {
 func (c *Catalog) confirmAmbiguousCommit(ctx context.Context, database, tableName string, staged *table.Table, commitErr error) (table.Metadata, string, error) {
 	landed, checkErr := c.isCommitLanded(ctx, database, tableName, staged.MetadataLocation())
 	if checkErr != nil {
-		// Format with %v so neither commitErr nor checkErr can expose
-		// table.ErrCommitFailed or table.ErrCommitRejected to Table.doCommit.
-		return nil, "", fmt.Errorf("%w for table %s.%s after ambiguous failure (%v): failed to confirm commit status: %v",
+		// checkErr stays out of the chain, so nothing in it can read as a
+		// commit answer to Table.doCommit. commitErr comes straight from Glue
+		// and never wraps table.ErrCommitFailed or table.ErrCommitRejected.
+		return nil, "", fmt.Errorf("%w for table %s.%s after ambiguous failure (%w): failed to confirm commit status: %v",
 			ErrCommitStateUnknown, database, tableName, commitErr, checkErr)
 	}
 	if landed {
 		return staged.Metadata(), staged.MetadataLocation(), nil
 	}
 
-	return nil, "", fmt.Errorf("%w for table %s.%s after ambiguous failure: %v",
+	return nil, "", fmt.Errorf("%w for table %s.%s after ambiguous failure: %w",
 		ErrCommitStateUnknown, database, tableName, commitErr)
 }
 

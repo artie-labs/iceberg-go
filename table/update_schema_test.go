@@ -4625,3 +4625,31 @@ func TestAddColumnTemporalDefaultsSurviveMetadataRoundTrip(t *testing.T) {
 	stamps := result.Column(result.Schema().FieldIndices("ts")[0]).Data().Chunk(0).(*array.Timestamp)
 	assert.Equal(t, arrow.Timestamp(ts.(iceberg.TimestampLiteral).Value()), stamps.Value(0))
 }
+
+// A pointer to a nested type still implements iceberg.Type, so callers that
+// upgrade may pass one.
+func TestAddColumnTakesPointerToNestedType(t *testing.T) {
+	structType := iceberg.NewStructType(iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.String})
+	listType := iceberg.NewListType(1, iceberg.PrimitiveTypes.String, false)
+	mapType := iceberg.NewMapType(1, iceberg.PrimitiveTypes.String, 2, iceberg.PrimitiveTypes.String, false)
+
+	for _, tt := range []struct {
+		name           string
+		pointer, value iceberg.Type
+	}{
+		{"struct", &structType, structType},
+		{"list", &listType, listType},
+		{"map", &mapType, mapType},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			add := func(typ iceberg.Type) *iceberg.Schema {
+				txn := New([]string{"id"}, testMetadata, "", nil, nil).NewTransaction()
+				schema, err := NewUpdateSchema(txn, true, true).AddColumn([]string{"added"}, typ, "", false, nil).Apply()
+				require.NoError(t, err)
+
+				return schema
+			}
+			require.Equal(t, add(tt.value).Fields(), add(tt.pointer).Fields())
+		})
+	}
+}

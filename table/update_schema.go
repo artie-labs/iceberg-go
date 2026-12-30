@@ -407,6 +407,9 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 
 	fullName := strings.Join(path, ".")
 
+	// Store a type given as a pointer, such as *StructType, as the value it points to.
+	fieldType = iceberg.NewStructType(iceberg.NestedField{Type: fieldType}).Field(0).Type
+
 	switch t := fieldType.(type) {
 	case iceberg.ListType, iceberg.MapType, iceberg.StructType, iceberg.VariantType, *iceberg.VariantType:
 		if defaultValue != nil {

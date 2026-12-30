@@ -3895,6 +3895,11 @@ func checkRowGroupBloomFilters(
 				break
 			}
 		}
+		// Otherwise the filter's buffer and its file's reader stay in memory until
+		// a garbage collection, which adds up to gigabytes over many files.
+		if r, ok := bf.(interface{ Release() }); ok {
+			r.Release()
+		}
 
 		if !anyFound {
 			return false, nil
@@ -4236,6 +4241,12 @@ func absentResolvedField(f arrow.Field, mapping *iceberg.MappedField, byName boo
 	}
 
 	return absentWithoutID(f)
+}
+
+// HasPartialFieldIDs reports whether the file schema has field IDs but not on
+// every field, so that a scan reads some of its columns as null.
+func HasPartialFieldIDs(sc *arrow.Schema) bool {
+	return HasAnyFieldID(sc) && !DropFieldsWithoutIDs(sc).Equal(sc)
 }
 
 // DropFieldsWithoutIDs removes from the schema of a file that has field IDs
