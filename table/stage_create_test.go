@@ -175,7 +175,7 @@ func TestNewMetadataPreservingIDs_ZeroRenumberingAndRoundTrip(t *testing.T) {
 
 	itemsField, ok := parsed.CurrentSchema().FindFieldByID(16)
 	require.True(t, ok)
-	listType, ok := itemsField.Type.(*iceberg.ListType)
+	listType, ok := itemsField.Type.(iceberg.ListType)
 	require.True(t, ok)
 	assert.Equal(t, 17, listType.ElementID())
 	skuField, ok := parsed.CurrentSchema().FindFieldByID(19)
@@ -184,7 +184,7 @@ func TestNewMetadataPreservingIDs_ZeroRenumberingAndRoundTrip(t *testing.T) {
 
 	attrsField, ok := parsed.CurrentSchema().FindFieldByID(22)
 	require.True(t, ok)
-	mapType, ok := attrsField.Type.(*iceberg.MapType)
+	mapType, ok := attrsField.Type.(iceberg.MapType)
 	require.True(t, ok)
 	assert.Equal(t, 23, mapType.KeyID())
 	assert.Equal(t, 24, mapType.ValueID())

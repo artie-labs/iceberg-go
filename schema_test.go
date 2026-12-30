@@ -154,7 +154,7 @@ func TestSchemaFromJSON(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, nestedSchema.Fields(), 1)
 
-	structType, ok := nestedSchema.Fields()[0].Type.(*iceberg.StructType)
+	structType, ok := nestedSchema.Fields()[0].Type.(iceberg.StructType)
 	assert.True(t, ok)
 	assert.Len(t, structType.Fields(), 2)
 	assert.Equal(t, "address", structType.Fields()[0].Name)
@@ -943,7 +943,7 @@ func TestUnmarshalSchemaAllowsZeroCollectionFieldIDs(t *testing.T) {
 			}`,
 			check: func(t *testing.T, field iceberg.NestedField) {
 				t.Helper()
-				listType, ok := field.Type.(*iceberg.ListType)
+				listType, ok := field.Type.(iceberg.ListType)
 				require.True(t, ok)
 				assert.Equal(t, 0, listType.ElementID())
 			},
@@ -972,7 +972,7 @@ func TestUnmarshalSchemaAllowsZeroCollectionFieldIDs(t *testing.T) {
 			}`,
 			check: func(t *testing.T, field iceberg.NestedField) {
 				t.Helper()
-				mapType, ok := field.Type.(*iceberg.MapType)
+				mapType, ok := field.Type.(iceberg.MapType)
 				require.True(t, ok)
 				assert.Equal(t, 0, mapType.KeyID())
 			},
@@ -1001,7 +1001,7 @@ func TestUnmarshalSchemaAllowsZeroCollectionFieldIDs(t *testing.T) {
 			}`,
 			check: func(t *testing.T, field iceberg.NestedField) {
 				t.Helper()
-				mapType, ok := field.Type.(*iceberg.MapType)
+				mapType, ok := field.Type.(iceberg.MapType)
 				require.True(t, ok)
 				assert.Equal(t, 0, mapType.ValueID())
 			},
@@ -1329,7 +1329,7 @@ func TestAssignFreshSchemaIDsPreservesDefaults(t *testing.T) {
 
 	nested := out.Fields()[2]
 	assert.Equal(t, "nested", nested.Name)
-	nestedStruct, ok := nested.Type.(*iceberg.StructType)
+	nestedStruct, ok := nested.Type.(iceberg.StructType)
 	require.True(t, ok, "nested field must remain a StructType")
 	require.Len(t, nestedStruct.Fields(), 2)
 
@@ -1724,11 +1724,11 @@ func TestHighestFieldID(t *testing.T) {
 		{"nil field type", iceberg.NewSchema(0,
 			field(1, nil), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"nil struct pointer", iceberg.NewSchema(0,
-			field(1, (*iceberg.StructType)(nil)), field(50, iceberg.PrimitiveTypes.String)), 50},
+			field(1, iceberg.StructType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"nil list pointer", iceberg.NewSchema(0,
-			field(1, (*iceberg.ListType)(nil)), field(50, iceberg.PrimitiveTypes.String)), 50},
+			field(1, iceberg.ListType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"nil map pointer", iceberg.NewSchema(0,
-			field(1, (*iceberg.MapType)(nil)), field(50, iceberg.PrimitiveTypes.String)), 50},
+			field(1, iceberg.MapType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"unsupported field type", iceberg.NewSchema(0,
 			field(1, highestFieldIDUnsupportedType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"variant field type", iceberg.NewSchema(0,
@@ -1984,8 +1984,8 @@ func TestSanitizeColumnNamesScopesCollisionChecksToStruct(t *testing.T) {
 
 	sanitized, err := iceberg.SanitizeColumnNames(schema)
 	require.NoError(t, err)
-	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(0).Type.(*iceberg.StructType).Field(0).Name)
-	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(1).Type.(*iceberg.StructType).Field(0).Name)
+	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(0).Type.(iceberg.StructType).Field(0).Name)
+	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(1).Type.(iceberg.StructType).Field(0).Name)
 }
 
 func TestSanitizeColumnNamesRejectsNestedCollision(t *testing.T) {
@@ -2410,5 +2410,88 @@ func TestSchemaMarshalJSONConcurrentLazyLookups(t *testing.T) {
 			]
 		}`, string(data))
 		assert.Nil(t, schema.IdentifierFieldIDs())
+	}
+}
+
+type structKeeper struct {
+	iceberg.SchemaVisitor[int]
+	kept iceberg.StructType
+}
+
+func (k *structKeeper) Schema(*iceberg.Schema, int) int { return 0 }
+func (k *structKeeper) Struct(st iceberg.StructType, _ []int) int {
+	k.kept = st
+
+	return 0
+}
+func (k *structKeeper) Field(iceberg.NestedField, int) int  { return 0 }
+func (k *structKeeper) Primitive(iceberg.PrimitiveType) int { return 0 }
+
+type preOrderStructKeeper struct {
+	iceberg.PreOrderSchemaVisitor[int]
+	kept iceberg.StructType
+}
+
+func (k *preOrderStructKeeper) Schema(_ *iceberg.Schema, st func() int) int { return st() }
+func (k *preOrderStructKeeper) Struct(st iceberg.StructType, _ []func() int) int {
+	k.kept = st
+
+	return 0
+}
+
+type partnerStructKeeper struct {
+	iceberg.SchemaWithPartnerVisitor[int, int]
+	kept iceberg.StructType
+}
+
+func (k *partnerStructKeeper) Schema(*iceberg.Schema, int, int) int { return 0 }
+func (k *partnerStructKeeper) Struct(st iceberg.StructType, _ int, _ []int) int {
+	k.kept = st
+
+	return 0
+}
+func (k *partnerStructKeeper) Field(iceberg.NestedField, int, int) int  { return 0 }
+func (k *partnerStructKeeper) Primitive(iceberg.PrimitiveType, int) int { return 0 }
+
+type zeroPartner struct{ iceberg.PartnerAccessor[int] }
+
+func (zeroPartner) SchemaPartner(int) int             { return 0 }
+func (zeroPartner) FieldPartner(int, int, string) int { return 0 }
+
+// A struct type is immutable, so one that a visitor keeps must not change when
+// the visited schema is decoded into again.
+func TestVisitedStructOutlivesSchemaDecode(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		visit func(*iceberg.Schema) (iceberg.StructType, error)
+	}{
+		{"Visit", func(sc *iceberg.Schema) (iceberg.StructType, error) {
+			k := &structKeeper{}
+			_, err := iceberg.Visit(sc, k)
+
+			return k.kept, err
+		}},
+		{"PreOrderVisit", func(sc *iceberg.Schema) (iceberg.StructType, error) {
+			k := &preOrderStructKeeper{}
+			_, err := iceberg.PreOrderVisit(sc, k)
+
+			return k.kept, err
+		}},
+		{"VisitSchemaWithPartner", func(sc *iceberg.Schema) (iceberg.StructType, error) {
+			k := &partnerStructKeeper{}
+			_, err := iceberg.VisitSchemaWithPartner(sc, 0, k, zeroPartner{})
+
+			return k.kept, err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "before", Type: iceberg.PrimitiveTypes.String})
+			kept, err := tt.visit(sc)
+			require.NoError(t, err)
+
+			require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[{"id":2,"name":"after","type":"int","required":false}]}`), sc))
+			require.Equal(t, "after", sc.Field(0).Name)
+			require.Equal(t, "before", kept.Field(0).Name)
+		})
 	}
 }

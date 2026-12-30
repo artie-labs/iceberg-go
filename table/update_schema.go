@@ -401,8 +401,11 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 
 	fullName := strings.Join(path, ".")
 
+	// Store a type given as a pointer, such as *StructType, as the value it points to.
+	fieldType = iceberg.NewStructType(iceberg.NestedField{Type: fieldType}).Field(0).Type
+
 	switch t := fieldType.(type) {
-	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType, iceberg.VariantType:
+	case iceberg.ListType, iceberg.MapType, iceberg.StructType, iceberg.VariantType:
 		if defaultValue != nil {
 			return fmt.Errorf("default values are not supported for %s", t.String())
 		}
@@ -429,15 +432,15 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 		}
 
 		switch parentType := parentField.Type.(type) {
-		case *iceberg.ListType:
+		case iceberg.ListType:
 			f := parentType.ElementField()
 			parentField = f
-		case *iceberg.MapType:
+		case iceberg.MapType:
 			f := parentType.ValueField()
 			parentField = f
 		}
 
-		if _, ok := parentField.Type.(*iceberg.StructType); !ok {
+		if _, ok := parentField.Type.(iceberg.StructType); !ok {
 			return fmt.Errorf("cannot add field to non-struct type: %s", parentFullPath)
 		}
 
@@ -889,19 +892,19 @@ func (u *UpdateSchema) unionField(path []string, newField iceberg.NestedField) e
 	}
 
 	switch t := newField.Type.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		for _, child := range t.Fields() {
 			if err := u.unionField(childPath(path, child.Name), child); err != nil {
 				return err
 			}
 		}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		if err := u.unionField(childPath(path, "element"), t.ElementField()); err != nil {
 			return err
 		}
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		// Map keys are immutable; reject any key change up front
-		existingMap, ok := existing.Type.(*iceberg.MapType)
+		existingMap, ok := existing.Type.(iceberg.MapType)
 		if !ok {
 			return fmt.Errorf("cannot change field to map: %s", strings.Join(path, "."))
 		}
@@ -939,13 +942,13 @@ func (u *UpdateSchema) unionAddColumn(path []string, newField iceberg.NestedFiel
 		}
 
 		switch parentType := parentField.Type.(type) {
-		case *iceberg.ListType:
+		case iceberg.ListType:
 			parentField = parentType.ElementField()
-		case *iceberg.MapType:
+		case iceberg.MapType:
 			parentField = parentType.ValueField()
 		}
 
-		if _, ok := parentField.Type.(*iceberg.StructType); !ok {
+		if _, ok := parentField.Type.(iceberg.StructType); !ok {
 			return fmt.Errorf("cannot add field to non-struct type: %s", parentFullPath)
 		}
 
@@ -1054,15 +1057,15 @@ func (u *UpdateSchema) setWriteDefault(existing iceberg.NestedField, fieldType i
 
 func validateNestedDefaults(t iceberg.Type) error {
 	switch typ := t.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		for _, f := range typ.Fields() {
 			if err := validateFieldDefaults(f); err != nil {
 				return err
 			}
 		}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		return validateFieldDefaults(typ.ElementField())
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		if err := validateFieldDefaults(typ.KeyField()); err != nil {
 			return err
 		}
@@ -1075,7 +1078,7 @@ func validateNestedDefaults(t iceberg.Type) error {
 
 func validateFieldDefaults(f iceberg.NestedField) error {
 	switch f.Type.(type) {
-	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType, iceberg.VariantType:
+	case iceberg.StructType, iceberg.ListType, iceberg.MapType, iceberg.VariantType:
 		if err := validateComplexDefault(f); err != nil {
 			return err
 		}
@@ -1188,16 +1191,16 @@ func isIgnorableTypeUpdate(existingType, newType iceberg.Type) bool {
 	}
 
 	switch existingType.(type) {
-	case *iceberg.StructType:
-		_, ok := newType.(*iceberg.StructType)
+	case iceberg.StructType:
+		_, ok := newType.(iceberg.StructType)
 
 		return ok
-	case *iceberg.ListType:
-		_, ok := newType.(*iceberg.ListType)
+	case iceberg.ListType:
+		_, ok := newType.(iceberg.ListType)
 
 		return ok
-	case *iceberg.MapType:
-		_, ok := newType.(*iceberg.MapType)
+	case iceberg.MapType:
+		_, ok := newType.(iceberg.MapType)
 
 		return ok
 	}
@@ -1386,7 +1389,7 @@ func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
 	}
 
 	identifierFieldIDs := make([]int, 0)
-	newSchema := iceberg.NewSchema(0, st.(*iceberg.StructType).Fields()...)
+	newSchema := iceberg.NewSchema(0, st.(iceberg.StructType).Fields()...)
 	for name := range u.identifierFieldNames {
 		// As in Java, check the identifier fields against the original schema
 		// first, so deleting one (or a struct that contains one) is reported as
@@ -1427,7 +1430,7 @@ func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
 		}).ID
 	}
 
-	return iceberg.NewSchemaWithIdentifiers(nextSchemaID, identifierFieldIDs, st.(*iceberg.StructType).Fields()...), nil
+	return iceberg.NewSchemaWithIdentifiers(nextSchemaID, identifierFieldIDs, st.(iceberg.StructType).Fields()...), nil
 }
 
 func (u *UpdateSchema) Commit() error {
@@ -1458,7 +1461,7 @@ func (a *applyChanges) Schema(schema *iceberg.Schema, structResult iceberg.Type)
 	moves := a.moves[TableRootID]
 
 	if len(added) > 0 || len(moves) > 0 {
-		if newFields := addAndMoveFields(structResult.(*iceberg.StructType).Fields(), added, moves); newFields != nil {
+		if newFields := addAndMoveFields(structResult.(iceberg.StructType).Fields(), added, moves); newFields != nil {
 			return iceberg.NewStructType(newFields...)
 		}
 	}
@@ -1514,7 +1517,7 @@ func (a *applyChanges) Struct(structType iceberg.StructType, fieldResults []iceb
 		return iceberg.NewStructType(newFields...)
 	}
 
-	return &structType
+	return structType
 }
 
 func (a *applyChanges) Field(field iceberg.NestedField, fieldResult iceberg.Type) iceberg.Type {
@@ -1526,7 +1529,7 @@ func (a *applyChanges) Field(field iceberg.NestedField, fieldResult iceberg.Type
 		return update.Type
 	}
 
-	st, ok := fieldResult.(*iceberg.StructType)
+	st, ok := fieldResult.(iceberg.StructType)
 	if !ok {
 		return fieldResult
 	}

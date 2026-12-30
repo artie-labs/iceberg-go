@@ -33,7 +33,6 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/config"
-	iceberginternal "github.com/artie-labs/iceberg-go/internal"
 	"github.com/artie-labs/iceberg-go/internal/uuid"
 	iceio "github.com/artie-labs/iceberg-go/io"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
@@ -228,7 +227,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		if err != nil {
 			return nil, err
 		}
-		if allTopLevelSortSources(*sortOrder, f.fileSchema.FieldsRef(iceberginternal.SchemaRef{})) {
+		if allTopLevelSortSources(*sortOrder, f.fileSchema.Fields()) {
 			f.sortKeys, err = resolveSortKeys(*sortOrder, f.fileSchema)
 		} else {
 			f.nestedSortKeys, err = newNestedSortKeys(*sortOrder, f.fileSchema, f.arrowSchema)

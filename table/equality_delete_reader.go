@@ -150,7 +150,7 @@ func indexArrowFields(schema *iceberg.Schema) arrowFieldRefsByID {
 			path := append(append([]int(nil), parentPath...), i)
 			refs[field.ID] = append(refs[field.ID], arrowFieldRef{path: path})
 
-			if nested, ok := field.Type.(*iceberg.StructType); ok {
+			if nested, ok := field.Type.(iceberg.StructType); ok {
 				visit(nested.Fields(), path)
 			}
 		}
@@ -167,25 +167,25 @@ type requestedArrowFieldResolver struct {
 	pathBuf   [8]int
 }
 
-func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
-	for i, field := range fields {
-		parentLen := len(r.path)
-		r.path = append(r.path, i)
+func (r *requestedArrowFieldResolver) visit(i int, field iceberg.NestedField) {
+	parentLen := len(r.path)
+	r.path = append(r.path, i)
 
-		if _, ok := r.requested[field.ID]; ok {
-			r.refs[field.ID] = append(r.refs[field.ID], arrowFieldRef{path: slices.Clone(r.path)})
-		}
-
-		if nested, ok := field.Type.(*iceberg.StructType); ok {
-			r.visit(nested.Fields())
-		}
-
-		r.path = r.path[:parentLen]
+	if _, ok := r.requested[field.ID]; ok {
+		r.refs[field.ID] = append(r.refs[field.ID], arrowFieldRef{path: slices.Clone(r.path)})
 	}
+
+	if nested, ok := field.Type.(iceberg.StructType); ok {
+		for j := range nested.NumFields() {
+			r.visit(j, nested.Field(j))
+		}
+	}
+
+	r.path = r.path[:parentLen]
 }
 
 // resolveArrowFieldsByID resolves paths only for the requested field IDs.
-// It walks the schema using borrowed fields and keeps one reusable path stack,
+// It walks the schema without copying field lists and keeps one reusable path stack,
 // copying a path only when it matches an equality field.
 func resolveArrowFieldsByID(schema *iceberg.Schema, fieldIDs []int) arrowFieldRefsByID {
 	refs := make(arrowFieldRefsByID, len(fieldIDs))
@@ -203,7 +203,9 @@ func resolveArrowFieldsByID(schema *iceberg.Schema, fieldIDs []int) arrowFieldRe
 		refs:      refs,
 	}
 	resolver.path = resolver.pathBuf[:0]
-	resolver.visit(schema.FieldsRef(iceinternal.SchemaRef{}))
+	for i := range schema.NumFields() {
+		resolver.visit(i, schema.Field(i))
+	}
 
 	return refs
 }
@@ -614,8 +616,8 @@ func mergeEqualityProjectionFields(
 				continue
 			}
 
-			existingStruct, existingIsStruct := fields[i].Type.(*iceberg.StructType)
-			projectedStruct, projectedIsStruct := projectedField.Type.(*iceberg.StructType)
+			existingStruct, existingIsStruct := fields[i].Type.(iceberg.StructType)
+			projectedStruct, projectedIsStruct := projectedField.Type.(iceberg.StructType)
 			if existingIsStruct && projectedIsStruct {
 				fields[i].Type = iceberg.NewStructType(mergeEqualityProjectionFields(existingStruct.Fields(), projectedStruct.Fields())...)
 			}
