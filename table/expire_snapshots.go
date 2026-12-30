@@ -36,8 +36,8 @@ import (
 // output. Any file still referenced by any retained snapshot across all
 // branches, tags, and surviving unreferenced snapshots is strictly excluded.
 //
-// When [WithMetadataOnly] is used on [Transaction.ExpireSnapshots], no physical
-// file removals are issued for any of these paths (including pruned metadata files when
+// When [WithMetadataOnly] is used on [Transaction.ExpireSnapshots], no
+// physical file removals are issued for any of these paths (including pruned metadata files when
 // write.metadata.delete-after-commit.enabled is true). Callers can pass these
 // candidates to an external or reference-aware garbage collector.
 type DeletionCandidates struct {
@@ -216,7 +216,7 @@ func postCommitRemoveSnapshots(
 	// inspect (e.g. replay turned expiration into a no-op).
 	if !wantCleanup && (len(candidateRemovals) == 0 || postTable == nil) {
 		candidates := DeletionCandidates{
-			MetadataFiles: dedupeAndSortStrings(prunedMetadata),
+			MetadataFiles: mergeUniqueSortedStrings(prunedMetadata),
 		}
 		for _, consumer := range consumers {
 			consumer(candidates.clone())
@@ -272,7 +272,7 @@ func collectDeletionCandidatesWithIO(
 ) (DeletionCandidates, error) {
 	var out DeletionCandidates
 	if len(prunedMetadata) > 0 {
-		out.MetadataFiles = dedupeAndSortStrings(prunedMetadata)
+		out.MetadataFiles = mergeUniqueSortedStrings(prunedMetadata)
 	}
 	if postTable == nil || len(removals) == 0 {
 		return out, nil
@@ -306,7 +306,8 @@ func collectDeletionCandidatesWithIO(
 	orphaned := make(map[string]iceberg.ManifestFile)
 	var mu sync.Mutex
 	err := runBounded(ctx, expireFilesConcurrency, len(retainedSnapshots)+len(expired), func(ctx context.Context, i int) error {
-		snap, manifests := (*Snapshot)(nil), retained
+		var snap *Snapshot
+		manifests := retained
 		if i < len(retainedSnapshots) {
 			snap = &retainedSnapshots[i]
 		} else {
@@ -429,12 +430,12 @@ func collectDeletionCandidatesWithIO(
 		delete(deleteFileSet, psf.StatisticsPath)
 	}
 
-	out.ExpiredSnapshotIDs = sortedInt64Keys(expiredIDSet)
-	out.DataFiles = sortedStringKeys(dataFileSet)
-	out.DeleteFiles = sortedStringKeys(deleteFileSet)
+	out.ExpiredSnapshotIDs = slices.Sorted(maps.Keys(expiredIDSet))
+	out.DataFiles = slices.Sorted(maps.Keys(dataFileSet))
+	out.DeleteFiles = slices.Sorted(maps.Keys(deleteFileSet))
 	out.ManifestFiles = slices.Sorted(maps.Keys(orphaned))
-	out.ManifestListFiles = sortedStringKeys(manifestListSet)
-	out.StatisticsFiles = sortedStringKeys(statisticsSet)
+	out.ManifestListFiles = slices.Sorted(maps.Keys(manifestListSet))
+	out.StatisticsFiles = slices.Sorted(maps.Keys(statisticsSet))
 
 	return out, nil
 }
@@ -522,26 +523,6 @@ func prunedMetadataFiles(baseMeta, newMeta Metadata, newLoc string) []string {
 	slices.Sort(pruned)
 
 	return pruned
-}
-
-func sortedInt64Keys(m map[int64]struct{}) []int64 {
-	if len(m) == 0 {
-		return nil
-	}
-
-	return slices.Sorted(maps.Keys(m))
-}
-
-func sortedStringKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-
-	return slices.Sorted(maps.Keys(m))
-}
-
-func dedupeAndSortStrings(in []string) []string {
-	return mergeUniqueSortedStrings(in)
 }
 
 func mergeUniqueSortedStrings(groups ...[]string) []string {

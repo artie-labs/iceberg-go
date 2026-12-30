@@ -674,6 +674,7 @@ func NewMetadataPreservingIDs(
 	if err != nil {
 		return nil, err
 	}
+	builder.preserving = true
 	if err := builder.SetUUID(tableUUID); err != nil {
 		return nil, err
 	}

@@ -20,11 +20,14 @@ package table_test
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/parquet"
 
 	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,6 +81,34 @@ func TestStageRewrittenDataFilesByPathProducesReplaceSnapshot(t *testing.T) {
 	dataPaths, _ := liveFilesOnRef(t, tbl, table.MainBranch)
 	assert.Equal(t, []string{replacementPath}, dataPaths)
 	assert.NotEqual(t, before.SnapshotID, snapshot.SnapshotID)
+}
+
+func TestPathRewriteRetryLoadsFullSnapshotHistory(t *testing.T) {
+	tbl, cat := newConcurrentRewriteTestTable(t)
+	sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+	oldPath := tbl.Location() + "/data/original.parquet"
+	replacementPath := tbl.Location() + "/data/replacement.parquet"
+	rows := `[{"id":1,"data":"first"},{"id":2,"data":"second"}]`
+	writeParquetFile(t, oldPath, sc, rows)
+	writeParquetFile(t, replacementPath, sc, rows)
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{oldPath}, nil, false))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+	limited, err := catalog.LoadTable(t.Context(), tbl.Identifier())
+	require.NoError(t, err)
+	tx = limited.NewTransaction()
+	require.NoError(t, tx.StageRewrittenDataFilesByPath(t.Context(), []string{oldPath}, []string{replacementPath}, nil))
+	appendRows(t, tbl, `[{"id":3}]`)
+
+	committed, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, catalog.fullLoads)
+	assert.ElementsMatch(t, []int64{1, 2, 3}, scanIDs(t, committed))
 }
 
 func TestStageRewrittenDataFilesByPathAllowsNewColumnMetrics(t *testing.T) {
@@ -761,4 +792,87 @@ func TestStageRewrittenDataFilesByPathRejectsHistoricalPartitionedSource(t *test
 	result, err := tx.Commit(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, before.SnapshotID, result.CurrentSnapshot().SnapshotID)
+}
+
+// manifestListHookFS runs hook once, when the first manifest list is created.
+type manifestListHookFS struct {
+	iceio.LocalFS
+	hook    func()
+	created []string
+}
+
+func (f *manifestListHookFS) Create(ctx context.Context, name string) (iceio.FileWriter, error) {
+	hook := f.hook
+	if hook != nil {
+		f.created = append(f.created, name)
+	}
+	if hook != nil && strings.HasPrefix(filepath.Base(name), "snap-") {
+		f.hook = nil
+		hook()
+	}
+
+	return f.LocalFS.Create(ctx, name)
+}
+
+// Another operation on the same transaction can stage while a by-path rewrite
+// writes its manifests. The rewrite must then fail and remove what it wrote.
+func TestByPathRewritesRejectSameTransactionChanges(t *testing.T) {
+	ctx := t.Context()
+	rewrites := map[string]func(*table.Transaction, string, string) error{
+		"StageRewrittenDataFilesByPath": func(txn *table.Transaction, oldPath, newPath string) error {
+			return txn.StageRewrittenDataFilesByPath(ctx, []string{oldPath}, []string{newPath}, nil)
+		},
+		"ReplaceDataFilesByPath": func(txn *table.Transaction, oldPath, newPath string) error {
+			return txn.ReplaceDataFilesByPath(ctx, []string{oldPath}, []string{newPath}, nil)
+		},
+	}
+	for name, rewrite := range rewrites {
+		for _, version := range []int{1, 2} {
+			for _, change := range []string{"none", "append", "rollback", "schema"} {
+				t.Run(fmt.Sprintf("%s/v%d/%s", name, version, change), func(t *testing.T) {
+					tbl, oldPath, newPath := newPathRewriteFixtureVersion(t, version)
+					firstID := tbl.CurrentSnapshot().SnapshotID
+					tbl = appendRows(t, tbl, `[{"id":3}]`)
+					cat := &concurrentTestCatalog{metadata: tbl.Metadata(), location: tbl.MetadataLocation(), fsF: tbl.FS}
+					fs := &manifestListHookFS{}
+					txn := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(),
+						func(context.Context) (iceio.IO, error) { return fs, nil }, cat).NewTransaction()
+
+					wantIDs, wantErr := []int64{1, 2, 3}, "transaction head changed"
+					fs.hook = func() {
+						switch change {
+						case "append":
+							wantIDs = append(wantIDs, 4)
+							reader := rowsReader(t, tbl, `[{"id":4}]`)
+							defer reader.Release()
+							require.NoError(t, txn.Append(ctx, reader, nil))
+						case "rollback":
+							wantIDs = []int64{1, 2}
+							require.NoError(t, txn.RollbackToSnapshot(firstID))
+						case "schema":
+							wantErr = "transaction metadata changed"
+							require.NoError(t, txn.UpdateSchema(true, false).AddColumn([]string{"added"},
+								iceberg.PrimitiveTypes.String, "", false, nil).Commit())
+						}
+					}
+
+					err := rewrite(txn, oldPath, newPath)
+					if change == "none" {
+						require.NoError(t, err)
+					} else {
+						require.ErrorIs(t, err, table.ErrCommitFailed)
+						require.ErrorContains(t, err, wantErr)
+						require.NotEmpty(t, fs.created)
+						for _, path := range fs.created {
+							require.NoFileExists(t, path)
+						}
+					}
+
+					committed, err := txn.Commit(ctx)
+					require.NoError(t, err)
+					require.ElementsMatch(t, wantIDs, scanIDs(t, committed))
+				})
+			}
+		}
+	}
 }

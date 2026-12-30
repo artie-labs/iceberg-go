@@ -51,10 +51,11 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 	filesToDelete, filesToAdd []string,
 	snapshotProps iceberg.Properties,
 ) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -98,12 +99,12 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 		toAdd[path] = struct{}{}
 	}
 
-	snapshot := t.planningSnapshot(meta)
+	snapshot := planning.planningSnapshot(meta)
 	if snapshot == nil {
 		return fmt.Errorf("%w: cannot rewrite files in a table without an existing snapshot", ErrInvalidOperation)
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -131,7 +132,7 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 
 	// Plan the target snapshot to discover delete files that apply to each
 	// source file. Parquet splitting can yield several tasks per data file.
-	scan, err := t.Scan(WithSnapshotID(snapshot.SnapshotID))
+	scan, err := planning.Scan(WithSnapshotID(snapshot.SnapshotID))
 	if err != nil {
 		return err
 	}
@@ -250,12 +251,9 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 	})
 
 	rewrite.skipReplacementPathTracking = true
-	if err := rewrite.Commit(ctx); err != nil {
-		return err
-	}
-	t.addValidator(validator)
+	planning.addValidator(validator)
 
-	return nil
+	return rewrite.commit(ctx, withRewritePlan(&rewritePlan{base: base, planning: planning}))
 }
 
 // completePathRewriteMetricTotals sums only columns reported by every file.

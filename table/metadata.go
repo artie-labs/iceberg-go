@@ -456,6 +456,10 @@ type MetadataBuilder struct {
 	lastAddedSchemaID    *int
 	lastAddedPartitionID *int
 	lastAddedSortOrderID *int
+
+	// preserving marks a build that recreates existing metadata, which may
+	// have been written before partition names were checked.
+	preserving bool
 }
 
 func NewMetadataBuilder(formatVersion int) (*MetadataBuilder, error) {
@@ -653,6 +657,7 @@ func (b *MetadataBuilder) clone() *MetadataBuilder {
 		lastAddedSchemaID:          clonePtr(b.lastAddedSchemaID),
 		lastAddedPartitionID:       clonePtr(b.lastAddedPartitionID),
 		lastAddedSortOrderID:       clonePtr(b.lastAddedSortOrderID),
+		preserving:                 b.preserving,
 	}
 	if b.schemaIndex != nil {
 		cloned.schemaIndex = &schemaIndexData{
@@ -2274,12 +2279,22 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 		return nil, err
 	}
 
+	schemaChanged := b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID
+
 	// Builds that keep the base's current schema and default spec are not
 	// checked. Tables written before this check may already fail it, and they
 	// must stay writable so that their default spec can be fixed.
-	if b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID ||
-		b.base.DefaultPartitionSpec() != b.defaultSpecID {
+	if schemaChanged || b.base.DefaultPartitionSpec() != b.defaultSpecID {
 		if err := common.checkDefaultSpecSources(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Java checks partition names against the schema when the current schema
+	// changes. Builds that keep the base's current schema are not checked, so
+	// that tables written before this check stay writable.
+	if schemaChanged && !b.preserving {
+		if err := b.checkPartitionNames(); err != nil {
 			return nil, err
 		}
 	}
@@ -2977,6 +2992,15 @@ func partitionStatisticsFileEqual(left, right PartitionStatisticsFile) bool {
 		left.FileSizeInBytes == right.FileSizeInBytes
 }
 
+func (c *commonMetadata) snapshotsEqual(other *commonMetadata) bool {
+	if c.snapshotOverlay == nil && other.snapshotOverlay == nil &&
+		c.deferredSnapshots != nil && c.deferredSnapshots.rawEqual(other.deferredSnapshots) {
+		return true
+	}
+
+	return iceinternal.SliceEqualHelper(c.allSnapshots(), other.allSnapshots())
+}
+
 func (c *commonMetadata) Equals(other *commonMetadata) bool {
 	if other == nil {
 		return false
@@ -2986,43 +3010,38 @@ func (c *commonMetadata) Equals(other *commonMetadata) bool {
 		return true
 	}
 
-	switch {
-	case c.LastPartitionID == nil && other.LastPartitionID != nil:
-		fallthrough
-	case c.LastPartitionID != nil && other.LastPartitionID == nil:
-		fallthrough
-	case c.CurrentSnapshotID == nil && other.CurrentSnapshotID != nil:
-		fallthrough
-	case c.CurrentSnapshotID != nil && other.CurrentSnapshotID == nil:
+	if c.FormatVersion != other.FormatVersion ||
+		c.UUID != other.UUID ||
+		c.Loc != other.Loc ||
+		c.LastUpdatedMS != other.LastUpdatedMS ||
+		c.LastColumnId != other.LastColumnId ||
+		c.CurrentSchemaID != other.CurrentSchemaID ||
+		c.DefaultSpecID != other.DefaultSpecID ||
+		c.DefaultSortOrderID != other.DefaultSortOrderID {
 		return false
 	}
 
-	switch {
-	case !iceinternal.SliceEqualHelper(c.SchemaList, other.SchemaList):
-		fallthrough
-	case !iceinternal.SliceEqualHelper(c.allSnapshots(), other.allSnapshots()):
-		fallthrough
-	case !iceinternal.SliceEqualHelper(c.Specs, other.Specs):
-		fallthrough
-	case !slices.EqualFunc(c.StatisticsList, other.StatisticsList, statisticsFileEqual):
-		fallthrough
-	case !slices.EqualFunc(c.PartitionStatsList, other.PartitionStatsList, partitionStatisticsFileEqual):
-		fallthrough
-	case !maps.Equal(c.Props, other.Props):
-		fallthrough
-	case !maps.EqualFunc(c.SnapshotRefs, other.SnapshotRefs, func(sr1, sr2 SnapshotRef) bool { return sr1.Equals(sr2) }):
+	if (c.LastPartitionID == nil) != (other.LastPartitionID == nil) ||
+		(c.LastPartitionID != nil && *c.LastPartitionID != *other.LastPartitionID) {
 		return false
 	}
 
-	return c.FormatVersion == other.FormatVersion && c.UUID == other.UUID &&
-		((c.LastPartitionID == other.LastPartitionID) || (*c.LastPartitionID == *other.LastPartitionID)) &&
-		((c.CurrentSnapshotID == other.CurrentSnapshotID) || (*c.CurrentSnapshotID == *other.CurrentSnapshotID)) &&
-		c.Loc == other.Loc && c.LastUpdatedMS == other.LastUpdatedMS &&
-		c.LastColumnId == other.LastColumnId && c.CurrentSchemaID == other.CurrentSchemaID &&
-		c.DefaultSpecID == other.DefaultSpecID && c.DefaultSortOrderID == other.DefaultSortOrderID &&
-		slices.Equal(c.SnapshotLog, other.SnapshotLog) && slices.Equal(c.MetadataLog, other.MetadataLog) &&
+	if (c.CurrentSnapshotID == nil) != (other.CurrentSnapshotID == nil) ||
+		(c.CurrentSnapshotID != nil && *c.CurrentSnapshotID != *other.CurrentSnapshotID) {
+		return false
+	}
+
+	return iceinternal.SliceEqualHelper(c.SchemaList, other.SchemaList) &&
+		iceinternal.SliceEqualHelper(c.Specs, other.Specs) &&
+		slices.EqualFunc(c.StatisticsList, other.StatisticsList, statisticsFileEqual) &&
+		slices.EqualFunc(c.PartitionStatsList, other.PartitionStatsList, partitionStatisticsFileEqual) &&
+		maps.Equal(c.Props, other.Props) &&
+		maps.EqualFunc(c.SnapshotRefs, other.SnapshotRefs, func(sr1, sr2 SnapshotRef) bool { return sr1.Equals(sr2) }) &&
+		slices.Equal(c.SnapshotLog, other.SnapshotLog) &&
+		slices.Equal(c.MetadataLog, other.MetadataLog) &&
 		iceinternal.SliceEqualHelper(c.SortOrderList, other.SortOrderList) &&
-		iceinternal.SliceEqualHelper(c.EncryptionKeyList, other.EncryptionKeyList)
+		iceinternal.SliceEqualHelper(c.EncryptionKeyList, other.EncryptionKeyList) &&
+		c.snapshotsEqual(other)
 }
 
 func (c *commonMetadata) TableUUID() uuid.UUID       { return c.UUID }
@@ -3540,6 +3559,36 @@ func (c *commonMetadata) checkDefaultSpecSources() error {
 	return nil
 }
 
+// checkPartitionNames returns an error when a field of any partition spec has
+// the name of a schema column that is not its source column, as Java does when
+// it binds each spec to a new current schema. A field whose source column was
+// dropped is not checked, because older specs may still use dropped columns.
+func (b *MetadataBuilder) checkPartitionNames() error {
+	schema := b.CurrentSchema()
+	for _, spec := range b.specs {
+		for _, field := range spec.Fields() {
+			column, ok := schema.FindFieldByName(field.Name)
+			if !ok || slices.Contains(field.SourceIDs, column.ID) {
+				continue
+			}
+
+			sourceMissing := slices.ContainsFunc(field.SourceIDs, func(id int) bool {
+				_, ok := schema.FindFieldByID(id)
+
+				return !ok
+			})
+			if sourceMissing {
+				continue
+			}
+
+			return fmt.Errorf("%w: partition spec %d is not compatible with current schema: partition field %s has the same name as schema column %d",
+				ErrInvalidMetadata, spec.ID(), &field, column.ID)
+		}
+	}
+
+	return nil
+}
+
 func (c *commonMetadata) checkSortOrders() error {
 	if c.DefaultSortOrderID == UnsortedSortOrderID {
 		return nil
@@ -3753,7 +3802,13 @@ func (m *metadataV1) Equals(other Metadata) bool {
 		return true
 	}
 
-	return m.Schema.Equals(rhs.Schema) && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
+	if m == nil || rhs == nil {
+		return false
+	}
+
+	schemaEqual := m.Schema == rhs.Schema || (m.Schema != nil && m.Schema.Equals(rhs.Schema))
+
+	return schemaEqual && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
 		return a.Equals(b)
 	}) && m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -3900,6 +3955,10 @@ func (m *metadataV2) Equals(other Metadata) bool {
 		return true
 	}
 
+	if m == nil || rhs == nil {
+		return false
+	}
+
 	return m.LastSeqNum == rhs.LastSeqNum &&
 		m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -4015,6 +4074,10 @@ func (m *metadataV3) Equals(other Metadata) bool {
 
 	if m == rhs {
 		return true
+	}
+
+	if m == nil || rhs == nil {
+		return false
 	}
 
 	return m.LastSeqNum == rhs.LastSeqNum &&

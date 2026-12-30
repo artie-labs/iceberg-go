@@ -119,7 +119,7 @@ func TestMaskSelectsAll(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mask := array.NewSlice(arr, tt.offset, tt.offset+tt.size)
 			defer mask.Release()
-			assert.Equal(t, tt.want, maskSelectsAll(compute.NewDatum(mask), tt.size))
+			assert.Equal(t, tt.want, allPassRecordMask(compute.NewDatum(mask), tt.size))
 		})
 	}
 }

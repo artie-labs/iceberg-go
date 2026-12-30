@@ -57,6 +57,14 @@ const (
 	positionalDeleteCancellationCheckInterval = 16 * 1024
 )
 
+// rowLineageEnabledOption reports whether ScanOptionRowLineageEnabled leaves
+// row lineage on. A missing or unparseable value counts as enabled.
+func rowLineageEnabledOption(options iceberg.Properties) bool {
+	enabled, err := strconv.ParseBool(options.Get(ScanOptionRowLineageEnabled, "true"))
+
+	return err != nil || enabled
+}
+
 var PositionalDeleteArrowSchema, _ = SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, true, false)
 
 type (
@@ -1455,7 +1463,7 @@ func filterRecords(ctx context.Context, recordFilter expr.Expression) recProcess
 		}
 		defer mask.Release()
 
-		if maskSelectsAll(mask, rec.NumRows()) {
+		if allPassRecordMask(mask, rec.NumRows()) {
 			rec.Retain()
 
 			return rec, nil
@@ -1470,15 +1478,24 @@ func filterRecords(ctx context.Context, recordFilter expr.Expression) recProcess
 	}
 }
 
-// maskSelectsAll reports whether mask is a null-free boolean array that
+// allPassRecordMask reports whether mask is a null-free boolean array that
 // selects every row, so the batch can pass through without compute.Filter.
-func maskSelectsAll(mask compute.Datum, numRows int64) bool {
-	m, ok := mask.(*compute.ArrayDatum)
-	if !ok || numRows == 0 || m.Value.DataType().ID() != arrow.BOOL || m.Value.NullN() != 0 || int64(m.Value.Len()) != numRows {
+func allPassRecordMask(mask compute.Datum, rows int64) bool {
+	arrayMask, ok := mask.(*compute.ArrayDatum)
+	if !ok || rows <= 0 || arrayMask.Len() != rows || arrayMask.Type().ID() != arrow.BOOL {
+		return false
+	}
+	data := arrayMask.Value
+	if data.NullN() > 0 {
+		return false
+	}
+	validity, values := data.Buffers()[0], data.Buffers()[1]
+	if values == nil || !bitutil.BitmapAllSet(values.Bytes(), data.Offset(), data.Len()) {
 		return false
 	}
 
-	return int64(bitutil.CountSetBits(m.Value.Buffers()[1].Bytes(), m.Value.Offset(), m.Value.Len())) == numRows
+	// Arrow slices can report an unknown null count even when every row is valid.
+	return data.NullN() == 0 || validity == nil || bitutil.BitmapAllSet(validity.Bytes(), data.Offset(), data.Len())
 }
 
 // matchedBatches lets the record filter pass through read batches that lie
@@ -1664,6 +1681,10 @@ type arrowScanInvariants struct {
 	projectedIDs      set[int]
 	nameMapping       iceberg.NameMapping
 	outputArrowSchema *arrow.Schema
+	// projectedStructIDs are the IDs of every projected struct, at any depth.
+	projectedStructIDs []int
+	// metadataColumns are the IDs of the projected metadata columns.
+	metadataColumns set[int]
 }
 
 func (inv *arrowScanInvariants) arrowToIcebergOptions() ArrowToIcebergOptions {
@@ -1759,11 +1780,39 @@ func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowS
 		return nil, err
 	}
 
+	var structIDs []int
+	var metadataColumns set[int]
+	nested := false
+	for _, field := range as.projectedSchema.All() {
+		if _, ok := field.Type.(iceberg.NestedType); ok {
+			nested = true
+		}
+		if iceberg.IsReservedFieldID(field.ID) {
+			if metadataColumns == nil {
+				metadataColumns = set[int]{}
+			}
+			metadataColumns[field.ID] = struct{}{}
+		}
+	}
+	if nested {
+		fields, err := as.projectedSchema.FlatFields()
+		if err != nil {
+			return nil, err
+		}
+		for field := range fields {
+			if _, ok := field.Type.(iceberg.StructType); ok {
+				structIDs = append(structIDs, field.ID)
+			}
+		}
+	}
+
 	return &arrowScanInvariants{
-		tableSchema:     as.metadata.CurrentSchema(),
-		tableProperties: tableProperties,
-		projectedIDs:    projectedIDs,
-		nameMapping:     nameMapping,
+		projectedStructIDs: structIDs,
+		metadataColumns:    metadataColumns,
+		tableSchema:        as.metadata.CurrentSchema(),
+		tableProperties:    tableProperties,
+		projectedIDs:       projectedIDs,
+		nameMapping:        nameMapping,
 	}, nil
 }
 
@@ -1917,29 +1966,82 @@ func (as *arrowScan) emptyBatchSchema() (*arrow.Schema, error) {
 // This path reads every column of the file and skips cached Parquet filter plans,
 // including row-group statistics, bloom-filter, and dictionary pruning. Wide
 // files therefore read more column data and scan more row groups.
-func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvariants) (*iceberg.Schema, []int, error) {
+func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvariants) (*iceberg.Schema, error) {
 	physical, err := rdr.Schema()
 	if err != nil {
-		return nil, nil, err
-	}
-	opts := invariants.arrowToIcebergOptions()
-	schema, err := dataFileSchemaToIceberg(physical, opts)
-	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	// Prune by ID, as every other read does: in a file with only some field IDs, a column without one is absent.
-	ids := set[int]{}
-	for _, field := range schema.Fields() {
-		collectLeafIDs(field.Type, field.ID, ids)
-	}
-	pruned, colIndices, err := rdr.PrunedSchema(ids, invariants.nameMapping)
-	if err != nil {
-		return nil, nil, err
-	}
-	schema, err = dataFileSchemaToIceberg(pruned, opts)
+	return dataFileSchemaToIceberg(physical, invariants.arrowToIcebergOptions())
+}
 
-	return schema, colIndices, err
+// readBatchMatchesFileFields checks field positions, including nested structs
+// and collections. The file schema has already discarded unmapped physical
+// fields; full-file readers may still return those fields in record batches.
+func readBatchMatchesFileFields(actual []arrow.Field, expected []iceberg.NestedField) bool {
+	if len(actual) != len(expected) {
+		return false
+	}
+	for i, field := range expected {
+		if actual[i].Name != field.Name || !readBatchMatchesFileType(actual[i].Type, field.Type) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func readBatchMatchesFileType(actual arrow.DataType, expected iceberg.Type) bool {
+	switch expected := expected.(type) {
+	case iceberg.StructType:
+		st, ok := actual.(*arrow.StructType)
+
+		return ok && readBatchMatchesFileFields(st.Fields(), expected.Fields())
+	case iceberg.ListType:
+		list, ok := actual.(arrow.ListLikeType)
+
+		return ok && readBatchMatchesFileType(list.Elem(), expected.Element())
+	case iceberg.MapType:
+		m, ok := actual.(*arrow.MapType)
+
+		return ok && readBatchMatchesFileType(m.KeyType(), expected.KeyType()) &&
+			readBatchMatchesFileType(m.ItemType(), expected.ValueType())
+	default:
+		// Only positions and nested field names matter here. Primitive type
+		// validation and casting belong to the later requested projection.
+		return true
+	}
+}
+
+// normalizePhysicalReadBatch removes unrecognized physical columns before
+// filters, equality deletes or positional projections index batch columns.
+// Pruned Parquet batches that already match the resolved file schema pass
+// through without copying or rebuilding arrays.
+func normalizePhysicalReadBatch(
+	ctx context.Context, fileSchema *iceberg.Schema, props iceberg.Properties, useLargeTypes bool,
+) recProcessFn {
+	var lastSchema *arrow.Schema
+	var needsProjection bool
+
+	return func(batch arrow.RecordBatch) (arrow.RecordBatch, error) {
+		if batch.Schema() != lastSchema {
+			lastSchema = batch.Schema()
+			// With no resolved file fields, the original batch acts only as a
+			// row-count carrier; no physical field can be accessed by ID.
+			needsProjection = fileSchema.NumFields() > 0 &&
+				!readBatchMatchesFileFields(lastSchema.Fields(), fileSchema.Fields())
+		}
+		if !needsProjection {
+			return batch, nil
+		}
+		defer batch.Release()
+
+		return projectToRequestedSchema(ctx, fileSchema, fileSchema, batch, SchemaOptions{
+			IncludeFieldIDs: true,
+			UseLargeTypes:   useLargeTypes,
+			TableProperties: props,
+		}, nil, nil)
+	}
 }
 
 func (as *arrowScan) prepareToRead(
@@ -2004,8 +2106,11 @@ func (as *arrowScan) prepareToRead(
 		if err != nil {
 			return nil, nil, err
 		}
+		if colIndices == nil {
+			return iceSchema, nil, nil
+		}
 
-		return iceSchema, colIndices, nil
+		return addMissingStructs(rdr, invariants, projectedIDs, iceSchema, colIndices)
 	}
 
 	readPrunedSchema := func() (*iceberg.Schema, []int, error) {
@@ -2081,11 +2186,7 @@ func (as *arrowScan) projectEqualityDeleteFields(
 		}
 
 		if physicalSchema == nil {
-			fileArrowSchema, err := rdr.Schema()
-			if err != nil {
-				return nil, err
-			}
-			physicalSchema, err = dataFileSchemaToIceberg(fileArrowSchema, invariants.arrowToIcebergOptions())
+			physicalSchema, err = fullPhysicalReadSchema(rdr, invariants)
 			if err != nil {
 				return nil, err
 			}
@@ -2106,14 +2207,22 @@ func (as *arrowScan) projectEqualityDeleteFields(
 // that exists in the file, so its validity survives, or one small leaf for
 // the whole file when no requested field exists.
 func carrierProjection(rdr tblutils.FileReader, invariants *arrowScanInvariants, projected *iceberg.Schema) (*iceberg.Schema, []int, error) {
-	fileSchema, err := rdr.Schema()
+	physical, err := fullPhysicalReadSchema(rdr, invariants)
+	if err != nil || physical.NumFields() == 0 {
+		return physical, nil, err
+	}
+	projectedFields, err := projected.FlatFields()
 	if err != nil {
 		return nil, nil, err
 	}
-	opts := invariants.arrowToIcebergOptions()
-	physical, err := dataFileSchemaToIceberg(fileSchema, opts)
-	if err != nil || physical.NumFields() == 0 {
-		return physical, nil, err
+	for field := range projectedFields {
+		if physicalField, found := physical.FindFieldByID(field.ID); found {
+			// A stored struct whose children all lack IDs has no leaf to
+			// select, so read the whole file to keep its validity.
+			if st, ok := physicalField.Type.(iceberg.StructType); ok && st.NumFields() == 0 {
+				return physical, nil, nil
+			}
+		}
 	}
 
 	ids := set[int]{}
@@ -2130,7 +2239,55 @@ func carrierProjection(rdr tblutils.FileReader, invariants *arrowScanInvariants,
 	if err != nil {
 		return nil, nil, err
 	}
-	schema, err := dataFileSchemaToIceberg(pruned, opts)
+	schema, err := dataFileSchemaToIceberg(pruned, invariants.arrowToIcebergOptions())
+
+	return schema, indices, err
+}
+
+// addMissingStructs widens a pruned projection that lost every leaf of a
+// requested struct the file does store. One leaf of the struct is enough to
+// tell a present struct with missing children from a null one.
+func addMissingStructs(
+	rdr tblutils.FileReader, invariants *arrowScanInvariants, projectedIDs set[int], pruned *iceberg.Schema, indices []int,
+) (*iceberg.Schema, []int, error) {
+	var full *iceberg.Schema
+	var ids set[int]
+	for _, id := range invariants.projectedStructIDs {
+		if _, ok := pruned.FindFieldByID(id); ok {
+			continue
+		}
+		if full == nil {
+			var err error
+			if full, err = fullPhysicalReadSchema(rdr, invariants); err != nil {
+				return nil, nil, err
+			}
+		}
+		field, ok := full.FindFieldByID(id)
+		if !ok {
+			continue
+		}
+		physical, ok := field.Type.(iceberg.StructType)
+		if !ok {
+			continue
+		}
+		if physical.NumFields() == 0 {
+			// No child has an ID to select, so read the whole file.
+			return full, nil, nil
+		}
+		if ids == nil {
+			ids = maps.Clone(projectedIDs)
+		}
+		fallbackLeafIDs(physical.Fields(), ids)
+	}
+	if ids == nil {
+		return pruned, indices, nil
+	}
+
+	fileSchema, indices, err := rdr.PrunedSchema(ids, invariants.nameMapping)
+	if err != nil {
+		return nil, nil, err
+	}
+	schema, err := dataFileSchemaToIceberg(fileSchema, invariants.arrowToIcebergOptions())
 
 	return schema, indices, err
 }
@@ -2731,6 +2888,53 @@ func synthesizeRowLineageColumns(
 	meta := schema.Metadata()
 
 	return array.NewRecordBatch(arrow.NewSchema(fields, &meta), newCols, nrows), nil
+}
+
+// nullRowLineageColumns replaces stored row-lineage columns with nulls for a
+// data file whose first_row_id is null. The v3 reader requirements say a reader
+// must produce null for _row_id and _last_updated_sequence_number in that case,
+// and the "read non-null values without modification" rule applies only when
+// first_row_id is set. A column absent from the batch is left to the projector,
+// which fills it with nulls.
+func nullRowLineageColumns(ctx context.Context, batch arrow.RecordBatch, rowID, seq bool) (arrow.RecordBatch, error) {
+	schema := batch.Schema()
+	var newCols []arrow.Array
+	var built []arrow.Array
+	defer func() {
+		for _, a := range built {
+			a.Release()
+		}
+	}()
+
+	for _, col := range []struct {
+		want    bool
+		fieldID int
+	}{
+		{rowID, iceberg.RowIDFieldID},
+		{seq, iceberg.LastUpdatedSequenceNumberFieldID},
+	} {
+		if !col.want {
+			continue
+		}
+		idx := fieldIndexByID(schema, col.fieldID)
+		if idx < 0 || batch.Column(idx).NullN() == batch.Column(idx).Len() {
+			continue
+		}
+		if newCols == nil {
+			newCols = append([]arrow.Array(nil), batch.Columns()...)
+		}
+		arr := array.MakeArrayOfNull(compute.GetAllocator(ctx), schema.Field(idx).Type, int(batch.NumRows()))
+		built = append(built, arr)
+		newCols[idx] = arr
+	}
+
+	if newCols == nil {
+		batch.Retain()
+
+		return batch, nil
+	}
+
+	return array.NewRecordBatch(schema, newCols, batch.NumRows()), nil
 }
 
 func synthesizeRowPositionColumns(
@@ -3462,10 +3666,11 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		return err
 	}
 	if needsLogicalDefaultFilter {
-		iceSchema, colIndices, err = fullPhysicalReadSchema(rdr, invariants)
+		iceSchema, err = fullPhysicalReadSchema(rdr, invariants)
 		if err != nil {
 			return err
 		}
+		colIndices = nil
 	}
 	// A task with its own residual filter cannot share the plans cached by file schema either.
 	filterPlans, err = as.cachedFilterPlansForTask(
@@ -3474,20 +3679,18 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		return err
 	}
 
-	pipeline := make([]recProcessFn, 0, 4)
+	pipeline := make([]recProcessFn, 0, 5)
+	pipeline = append(pipeline, normalizePhysicalReadBatch(ctx, iceSchema, invariants.tableProperties, as.useLargeTypes))
 
 	// Synthesize lineage before any row-dropping step so deletes/filters can't
 	// renumber survivors' _row_id; readSchema carries the field ids for
 	// ToRequestedSchema. Gated so non-lineage scans keep the allocation-free path.
 	readSchema := iceSchema
-	rowLineageEnabled, lerr := strconv.ParseBool(as.options.Get(ScanOptionRowLineageEnabled, "true"))
-	if lerr != nil {
-		rowLineageEnabled = true
-	}
-	_, wantRowID := as.projectedSchema.FindFieldByID(iceberg.RowIDFieldID)
-	_, wantSeqNum := as.projectedSchema.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
-	_, wantFilePath := as.projectedSchema.FindFieldByID(iceberg.FilePathFieldID)
-	_, wantRowPos := as.projectedSchema.FindFieldByID(iceberg.RowPositionFieldID)
+	rowLineageEnabled := rowLineageEnabledOption(as.options)
+	_, wantRowID := invariants.metadataColumns[iceberg.RowIDFieldID]
+	_, wantSeqNum := invariants.metadataColumns[iceberg.LastUpdatedSequenceNumberFieldID]
+	_, wantFilePath := invariants.metadataColumns[iceberg.FilePathFieldID]
+	_, wantRowPos := invariants.metadataColumns[iceberg.RowPositionFieldID]
 	// A data file with a null first_row_id (any file of a snapshot written before
 	// the table was upgraded to v3) reads null for both lineage columns, so the
 	// sequence number is only inherited when a first_row_id is too.
@@ -3538,6 +3741,15 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 			defer r.Release()
 
 			return synthesizeRowLineageColumns(ctx, cursor, taskVal, r, synthesizeRowID, synthesizeSeq)
+		})
+	}
+
+	// A file with a null first_row_id reads null lineage even if it stores values.
+	if rowLineageEnabled && task.Value.FirstRowID == nil && (wantRowID || wantSeqNum) {
+		pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+			defer r.Release()
+
+			return nullRowLineageColumns(ctx, r, wantRowID, wantSeqNum)
 		})
 	}
 
@@ -3755,11 +3967,7 @@ func (as *arrowScan) rowGroupRowFilter(ctx context.Context, rdr tblutils.FileRea
 	if err != nil || len(cols) == 0 {
 		return nil
 	}
-	filterSchema, err := dataFileSchemaToIceberg(arrowSchema, ArrowToIcebergOptions{
-		NameMapping:     invariants.nameMapping,
-		TableSchema:     invariants.tableSchema,
-		TableProperties: invariants.tableProperties,
-	})
+	filterSchema, err := dataFileSchemaToIceberg(arrowSchema, invariants.arrowToIcebergOptions())
 	if err != nil {
 		return nil
 	}
@@ -3813,10 +4021,11 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return err
 	}
 	if needsLogicalDefaultFilter {
-		iceSchema, colIndices, err = fullPhysicalReadSchema(rdr, invariants)
+		iceSchema, err = fullPhysicalReadSchema(rdr, invariants)
 		if err != nil {
 			return err
 		}
+		colIndices = nil
 	}
 	filterPlans, err = as.cachedFilterPlansForTask(
 		task.Value.File, iceSchema, filters.folded || needsLogicalDefaultFilter)
@@ -3834,7 +4043,8 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	// drops no generated deletes; cursors over the shared source keep the
 	// emitted positions correct across the gaps.
 	posSource := &rowPositionSource{}
-	pipeline := make([]recProcessFn, 0, 2)
+	pipeline := make([]recProcessFn, 0, 3)
+	pipeline = append(pipeline, normalizePhysicalReadBatch(ctx, iceSchema, invariants.tableProperties, as.useLargeTypes))
 	pipeline = append(pipeline, appendPositionColumn(ctx, posSource.cursor()))
 	if len(positionalDeletes) > 0 {
 		deletes, err := collectPosDeleteBitmap(positionalDeletes)

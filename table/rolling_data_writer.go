@@ -184,11 +184,6 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		fileSchema = sanitized
 	}
 
-	fileFormat, format, err := writeFileFormat(meta.props)
-	if err != nil {
-		return nil, err
-	}
-
 	f := &writerFactory{
 		fs:               args.fs,
 		writeUUID:        args.writeUUID,
@@ -198,7 +193,6 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		tableProps:       meta.props,
 		fileSchema:       fileSchema,
 		propertySchema:   meta.CurrentSchema(),
-		format:           format,
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
@@ -208,6 +202,14 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 	for _, apply := range opts {
 		apply(f)
 	}
+
+	// The content may come from an option, so the format must be picked after
+	// the options are applied.
+	fileFormat, format, err := writeFileFormat(meta.props, f.content)
+	if err != nil {
+		return nil, err
+	}
+	f.format = format
 
 	invariants, err := buildDataWriterInvariants(dataWriterInvariantParams{
 		meta:       meta,
@@ -564,9 +566,6 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 		return r.stoppedErr(ErrWriterClosed)
 	case <-r.ctx.Done():
 		record.Release()
-		if err := r.err(); err != nil {
-			return err
-		}
 
 		return r.stoppedErr(r.ctx.Err())
 	}

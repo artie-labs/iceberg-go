@@ -20,7 +20,6 @@ package table
 import (
 	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -44,7 +43,6 @@ import (
 	icebergio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/metrics"
 	tblutils "github.com/artie-labs/iceberg-go/table/internal"
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -221,6 +219,36 @@ type Table struct {
 	// snapshotHistoryFull records a load known to include every snapshot, so
 	// Refresh keeps it complete. Both history flags are false when unknown.
 	snapshotHistoryFull bool
+}
+
+// loadFullSnapshotHistory loads the transaction's existing metadata revision.
+// Loading a newer revision could change the parent of already staged work.
+func (base *Table) loadFullSnapshotHistory(ctx context.Context, incomplete, revisionChanged error) (*Table, error) {
+	loader, ok := base.cat.(FullSnapshotHistoryLoader)
+	if !ok {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidOperation, incomplete)
+	}
+	full, err := loader.LoadTableWithFullSnapshotHistory(ctx, slices.Clone(base.identifier))
+	if err != nil {
+		return nil, fmt.Errorf("%w: load full snapshot history: %w", ErrInvalidOperation, err)
+	}
+	if full.snapshotHistoryRefsOnly {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidOperation, incomplete)
+	}
+	if err := validateTableUUID(base.identifier, base.metadata.TableUUID(), full.metadata.TableUUID()); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidOperation, err)
+	}
+	if base.metadataLocation == "" || full.metadataLocation == "" {
+		return nil, fmt.Errorf("%w: missing metadata location for full snapshot history", ErrInvalidOperation)
+	}
+	if base.metadataLocation != full.metadataLocation {
+		return nil, fmt.Errorf("%w: could not load full snapshot history for the transaction's metadata revision; reload the table and start a new transaction",
+			revisionChanged)
+	}
+	loaded := base.withMetadata(full.metadata, base.metadataLocation)
+	loaded.snapshotHistoryRefsOnly = false
+
+	return loaded, nil
 }
 
 func (t Table) Equals(other Table) bool {
@@ -685,6 +713,8 @@ type commitOpts struct {
 	// against the freshly refreshed catalog state (refresh-and-replay).
 	validators []conflictValidatorFunc
 
+	rewriteNeedsFullHistory bool
+
 	// noReplay makes a CAS conflict terminal: doCommit returns the
 	// ErrCommitFailed error instead of entering refresh-and-replay.
 	// Set for commits carrying delete-file removals; see the flag site in
@@ -734,6 +764,10 @@ func withCommitBranch(branch string) commitOption {
 
 func withCommitValidators(vs ...conflictValidatorFunc) commitOption {
 	return func(o *commitOpts) { o.validators = append(o.validators, vs...) }
+}
+
+func withCommitRewriteFullHistory(needed bool) commitOption {
+	return func(o *commitOpts) { o.rewriteNeedsFullHistory = needed }
 }
 
 func withCommitNoReplay(noReplay bool) commitOption {
@@ -926,7 +960,8 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// non-conflicting commit.
 			// A throttled commit that landed is found by its snapshot ID,
 			// which a refs-only load misses once a peer commits on top.
-			needHistory := co.replay.hasExpirationRecords() || co.mayHaveLanded
+			needHistory := co.replay.hasExpirationRecords() || co.mayHaveLanded ||
+				(t.snapshotHistoryRefsOnly && co.rewriteNeedsFullHistory)
 			load := t.cat.LoadTable
 			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && needHistory {
 				load = loader.LoadTableWithFullSnapshotHistory
@@ -1951,8 +1986,8 @@ func NewFromLocation(
 			return nil, err
 		}
 
-		if codec := metadataCompressionCodec(metalocation); codec != "" {
-			rc, err := newDecompressor(bytes.NewReader(data), codec)
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(bytes.NewReader(data), codec)
 			if err != nil {
 				return nil, err
 			}
@@ -1975,8 +2010,8 @@ func NewFromLocation(
 		defer internal.CheckedClose(f, &err)
 
 		var r io.Reader = f
-		if codec := metadataCompressionCodec(metalocation); codec != "" {
-			rc, err := newDecompressor(f, codec)
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(f, codec)
 			if err != nil {
 				return nil, err
 			}
@@ -1991,33 +2026,6 @@ func NewFromLocation(
 	}
 
 	return New(ident, meta, metalocation, fsysF, cat, opts...), nil
-}
-
-func metadataCompressionCodec(location string) string {
-	switch {
-	case strings.HasSuffix(location, ".gz.metadata.json") || strings.HasSuffix(location, "metadata.json.gz"):
-		return MetadataCompressionCodecGzip
-	case strings.HasSuffix(location, ".zstd.metadata.json") || strings.HasSuffix(location, "metadata.json.zstd"):
-		return MetadataCompressionCodecZstd
-	default:
-		return ""
-	}
-}
-
-func newDecompressor(r io.Reader, codec string) (io.ReadCloser, error) {
-	switch codec {
-	case MetadataCompressionCodecGzip:
-		return gzip.NewReader(r)
-	case MetadataCompressionCodecZstd:
-		dec, err := zstd.NewReader(r)
-		if err != nil {
-			return nil, err
-		}
-
-		return dec.IOReadCloser(), nil
-	default:
-		return nil, fmt.Errorf("unsupported metadata decompression codec: %s", codec)
-	}
 }
 
 // landedSnapshots reports whether meta holds every snapshot that updates add,
