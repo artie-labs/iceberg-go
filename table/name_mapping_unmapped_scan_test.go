@@ -370,6 +370,13 @@ func TestDeleteNestedDefaultWithUnmappedParquetStruct(t *testing.T) {
 				}
 
 				tbl, err = tbl.Delete(ctx, iceberg.EqualTo(country, "DE"), nil)
+				if !withNameMapping && deleteMode == table.WriteModeCopyOnWrite {
+					// A file with only some field IDs is not rewritten, because
+					// its other columns would be lost.
+					require.ErrorContains(t, err, "only some of its fields have a field ID")
+
+					return
+				}
 				require.NoError(t, err)
 
 				result, err := tbl.Scan(table.WithSelectedFields("id")).ToArrowTable(ctx)
