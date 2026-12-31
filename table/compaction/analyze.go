@@ -20,6 +20,7 @@ package compaction
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/artie-labs/iceberg-go/table"
 )
@@ -31,12 +32,19 @@ import (
 // resources. Callers read the returned tasks through a scan of their own, as
 // table.ExecuteCompactionGroup does.
 func Analyze(ctx context.Context, tbl *table.Table, cfg Config) (Plan, error) {
+	if cfg.cooldownEnabled() && tbl.SnapshotHistoryLimitedToRefs() {
+		return Plan{}, fmt.Errorf("%w: compaction age filters require full snapshot history", table.ErrInvalidOperation)
+	}
 	scan := tbl.Scan()
 	defer scan.Close()
 
 	tasks, err := scan.PlanFiles(ctx)
 	if err != nil {
 		return Plan{}, fmt.Errorf("plan files for compaction analysis: %w", err)
+	}
+
+	if cfg.cooldownEnabled() {
+		return cfg.PlanCompactionWithSnapshots(tasks, tbl.Metadata().Snapshots(), time.Now())
 	}
 
 	return cfg.PlanCompaction(tasks)

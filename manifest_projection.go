@@ -239,6 +239,7 @@ func DataFileWithoutColumnStats(file DataFile) DataFile {
 	out.fieldIDToLogicalType = d.fieldIDToLogicalType
 	out.fieldIDToDecimalScale = d.fieldIDToDecimalScale
 	out.specID = d.specID
+	out.addedSnapshotID = d.addedSnapshotID
 	out.initPartitionData()
 
 	return out

@@ -2749,6 +2749,7 @@ type dataFile struct {
 	fieldIDToPartitionData map[int]any
 	fieldIDToDecimalScale  map[int]int
 
+	addedSnapshotID *int64
 	specID          int32
 	initPartition   sync.Once
 	initColumnStats sync.Once
@@ -2994,7 +2995,18 @@ func clonePointer[T any](value *T) *T {
 
 func (d *dataFile) Count() int64         { return d.RecordCount }
 func (d *dataFile) FileSizeBytes() int64 { return d.FileSize }
-func (d *dataFile) SpecID() int32        { return d.specID }
+
+// AddedSnapshotID exposes live entry provenance to compaction without
+// requiring other DataFile implementations to store manifest metadata.
+func (d *dataFile) AddedSnapshotID() (int64, bool) {
+	if d.addedSnapshotID == nil {
+		return 0, false
+	}
+
+	return *d.addedSnapshotID, true
+}
+
+func (d *dataFile) SpecID() int32 { return d.specID }
 
 func (d *dataFile) ColumnSizes() map[int]int64 {
 	d.initColumnStatsData()
@@ -3149,7 +3161,11 @@ func (m *manifestEntry) inherit(manifest ManifestFile) {
 		}
 	}
 
-	m.Data.(*dataFile).specID = manifest.PartitionSpecID()
+	file := m.Data.(*dataFile)
+	file.specID = manifest.PartitionSpecID()
+	if m.EntryStatus != EntryStatusDELETED {
+		file.addedSnapshotID = m.Snapshot
+	}
 }
 
 func (m *manifestEntry) wrap(status ManifestEntryStatus, newSnapID, newSeq, newFileSeq *int64, data DataFile) ManifestEntry {

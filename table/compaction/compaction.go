@@ -24,6 +24,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/artie-labs/iceberg-go"
 	"github.com/artie-labs/iceberg-go/internal"
@@ -33,6 +34,14 @@ import (
 
 // Config holds tunable thresholds for bin-pack compaction.
 type Config struct {
+	// MinFileAge excludes files added or touched by an attached delete
+	// within this interval. Zero disables filtering.
+	MinFileAge time.Duration
+
+	// MinPartitionIdleAge excludes a whole spec/partition if any input
+	// file or attached delete is newer than this age. Zero disables it.
+	MinPartitionIdleAge time.Duration
+
 	// TargetFileSizeBytes is the desired output file size.
 	// Default: table.WriteTargetFileSizeBytesDefault (512 MB).
 	TargetFileSizeBytes int64
@@ -146,6 +155,9 @@ func DefaultConfig() Config {
 
 // Validate checks that the config values are sensible.
 func (cfg Config) Validate() error {
+	if cfg.MinFileAge < 0 || cfg.MinPartitionIdleAge < 0 {
+		return fmt.Errorf("compaction ages must be non-negative, got file %s and partition %s", cfg.MinFileAge, cfg.MinPartitionIdleAge)
+	}
 	if cfg.TargetFileSizeBytes <= 0 {
 		return fmt.Errorf("target file size must be positive, got %d", cfg.TargetFileSizeBytes)
 	}
@@ -211,6 +223,13 @@ type Group struct {
 
 // Plan is the output of analyzing a table for compaction.
 type Plan struct {
+	// SkippedHotFiles counts distinct inputs excluded by either age rule.
+	// These files are also included in SkippedFiles.
+	SkippedHotFiles int
+
+	// SkippedHotPartitions counts partitions excluded by MinPartitionIdleAge.
+	SkippedHotPartitions int
+
 	// Groups are the sets of files to compact, each within a single partition.
 	Groups []Group
 
@@ -234,6 +253,7 @@ type Plan struct {
 }
 
 // PlanCompaction analyzes the given scan tasks and produces a Plan.
+// With either age filter enabled, use Analyze or PlanCompactionWithSnapshots.
 // Tasks are grouped by partition, classified as candidates or skipped,
 // and candidates are bin-packed into groups of up to MaxGroupSizeBytes
 // (TargetFileSizeBytes when zero).
@@ -241,6 +261,15 @@ type Plan struct {
 // are collapsed, retaining the first task's per-file delete and lineage data.
 // Residual filters select files to rewrite, but are not applied to file contents.
 func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
+	return cfg.PlanCompactionWithSnapshots(tasks, nil, time.Time{})
+}
+
+// PlanCompactionWithSnapshots plans at now using the retained snapshot history
+// of the table that supplied the tasks. Use Analyze for a full table scan.
+// Only the supplied tasks contribute to partition activity. Files added by
+// expired snapshots count as cold, so retain history for at least the longer
+// interval. A task lacking manifest provenance (e.g. a remote plan) is an error.
+func (cfg Config) PlanCompactionWithSnapshots(tasks []table.FileScanTask, snapshots []table.Snapshot, now time.Time) (Plan, error) {
 	if err := cfg.Validate(); err != nil {
 		return Plan{}, fmt.Errorf("invalid compaction config: %w", err)
 	}
@@ -280,7 +309,15 @@ func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
 		plan.TotalInputBytes += t.File.FileSizeBytes()
 	}
 
-	// Only candidate files need partition keys. Most tables have many
+	if cfg.cooldownEnabled() && len(wholeFileTasks) > 0 {
+		cold, err := cfg.filterHot(wholeFileTasks, snapshots, now, &plan)
+		if err != nil {
+			return Plan{}, err
+		}
+		wholeFileTasks = cold
+	}
+
+	// Only candidate files need partition keys for packing. Most tables have many
 	// right-sized files, so avoid encoding their partitions and retaining
 	// empty buckets for files the planner will not rewrite.
 	type partitionBucket struct {
