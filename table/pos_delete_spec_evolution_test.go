@@ -33,12 +33,13 @@ import (
 
 func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 	for _, tc := range []struct {
-		name                             string
-		mixed, unpartitioned, sharedPath bool
+		name                                                string
+		mixed, unpartitioned, sharedPath, fromUnpartitioned bool
 	}{
 		{name: "old-spec"},
 		{name: "mixed-specs", mixed: true},
 		{name: "evolve-to-unpartitioned", mixed: true, unpartitioned: true},
+		{name: "evolve-from-unpartitioned", mixed: true, fromUnpartitioned: true},
 		// truncate[2](cat) -> truncate[4](cat), both named cat: "ab" gives the same partition path under both specs.
 		{name: "shared-partition-path", mixed: true, sharedPath: true},
 	} {
@@ -54,6 +55,9 @@ func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 				transform = iceberg.TruncateTransform{Width: 2}
 			}
 			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Transform: transform, Name: "cat"})
+			if tc.fromUnpartitioned {
+				spec = *iceberg.UnpartitionedSpec
+			}
 			meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location, iceberg.Properties{table.PropertyFormatVersion: "2", table.WriteDeleteModeKey: table.WriteModeMergeOnRead})
 			require.NoError(t, err)
 			fs := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
@@ -76,6 +80,7 @@ func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 			rows := fmt.Sprintf(`[{"id":1,"cat":%[1]q,"region":"x"},{"id":2,"cat":%[1]q,"region":"x"}]`, catVal)
 			moreRows := fmt.Sprintf(`[{"id":1,"cat":%[1]q,"region":"x"},{"id":3,"cat":%[1]q,"region":"x"}]`, catVal)
 			appendJSON(rows)
+			originalSpecID := tbl.Metadata().DefaultPartitionSpec()
 			evolve := tbl.NewTransaction()
 			if tc.sharedPath {
 				require.NoError(t, evolve.UpdateSpec(true).RemoveField("cat").AddField("cat", iceberg.TruncateTransform{Width: 4}, "cat").Commit())
@@ -86,6 +91,7 @@ func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 			}
 			tbl, err = evolve.Commit(ctx)
 			require.NoError(t, err)
+			require.NotEqual(t, originalSpecID, tbl.Metadata().DefaultPartitionSpec())
 			if tc.mixed {
 				appendJSON(moreRows)
 			}
@@ -103,6 +109,26 @@ func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 				expectedTasks = 2
 			}
 			require.Len(t, tasks, expectedTasks)
+			// Check the committed delete manifests as well as the files matched by the reader.
+			manifests, err := tbl.CurrentSnapshot().Manifests(ctx, iceio.LocalFS{})
+			require.NoError(t, err)
+			var deleteSpecs []int32
+			for _, manifest := range manifests {
+				if manifest.ManifestContent() != iceberg.ManifestContentDeletes {
+					continue
+				}
+				for entry, err := range manifest.Entries(ctx, iceio.LocalFS{}, true) {
+					require.NoError(t, err)
+					require.Equal(t, iceberg.EntryContentPosDeletes, entry.DataFile().ContentType())
+					require.Equal(t, manifest.PartitionSpecID(), entry.DataFile().SpecID())
+					deleteSpecs = append(deleteSpecs, entry.DataFile().SpecID())
+				}
+			}
+			wantSpecs := []int32{int32(originalSpecID)}
+			if tc.mixed {
+				wantSpecs = append(wantSpecs, int32(tbl.Metadata().DefaultPartitionSpec()))
+			}
+			require.ElementsMatch(t, wantSpecs, deleteSpecs)
 			for _, task := range tasks {
 				require.Len(t, task.DeleteFiles, 1)
 				require.Equal(t, task.File.SpecID(), task.DeleteFiles[0].SpecID())
