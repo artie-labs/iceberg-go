@@ -73,7 +73,7 @@ type rewriteConflictsSincePlanning struct {
 
 // Equality deletes above a non-nil eqDeleteFloor are allowed, as in
 // [rewriteValidator].
-func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *Table, fs iceio.IO, groups []CompactionTaskGroup, eqDeleteFloor *int64) error {
+func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *Table, fs iceio.IO, groups []CompactionTaskGroup, eqDeleteFloor *int64, replanPositions bool) error {
 	if err := d.advance(ctx, current, fs); err != nil {
 		return err
 	}
@@ -98,8 +98,27 @@ func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *T
 		return err
 	}
 	rewritten.eqDeleteFloor = eqDeleteFloor
-	for _, added := range d.deletes {
+	for i, added := range d.deletes {
+		// A split will reload all position deletes and DVs at this head.
+		// It still writes at the original sequence number, so it must
+		// preserve the original equality-delete and removal checks.
+		if replanPositions && added.content == iceberg.EntryContentPosDeletes {
+			continue
+		}
 		if err := rewritten.conflict(added); err != nil {
+			var conflict *ConflictingDeleteFilesError
+			if added.refPath != "" && errors.As(err, &conflict) {
+				// Exclude all known file targets in one retry. Remaining
+				// conflicts are still checked before that retry can write.
+				delete(rewritten.paths, added.refPath)
+				for _, other := range d.deletes[i+1:] {
+					if _, hit := rewritten.paths[other.refPath]; hit && other.refPath != "" {
+						conflict.DataFilePaths = append(conflict.DataFilePaths, other.refPath)
+						delete(rewritten.paths, other.refPath)
+					}
+				}
+			}
+
 			return err
 		}
 	}
@@ -156,6 +175,8 @@ func (d *rewriteConflictsSincePlanning) advance(ctx context.Context, current *Ta
 type RewriteResult struct {
 	// Table is the latest committed table when PartialProgress is enabled.
 	// It is nil for an atomic rewrite until the caller commits the transaction.
+	// On ErrCommitLanded, reload the table. The discovered commit is absent
+	// from these results and must not be resubmitted.
 	Table *Table
 
 	// RewrittenGroups is the number of compaction groups committed.
@@ -195,7 +216,10 @@ type RewriteResult struct {
 
 	// FailedGroups contains groups whose batch failed with a commit conflict
 	// or was rejected during validation against the planning snapshot.
-	// A partial rewrite can return both completed and failed groups.
+	// A reduced group can appear in both lists: its conflict identifies
+	// excluded files and its completed result lists the rewritten inputs.
+	// A group can have multiple failures after repeated reductions or a
+	// split. Partition keys are not unique group identifiers.
 	FailedGroups []CompactionGroupFailure
 }
 
@@ -323,6 +347,25 @@ type RewriteDataFilesOptions struct {
 	// A batch with a file newer than that starting snapshot fails to stage.
 	PartialProgress bool
 
+	// MaxConflictRetries bounds extra attempts per original partial batch
+	// across both halves of a split. Zero disables recovery. Ignored on v1,
+	// which has no delete files. A partition overlap splits groups in half,
+	// or a single group by file if both halves meet MinInputFilesOnRetry.
+	// MaxCommits reserves a slot per later original batch, so a split may
+	// leave one half unattempted. Each conflict counts toward MaxFailedCommits
+	// even if recovered. A plain append conflict on a batch that cannot be
+	// replayed does not qualify for a delete retry.
+	// On refs-only catalogs without a full-history loader, a second peer
+	// commit can hide the snapshot that took our sequence number. With retries
+	// enabled, we deliberately stop on this conflict as an unknown outcome.
+	// MaxConflictRetries and MinInputFilesOnRetry are ignored unless
+	// PartialProgress is true.
+	MaxConflictRetries int
+
+	// MinInputFilesOnRetry is the minimum size for a reduced file group.
+	// Zero defaults to two. Unchanged groups retain their original eligibility.
+	MinInputFilesOnRetry int
+
 	// MaxCommits bounds the number of catalog snapshots produced in
 	// partial-progress mode. Groups are batched so all groups are processed
 	// while staying within this bound. Zero uses the default of 10. It has no
@@ -334,9 +377,10 @@ type RewriteDataFilesOptions struct {
 	// their data files was committed after the groups were planned. Zero (the
 	// default) and negative values allow unlimited failures. Failures within
 	// the bound are returned in RewriteResult.FailedGroups without making the
-	// operation return an error. A catalog error while refreshing the table
-	// after a failed batch stops the rewrite and is returned regardless of
-	// this bound.
+	// operation return an error. Without adaptive recovery a refresh error
+	// stops the rewrite. With recovery enabled, a failed planning refresh
+	// or replan also counts. A commit failure and its failed refresh count
+	// as one failed attempt. Uncertain commit outcomes always stop the rewrite.
 	MaxFailedCommits int
 
 	// SnapshotProps are added to the rewrite snapshot's summary.
@@ -1026,6 +1070,10 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	if maxCommits < 0 {
 		return nil, fmt.Errorf("%w: MaxCommits must be non-negative", ErrInvalidOperation)
 	}
+	if opts.MaxConflictRetries < 0 || opts.MinInputFilesOnRetry < 0 {
+		return nil, fmt.Errorf("%w: conflict retries and minimum input count must be non-negative", ErrInvalidOperation)
+	}
+	adaptive := opts.MaxConflictRetries > 0 && t.tbl.metadata.FormatVersion() >= 2
 	maxFailedCommits := opts.MaxFailedCommits
 	if len(groups) == 0 {
 		return result, nil
@@ -1102,25 +1150,130 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			return fmt.Errorf("refresh table after failed partial rewrite batch %d: %w", batchNum, err)
 		}
 		previousParent := latestSnapshotForBranch(current.metadata, t.branch)
+		if err := readAssignedLineage(fs, previousParent, &refreshed, remaining); err != nil {
+			return err
+		}
 		current = &refreshed
 
-		return readAssignedLineage(fs, previousParent, current, remaining)
+		return nil
 	}
 
-	for batchStart := 0; batchStart < len(pendingGroups); batchStart += groupsPerCommit {
+	var refreshPending bool
+	var retries []rewriteRetry
+	var preparing rewriteRetry
+	defer func() {
+		// Preserve the original rejection if a retry fails to replan,
+		// read, or stage. Once submitted, its outcome may be unknown.
+		if preparing.cause != nil {
+			failedRewrite(result, preparing.groups, preparing.cause)
+		}
+
+		// On early exit, report siblings of a failed batch which never
+		// got their retry, including when the failure limit was reached.
+		for _, queued := range retries {
+			failedRewrite(result, queued.groups, queued.cause)
+		}
+	}()
+	var batchEnd, batchNum, remainingRetries, commits int
+	for batchEnd < len(pendingGroups) || len(retries) != 0 {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 
-		batchNum := batchStart/groupsPerCommit + 1
-		batchEnd := min(batchStart+groupsPerCommit, len(pendingGroups))
-		batchGroups := pendingGroups[batchStart:batchEnd]
+		var batch rewriteRetry
+		if len(retries) == 0 {
+			batchNum++
+			startIndex := batchEnd
+			batchEnd = min(batchEnd+groupsPerCommit, len(pendingGroups))
+			batch.groups = pendingGroups[startIndex:batchEnd]
+			if adaptive {
+				remainingRetries = opts.MaxConflictRetries
+			}
+		} else {
+			batch, retries = retries[0], retries[1:]
+			// Leave one snapshot for every unattempted original batch.
+			reserved := (len(pendingGroups) - batchEnd + groupsPerCommit - 1) / groupsPerCommit
+			if remainingRetries == 0 || commits+reserved >= maxCommits {
+				failedRewrite(result, batch.groups, batch.cause)
+
+				continue
+			}
+			preparing = batch
+			if err := waitRewriteRetry(ctx, uint(opts.MaxConflictRetries-remainingRetries)); err != nil {
+				return result, err
+			}
+			remainingRetries--
+		}
+		batchGroups := batch.groups
+		reject := func(cause error) {
+			preparing = rewriteRetry{}
+			if remainingRetries == 0 || (maxFailedCommits > 0 && failedCommits > maxFailedCommits) {
+				failedRewrite(result, batchGroups, cause)
+
+				return
+			}
+			retries = append(retries, retryRewrite(result, batch, cause, opts.MinInputFilesOnRetry)...)
+		}
 		batchResults := make([]CompactionGroupResult, 0, len(batchGroups))
 		rewrittenPaths := make(map[string]struct{})
 		rewrittenFiles := make([]iceberg.DataFile, 0)
 		fs, err := current.fsF(ctx)
 		if err != nil {
 			return result, fmt.Errorf("open table IO for partial rewrite batch: %w", err)
+		}
+
+		// At preflight or after a confirmed rejection, a planning
+		// refresh failure should affect only the active batch.
+		refreshNext := func(cause error, canRetry bool) error {
+			remaining := pendingGroups[batchEnd:]
+			if canRetry || (remainingRetries > 0 && len(retries) > 0) {
+				remaining = pendingGroups
+			}
+			if refreshErr := refreshAfterFailure(fs, batchNum, remaining); refreshErr != nil {
+				preparing = rewriteRetry{}
+				if !adaptive {
+					failedRewrite(result, batchGroups, cause)
+
+					return refreshErr
+				}
+				failedRewrite(result, batchGroups, errors.Join(cause, refreshErr))
+				refreshPending = true
+
+				return ctx.Err()
+			}
+
+			return nil
+		}
+
+		// A new attempt that cannot obtain its parent or replan is a
+		// separate failed batch. refreshNext handles an already counted one.
+		failPlanning := func(err error) error {
+			preparing = rewriteRetry{}
+			cause := errors.Join(batch.cause, err)
+			failedRewrite(result, batchGroups, cause)
+			failedCommits++
+			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
+				return fmt.Errorf("plan partial rewrite batch %d: %w (maximum failed commits reached)", batchNum, cause)
+			}
+
+			return ctx.Err()
+		}
+
+		// A failed refresh leaves current unchanged. Obtain a fresh parent
+		// before executing any later work, including queued siblings.
+		if refreshPending {
+			if err := refreshAfterFailure(fs, batchNum, pendingGroups); err != nil {
+				if err := failPlanning(err); err != nil {
+					return result, err
+				}
+
+				continue
+			}
+			refreshPending = false
+			fs, err = current.fsF(ctx)
+			if err != nil {
+				return result, err
+			}
 		}
 
 		// The batch's commit validator starts at the transaction base. Check
@@ -1130,30 +1283,41 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		if spec := current.Spec(); start != nil && groupsInSpec(batchGroups, spec.ID()) {
 			eqDeleteFloor = &start.SequenceNumber
 		}
-		if err := sincePlanning.validate(ctx, current, fs, batchGroups, eqDeleteFloor); err != nil {
+		if err := sincePlanning.validate(ctx, current, fs, batchGroups, eqDeleteFloor, batch.replan); err != nil {
 			if !errors.Is(err, ErrCommitFailed) {
 				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
 			}
 
 			failedCommits++
-			for _, group := range batchGroups {
-				result.FailedGroups = append(result.FailedGroups, CompactionGroupFailure{
-					PartitionKey: group.PartitionKey,
-					Err:          err,
-				})
-			}
 			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
+				reject(err)
+
 				return result, fmt.Errorf("reject partial rewrite batch %d: %w (maximum failed commits reached)",
 					batchNum, err)
 			}
 			// The full history could not be loaded for a stale metadata revision.
 			if current.snapshotHistoryRefsOnly {
-				if err := refreshAfterFailure(fs, batchNum, pendingGroups[batchEnd:]); err != nil {
-					return result, err
+				canRetry := remainingRetries > 0 && batch.canRetry(err, opts.MinInputFilesOnRetry)
+				if refreshErr := refreshNext(err, canRetry); refreshErr != nil {
+					return result, refreshErr
+				}
+				if refreshPending {
+					continue
 				}
 			}
+			reject(err)
 
 			continue
+		}
+
+		if batch.replan {
+			if err := replanRewrite(ctx, current, t.branch, batchGroups); err != nil {
+				if err := failPlanning(err); err != nil {
+					return result, err
+				}
+
+				continue
+			}
 		}
 
 		cleanupBatch := func(cause error, extras ...CompactionGroupResult) error {
@@ -1198,6 +1362,8 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		}
 
 		if len(batchResults) == 0 {
+			preparing = rewriteRetry{}
+
 			continue
 		}
 
@@ -1241,10 +1407,14 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		}
 		if err := groupTxn.ReplaceFiles(ctx, oldDataFiles, newDataFiles, deletesToRemove,
 			props, append(slices.Clone(replaceOpts), withCompactionSourceRowLineage(sourceLineage))...); err != nil {
-			return result, cleanupBatch(fmt.Errorf("stage partial rewrite batch: %w", err))
+			// No catalog submission was made. A failed manifest-list write
+			// can still leave completed manifests on the child transaction.
+			return result, cleanupBatch(errors.Join(fmt.Errorf("stage partial rewrite batch: %w", err),
+				groupTxn.CleanupStagedFiles(context.WithoutCancel(ctx))))
 		}
 
-		next, err := groupTxn.Commit(ctx)
+		preparing = rewriteRetry{}
+		next, err := groupTxn.commit(ctx, adaptive)
 		if err != nil {
 			if next != nil {
 				// A non-nil table means the catalog commit succeeded even if a
@@ -1259,34 +1429,77 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			// batch commits through its own transaction built on the current
 			// table. Any other failure stops the rewrite. It may be of unknown
 			// commit state, so continuing could apply later batches on stale state.
+			var unknown *commitStateUnknownError
+			if errors.As(err, &unknown) || errors.Is(err, ErrCommitThrottled) || errors.Is(err, ErrCommitLanded) {
+				t.committed = true
+
+				return result, err
+			}
 			if !errors.Is(err, ErrCommitFailed) {
 				t.committed = true
+				if adaptive {
+					if batch.cause != nil {
+						failedRewrite(result, batchGroups, errors.Join(batch.cause, err))
+					}
+
+					return result, cleanupBatch(errors.Join(err, groupTxn.CleanupStagedFiles(context.WithoutCancel(ctx))))
+				}
 
 				return result, err
 			}
 
 			failedCommits++
-			for _, gr := range batchResults {
-				result.FailedGroups = append(result.FailedGroups, CompactionGroupFailure{
-					PartitionKey: gr.PartitionKey,
-					Err:          err,
-				})
+			cleanupErr := cleanupCompactionOutputs(fs, batchResults)
+			if adaptive {
+				cleanupErr = errors.Join(cleanupErr, groupTxn.CleanupStagedFiles(context.WithoutCancel(ctx)))
 			}
-			if cleanupErr := cleanupCompactionOutputs(fs, batchResults); cleanupErr != nil {
+			if cleanupErr != nil {
+				failedRewrite(result, batchGroups, err)
+
 				return result, errors.Join(err, fmt.Errorf("clean up failed partial rewrite batch outputs: %w", cleanupErr))
 			}
 			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
+				failedRewrite(result, batchGroups, err)
+
 				return result, fmt.Errorf("commit partial rewrite batch %d: %w (maximum failed commits reached)",
 					batchNum, err)
 			}
 
-			if err := refreshAfterFailure(fs, batchNum, pendingGroups[batchEnd:]); err != nil {
-				return result, err
+			canRetry := remainingRetries > 0 && batch.canRetry(err, opts.MinInputFilesOnRetry)
+			if refreshErr := refreshNext(err, canRetry); refreshErr != nil {
+				return result, refreshErr
 			}
+			if refreshPending {
+				continue
+			}
+			// Classify a bare CAS failure (e.g. when replay is disabled)
+			// and collect any additional file-scoped targets at the new head.
+			if canRetry {
+				validation := rewriteConflictsSincePlanning{
+					checkedSnapshotID: snapshotID, branch: t.branch, sourcePaths: sincePlanning.sourcePaths,
+				}
+				if batch.replan {
+					validation.checkedSnapshotID = batchGroups[0].Tasks[0].PlanningSnapshotID
+				}
+				if conflict := validation.validate(ctx, current, fs, batchGroups, eqDeleteFloor, false); errors.Is(conflict, ErrConflictingDeleteFiles) {
+					err = conflict
+				} else if conflict != nil {
+					// Keep the original conflict for retry selection. Preflight
+					// validates the remaining files again before writing.
+					err = errors.Join(err, fmt.Errorf("check partial rewrite conflict: %w", conflict))
+					if ctx.Err() != nil {
+						failedRewrite(result, batchGroups, err)
+
+						return result, ctx.Err()
+					}
+				}
+			}
+			reject(err)
 
 			continue
 		}
 
+		commits++
 		previousParent := latestSnapshotForBranch(current.metadata, t.branch)
 		recordCommittedRewriteBatch(result, next, batchResults, deadPositionDeletes, safeDVs, &current, t)
 		if err := readAssignedLineage(fs, previousParent, next, pendingGroups[batchEnd:]); err != nil {

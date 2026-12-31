@@ -3243,6 +3243,10 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 // orphan file removal. TableCommit refuses a transaction whose commit failed,
 // since it does not refresh.
 func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
+	return t.commit(ctx, false)
+}
+
+func (t *Transaction) commit(ctx context.Context, verifyRewriteSubmission bool) (*Table, error) {
 	if err := t.checkNotNil(); err != nil {
 		return nil, err
 	}
@@ -3274,6 +3278,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 			withCommitResume(t.failedCommits),
 			withCommitMayHaveLanded(t.mayHaveLanded),
 			withCommitReplay(replay),
+			func(o *commitOpts) { o.verifyRewriteSubmission = verifyRewriteSubmission },
 		}
 		if metadataOnlyExpiry {
 			commitOptions = append(commitOptions, withCommitSkipDeleteOldMetadata())
