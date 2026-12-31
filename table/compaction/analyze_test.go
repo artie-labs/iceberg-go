@@ -271,6 +271,26 @@ func TestAnalyzeCooldown(t *testing.T) {
 	for _, task := range plan.Groups[0].Tasks {
 		require.NotContains(t, task.File.FilePath(), "/data/2.parquet")
 	}
+
+	// All three entries are now EXISTING in one recent manifest. Their
+	// adding snapshots still decide which file to exclude.
+	tx := tbl.NewTransaction()
+	rewrite, err := tx.RewriteManifests(t.Context())
+	require.NoError(t, err)
+	require.Len(t, rewrite.AddedManifests, 1)
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+	tasks, err = tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	snapshots = append(snapshots, *tbl.CurrentSnapshot())
+	plan, err = cfg.PlanCompactionWithSnapshots(tasks, snapshots, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, plan.SkippedHotFiles)
+	require.Len(t, plan.Groups, 1)
+	require.Len(t, plan.Groups[0].Tasks, 2)
+	for _, task := range plan.Groups[0].Tasks {
+		require.NotContains(t, task.File.FilePath(), "/data/2.parquet")
+	}
 }
 
 type datedFile struct {
@@ -343,6 +363,8 @@ func TestCooldownBeforePacking(t *testing.T) {
 	_, err = cfg.PlanCompaction([]table.FileScanTask{cold})
 	require.ErrorIs(t, err, table.ErrInvalidOperation)
 	_, err = cfg.PlanCompactionWithSnapshots([]table.FileScanTask{{File: newDataFile("unknown", 1)}}, history, now)
+	require.ErrorIs(t, err, table.ErrInvalidOperation)
+	_, err = cfg.PlanCompactionWithSnapshots([]table.FileScanTask{task("unknown-v1", 1, 1, -1)}, history, now)
 	require.ErrorIs(t, err, table.ErrInvalidOperation)
 	cfg.MinPartitionIdleAge = -1
 	require.Error(t, cfg.Validate())

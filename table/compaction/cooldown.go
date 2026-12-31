@@ -88,7 +88,8 @@ func lastAddition(task table.FileScanTask, timestamps map[int64]int64) (int64, e
 	for _, files := range [][]iceberg.DataFile{{task.File}, task.DeleteFiles, task.EqualityDeleteFiles, task.DeletionVectorFiles} {
 		for _, file := range files {
 			if source, ok := file.(interface{ AddedSnapshotID() (int64, bool) }); ok {
-				if id, known := source.AddedSnapshotID(); known {
+				// A v1 manifest with no adding snapshot inherits the -1 sentinel.
+				if id, known := source.AddedSnapshotID(); known && id >= 0 {
 					latest = max(latest, timestamps[id])
 
 					continue
