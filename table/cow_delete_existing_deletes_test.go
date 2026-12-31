@@ -83,9 +83,9 @@ func TestCopyOnWriteDeleteKeepsDeletesInPrunedBucket(t *testing.T) {
 	tbl, err := tx.Commit(ctx)
 	require.NoError(t, err)
 
-	// Bucket 4 contains 1, 2 and 12. Its bounds overlap id=3 in bucket 3,
+	// Bucket 4 contains 1, 2, 12 and 24. Its bounds overlap id=3 in bucket 3,
 	// so metrics alone cannot exclude its file from the copy-on-write rewrite.
-	tbl = appendIDs(t, tbl, `[{"id":1},{"id":2},{"id":12},{"id":3},{"id":7}]`)
+	tbl = appendIDs(t, tbl, `[{"id":1},{"id":2},{"id":12},{"id":24},{"id":3},{"id":7}]`)
 	manifests, err := tbl.CurrentSnapshot().Manifests(ctx, iceio.LocalFS{})
 	require.NoError(t, err)
 	require.Len(t, manifests, 1)
@@ -100,7 +100,7 @@ func TestCopyOnWriteDeleteKeepsDeletesInPrunedBucket(t *testing.T) {
 	require.NoError(t, tx.CommitEqualityDeletes(ctx, []int{1}, records, nil))
 	tbl, err = tx.Commit(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []int64{3, 7, 12}, sortedIDs(t, tbl))
+	require.Equal(t, []int64{3, 7, 12, 24}, sortedIDs(t, tbl))
 
 	tbl = setDeleteMode(t, tbl, table.WriteModeCopyOnWrite)
 	// Both kinds of delete must still apply to the file the filtered scan omits.
@@ -118,7 +118,24 @@ func TestCopyOnWriteDeleteKeepsDeletesInPrunedBucket(t *testing.T) {
 
 	tbl, err = tbl.Delete(ctx, filter, nil)
 	require.NoError(t, err)
-	require.Equal(t, []int64{7, 12}, sortedIDs(t, tbl))
+	require.Equal(t, []int64{7, 12, 24}, sortedIDs(t, tbl))
+
+	// The drop check finds no match in bucket 4 and leaves its file in place.
+	survivor := iceberg.EqualTo(id, int64(24))
+	before, err := tbl.Scan(table.WithRowFilter(survivor)).PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.Equal(t, other[0].File.FilePath(), before[0].File.FilePath())
+
+	// Now force a rewrite of that very file. The replacement must omit both
+	// previously deleted rows, even though neither matches the new predicate.
+	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(id, int64(12)), nil)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7, 24}, sortedIDs(t, tbl))
+	after, err := tbl.Scan(table.WithRowFilter(survivor)).PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, after, 1)
+	require.NotEqual(t, before[0].File.FilePath(), after[0].File.FilePath())
 }
 
 func appendIDs(t *testing.T, tbl *table.Table, rows string) *table.Table {
