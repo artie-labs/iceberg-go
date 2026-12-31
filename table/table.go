@@ -700,6 +700,8 @@ type conflictValidatorFunc func(cc *conflictContext) error
 // callers opt in via the commitOption functional options passed to
 // doCommit.
 type commitOpts struct {
+	verifyRewriteSubmission bool
+
 	// branch is the ref the commit targets. When empty, pre-flight
 	// conflict validation is skipped because no conflictContext can
 	// be built. Direct doCommit callers (unit tests, low-level utils)
@@ -1145,6 +1147,14 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			cleanupOrphans = false
 
 			return nil, &commitStateUnknownError{err: err}
+		}
+
+		if co.verifyRewriteSubmission {
+			if checkErr := t.checkRewriteSubmission(retryCtx, updates); checkErr != nil {
+				cleanupOrphans = false
+
+				return nil, &commitStateUnknownError{err: checkErr}
+			}
 		}
 
 		// Non-replayable commits fail on the first CAS conflict instead

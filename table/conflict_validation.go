@@ -237,6 +237,17 @@ var ErrDuplicateDeleteFiles = errors.New("duplicate delete file path")
 // may succeed.
 var ErrConflictingDeleteFiles = fmt.Errorf("%w: concurrent delete files added", ErrCommitFailed)
 
+// ConflictingDeleteFilesError identifies the first concurrent positional
+// delete or deletion vector conflicting with a rewrite. PartitionWide means
+// no single target could be established. Never ignore a partition overlap.
+type ConflictingDeleteFilesError struct {
+	DataFilePaths []string
+	PartitionWide bool
+}
+
+func (e *ConflictingDeleteFilesError) Error() string { return ErrConflictingDeleteFiles.Error() }
+func (e *ConflictingDeleteFilesError) Unwrap() error { return ErrConflictingDeleteFiles }
+
 // ErrDataFilesMissing is returned when data files the committer
 // explicitly references (e.g. the target of a position delete) are
 // not live, for example because a concurrent commit removed them or an
@@ -1545,7 +1556,7 @@ func (s rewrittenFileSet) conflict(d addedDelete) error {
 		if d.refPath != "" {
 			if _, overlap := s.paths[d.refPath]; overlap {
 				return fmt.Errorf("%w: snapshot %d added pos-delete %s referencing rewritten file %s",
-					ErrConflictingDeleteFiles, d.snapshotID, d.path, d.refPath)
+					&ConflictingDeleteFilesError{DataFilePaths: []string{d.refPath}}, d.snapshotID, d.path, d.refPath)
 			}
 
 			return nil
@@ -1553,7 +1564,7 @@ func (s rewrittenFileSet) conflict(d addedDelete) error {
 
 		if _, overlap := s.partitions[d.partitionKey]; overlap {
 			return fmt.Errorf("%w: snapshot %d added partition-scoped pos-delete %s overlapping rewritten partition (spec %d)",
-				ErrConflictingDeleteFiles, d.snapshotID, d.path, d.specID)
+				&ConflictingDeleteFilesError{PartitionWide: true}, d.snapshotID, d.path, d.specID)
 		}
 
 	case iceberg.EntryContentEqDeletes:

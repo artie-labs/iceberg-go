@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -268,4 +269,256 @@ func TestRewriteDataFiles_NegativeGroupConcurrencyRejected(t *testing.T) {
 			require.ErrorIs(t, err, table.ErrInvalidOperation)
 		})
 	}
+}
+
+func TestPartialRetryFileConflict(t *testing.T) {
+	for _, kind := range []absorbedDeleteKind{absorbedPositionDelete, absorbedDeletionVector} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			tbl, cat, groups, deletes := newAbsorbedDeleteFixture(t, kind, 4, 0)
+			before := parquetFiles(t, tbl.Location())
+			var all table.CompactionTaskGroup
+			for _, group := range groups {
+				all.Tasks = append(all.Tasks, group.Tasks...)
+			}
+			result, err := tbl.RewriteDataFiles(t.Context(), []table.CompactionTaskGroup{all}, table.RewriteDataFilesOptions{
+				PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
+			})
+			require.NoError(t, err)
+			require.Nil(t, cat.beforeCommit)
+			require.Len(t, result.CompletedGroups, 1)
+			require.Equal(t, 3, result.RemovedDataFiles)
+			require.Len(t, result.FailedGroups, 1)
+			failure := result.FailedGroups[0].Err
+			require.ErrorIs(t, failure, table.ErrConflictingDeleteFiles)
+			require.ErrorIs(t, failure, table.ErrCommitFailed)
+			var conflict *table.ConflictingDeleteFilesError
+			require.ErrorAs(t, failure, &conflict)
+			require.Equal(t, []string{all.Tasks[0].File.FilePath()}, conflict.DataFilePaths)
+			require.False(t, conflict.PartitionWide)
+			require.ElementsMatch(t, []int64{2, 3, 4, 5, 6, 7, 8}, scanIDs(t, result.Table))
+			require.True(t, snapshotContainsDeleteFile(t, result.Table, deletes[0]))
+			if kind == absorbedPositionDelete {
+				before = append(before, deletes...)
+			}
+			for _, df := range result.CompletedGroups[0].NewDataFiles {
+				before = append(before, df.FilePath())
+			}
+			require.ElementsMatch(t, before, parquetFiles(t, tbl.Location()))
+			requireNoAbandonedManifests(t, result.Table)
+		})
+	}
+}
+
+func TestPartialRetryPartitionConflict(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			tbl, cat, groups, deletes := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 4, 0)
+			var all table.CompactionTaskGroup
+			for _, group := range groups {
+				all.Tasks = append(all.Tasks, group.Tasks...)
+			}
+			before := parquetFiles(t, tbl.Location())
+			cat.beforeCommit = func() {
+				writeParquetFile(t, deletes[0], table.PositionalDeleteArrowSchema,
+					fmt.Sprintf(`[{"file_path":%q,"pos":0}]`, all.Tasks[0].File.FilePath()))
+				builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+					deletes[0], iceberg.ParquetFile, nil, nil, nil, 1, 128)
+				require.NoError(t, err)
+				tx := tbl.NewTransaction()
+				require.NoError(t, tx.NewRowDelta(nil).AddDeletes(builder.Build()).Commit(t.Context()))
+				_, err = tx.Commit(t.Context())
+				require.NoError(t, err)
+			}
+			result, err := tbl.RewriteDataFiles(t.Context(), []table.CompactionTaskGroup{all}, table.RewriteDataFilesOptions{
+				PartialProgress: true, MaxCommits: 2, MaxConflictRetries: limit,
+			})
+			require.NoError(t, err)
+			require.Len(t, result.CompletedGroups, limit)
+			require.Len(t, result.FailedGroups, 2-limit)
+			if limit == 1 {
+				var conflict *table.ConflictingDeleteFilesError
+				require.ErrorAs(t, result.FailedGroups[0].Err, &conflict)
+				require.True(t, conflict.PartitionWide)
+				require.Empty(t, conflict.DataFilePaths)
+			}
+			require.Equal(t, 2*limit, result.RemovedDataFiles)
+			require.ElementsMatch(t, []int64{2, 3, 4, 5, 6, 7, 8}, scanIDs(t, result.Table))
+			before = append(before, deletes...)
+			for _, group := range result.CompletedGroups {
+				for _, file := range group.NewDataFiles {
+					before = append(before, file.FilePath())
+				}
+			}
+			require.ElementsMatch(t, before, parquetFiles(t, tbl.Location()))
+			requireNoAbandonedManifests(t, result.Table)
+		})
+	}
+}
+
+type landedBatchCatalog struct {
+	*concurrentTestCatalog
+}
+
+func (c landedBatchCatalog) CommitTable(ctx context.Context, id table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
+	_, _, err := c.concurrentTestCatalog.CommitTable(ctx, id, reqs, updates)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return nil, "", table.ErrCommitFailed
+}
+
+func TestPartialRetryKeepsLandedBatch(t *testing.T) {
+	base, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+	cat.beforeCommit = nil
+	tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(), base.FS, landedBatchCatalog{cat})
+	_, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
+	})
+	final, loadErr := cat.LoadTable(t.Context(), base.Identifier())
+	require.NoError(t, loadErr)
+	require.ElementsMatch(t, []int64{1, 2, 3, 4}, scanIDs(t, final))
+	require.ErrorIs(t, err, table.ErrCommitLanded)
+}
+
+func TestPartialRetryKeepsUnknownBatch(t *testing.T) {
+	tbl, cat, groups := setupTwoGroupPartialProgressTable(t)
+	cat.unknownOn = cat.calls + 1
+	_, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 2,
+	})
+	require.ErrorContains(t, err, "unknown commit state")
+	final, err := cat.LoadTable(t.Context(), tbl.Identifier())
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int64{1, 2, 3, 4}, scanIDs(t, final))
+}
+
+// A new unscoped position delete races both the original batch and its
+// first half. The second half still gets the remaining retry.
+func TestPartialRetryColdSiblingProgress(t *testing.T) {
+	tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 4)
+	before := parquetFiles(t, tbl.Location())
+	var attempts int
+	var conflict func()
+	conflict = func() {
+		peer, err := cat.LoadTable(t.Context(), tbl.Identifier())
+		require.NoError(t, err)
+		path := fmt.Sprintf("%s/data/delete-%d.parquet", tbl.Location(), attempts)
+		before = append(before, path)
+		writeParquetFile(t, path, table.PositionalDeleteArrowSchema,
+			fmt.Sprintf(`[{"file_path":%q,"pos":0}]`, groups[attempts].Tasks[0].File.FilePath()))
+		builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+			path, iceberg.ParquetFile, nil, nil, nil, 1, 128)
+		require.NoError(t, err)
+		tx := peer.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(builder.Build()).Commit(t.Context()))
+		_, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+		attempts++
+		if attempts < 2 {
+			cat.beforeCommit = conflict
+		}
+	}
+	cat.beforeCommit = conflict
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 2,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	require.Len(t, result.CompletedGroups, 2)
+	require.Len(t, result.FailedGroups, 2)
+	require.Equal(t, groups[2].PartitionKey, result.CompletedGroups[0].PartitionKey)
+	require.Equal(t, groups[3].PartitionKey, result.CompletedGroups[1].PartitionKey)
+	require.ElementsMatch(t, []int64{2, 4, 5, 6, 7, 8}, scanIDs(t, result.Table))
+	require.Equal(t, len(tbl.Metadata().Snapshots())+3, len(result.Table.Metadata().Snapshots()))
+	for _, gr := range result.CompletedGroups {
+		for _, file := range gr.NewDataFiles {
+			before = append(before, file.FilePath())
+		}
+	}
+	require.ElementsMatch(t, before, parquetFiles(t, tbl.Location()))
+	requireNoAbandonedManifests(t, result.Table)
+}
+
+func TestPartialRetryPreflight(t *testing.T) {
+	for _, minimum := range []int{1, 2} {
+		t.Run(strconv.Itoa(minimum), func(t *testing.T) {
+			tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedDeletionVector, 3, 1)
+			groups[1].Tasks = append(groups[1].Tasks, groups[2].Tasks...)
+			result, err := tbl.RewriteDataFiles(t.Context(), groups[:2], table.RewriteDataFilesOptions{
+				PartialProgress: true, MaxCommits: 2, MaxConflictRetries: 1, MinInputFilesOnRetry: minimum,
+			})
+			require.NoError(t, err)
+			require.Nil(t, cat.beforeCommit)
+			require.Len(t, result.CompletedGroups, 3-minimum)
+			require.Len(t, result.FailedGroups, 1)
+			require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+			require.ElementsMatch(t, []int64{1, 2, 4, 5, 6}, scanIDs(t, result.Table))
+		})
+	}
+}
+
+func TestPartialRetryNoCatalogReplay(t *testing.T) {
+	tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3, 1)
+	hook := cat.beforeCommit
+	cat.beforeCommit = nil
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	cat.beforeCommit = hook
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
+	})
+	require.NoError(t, err)
+	require.Nil(t, cat.beforeCommit)
+	require.Len(t, result.CompletedGroups, 2)
+	require.Len(t, result.FailedGroups, 1)
+	require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+	require.ElementsMatch(t, []int64{1, 2, 4, 5, 6}, scanIDs(t, result.Table))
+}
+
+func requireNoAbandonedManifests(t *testing.T, tbl *table.Table) {
+	t.Helper()
+	live := map[string]bool{}
+	for _, snap := range tbl.Metadata().Snapshots() {
+		live[snap.ManifestList] = true
+		files, err := snap.Manifests(t.Context(), iceio.LocalFS{})
+		require.NoError(t, err)
+		for _, m := range files {
+			live[m.FilePath()] = true
+		}
+	}
+	actual, err := filepath.Glob(filepath.Join(tbl.Location(), "metadata", "*.avro"))
+	require.NoError(t, err)
+	require.NotEmpty(t, actual)
+	for _, path := range actual {
+		require.Contains(t, live, path, "abandoned manifest or list")
+	}
+	for path := range live {
+		require.FileExists(t, path)
+	}
+}
+
+type failPartialListFS struct{ iceio.LocalFS }
+
+func (f failPartialListFS) Create(ctx context.Context, path string) (iceio.FileWriter, error) {
+	if strings.HasPrefix(filepath.Base(path), "snap-") {
+		return nil, fs.ErrPermission
+	}
+
+	return f.LocalFS.Create(ctx, path)
+}
+
+func TestPartialRetryFailedStaging(t *testing.T) {
+	base, cat, groups := setupTwoGroupPartialProgressTable(t)
+	tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(),
+		func(context.Context) (iceio.IO, error) { return failPartialListFS{}, nil }, cat)
+	before := parquetFiles(t, tbl.Location())
+	_, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 2,
+	})
+	require.ErrorIs(t, err, fs.ErrPermission)
+	require.ElementsMatch(t, before, parquetFiles(t, tbl.Location()))
+	requireNoAbandonedManifests(t, tbl)
 }
