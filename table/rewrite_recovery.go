@@ -141,6 +141,10 @@ func replanRewrite(ctx context.Context, current *Table, branch string, groups []
 // replay can replace its manifest list. A parented snapshot in v2+ consumes
 // a unique sequence among parented snapshots, even across branches.
 func (t Table) checkRewriteSubmission(ctx context.Context, updates []Update) error {
+	// A peer may have advanced the branch again, hiding the snapshot
+	// that consumed this sequence on a refs-only load. Request full
+	// history when the catalog supports it, only on this local copy.
+	t.snapshotHistoryFull = true
 	if err := t.Refresh(ctx); err != nil {
 		return fmt.Errorf("cannot verify partial rewrite submission: %w", err)
 	}

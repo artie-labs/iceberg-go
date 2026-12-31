@@ -237,8 +237,9 @@ var ErrDuplicateDeleteFiles = errors.New("duplicate delete file path")
 // may succeed.
 var ErrConflictingDeleteFiles = fmt.Errorf("%w: concurrent delete files added", ErrCommitFailed)
 
-// ConflictingDeleteFilesError identifies the first concurrent positional
-// delete or deletion vector conflicting with a rewrite. PartitionWide means
+// ConflictingDeleteFilesError identifies a concurrent positional
+// delete or deletion vector conflicting with a rewrite. Partial batches may
+// include additional targets observed at refresh. PartitionWide means
 // no single target could be established. Never ignore a partition overlap.
 type ConflictingDeleteFilesError struct {
 	DataFilePaths []string

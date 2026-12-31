@@ -73,7 +73,7 @@ type rewriteConflictsSincePlanning struct {
 
 // Equality deletes above a non-nil eqDeleteFloor are allowed, as in
 // [rewriteValidator].
-func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *Table, fs iceio.IO, groups []CompactionTaskGroup, eqDeleteFloor *int64) error {
+func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *Table, fs iceio.IO, groups []CompactionTaskGroup, eqDeleteFloor *int64, replanPositions bool) error {
 	if err := d.advance(ctx, current, fs); err != nil {
 		return err
 	}
@@ -98,8 +98,27 @@ func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *T
 		return err
 	}
 	rewritten.eqDeleteFloor = eqDeleteFloor
-	for _, added := range d.deletes {
+	for i, added := range d.deletes {
+		// A split will reload all position deletes and DVs at this head.
+		// It still writes at the original sequence number, so it must
+		// preserve the original equality-delete and removal checks.
+		if replanPositions && added.content == iceberg.EntryContentPosDeletes {
+			continue
+		}
 		if err := rewritten.conflict(added); err != nil {
+			var conflict *ConflictingDeleteFilesError
+			if added.refPath != "" && errors.As(err, &conflict) {
+				// Exclude all known file targets in one retry. Remaining
+				// conflicts are still checked before that retry can write.
+				delete(rewritten.paths, added.refPath)
+				for _, other := range d.deletes[i+1:] {
+					if _, hit := rewritten.paths[other.refPath]; hit && other.refPath != "" {
+						conflict.DataFilePaths = append(conflict.DataFilePaths, other.refPath)
+						delete(rewritten.paths, other.refPath)
+					}
+				}
+			}
+
 			return err
 		}
 	}
@@ -325,7 +344,9 @@ type RewriteDataFilesOptions struct {
 	PartialProgress bool
 
 	// MaxConflictRetries bounds extra attempts per original partial batch
-	// across both halves of a split. Zero disables recovery.
+	// across both halves of a split. Zero disables recovery. Ignored on v1,
+	// which has no delete files. A partition overlap splits groups in half,
+	// or a single group by file if both halves meet MinInputFilesOnRetry.
 	MaxConflictRetries int
 
 	// MinInputFilesOnRetry is the minimum size for a reduced file group.
@@ -1038,7 +1059,7 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	if opts.MaxConflictRetries < 0 || opts.MinInputFilesOnRetry < 0 {
 		return nil, fmt.Errorf("%w: conflict retries and minimum input count must be non-negative", ErrInvalidOperation)
 	}
-	adaptive := opts.MaxConflictRetries > 0
+	adaptive := opts.MaxConflictRetries > 0 && t.tbl.metadata.FormatVersion() >= 2
 	maxFailedCommits := opts.MaxFailedCommits
 	if len(groups) == 0 {
 		return result, nil
@@ -1121,6 +1142,13 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	}
 
 	var retries []rewriteRetry
+	defer func() {
+		// On early exit, report siblings of a failed batch which never
+		// got their retry, including when the failure limit was reached.
+		for _, queued := range retries {
+			failedRewrite(result, queued.groups, queued.cause)
+		}
+	}()
 	var batchEnd, batchNum, remainingRetries, commits int
 	for batchEnd < len(pendingGroups) || len(retries) != 0 {
 		if err := ctx.Err(); err != nil {
@@ -1133,7 +1161,9 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			startIndex := batchEnd
 			batchEnd = min(batchEnd+groupsPerCommit, len(pendingGroups))
 			batch.groups = pendingGroups[startIndex:batchEnd]
-			remainingRetries = opts.MaxConflictRetries
+			if adaptive {
+				remainingRetries = opts.MaxConflictRetries
+			}
 		} else {
 			batch, retries = retries[0], retries[1:]
 			// Leave one snapshot for every unattempted original batch.
@@ -1169,11 +1199,7 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		if spec := current.Spec(); start != nil && groupsInSpec(batchGroups, spec.ID()) {
 			eqDeleteFloor = &start.SequenceNumber
 		}
-		if batch.replan {
-			if err := replanRewrite(ctx, current, t.branch, batchGroups); err != nil {
-				return result, err
-			}
-		} else if err := sincePlanning.validate(ctx, current, fs, batchGroups, eqDeleteFloor); err != nil {
+		if err := sincePlanning.validate(ctx, current, fs, batchGroups, eqDeleteFloor, batch.replan); err != nil {
 			if !errors.Is(err, ErrCommitFailed) {
 				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
 			}
@@ -1192,6 +1218,12 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			}
 
 			continue
+		}
+
+		if batch.replan {
+			if err := replanRewrite(ctx, current, t.branch, batchGroups); err != nil {
+				return result, err
+			}
 		}
 
 		cleanupBatch := func(cause error, extras ...CompactionGroupResult) error {
@@ -1341,16 +1373,16 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 
 				return result, refreshErr
 			}
-			// When replay is disabled (e.g. removing deletes), the catalog
-			// reports only a CAS failure. Classify it against the new head.
-			if adaptive && !errors.Is(err, ErrConflictingDeleteFiles) {
+			// Classify a bare CAS failure (e.g. when replay is disabled)
+			// and collect any additional file-scoped targets at the new head.
+			if adaptive && remainingRetries > 0 {
 				validation := rewriteConflictsSincePlanning{
 					checkedSnapshotID: snapshotID, branch: t.branch, sourcePaths: sincePlanning.sourcePaths,
 				}
 				if batch.replan {
 					validation.checkedSnapshotID = batchGroups[0].Tasks[0].PlanningSnapshotID
 				}
-				if conflict := validation.validate(ctx, current, fs, batchGroups, eqDeleteFloor); errors.Is(conflict, ErrConflictingDeleteFiles) {
+				if conflict := validation.validate(ctx, current, fs, batchGroups, eqDeleteFloor, false); errors.Is(conflict, ErrConflictingDeleteFiles) {
 					err = conflict
 				}
 			}
