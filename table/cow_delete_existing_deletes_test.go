@@ -25,6 +25,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/artie-labs/iceberg-go"
+	iceio "github.com/artie-labs/iceberg-go/io"
 	"github.com/artie-labs/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,6 +72,53 @@ func TestCopyOnWriteDeleteKeepsExistingDeletes(t *testing.T) {
 			assert.Equal(t, map[int64]int64{3: rowIDs[3], 4: rowIDs[4], 5: rowIDs[5]}, got)
 		}
 	}
+}
+
+func TestCopyOnWriteDeleteKeepsDeletesInPrunedBucket(t *testing.T) {
+	ctx := t.Context()
+	tbl := newV2RowLineageTestTable(t)
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.UpdateSpec(true).AddField("id", iceberg.BucketTransform{NumBuckets: 16}, "id_bucket").Commit())
+	require.NoError(t, tx.SetProperties(iceberg.Properties{table.WriteDeleteModeKey: table.WriteModeMergeOnRead}))
+	tbl, err := tx.Commit(ctx)
+	require.NoError(t, err)
+
+	// Bucket 4 contains 1, 2 and 12. Its bounds overlap id=3 in bucket 3,
+	// so metrics alone cannot exclude its file from the copy-on-write rewrite.
+	tbl = appendIDs(t, tbl, `[{"id":1},{"id":2},{"id":12},{"id":3},{"id":7}]`)
+	manifests, err := tbl.CurrentSnapshot().Manifests(ctx, iceio.LocalFS{})
+	require.NoError(t, err)
+	require.Len(t, manifests, 1)
+	require.Equal(t, int32(2), manifests[0].AddedDataFiles())
+
+	id := iceberg.Reference("id")
+	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(id, int64(1)), nil)
+	require.NoError(t, err)
+	records, release := makeEqDeleteRecords(t, idKeyArrowSchema(t), `[{"id":2}]`)
+	defer release()
+	tx = tbl.NewTransaction()
+	require.NoError(t, tx.CommitEqualityDeletes(ctx, []int{1}, records, nil))
+	tbl, err = tx.Commit(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []int64{3, 7, 12}, sortedIDs(t, tbl))
+
+	tbl = setDeleteMode(t, tbl, table.WriteModeCopyOnWrite)
+	// Both kinds of delete must still apply to the file the filtered scan omits.
+	other, err := tbl.Scan(table.WithRowFilter(iceberg.EqualTo(id, int64(2)))).PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, other, 1)
+	require.Len(t, other[0].DeleteFiles, 1)
+	require.Len(t, other[0].EqualityDeleteFiles, 1)
+
+	filter := iceberg.EqualTo(id, int64(3))
+	tasks, err := tbl.Scan(table.WithRowFilter(filter)).PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, int32(3), tasks[0].File.Partition()[1000])
+
+	tbl, err = tbl.Delete(ctx, filter, nil)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7, 12}, sortedIDs(t, tbl))
 }
 
 func appendIDs(t *testing.T, tbl *table.Table, rows string) *table.Table {
