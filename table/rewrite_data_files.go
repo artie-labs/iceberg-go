@@ -1365,6 +1365,10 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			if !errors.Is(err, ErrCommitFailed) {
 				t.committed = true
 				if adaptive {
+					if batch.cause != nil {
+						failedRewrite(result, batchGroups, errors.Join(batch.cause, err))
+					}
+
 					return result, cleanupBatch(errors.Join(err, groupTxn.CleanupStagedFiles(context.WithoutCancel(ctx))))
 				}
 

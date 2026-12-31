@@ -719,3 +719,77 @@ func TestPartialRetryPreflightRefreshIncludesRetryLineage(t *testing.T) {
 	require.Len(t, result.FailedGroups, 1)
 	require.Equal(t, want, readRowIDsByID(t, t.Context(), result.Table))
 }
+
+type unverifiableBatchCatalog struct {
+	landedBatchCatalog
+	load func(context.Context, table.Identifier) (*table.Table, error)
+}
+
+func (c unverifiableBatchCatalog) LoadTable(ctx context.Context, id table.Identifier) (*table.Table, error) {
+	return c.load(ctx, id)
+}
+
+func TestPartialRetryUnverifiableSubmission(t *testing.T) {
+	for _, mode := range []string{"cannot verify", "unknown outcome"} {
+		t.Run(mode, func(t *testing.T) {
+			base, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+			catalog := unverifiableBatchCatalog{landedBatchCatalog{cat}, func(ctx context.Context, id table.Identifier) (*table.Table, error) {
+				if mode == "cannot verify" {
+					return nil, fs.ErrPermission
+				}
+				// A second writer hides the landed snapshot from a refs-only
+				// catalog that cannot load the full history.
+				current, err := cat.LoadTable(ctx, id)
+				require.NoError(t, err)
+				appendRows(t, current, `[{"id":5}]`)
+				limited := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+
+				return limited.LoadTable(ctx, id)
+			}}
+			tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(), base.FS, catalog)
+			result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+				PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
+			})
+			require.ErrorContains(t, err, mode)
+			require.Empty(t, result.CompletedGroups)
+			require.Empty(t, result.FailedGroups)
+			final, err := cat.LoadTable(t.Context(), base.Identifier())
+			require.NoError(t, err)
+			want := []int64{1, 2, 3, 4}
+			if mode == "unknown outcome" {
+				want = append(want, 5)
+			}
+			require.ElementsMatch(t, want, scanIDs(t, final))
+			requireNoAbandonedManifests(t, final)
+		})
+	}
+}
+
+type rejectedRetryCatalog struct{ *concurrentTestCatalog }
+
+func (c rejectedRetryCatalog) CommitTable(context.Context, table.Identifier, []table.Requirement, []table.Update) (table.Metadata, string, error) {
+	return nil, "", table.ErrCommitRejected
+}
+
+func TestPartialRetryRejectedAfterPreflight(t *testing.T) {
+	base, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3, 0)
+	peer := cat.beforeCommit
+	cat.beforeCommit = nil
+	peer()
+	tbl := table.New(base.Identifier(), cat.metadata, cat.location, base.FS, rejectedRetryCatalog{cat})
+	before := parquetFiles(t, tbl.Location())
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
+	})
+	require.ErrorIs(t, err, table.ErrCommitRejected)
+	require.ElementsMatch(t, before, parquetFiles(t, tbl.Location()))
+	requireNoAbandonedManifests(t, tbl)
+	require.Empty(t, result.CompletedGroups)
+	require.Len(t, result.FailedGroups, 3)
+	require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+	for _, failed := range result.FailedGroups[1:] {
+		require.ErrorIs(t, failed.Err, table.ErrCommitRejected)
+		require.ErrorIs(t, failed.Err, table.ErrConflictingDeleteFiles)
+	}
+}
