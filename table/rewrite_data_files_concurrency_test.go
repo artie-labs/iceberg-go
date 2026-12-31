@@ -799,12 +799,13 @@ func TestPartialRetryRejectedAfterPreflight(t *testing.T) {
 // refresh used to classify a conflict or prepare a subsequent batch.
 type failRetryRefreshCatalog struct {
 	*partialProgressCatalog
-	loads int
+	loads      int
+	persistent bool
 }
 
 func (c *failRetryRefreshCatalog) LoadTable(ctx context.Context, id table.Identifier) (*table.Table, error) {
 	c.loads++
-	if c.loads == 2 {
+	if c.loads == 2 || (c.persistent && c.loads > 2) {
 		return nil, fs.ErrPermission
 	}
 
@@ -826,6 +827,23 @@ func TestPartialRetryRefreshFailureKeepsColdBatch(t *testing.T) {
 	require.Len(t, result.CompletedGroups, 1)
 	require.Equal(t, groups[1].PartitionKey, result.CompletedGroups[0].PartitionKey)
 	require.ElementsMatch(t, []int64{1, 2, 3, 4}, scanIDs(t, result.Table))
+}
+
+func TestPartialRetryPersistentRefreshFailureLimit(t *testing.T) {
+	base, cat, groups := setupTwoGroupPartialProgressTable(t)
+	cat.failOn = cat.calls + 1
+	fault := &failRetryRefreshCatalog{partialProgressCatalog: cat, persistent: true}
+	tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(), base.FS, fault)
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 2, MaxConflictRetries: 1, MaxFailedCommits: 1,
+	})
+	require.ErrorIs(t, err, fs.ErrPermission)
+	require.ErrorContains(t, err, "maximum failed commits reached")
+	require.Len(t, result.FailedGroups, 2)
+	require.Empty(t, result.CompletedGroups)
+	for _, failure := range result.FailedGroups {
+		require.ErrorIs(t, failure.Err, fs.ErrPermission)
+	}
 }
 
 func TestPartialRetryNoRefreshAfterBudget(t *testing.T) {
@@ -871,6 +889,15 @@ func (f *failOneManifestFS) Open(ctx context.Context, name string) (iceio.File, 
 }
 
 func TestPartialRetryReplanFailureKeepsColdPartition(t *testing.T) {
+	testPartialRetryReplanFailure(t, 0)
+}
+
+func TestPartialRetryReplanFailureLimit(t *testing.T) {
+	testPartialRetryReplanFailure(t, 1)
+}
+
+func testPartialRetryReplanFailure(t *testing.T, limit int) {
+	t.Helper()
 	base := newPartialProgressPartitionedTable(t)
 	for i := range 6 {
 		part := "hot"
@@ -908,8 +935,17 @@ func TestPartialRetryReplanFailureKeepsColdPartition(t *testing.T) {
 	tbl := table.New(peer.Identifier(), peer.Metadata(), peer.MetadataLocation(),
 		func(context.Context) (iceio.IO, error) { return fault, nil }, &partialProgressCatalog{metadata: peer.Metadata()})
 	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
-		PartialProgress: true, MaxCommits: 2, MaxConflictRetries: 2,
+		PartialProgress: true, MaxCommits: 2, MaxConflictRetries: 2, MaxFailedCommits: limit,
 	})
+	if limit > 0 {
+		require.ErrorIs(t, err, fs.ErrPermission)
+		require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+		require.ErrorContains(t, err, "maximum failed commits reached")
+		require.Len(t, result.FailedGroups, 2)
+		require.Empty(t, result.CompletedGroups)
+
+		return
+	}
 	require.NoError(t, err)
 	require.Len(t, result.FailedGroups, 1)
 	require.Equal(t, "hot", result.FailedGroups[0].PartitionKey)
@@ -958,7 +994,16 @@ func TestPartialRetryPostConflictCheckReportsReadError(t *testing.T) {
 				PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
 			})
 			require.NoError(t, err)
-			require.Len(t, result.FailedGroups, 2)
+			if mode == "targeted" {
+				require.Len(t, result.CompletedGroups, 1)
+				require.Equal(t, groups[1].PartitionKey, result.CompletedGroups[0].PartitionKey)
+				require.ElementsMatch(t, []int64{2, 3, 4}, scanIDs(t, result.Table))
+				require.Len(t, result.FailedGroups, 1)
+				require.Equal(t, groups[0].PartitionKey, result.FailedGroups[0].PartitionKey)
+			} else {
+				require.Len(t, result.FailedGroups, 2)
+				require.Empty(t, result.CompletedGroups)
+			}
 			for _, failure := range result.FailedGroups {
 				require.ErrorIs(t, failure.Err, table.ErrCommitFailed)
 				require.ErrorIs(t, failure.Err, fs.ErrPermission)
