@@ -677,3 +677,45 @@ func TestPartialRetryVerifiesWithFullHistory(t *testing.T) {
 	require.Len(t, result.FailedGroups, 1)
 	require.ElementsMatch(t, []int64{2, 3, 4, 5, 6, 7}, scanIDs(t, result.Table))
 }
+
+func TestPartialRetryReadFailureReportsActiveHalf(t *testing.T) {
+	tbl, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 4)
+	cat.beforeCommit = func() {
+		appendUnscopedDelete(t, tbl, groups[0].Tasks[0].File.FilePath(), "pos")
+		require.NoError(t, os.Remove(groups[0].Tasks[0].File.FilePath()))
+	}
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 2,
+	})
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.Empty(t, result.CompletedGroups)
+	require.Len(t, result.FailedGroups, 4)
+	for _, failure := range result.FailedGroups {
+		require.ErrorIs(t, failure.Err, table.ErrConflictingDeleteFiles)
+	}
+}
+
+func TestPartialRetryPreflightRefreshIncludesRetryLineage(t *testing.T) {
+	base, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 4, 0)
+	peer := cat.beforeCommit
+	cat.beforeCommit = nil
+	peer()
+	history := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+	limited, err := history.LoadTable(t.Context(), base.Identifier())
+	require.NoError(t, err)
+	current, err := cat.LoadTable(t.Context(), base.Identifier())
+	require.NoError(t, err)
+	tx := current.NewTransaction()
+	require.NoError(t, tx.UpgradeFormatVersion(3))
+	upgraded, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	assigned := appendRowsOnRef(t, upgraded, table.MainBranch, 9, 10)
+	want := readRowIDsByID(t, t.Context(), assigned)
+	result, err := limited.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 2, MaxConflictRetries: 1,
+	})
+	require.NoError(t, err)
+	require.Len(t, result.CompletedGroups, 3)
+	require.Len(t, result.FailedGroups, 1)
+	require.Equal(t, want, readRowIDsByID(t, t.Context(), result.Table))
+}

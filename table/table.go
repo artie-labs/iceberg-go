@@ -97,8 +97,8 @@ var ErrCommitRejected = errors.New("commit rejected")
 // history and look for the snapshot ID of Transaction.StagedTable first.
 var ErrCommitThrottled = errors.New("commit throttled")
 
-// ErrCommitLanded means a throttled commit had already landed: the refreshed
-// table holds the snapshot this transaction staged. The transaction is
+// ErrCommitLanded means a refresh found the submitted snapshot after a
+// throttle or a conflict during adaptive partial compaction. The transaction is
 // committed, so a later Commit fails and CleanupStagedFiles deletes nothing.
 // Do not rebuild the operation, which would apply it twice. It does not match
 // ErrTransactionUnusable.

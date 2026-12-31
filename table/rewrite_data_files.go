@@ -175,6 +175,8 @@ func (d *rewriteConflictsSincePlanning) advance(ctx context.Context, current *Ta
 type RewriteResult struct {
 	// Table is the latest committed table when PartialProgress is enabled.
 	// It is nil for an atomic rewrite until the caller commits the transaction.
+	// On ErrCommitLanded, reload the table. The discovered commit is absent
+	// from these results and must not be resubmitted.
 	Table *Table
 
 	// RewrittenGroups is the number of compaction groups committed.
@@ -216,6 +218,8 @@ type RewriteResult struct {
 	// or was rejected during validation against the planning snapshot.
 	// A reduced group can appear in both lists: its conflict identifies
 	// excluded files and its completed result lists the rewritten inputs.
+	// A group can have multiple failures after repeated reductions or a
+	// split. Partition keys are not unique group identifiers.
 	FailedGroups []CompactionGroupFailure
 }
 
@@ -347,6 +351,10 @@ type RewriteDataFilesOptions struct {
 	// across both halves of a split. Zero disables recovery. Ignored on v1,
 	// which has no delete files. A partition overlap splits groups in half,
 	// or a single group by file if both halves meet MinInputFilesOnRetry.
+	// MaxCommits reserves a slot per later original batch, so a split may
+	// leave one half unattempted. Each conflict counts toward MaxFailedCommits
+	// even if recovered. A plain append conflict on a batch that cannot be
+	// replayed does not qualify for a delete retry.
 	MaxConflictRetries int
 
 	// MinInputFilesOnRetry is the minimum size for a reduced file group.
@@ -1142,7 +1150,14 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	}
 
 	var retries []rewriteRetry
+	var preparing rewriteRetry
 	defer func() {
+		// Preserve the original rejection if a retry fails to replan,
+		// read, or stage. Once submitted, its outcome may be unknown.
+		if preparing.cause != nil {
+			failedRewrite(result, preparing.groups, preparing.cause)
+		}
+
 		// On early exit, report siblings of a failed batch which never
 		// got their retry, including when the failure limit was reached.
 		for _, queued := range retries {
@@ -1174,9 +1189,11 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 				continue
 			}
 			remainingRetries--
+			preparing = batch
 		}
 		batchGroups := batch.groups
 		reject := func(cause error) {
+			preparing = rewriteRetry{}
 			if remainingRetries == 0 || (maxFailedCommits > 0 && failedCommits > maxFailedCommits) {
 				failedRewrite(result, batchGroups, cause)
 
@@ -1212,7 +1229,11 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			}
 			// The full history could not be loaded for a stale metadata revision.
 			if current.snapshotHistoryRefsOnly {
-				if err := refreshAfterFailure(fs, batchNum, pendingGroups[batchEnd:]); err != nil {
+				remaining := pendingGroups[batchEnd:]
+				if len(retries) != 0 {
+					remaining = pendingGroups
+				}
+				if err := refreshAfterFailure(fs, batchNum, remaining); err != nil {
 					return result, err
 				}
 			}
@@ -1268,6 +1289,8 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		}
 
 		if len(batchResults) == 0 {
+			preparing = rewriteRetry{}
+
 			continue
 		}
 
@@ -1317,6 +1340,7 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 				groupTxn.CleanupStagedFiles(context.WithoutCancel(ctx))))
 		}
 
+		preparing = rewriteRetry{}
 		next, err := groupTxn.commit(ctx, adaptive)
 		if err != nil {
 			if next != nil {
