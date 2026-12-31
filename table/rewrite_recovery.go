@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 // A split shares the original batch's budget. Queue siblings before further
@@ -170,4 +171,39 @@ func (t Table) checkRewriteSubmission(ctx context.Context, updates []Update) err
 	}
 
 	return nil
+}
+
+func waitRewriteRetry(ctx context.Context, attempt uint) error {
+	timer := time.NewTimer(backoffDuration(attempt, 10, 100))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
+
+// A bare catalog rejection still needs classification when reducing or
+// splitting could yield a qualifying group.
+func (batch rewriteRetry) canRetry(cause error, minimum int) bool {
+	var conflict *ConflictingDeleteFilesError
+	if !errors.As(cause, &conflict) && errors.Is(cause, ErrConflictingDeleteFiles) {
+		return false // equality conflict
+	}
+	if len(batch.groups) > 1 {
+		return true
+	}
+	if minimum == 0 {
+		minimum = 2
+	}
+	n := len(batch.groups[0].Tasks)
+	if conflict == nil {
+		return n > minimum
+	}
+	if conflict.PartitionWide {
+		return n/2 >= minimum
+	}
+
+	return n-len(conflict.DataFilePaths) >= minimum
 }

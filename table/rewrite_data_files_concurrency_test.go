@@ -19,6 +19,7 @@ package table_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -791,5 +792,180 @@ func TestPartialRetryRejectedAfterPreflight(t *testing.T) {
 	for _, failed := range result.FailedGroups[1:] {
 		require.ErrorIs(t, failed.Err, table.ErrCommitRejected)
 		require.ErrorIs(t, failed.Err, table.ErrConflictingDeleteFiles)
+	}
+}
+
+// The first load verifies the rejected submission. Fail only the later
+// refresh used to classify a conflict or prepare a subsequent batch.
+type failRetryRefreshCatalog struct {
+	*partialProgressCatalog
+	loads int
+}
+
+func (c *failRetryRefreshCatalog) LoadTable(ctx context.Context, id table.Identifier) (*table.Table, error) {
+	c.loads++
+	if c.loads == 2 {
+		return nil, fs.ErrPermission
+	}
+
+	return c.partialProgressCatalog.LoadTable(ctx, id)
+}
+
+func TestPartialRetryRefreshFailureKeepsColdBatch(t *testing.T) {
+	base, cat, groups := setupTwoGroupPartialProgressTable(t)
+	cat.failOn = cat.calls + 1
+	fault := &failRetryRefreshCatalog{partialProgressCatalog: cat}
+	tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(), base.FS, fault)
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 2, MaxConflictRetries: 1,
+	})
+	require.NoError(t, err)
+	require.Len(t, result.FailedGroups, 1)
+	require.ErrorIs(t, result.FailedGroups[0].Err, fs.ErrPermission)
+	require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+	require.Len(t, result.CompletedGroups, 1)
+	require.Equal(t, groups[1].PartitionKey, result.CompletedGroups[0].PartitionKey)
+	require.ElementsMatch(t, []int64{1, 2, 3, 4}, scanIDs(t, result.Table))
+}
+
+func TestPartialRetryNoRefreshAfterBudget(t *testing.T) {
+	base, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0)
+	peer := cat.beforeCommit
+	cat.beforeCommit = nil
+	peer()
+	current, err := cat.LoadTable(t.Context(), base.Identifier())
+	require.NoError(t, err)
+	tx := current.NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+	current, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+	fault := &failRetryRefreshCatalog{partialProgressCatalog: &partialProgressCatalog{metadata: current.Metadata(), failOn: 1}}
+	tbl := table.New(current.Identifier(), current.Metadata(), current.MetadataLocation(), current.FS, fault)
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, fault.loads, "only the mandatory submission check")
+	require.Len(t, result.FailedGroups, 2)
+	require.ErrorIs(t, result.FailedGroups[1].Err, table.ErrCommitFailed)
+	requireNoAbandonedManifests(t, tbl)
+}
+
+type failOneManifestFS struct {
+	iceio.LocalFS
+	mu       sync.Mutex
+	path     string
+	failures int
+}
+
+func (f *failOneManifestFS) Open(ctx context.Context, name string) (iceio.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name == f.path && f.failures > 0 {
+		f.failures--
+
+		return nil, fs.ErrPermission
+	}
+
+	return f.LocalFS.Open(ctx, name)
+}
+
+func TestPartialRetryReplanFailureKeepsColdPartition(t *testing.T) {
+	base := newPartialProgressPartitionedTable(t)
+	for i := range 6 {
+		part := "hot"
+		if i >= 4 {
+			part = "cold"
+		}
+		base = addPartitionedRowsOnRef(t, base, table.MainBranch, fmt.Sprint("input-", i), part, int64(2*i+1), int64(2*i+2))
+	}
+	tasks, err := base.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	groups := []table.CompactionTaskGroup{{PartitionKey: "hot"}, {PartitionKey: "cold"}}
+	for _, task := range tasks {
+		idx := 0
+		if task.File.Partition()[1000] == "cold" {
+			idx = 1
+		}
+		groups[idx].Tasks = append(groups[idx].Tasks, task)
+	}
+	require.Len(t, groups[0].Tasks, 4)
+	require.Len(t, groups[1].Tasks, 2)
+	path := base.Location() + "/data/peer.parquet"
+	target := groups[0].Tasks[0].File.FilePath()
+	writeParquetFile(t, path, table.PositionalDeleteArrowSchema, fmt.Sprintf(`[{"file_path":%q,"pos":0}]`, target))
+	del, err := iceberg.NewDataFileBuilder(base.Spec(), iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, map[int]any{1000: "hot"}, nil, nil, 1, 128)
+	require.NoError(t, err)
+	tx := base.NewTransaction()
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(del.Build()).Commit(t.Context()))
+	peer, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	want := scanIDs(t, peer)
+	manifests, err := base.CurrentSnapshot().Manifests(t.Context(), iceio.LocalFS{})
+	require.NoError(t, err)
+	// Fail both the projected read and its fallback during the first replan.
+	fault := &failOneManifestFS{path: manifests[0].FilePath(), failures: 2}
+	tbl := table.New(peer.Identifier(), peer.Metadata(), peer.MetadataLocation(),
+		func(context.Context) (iceio.IO, error) { return fault, nil }, &partialProgressCatalog{metadata: peer.Metadata()})
+	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true, MaxCommits: 2, MaxConflictRetries: 2,
+	})
+	require.NoError(t, err)
+	require.Len(t, result.FailedGroups, 1)
+	require.Equal(t, "hot", result.FailedGroups[0].PartitionKey)
+	require.ErrorIs(t, result.FailedGroups[0].Err, fs.ErrPermission)
+	require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+	require.Len(t, result.CompletedGroups, 2)
+	require.Equal(t, "cold", result.CompletedGroups[1].PartitionKey)
+	require.ElementsMatch(t, want, scanIDs(t, result.Table))
+}
+
+type targetedRetryCatalog struct {
+	*concurrentTestCatalog
+	target string
+}
+
+func (c targetedRetryCatalog) CommitTable(ctx context.Context, id table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
+	meta, loc, err := c.concurrentTestCatalog.CommitTable(ctx, id, reqs, updates)
+	if errors.Is(err, table.ErrCommitFailed) {
+		return nil, "", &table.ConflictingDeleteFilesError{DataFilePaths: []string{c.target}}
+	}
+
+	return meta, loc, err
+}
+
+func TestPartialRetryPostConflictCheckReportsReadError(t *testing.T) {
+	for _, mode := range []string{"bare", "targeted"} {
+		t.Run(mode, func(t *testing.T) {
+			base, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0)
+			peer := cat.beforeCommit
+			cat.beforeCommit = nil
+			tx := base.NewTransaction()
+			require.NoError(t, tx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+			base, err := tx.Commit(t.Context())
+			require.NoError(t, err)
+			fault := &failOneManifestFS{failures: 1}
+			cat.beforeCommit = func() {
+				peer()
+				fault.path = cat.metadata.CurrentSnapshot().ManifestList
+			}
+			fsF := func(context.Context) (iceio.IO, error) { return fault, nil }
+			tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(), fsF, cat)
+			if mode == "targeted" {
+				tbl = table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(), fsF, targetedRetryCatalog{cat, groups[0].Tasks[0].File.FilePath()})
+			}
+			result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+				PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 1,
+			})
+			require.NoError(t, err)
+			require.Len(t, result.FailedGroups, 2)
+			for _, failure := range result.FailedGroups {
+				require.ErrorIs(t, failure.Err, table.ErrCommitFailed)
+				require.ErrorIs(t, failure.Err, fs.ErrPermission)
+				if mode == "targeted" {
+					require.ErrorIs(t, failure.Err, table.ErrConflictingDeleteFiles)
+				}
+			}
+		})
 	}
 }
