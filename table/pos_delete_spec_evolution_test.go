@@ -113,6 +113,7 @@ func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 			manifests, err := tbl.CurrentSnapshot().Manifests(ctx, iceio.LocalFS{})
 			require.NoError(t, err)
 			var deleteSpecs []int32
+			specByDeletePath := make(map[string]int32)
 			for _, manifest := range manifests {
 				if manifest.ManifestContent() != iceberg.ManifestContentDeletes {
 					continue
@@ -120,8 +121,8 @@ func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 				for entry, err := range manifest.Entries(ctx, iceio.LocalFS{}, true) {
 					require.NoError(t, err)
 					require.Equal(t, iceberg.EntryContentPosDeletes, entry.DataFile().ContentType())
-					require.Equal(t, manifest.PartitionSpecID(), entry.DataFile().SpecID())
-					deleteSpecs = append(deleteSpecs, entry.DataFile().SpecID())
+					specByDeletePath[entry.DataFile().FilePath()] = manifest.PartitionSpecID()
+					deleteSpecs = append(deleteSpecs, manifest.PartitionSpecID())
 				}
 			}
 			wantSpecs := []int32{int32(originalSpecID)}
@@ -131,6 +132,9 @@ func TestPositionDeleteAfterSpecEvolution(t *testing.T) {
 			require.ElementsMatch(t, wantSpecs, deleteSpecs)
 			for _, task := range tasks {
 				require.Len(t, task.DeleteFiles, 1)
+				specID, ok := specByDeletePath[task.DeleteFiles[0].FilePath()]
+				require.True(t, ok)
+				require.Equal(t, task.File.SpecID(), specID)
 				require.Equal(t, task.File.SpecID(), task.DeleteFiles[0].SpecID())
 				require.Equal(t, task.File.Partition(), task.DeleteFiles[0].Partition())
 			}
