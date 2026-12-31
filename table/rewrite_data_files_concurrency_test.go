@@ -512,16 +512,27 @@ func (f failPartialListFS) Create(ctx context.Context, path string) (iceio.FileW
 }
 
 func TestPartialRetryFailedStaging(t *testing.T) {
-	base, cat, groups := setupTwoGroupPartialProgressTable(t)
-	tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(),
-		func(context.Context) (iceio.IO, error) { return failPartialListFS{}, nil }, cat)
-	before := parquetFiles(t, tbl.Location())
-	_, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
-		PartialProgress: true, MaxCommits: 1, MaxConflictRetries: 2,
-	})
-	require.ErrorIs(t, err, fs.ErrPermission)
-	require.ElementsMatch(t, before, parquetFiles(t, tbl.Location()))
-	requireNoAbandonedManifests(t, tbl)
+	for _, retries := range []int{0, 2} {
+		t.Run(fmt.Sprintf("retries=%d", retries), func(t *testing.T) {
+			base, cat, groups := setupTwoGroupPartialProgressTable(t)
+			tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(),
+				func(context.Context) (iceio.IO, error) { return failPartialListFS{}, nil }, cat)
+			before := parquetFiles(t, tbl.Location())
+			commits := cat.calls
+			result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+				PartialProgress: true, MaxCommits: 1, MaxConflictRetries: retries,
+			})
+			require.ErrorIs(t, err, fs.ErrPermission)
+			require.ErrorContains(t, err, "stage partial rewrite batch")
+			require.Equal(t, commits, cat.calls, "staging failed before catalog submission")
+			require.NotNil(t, result)
+			require.Empty(t, result.FailedGroups)
+			require.Empty(t, result.CompletedGroups)
+			require.ElementsMatch(t, before, parquetFiles(t, tbl.Location()))
+			requireNoAbandonedManifests(t, base)
+			require.ElementsMatch(t, []int64{1, 2, 3, 4}, scanIDs(t, base))
+		})
+	}
 }
 
 func TestPartialRetrySplitChecksOldSpecEqualityDelete(t *testing.T) {

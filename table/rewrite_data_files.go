@@ -355,6 +355,9 @@ type RewriteDataFilesOptions struct {
 	// leave one half unattempted. Each conflict counts toward MaxFailedCommits
 	// even if recovered. A plain append conflict on a batch that cannot be
 	// replayed does not qualify for a delete retry.
+	// On refs-only catalogs without a full-history loader, a second peer
+	// commit can hide the snapshot that took our sequence number. With retries
+	// enabled, we deliberately stop on this conflict as an unknown outcome.
 	// MaxConflictRetries and MinInputFilesOnRetry are ignored unless
 	// PartialProgress is true.
 	MaxConflictRetries int
