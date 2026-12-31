@@ -394,3 +394,60 @@ func TestCooldownUsesDeleteManifestSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestAnalyzeCooldownRequiresFullHistory(t *testing.T) {
+	base := newAnalyzeTestTable(t)
+	tbl := table.New(base.Identifier(), base.Metadata(), base.MetadataLocation(), base.FS,
+		&analyzeCatalog{metadata: base.Metadata()}, table.WithSnapshotHistoryLimitedToRefs(true))
+	cfg := compaction.DefaultConfig()
+	_, err := compaction.Analyze(t.Context(), tbl, cfg)
+	require.NoError(t, err)
+	cfg.MinPartitionIdleAge = time.Minute
+	_, err = compaction.Analyze(t.Context(), tbl, cfg)
+	require.ErrorIs(t, err, table.ErrInvalidOperation)
+	require.ErrorContains(t, err, "full snapshot history")
+}
+
+func TestCooldownUsesEqualityDeleteSnapshot(t *testing.T) {
+	tbl := newAnalyzeTestTable(t)
+	sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+	path := tbl.Location() + "/data/a.parquet"
+	writeTestParquetFile(t, path, sc, `[{"id":1},{"id":2}]`)
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{path}, nil, false))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	field, ok := tbl.Schema().FindFieldByID(1)
+	require.True(t, ok)
+	eq, err := table.SchemaToArrowSchema(iceberg.NewSchema(0, field), nil, true, false)
+	require.NoError(t, err)
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, eq, strings.NewReader(`[{"id":1}]`))
+	require.NoError(t, err)
+	defer rec.Release()
+	tx = tbl.NewTransaction()
+	files, err := tx.WriteEqualityDeletes(t.Context(), []int{1}, func(yield func(arrow.RecordBatch, error) bool) {
+		yield(rec, nil)
+	})
+	require.NoError(t, err)
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(files...).Commit(t.Context()))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Len(t, tasks[0].EqualityDeleteFiles, 1)
+
+	now := time.Unix(1000, 0)
+	history := tbl.Metadata().Snapshots()
+	history[0].TimestampMs = now.Add(-time.Hour).UnixMilli()
+	history[1].TimestampMs = now.UnixMilli()
+	cfg := compaction.DefaultConfig()
+	cfg.MinFileAge = time.Minute
+	cfg.DeleteFileThreshold = 1
+	plan, err := cfg.PlanCompactionWithSnapshots(tasks, history, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, plan.SkippedHotFiles)
+	require.Empty(t, plan.Groups)
+}
