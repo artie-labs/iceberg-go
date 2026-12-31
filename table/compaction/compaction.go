@@ -266,6 +266,9 @@ func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
 
 // PlanCompactionWithSnapshots plans at now using the retained snapshot history
 // of the table that supplied the tasks. Use Analyze for a full table scan.
+// When enabling either age filter, check that tbl.SnapshotHistoryLimitedToRefs()
+// is false before passing tbl.Metadata().Snapshots(). The slice alone cannot
+// distinguish snapshots omitted by a refs-only load from expired ones.
 // Only the supplied tasks contribute to partition activity. Files added by
 // expired snapshots count as cold, so retain history for at least the longer
 // interval. A task lacking manifest provenance (e.g. a remote plan) is an error.
