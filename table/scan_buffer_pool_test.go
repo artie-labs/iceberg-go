@@ -38,12 +38,18 @@ import (
 // poisonOnFree counts allocations and overwrites buffers when they are freed,
 // so a read after Release returns garbage instead of the old values.
 type poisonOnFree struct {
-	under  memory.Allocator
-	allocs atomic.Int64
+	under   memory.Allocator
+	allocs  atomic.Int64
+	largest atomic.Int64
 }
 
 func (p *poisonOnFree) Allocate(n int) []byte {
 	p.allocs.Add(1)
+	for size := int64(n); ; {
+		if old := p.largest.Load(); size <= old || p.largest.CompareAndSwap(old, size) {
+			break
+		}
+	}
 
 	return p.under.Allocate(n)
 }
@@ -74,6 +80,9 @@ func PoisonScanBufferPool(t *testing.T) *poisonOnFree {
 }
 
 func (p *poisonOnFree) Allocs() int64 { return p.allocs.Load() }
+
+// Largest returns the size in bytes of the largest buffer requested so far.
+func (p *poisonOnFree) Largest() int64 { return p.largest.Load() }
 
 func TestScanWithPooledBuffers(t *testing.T) {
 	const files, rowsPerFile = 8, 256

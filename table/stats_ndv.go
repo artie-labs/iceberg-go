@@ -33,6 +33,9 @@ import (
 	"github.com/artie-labs/iceberg-go/table/stats"
 )
 
+// ndvBatchRows is the number of rows ComputeNDVs decodes at a time.
+const ndvBatchRows = 8192
+
 // NDVStats is the result of ComputeNDVs.
 type NDVStats struct {
 	// Snapshot is the snapshot the sketches were computed over. Its ID and
@@ -106,7 +109,12 @@ func (t Table) ComputeNDVs(ctx context.Context, snapshotID int64, columns ...str
 		names = append(names, f.Name)
 	}
 
-	scan := t.Scan(pinned, WithSelectedFields(names...))
+	// Sketches don't depend on row order and keep nothing from a batch, so
+	// each file's rows can be dropped as soon as they are hashed. An ordered
+	// scan would hold whole decoded files until their turn, and the default
+	// batch of 131,072 rows is large when strings are long.
+	scan := t.Scan(pinned, WithSelectedFields(names...),
+		WithUnordered(), WithPooledBuffers(), WithArrowBatchSize(ndvBatchRows))
 	defer scan.Close()
 
 	arrowSchema, records, err := scan.ToArrowRecords(ctx)

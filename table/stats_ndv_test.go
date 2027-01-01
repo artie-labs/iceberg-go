@@ -22,11 +22,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -148,6 +153,110 @@ func TestComputeNDVsAllColumns(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, r.NDV, ndv)
 	}
+}
+
+// gatedFileIO blocks opening one file until gate is closed and counts the
+// Parquet files that have been read and closed.
+type gatedFileIO struct {
+	iceio.LocalFS
+
+	gatedPath string
+	gate      chan struct{}
+	closed    atomic.Int64
+}
+
+func (g *gatedFileIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	if name == g.gatedPath {
+		<-g.gate
+	}
+	f, err := g.LocalFS.Open(ctx, name)
+	if err != nil || !strings.HasSuffix(name, ".parquet") {
+		return f, err
+	}
+
+	return &gatedFile{File: f, closed: &g.closed}, nil
+}
+
+type gatedFile struct {
+	iceio.File
+
+	closed *atomic.Int64
+	once   sync.Once
+}
+
+func (f *gatedFile) Close() error {
+	f.once.Do(func() { f.closed.Add(1) })
+
+	return f.File.Close()
+}
+
+// A file that is slow to open must not make the scan hold the files after it
+// in memory until its turn.
+func TestComputeNDVsDoesNotWaitForSlowFile(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+
+	// The zstd decoder keeps channels that can't be shared with other tests
+	// once they are made inside a synctest bubble.
+	tbl, ctx := newNDVTable(t, "ndv_slow_file", ndvTestSchema,
+		iceberg.Properties{table.ParquetCompressionKey: "uncompressed"})
+	for i := range 8 {
+		tbl = appendNDVRows(t, ctx, tbl, ndvRows(i*100+1, i*100+100))
+	}
+	tasks, err := tbl.Scan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 8)
+
+	synctest.Test(t, func(t *testing.T) {
+		fs := &gatedFileIO{gatedPath: tasks[0].File.FilePath(), gate: make(chan struct{})}
+		gated := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(),
+			func(context.Context) (iceio.IO, error) { return fs, nil }, nil)
+
+		var got table.NDVStats
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			got, err = gated.ComputeNDVs(t.Context(), 0)
+		}()
+
+		synctest.Wait()
+		readWhileBlocked := fs.closed.Load()
+		close(fs.gate)
+		<-done
+
+		require.NoError(t, err)
+		assert.Equal(t, int64(7), readWhileBlocked)
+		assert.Equal(t, map[int]int64{1: 800, 2: 3}, ndvValues(got))
+	})
+}
+
+// Long strings must be decoded a few thousand rows at a time, into buffers
+// that are reused. The file below is 12.5 MiB once decoded.
+func TestComputeNDVsDecodesSmallBatches(t *testing.T) {
+	tbl, ctx := newNDVTable(t, "ndv_batches", ndvTestSchema, nil)
+	arrowSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	categories := []string{strings.Repeat("n", 200), strings.Repeat("s", 200), strings.Repeat("e", 200)}
+	for i := range 65536 {
+		builder.Field(0).(*array.Int64Builder).Append(int64(i % 1000))
+		builder.Field(1).(*array.StringBuilder).Append(categories[i%3])
+	}
+	rec := builder.NewRecordBatch()
+	defer rec.Release()
+	arrTable := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
+	defer arrTable.Release()
+	tbl, err = tbl.AppendTable(ctx, arrTable, arrTable.NumRows(), nil)
+	require.NoError(t, err)
+
+	pool := table.PoisonScanBufferPool(t)
+	got, err := tbl.ComputeNDVs(ctx, 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, map[int]int64{1: 1000, 2: 3}, ndvValues(got))
+	assert.Positive(t, pool.Allocs())
+	assert.Less(t, pool.Largest(), int64(4<<20))
 }
 
 func TestComputeNDVsSelectedColumn(t *testing.T) {
