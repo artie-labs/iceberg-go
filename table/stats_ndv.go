@@ -33,7 +33,8 @@ import (
 	"github.com/artie-labs/iceberg-go/table/stats"
 )
 
-// ndvBatchRows is the number of rows ComputeNDVs decodes at a time.
+// ndvBatchRows is the most rows ComputeNDVs decodes at a time. A table can set
+// a smaller read.parquet.batch-size.
 const ndvBatchRows = 8192
 
 // NDVStats is the result of ComputeNDVs.
@@ -72,6 +73,9 @@ type NDVResult struct {
 // same encoding used for manifest bounds), so estimates are comparable with
 // sketches produced by other Iceberg implementations. Null values are not
 // counted, and neither are empty string or binary values.
+//
+// Batches are decoded into pooled buffers, so an Arrow allocator set on ctx
+// does not see them (see [WithPooledBuffers]).
 func (t Table) ComputeNDVs(ctx context.Context, snapshotID int64, columns ...string) (NDVStats, error) {
 	base := t.Scan(WithSnapshotID(snapshotID))
 
@@ -113,8 +117,9 @@ func (t Table) ComputeNDVs(ctx context.Context, snapshotID int64, columns ...str
 	// each file's rows can be dropped as soon as they are hashed. An ordered
 	// scan would hold whole decoded files until their turn, and the default
 	// batch of 131,072 rows is large when strings are long.
+	batchRows := min(ndvBatchRows, t.Properties().GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault))
 	scan := t.Scan(pinned, WithSelectedFields(names...),
-		WithUnordered(), WithPooledBuffers(), WithArrowBatchSize(ndvBatchRows))
+		WithUnordered(), WithPooledBuffers(), WithArrowBatchSize(batchRows))
 	defer scan.Close()
 
 	arrowSchema, records, err := scan.ToArrowRecords(ctx)

@@ -230,10 +230,11 @@ func TestComputeNDVsDoesNotWaitForSlowFile(t *testing.T) {
 	})
 }
 
-// Long strings must be decoded a few thousand rows at a time, into buffers
-// that are reused. The file below is 12.5 MiB once decoded.
-func TestComputeNDVsDecodesSmallBatches(t *testing.T) {
-	tbl, ctx := newNDVTable(t, "ndv_batches", ndvTestSchema, nil)
+// ndvLargestBuffer computes the NDVs of one 65,536-row file, about 12.5 MiB
+// once decoded, and returns the largest pooled buffer that took.
+func ndvLargestBuffer(t *testing.T, props iceberg.Properties) int64 {
+	t.Helper()
+	tbl, ctx := newNDVTable(t, "ndv_batches", ndvTestSchema, props)
 	arrowSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
 	require.NoError(t, err)
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
@@ -253,10 +254,24 @@ func TestComputeNDVsDecodesSmallBatches(t *testing.T) {
 	pool := table.PoisonScanBufferPool(t)
 	got, err := tbl.ComputeNDVs(ctx, 0)
 	require.NoError(t, err)
-
 	assert.Equal(t, map[int]int64{1: 1000, 2: 3}, ndvValues(got))
-	assert.Positive(t, pool.Allocs())
-	assert.Less(t, pool.Largest(), int64(4<<20))
+
+	return pool.Largest()
+}
+
+// Long strings must be decoded a few thousand rows at a time, into buffers
+// that are reused.
+func TestComputeNDVsDecodesSmallBatches(t *testing.T) {
+	largest := ndvLargestBuffer(t, nil)
+	assert.Positive(t, largest)
+	assert.Less(t, largest, int64(4<<20))
+}
+
+// A table with very wide rows can ask for even smaller batches.
+func TestComputeNDVsKeepsSmallerTableBatchSize(t *testing.T) {
+	largest := ndvLargestBuffer(t, iceberg.Properties{table.ParquetBatchSizeKey: "1024"})
+	assert.Positive(t, largest)
+	assert.Less(t, largest, int64(1<<20))
 }
 
 func TestComputeNDVsSelectedColumn(t *testing.T) {
