@@ -117,7 +117,10 @@ func (t Table) ComputeNDVs(ctx context.Context, snapshotID int64, columns ...str
 	// each file's rows can be dropped as soon as they are hashed. An ordered
 	// scan would hold whole decoded files until their turn, and the default
 	// batch of 131,072 rows is large when strings are long.
-	batchRows := min(ndvBatchRows, t.Properties().GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault))
+	batchRows := ndvBatchRows
+	if n := t.Properties().GetInt(ParquetBatchSizeKey, ndvBatchRows); n > 0 {
+		batchRows = min(batchRows, n)
+	}
 	scan := t.Scan(pinned, WithSelectedFields(names...),
 		WithUnordered(), WithPooledBuffers(), WithArrowBatchSize(batchRows))
 	defer scan.Close()

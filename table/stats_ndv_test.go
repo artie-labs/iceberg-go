@@ -274,6 +274,13 @@ func TestComputeNDVsKeepsSmallerTableBatchSize(t *testing.T) {
 	assert.Less(t, largest, int64(1<<20))
 }
 
+// WithArrowBatchSize ignores zero, so a zero in the table must not reach it.
+func TestComputeNDVsIgnoresZeroTableBatchSize(t *testing.T) {
+	largest := ndvLargestBuffer(t, iceberg.Properties{table.ParquetBatchSizeKey: "0"})
+	assert.Positive(t, largest)
+	assert.Less(t, largest, int64(4<<20))
+}
+
 func TestComputeNDVsSelectedColumn(t *testing.T) {
 	tbl, ctx := ndvTestTable(t, "ndv_selected")
 
